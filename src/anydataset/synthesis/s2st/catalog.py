@@ -824,7 +824,12 @@ def read_pair_index(
 ) -> tuple[PairIndexRecord, ...]:
     path = _root_path(Path(root), entry.index_path, "pair index path")
     identity = _file_identity(path, "pair index")
-    if identity != entry.index_identity:
+    if not _file_identity_matches(
+        path,
+        entry.index_identity,
+        entry.index_digest,
+        identity=identity,
+    ):
         raise ValueError(f"pair index identity changed: {path}.")
     data = path.read_bytes()
     if _file_identity(path, "pair index") != identity:
@@ -1124,7 +1129,11 @@ def validate_catalog_entry(root: str | Path, entry: FinalCatalogEntry) -> None:
     if not isinstance(entry, FinalCatalogEntry):
         raise TypeError("entry must be a FinalCatalogEntry.")
     index = _root_path(Path(root), entry.index_path, "pair index path")
-    if _file_identity(index, "pair index") != entry.index_identity:
+    if not _file_identity_matches(
+        index,
+        entry.index_identity,
+        entry.index_digest,
+    ):
         raise ValueError(f"pair index identity changed: {index}.")
     validate_catalog_store(root, entry)
 
@@ -1135,8 +1144,8 @@ def validate_catalog_store(root: str | Path, entry: FinalCatalogEntry) -> None:
     if not isinstance(entry, FinalCatalogEntry):
         raise TypeError("entry must be a FinalCatalogEntry.")
     store = _root_path(Path(root), entry.store_path, "snapshot store_path")
-    actual = _store_identity(store)
-    if actual != entry.store_identity:
+    if not _store_identity_matches(store, entry.store_identity, entry.store_digest):
+        actual = _store_identity(store)
         raise ValueError(
             f"final catalog store identity changed: {actual} != {entry.store_identity}."
         )
@@ -1159,7 +1168,64 @@ def _file_identity(path: Path, name: str) -> str:
     return _stat_identity(path.parent, [path], name)
 
 
-def _stat_identity(root: Path, values: list[Path], name: str) -> str:
+def _legacy_store_identity(root: Path) -> str:
+    if root.is_symlink():
+        raise ValueError(f"S2ST stores must not contain symbolic links: {root}.")
+    if not root.is_dir():
+        raise FileNotFoundError(root)
+    values = [root, *root.rglob("*")]
+    return _stat_identity(root, values, "S2ST store", host_local=True)
+
+
+def _legacy_file_identity(path: Path, name: str) -> str:
+    if path.is_symlink():
+        raise ValueError(f"{name} must not be a symbolic link: {path}.")
+    if not path.is_file():
+        raise FileNotFoundError(path)
+    return _stat_identity(path.parent, [path], name, host_local=True)
+
+
+def _file_identity_matches(
+    path: Path,
+    expected_identity: str,
+    expected_digest: str,
+    *,
+    identity: str | None = None,
+) -> bool:
+    before = _file_identity(path, "pair index") if identity is None else identity
+    if before == expected_identity:
+        return True
+    if _legacy_file_identity(path, "pair index") == expected_identity:
+        return True
+    data = path.read_bytes()
+    if _file_identity(path, "pair index") != before:
+        return False
+    return _sha256(data) == expected_digest
+
+
+def _store_identity_matches(
+    root: Path,
+    expected_identity: str,
+    expected_digest: str,
+) -> bool:
+    before = _store_identity(root)
+    if before == expected_identity:
+        return True
+    if _legacy_store_identity(root) == expected_identity:
+        return True
+    digest = store_digest(root)
+    if _store_identity(root) != before:
+        return False
+    return digest == expected_digest
+
+
+def _stat_identity(
+    root: Path,
+    values: list[Path],
+    name: str,
+    *,
+    host_local: bool = False,
+) -> str:
     digest = hashlib.sha256()
     for value in sorted(values, key=lambda item: item.relative_to(root).as_posix()):
         if value.is_symlink():
@@ -1174,8 +1240,15 @@ def _stat_identity(root: Path, values: list[Path], name: str) -> str:
             else "other"
         )
         relative = value.relative_to(root).as_posix() or "."
-        encoded = json.dumps(
-            (
+        fields = (
+            relative,
+            kind,
+            mode,
+            metadata.st_size,
+            metadata.st_mtime_ns,
+        )
+        if host_local:
+            fields = (
                 relative,
                 kind,
                 mode,
@@ -1184,7 +1257,9 @@ def _stat_identity(root: Path, values: list[Path], name: str) -> str:
                 metadata.st_size,
                 metadata.st_mtime_ns,
                 metadata.st_ctime_ns,
-            ),
+            )
+        encoded = json.dumps(
+            fields,
             separators=(",", ":"),
         ).encode("utf-8")
         digest.update(len(encoded).to_bytes(8, "big"))

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import os
 from pathlib import Path
 from typing import cast
 
@@ -17,6 +19,15 @@ from anydataset.synthesis.s2st import (
     StageInput,
     StagePublisher,
     status,
+)
+from anydataset.synthesis.s2st.catalog import (
+    _file_identity,
+    _file_identity_matches,
+    _legacy_file_identity,
+    _legacy_store_identity,
+    _store_identity,
+    _store_identity_matches,
+    store_digest,
 )
 from anydataset.types import (
     AudioItem,
@@ -272,6 +283,39 @@ def test_new_reader_detects_mutation_while_open_reader_remains_usable(
     assert len(dataset) == 1
     assert _text(dataset[0], Role.SOURCE) == "source-0"
     dataset.close()
+
+
+def test_catalog_resource_identity_is_portable_across_filesystem_objects(
+    tmp_path: Path,
+) -> None:
+    left = tmp_path / "left"
+    right = tmp_path / "right"
+    left.mkdir()
+    right.mkdir()
+    left_file = left / "payload.bin"
+    right_file = right / "payload.bin"
+    left_file.write_bytes(b"shared payload")
+    right_file.write_bytes(b"shared payload")
+    timestamp = 1_700_000_000_000_000_000
+    for path in (left_file, right_file, left, right):
+        os.utime(path, ns=(timestamp, timestamp))
+
+    assert left_file.stat().st_ino != right_file.stat().st_ino
+    assert _file_identity(left_file, "payload") == _file_identity(
+        right_file,
+        "payload",
+    )
+    assert _store_identity(left) == _store_identity(right)
+    assert _file_identity_matches(
+        right_file,
+        _legacy_file_identity(left_file, "payload"),
+        hashlib.sha256(left_file.read_bytes()).hexdigest(),
+    )
+    assert _store_identity_matches(
+        right,
+        _legacy_store_identity(left),
+        store_digest(left),
+    )
 
 
 def test_sources_view_does_not_repeat_language_backfill(tmp_path: Path) -> None:
