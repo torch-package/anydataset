@@ -72,7 +72,24 @@ class _PaddedTokenizer(_Tokenizer):
         )
 
 
+class _BackendTokenizer(_Tokenizer):
+    def __init__(self) -> None:
+        super().__init__(
+            _Spec(("rvq_0",), (32,), frame_rates=(50.0,)),
+            lambda audio, _rate: {"rvq_0": audio[:, 0].to(torch.int64)},
+        )
+        self.backend = torch.nn.Linear(1, 1)
+
+
 class AudioTokenizerProviderTest(unittest.TestCase):
+    def test_provider_puts_module_backend_in_evaluation_mode(self):
+        tokenizer = _BackendTokenizer()
+        self.assertTrue(tokenizer.backend.training)
+
+        AudioTokenizerProvider(tokenizer, AudioView.STABLE)
+
+        self.assertFalse(tokenizer.backend.training)
+
     def test_frame_streams_stack_on_codebook_axis(self):
         tokenizer = _Tokenizer(
             _Spec(("rvq_0", "rvq_1"), (16, 16), frame_rates=(50.0, 50.0)),

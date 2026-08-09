@@ -37,6 +37,9 @@ class AudioTokenizerProvider(nn.Module, AudioProvider):
         self.code_spec = tokenizer.code_spec
         if isinstance(tokenizer, nn.Module):
             tokenizer.eval()
+        backend = getattr(tokenizer, "backend", None)
+        if isinstance(backend, nn.Module):
+            backend.eval()
 
     @torch.inference_mode()
     def forward(self, views: Mapping[AudioView, Any]) -> _TokenView:
