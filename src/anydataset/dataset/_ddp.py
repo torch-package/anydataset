@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import warnings
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from itertools import islice
 from time import perf_counter
 from typing import Literal, TypeVar
@@ -29,6 +29,7 @@ def synchronized_plans(
     drop_tail: bool,
     mode: Literal["epoch", "window"] = "epoch",
     plan_window: int = _DEFAULT_PLAN_WINDOW,
+    balance_key: Callable[[_T], int] | None = None,
 ) -> Iterator[_T]:
     if not dist.is_available() or not dist.is_initialized():
         yield from plans
@@ -45,6 +46,7 @@ def synchronized_plans(
             plans,
             drop_tail=drop_tail,
             world_size=world_size,
+            balance_key=balance_key,
         )
         return
 
@@ -53,6 +55,7 @@ def synchronized_plans(
         drop_tail=drop_tail,
         world_size=world_size,
         window=window,
+        balance_key=balance_key,
     )
 
 
@@ -61,6 +64,7 @@ def _synchronized_epoch(
     *,
     drop_tail: bool,
     world_size: int,
+    balance_key: Callable[[_T], int] | None = None,
 ) -> Iterator[_T]:
     rank_id = _rank_id()
     if debug_plans_enabled():
@@ -125,7 +129,10 @@ def _synchronized_epoch(
                 RuntimeWarning,
                 stacklevel=2,
             )
-    yield from local[:kept_count]
+    balanced = local[:kept_count]
+    if balance_key is not None and world_size > 1:
+        balanced.sort(key=balance_key)
+    yield from balanced
 
 
 def _synchronized_windows(
@@ -134,6 +141,7 @@ def _synchronized_windows(
     drop_tail: bool,
     world_size: int,
     window: int,
+    balance_key: Callable[[_T], int] | None = None,
 ) -> Iterator[_T]:
     source = iter(plans)
     chunk = 0
@@ -181,7 +189,10 @@ def _synchronized_windows(
                     RuntimeWarning,
                     stacklevel=2,
                 )
-        yield from local[:kept]
+        balanced = local[:kept]
+        if balance_key is not None and world_size > 1:
+            balanced.sort(key=balance_key)
+        yield from balanced
         if kept < window:
             return
         chunk += 1

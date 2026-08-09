@@ -82,9 +82,12 @@
 - cost-aware planner 接受稳定 cost sequence、callable metadata cost 或单位 cost，并以
   bounded lookahead 流式生成 batch；候选删除和 batch cost 更新不再随全量 pending list
   或当前 batch size 重复放大。callable cost 可显式按全局 index 顺序一次物化，以顺序
-  manifest 扫描替代 shuffle 后的随机 row-group 读取。DDP 默认在首个 batch 前完整生成
-  rank-local plans，仅通过一次 tensor collective 同步 plan count，并裁剪 rank-local
-  最终尾部；首个 batch 后不再进入 planner collective。
+  manifest 扫描替代 shuffle 后的随机 row-group 读取。batch budget 默认按 cost 求和，
+  也可显式按 `count * max(cost)` 约束 padded tensor 的硬上限。DDP 默认在首个 batch 前
+  完整生成 rank-local plans，仅通过一次 tensor collective 同步 plan count，并裁剪
+  rank-local 最终尾部；首个 batch 后不再进入 planner collective。对 `padded_max`，
+  保留的 plans 会在同步后按 padded cost 稳定排序，使相同 cost 分位在跨 rank 同步执行
+  （epoch 模式在首个 batch 前一次性排序，window 模式在每个窗口内排序）。
 - part/fragment commit 不再常驻保存 `item ref -> sample_index array`；提交时先写
   ordered sample manifest，再按 view 流式扫描 sample manifest 做覆盖校验。
 - 大量 part/fragment 的 manifest 使用固定 fan-in 的分层归并，打开的 parquet 文件数不再
