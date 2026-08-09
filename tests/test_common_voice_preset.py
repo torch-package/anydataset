@@ -4,6 +4,8 @@ import unittest
 from typing import Any
 from unittest import mock
 
+import torch
+
 from anydataset import Preset, resolve_dataset
 from anydataset.types import (
     AudioMeta,
@@ -193,6 +195,46 @@ class CommonVoicePresetTest(unittest.TestCase):
         zh_text = samples[1][Role.DEFAULT, Modality.TEXT]
         self.assertEqual(zh_text.views[TextView.TEXT], "Ni hao.")
         self.assertEqual(zh_text.meta[TextMeta.LANG], Lang.ZH)
+
+    def test_explicit_sample_rate_returns_prepared_waveform(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            corpus = root / "cv-corpus-24.0-2025-12-05"
+            en_root = corpus / "en"
+            _write_common_voice_tsv(en_root, "en.mp3", "Hello there.", "en")
+            loaded = (torch.ones((2, 8)), 8_000)
+            prepared = (torch.ones((1, 16)), 16_000)
+
+            with (
+                mock.patch(
+                    "anydataset.presets.common_voice.load_audio_file",
+                    return_value=loaded,
+                ) as load_audio,
+                mock.patch(
+                    "anydataset.presets.common_voice.prepare_audio",
+                    return_value=prepared,
+                ) as prepare,
+            ):
+                sample = next(iter(CommonVoice(root=root, sample_rate=16_000)))
+
+        audio = sample[Role.DEFAULT, Modality.AUDIO]
+        self.assertNotIn(AudioView.FILE, audio.views)
+        waveform, sample_rate = audio.views[AudioView.WAVEFORM]
+        self.assertTrue(torch.equal(waveform, prepared[0]))
+        self.assertEqual(sample_rate, 16_000)
+        load_audio.assert_called_once_with(en_root / "clips" / "en.mp3")
+        prepare.assert_called_once_with(loaded, sample_rate=16_000, channels=1)
+
+    def test_rejects_invalid_sample_rate(self):
+        cases: tuple[tuple[Any, type[Exception]], ...] = (
+            (True, TypeError),
+            (16_000.0, TypeError),
+            (0, ValueError),
+        )
+        for sample_rate, error in cases:
+            with self.subTest(sample_rate=sample_rate):
+                with self.assertRaisesRegex(error, "sample_rate"):
+                    CommonVoice(root="unused", sample_rate=sample_rate)
 
     def test_requires_root_or_environment(self):
         with mock.patch.dict("os.environ", {}, clear=True):

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Union
+from typing import TYPE_CHECKING, Any, Union, cast
 
 import torch
 from torch import nn
@@ -20,7 +20,7 @@ from .abc import AudioProvider
 
 if TYPE_CHECKING:
     from anytrain.audio.codec import AudioCodeSpec
-    from anytrain.audio.tokenizer import AudioTokenizer
+    from anytrain.audio.tokenizer import AudioTokenizer, PaddedAudioTokenizer
 
 
 _TokenView = Union[torch.Tensor, SemanticAcousticView, SemanticGlobalView]
@@ -64,10 +64,51 @@ class AudioTokenizerProvider(nn.Module, AudioProvider):
     ) -> Sequence[_TokenView]:
         waveform, sample_rates, lengths = self._waveform_batch(batch, ref)
         waveform = _batched_waveform(waveform)
+        padded = _padded_tokenizer(self.tokenizer)
+        if padded is not None:
+            return self._encode_padded_ref_batch(
+                padded,
+                waveform,
+                sample_rates,
+                lengths,
+            )
         outputs: dict[int, _TokenView] = {}
         for sample_rate, length, indexes in _rate_length_groups(sample_rates, lengths):
             clipped = waveform[list(indexes), ..., :length].contiguous()
             values = self._batch_values(clipped, sample_rate)
+            if len(values) != len(indexes):
+                raise ValueError("Audio tokenizer must return one output per input waveform.")
+            outputs.update(zip(indexes, values))
+        return [outputs[index] for index in range(len(lengths))]
+
+    def _encode_padded_ref_batch(
+        self,
+        tokenizer: PaddedAudioTokenizer,
+        waveform: torch.Tensor,
+        sample_rates: torch.Tensor,
+        lengths: torch.Tensor,
+    ) -> Sequence[_TokenView]:
+        outputs: dict[int, _TokenView] = {}
+        for sample_rate, indexes in _rate_groups(sample_rates, lengths):
+            positions = list(indexes)
+            group_lengths = lengths[positions]
+            maximum = int(group_lengths.max().item())
+            clipped = waveform[positions, ..., :maximum].contiguous()
+            encoded = tokenizer.tokenize_padded(
+                clipped,
+                sample_rate,
+                group_lengths,
+            )
+            streams = _streams(
+                encoded.codes,
+                self.code_spec,
+                batch_size=len(indexes),
+            )
+            values = _trimmed_token_views(
+                streams,
+                self.code_spec,
+                encoded.lengths,
+            )
             if len(values) != len(indexes):
                 raise ValueError("Audio tokenizer must return one output per input waveform.")
             outputs.update(zip(indexes, values))
@@ -154,6 +195,26 @@ def _rate_length_groups(
     )
 
 
+def _rate_groups(
+    sample_rates: torch.Tensor,
+    lengths: torch.Tensor,
+) -> tuple[tuple[int, tuple[int, ...]], ...]:
+    rates, _ = _batch_axes(sample_rates, lengths)
+    groups: dict[int, list[int]] = {}
+    for index, sample_rate in enumerate(rates):
+        groups.setdefault(sample_rate, []).append(index)
+    return tuple(
+        (sample_rate, tuple(indexes))
+        for sample_rate, indexes in groups.items()
+    )
+
+
+def _padded_tokenizer(tokenizer: AudioTokenizer) -> PaddedAudioTokenizer | None:
+    if not callable(getattr(tokenizer, "tokenize_padded", None)):
+        return None
+    return cast("PaddedAudioTokenizer", tokenizer)
+
+
 def _streams(
     codes: object,
     spec: AudioCodeSpec,
@@ -222,6 +283,49 @@ def _token_views(
         )
     frames = _stack(streams, spec.names, name="frame")
     return tuple(_cpu(frames[index]) for index in range(batch_size))
+
+
+def _trimmed_token_views(
+    streams: Mapping[str, torch.Tensor],
+    spec: AudioCodeSpec,
+    lengths: object,
+) -> tuple[_TokenView, ...]:
+    batch_size = streams[spec.names[0]].size(0)
+    maximum = min(stream.size(1) for stream in streams.values())
+    valid_lengths = _code_lengths(
+        lengths,
+        batch_size=batch_size,
+        maximum=maximum,
+    )
+    outputs: list[_TokenView] = []
+    for index, length in enumerate(valid_lengths):
+        sample_streams = {
+            name: stream[index : index + 1, :length].contiguous()
+            for name, stream in streams.items()
+        }
+        values = _token_views(sample_streams, spec)
+        if len(values) != 1:
+            raise ValueError("Padded audio tokenizer must return one output per sample.")
+        outputs.append(values[0])
+    return tuple(outputs)
+
+
+def _code_lengths(
+    value: object,
+    *,
+    batch_size: int,
+    maximum: int,
+) -> tuple[int, ...]:
+    if not isinstance(value, torch.Tensor) or value.ndim != 1:
+        raise ValueError("Padded audio code lengths must have shape [batch].")
+    if value.numel() != batch_size:
+        raise ValueError("Padded audio code lengths must align with the code batch.")
+    if value.dtype not in _SIGNED_INTEGER_DTYPES:
+        raise TypeError("Padded audio code lengths must contain signed integers.")
+    lengths = tuple(int(length) for length in value.detach().cpu().tolist())
+    if any(length <= 0 or length > maximum for length in lengths):
+        raise ValueError("Padded audio code lengths exceed the code stream extent.")
+    return lengths
 
 
 def _stack(
