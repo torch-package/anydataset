@@ -2,10 +2,11 @@
 
 ## Status
 
-An online materialized view has two explicit roles:
+An online materialized view has explicit roles:
 
-- `ViewMaterializer.open()` is a read-only consumer entrance.
-- `ViewMaterializer.produce()` is the only producer entrance.
+- `ViewMaterializer.open()` — read-only snapshot consumer (fixed prefix).
+- `ViewMaterializer.open_live()` — read-only live consumer (growing prefix).
+- `ViewMaterializer.produce()` — the only producer entrance.
 
 The physical output root is their coordination address. Entrances configured
 with the same root and compatible logical identity observe the same committed
@@ -52,6 +53,16 @@ ready store remains readable as one sealed store.
 
 ## Public entrances
 
+There are two read-only consumer views plus one producer entrance, sharing one
+concurrency contract: **readers only see committed fragments; private
+uncommitted tails are never exposed**. The API is aligned with the filtering
+side (`DecisionView.open()` / `open_live()` / `produce()`):
+
+| Read view | Semantics | Entrance |
+| --- | --- | --- |
+| Snapshot | Fixed prefix at open time; length never changes; reopen sees newer commits | `open()` |
+| Live | Prefix grows as the producer commits; length is monotonic; readers always see every committed fragment | `open_live()` |
+
 ```python
 materializer = ViewMaterializer(
     store_root,
@@ -84,8 +95,19 @@ committed prefix and never constructs a provider. `produce()` owns device
 selection, model construction, staging writes, and commits.
 
 The selected catalog revision is fixed when `open()` returns. A concurrent
-producer may append later revisions, but an already opened dataset does not
-observe them and does not need to synchronize with them.
+producer may append later revisions, but an already opened snapshot dataset does
+not observe them and does not need to synchronize with them.
+
+`open_live()` returns a growing dataset instead: it re-reads the catalog before
+each access, appends newly committed segments (append-only, never replays old
+ones), and freezes once the catalog is sealed. `len()` returns the current
+committed length without blocking. Indexing an already committed position
+returns immediately; indexing beyond the committed prefix emits a `RuntimeWarning`
+stating that the position is not committed yet and then blocks until the
+producer watermark passes that index (an optional `timeout` raises on expiry).
+`wait_until(count, timeout=None)` waits for at least `count` committed samples
+explicitly. Waiting polls `catalog.json` revisions; it never observes private
+fragments.
 
 ## Universe and selection
 
@@ -184,8 +206,8 @@ waits for, signals, or releases a producer.
 
 The existing `write()` and `snapshot()` APIs remain offline materialization
 tools with their existing multi-device and preview behavior. They do not define
-the online consumer lifecycle. Online callers should use only `open()` for
-consumption and `produce()` for generation.
+the online consumer lifecycle. Online callers should use only `open()` or
+`open_live()` for consumption and `produce()` for generation.
 
 ## Validation checklist
 

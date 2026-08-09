@@ -6,10 +6,10 @@
   GLM4 token）发布成 store；`SampleMaterializer` 发布完整输出 sample。
 - **模态增加**：`ModalityMaterializer` 在相同 role 下补缺失模态（例如文本 → 音频 TTS）。
 
-两类物化都支持**一边生成一边读取**：生产者 `produce()` 持续追加不可变快照段，消费者
-`open()` 读取**打开时刻所有已提交 segments** 的拼接前缀；未提交 fragment 对读者永不可见。
-该契约与过滤侧的 `bind()/produce()/load()`（[模块三](03_filtering.md#一边生成一边读取)）
-同构：读取端看到的是已提交前缀的固定快照，重开/重载才见新提交，私有尾部从不暴露。
+两类物化都支持**一边生成一边读取**，提供两种与[模块三](03_filtering.md#一边生成一边读取)
+对齐的读取视图：`open()` 读取**打开时刻所有已提交 segments** 的固定快照前缀；
+`open_live()` 返回只增不减的增长前缀。两者共享同一并发契约：读取端只看到已提交
+fragments，私有未提交尾部对读者永不可见。
 
 相关模块文档：
 
@@ -357,11 +357,53 @@ provider 和设备状态；materializer 进程只读 dataset、组 batch、通�
 
 ## 一边生成一边读取
 
-物化的在线模式是生产/消费分离的两个入口：
+物化的在线模式是生产/消费分离的入口，与[模块三](03_filtering.md#一边生成一边读取)使用
+**同一套读取视图契约**。物化和过滤在“生成-读取”上的 API 对齐设计如下。
 
-- `ViewMaterializer.open()` 是只读消费入口。
-- `ViewMaterializer.produce()` 是唯一生产入口。
+### 两种读取视图（物化/过滤对齐）
 
+所有“边生成边读”能力提供两个一等公民读取视图，共享同一并发契约：
+**读取端只能看到已提交的 fragments，私有未提交尾部对读者永不可见**。
+
+| 读取视图 | 语义 | 物化侧 | 过滤侧 | 适用 |
+| --- | --- | --- | --- | --- |
+| **快照视图** | 打开时刻固定前缀，长度不变；重开/重载见新提交 | `ViewMaterializer.open()`（已有） | `DecisionView.open()`（由 `load()` 对齐，保留 `load()` 兼容别名） | 标准训练（epoch 边界刷新）、需要稳定长度的场景 |
+| **增长视图** | 打开后持续观察提交，长度只增不减；读取端始终看到所有已提交前缀 | `ViewMaterializer.open_live()`（新增） | `DecisionView.open_live()`（新增；`FilterRule.open()`/`FilterRun` 是它的兼容前身） | 持续消费：增量训练、在线评估、监控 |
+
+```text
+                物化 ViewMaterializer         过滤 DecisionView
+生产            produce()                     produce()
+快照读取        open()                        open()（原 load()）
+增长读取        open_live()                   open_live()
+状态            status()                      status()
+标签选择        —                             select()
+```
+
+生产侧两侧对称：`produce()` 是唯一生产入口，追加不可变提交段。读取侧 `open()` 固定前缀，
+`open_live()` 观察增长；`open()`/`open_live()` 都绝不构造 provider、绝不获得 producer
+lease。`FilterRule.open()`/`FilterRun` 保留为兼容路径，新代码使用 `open_live()`。
+
+### 增长视图语义
+
+`open_live()` 返回的 dataset 在每次读取前重新检查 catalog，发现新 revision 就追加新
+segment（只增不减，不重放旧段），并在 catalog sealed 后冻结长度。
+
+- `__len__`：返回**当前已提交长度**，不阻塞；长度随 producer 提交增长。
+- `__getitem__(index)`：index 在当前已提交前缀内时直接返回；超出已提交前缀时，发出
+  `RuntimeWarning`（说明该位置尚未提交、正在等待），然后阻塞等待直到 producer 推进
+  watermark 越过该 index 再返回；可传 `timeout` 时超时抛错。
+- `wait_until(count, timeout=None)`：显式等待至少 `count` 个样本已提交，供调用方先
+  wait 再进入稳定读取。
+- 等待期间轮询 `catalog.json` 的 revision；producer 失败或退出后等待语义由调用方的
+  `timeout` 控制，避免无限挂起。
+- `close()` 释放已打开 segment readers；不等待 producer。
+
+与快照视图一样，`open_live()` 校验 catalog 的 `dataset_id`、`split`、provenance 和 schema
+identity，读取端永不看到未 commit 的私有 fragment。
+
+### 生产与消费分离
+
+`ViewMaterializer.produce()` 是唯一生产入口；`open()`/`open_live()` 是只读消费入口。
 物理输出 root 是两者的协调地址。配置相同 root 和兼容逻辑 identity 的入口观察到同一
 已提交对象；它们不通过 provider 实例、进程本地状态、设备策略或调用方可见的 update
 check 协调。
@@ -427,9 +469,9 @@ consumer opened after revision 2 -> fixed logical dataset [0, 127381)
 - source 暴露 `sealed=True` 且完整覆盖已 commit 时 catalog sealed；没有 `sealed` 属性的
   普通 map-style source 在完整 commit 后同样按 fixed+sealed 处理；只有显式
   `sealed=False` 的 source 才保持可追加。
-- 消费者打开时固定选中的 catalog revision；并发 producer 之后追加的 revision 对已打开
-  dataset 不可见，也不需要同步。`open()` 从不接受 provider 或 device；`status()` 只检查
-  已提交前缀，从不构造 provider。
+- 快照视图 `open()` 固定选中的 catalog revision，之后追加的 revision 对已打开 dataset
+  不可见，也不需要同步；增长视图 `open_live()` 在每次读取前观察新 revision。两个入口
+  都从不接受 provider 或 device；`status()` 只检查已提交前缀，从不构造 provider。
 
 ### Identity
 
@@ -461,7 +503,10 @@ source universe 的 selection row 是错误。
 
 - 打开未初始化 root 返回长度 0 且不写任何东西。
 - 打开同一兼容 root 返回其 catalog 命名的前缀。
-- 在后续 commit 前打开的 dataset 保持原长度；下一个 epoch 重开观察到最新前缀。
+- 快照视图：在后续 commit 前打开的 dataset 保持原长度；下一个 epoch 重开观察到最新前缀。
+- 增长视图：`len()` 返回当前已提交长度；producer 提交后再次访问观察到增长的前缀。
+- 增长视图：读取未提交 index 发出 `RuntimeWarning` 并等待，提交后返回；超时或 sealed
+  后按文档契约报错。
 - 每个 committed segment 是不可变 delta，逻辑 dataset 是从 index 0 到最新 snapshot 的
   拼接。
 - provider 失败不能暴露未 commit 的 fragment。

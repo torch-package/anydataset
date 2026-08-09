@@ -92,8 +92,8 @@ generate-while-read semantics where applicable.
 | Module | Scope |
 | --- | --- |
 | [1. Dataset & cost-aware dataloader](docs/features/01_dataset_dataloader.md) | Core data model (`Spec`/`Source`/`Preset`/`Sample`/`Schema`/`View`/`Meta`), `DatasetUniverse` and `SelectionView`, source registration, cost-aware dynamic batching, DDP plan synchronization, schema collation. |
-| [2. Materialization](docs/features/02_materialization.md) | Store format and writing, view-transform materialization (`ViewMaterializer`, `SampleMaterializer`), modality-addition materialization (`ModalityMaterializer`, speaker conditioning), resumable fragment pipelines, and generate-while-read via `produce()`/`open()`. |
-| [3. Filtering](docs/features/03_filtering.md) | Predicate contract, the three entrances (`apply` / `open` / `bind`+`load`), decision cache identity and generations, quality rules, and generate-while-read (`bind`/`load` fixed-prefix publication, legacy `FilterRun` live prefix, `RejectReplaceDataset`). |
+| [2. Materialization](docs/features/02_materialization.md) | Store format and writing, view-transform materialization (`ViewMaterializer`, `SampleMaterializer`), modality-addition materialization (`ModalityMaterializer`, speaker conditioning), resumable fragment pipelines, and generate-while-read via two aligned read views: `open()` (fixed snapshot) and `open_live()` (growing prefix, warn-and-wait). |
+| [3. Filtering](docs/features/03_filtering.md) | Predicate contract, filter entrances (`apply` / `bind`+`produce` with `open()` / `open_live()`, legacy `FilterRun`), decision cache identity and generations, quality rules, and generate-while-read aligned with materialization plus `RejectReplaceDataset`. |
 
 Additional focused documents:
 

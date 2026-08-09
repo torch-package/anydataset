@@ -70,9 +70,10 @@ filtered = rule.apply(
 returns the historical `FilteredDataset` surface, including metrics and apply
 reports. `FilterRule.open()`/`FilterRun` remains a compatibility entrance for
 background same-process scans whose live prefix grows during the run.
-Snapshot-backed pipelines should use `bind()` with explicit `produce()` calls and
-fixed-prefix `load()` readers instead — that contract is identical to
-`ViewMaterializer.open()`/`produce()` and is described in the
+Snapshot-backed pipelines should use `bind()` with explicit `produce()` calls,
+then read through `DecisionView.open()` (fixed-prefix snapshot) or
+`DecisionView.open_live()` (growing prefix). That two-view contract is identical
+to `ViewMaterializer.open()`/`open_live()`/`produce()` and is described in the
 [filtering module](features/03_filtering.md#一边生成一边读取).
 
 ## Full-universe and selection semantics

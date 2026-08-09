@@ -1,8 +1,8 @@
 # 模块三：过滤——规则、decision cache 与在线替换
 
-本模块覆盖 `anydataset` 的过滤能力：predicate 契约、三种入口（阻塞 `apply` / 动态后台
-`open` / 快照发布 `bind`）、decision cache 与 identity、质量规则，以及**一边生成一边
-读取**的在线替换与固定前缀发布。
+本模块覆盖 `anydataset` 的过滤能力：predicate 契约、入口（阻塞 `apply` / 生成-读取
+`bind`+`produce` 配合 `open()` 快照与 `open_live()` 增长）、decision cache 与 identity、
+质量规则，以及**一边生成一边读取**的在线替换与两种读取视图。
 
 相关模块文档：
 
@@ -60,7 +60,7 @@ metrics 行包含当前 universe `index`、归一化 `label` 和用户 metrics p
 这是公共 cache 契约；`iter_metrics()` 也是导出到数据库或对象存储的边界。filter 构造
 不调用可插拔外部 sink，因为 retry 和 resume 重放需要 exactly-once 副作用协议。
 
-## 三种入口
+## 入口总览
 
 ### 阻塞兼容：apply
 
@@ -86,24 +86,43 @@ report = applied.report
 `FilterApplyReport` 分离 dataset 构造、cache lookup/build 和 partition-read timings；
 `logs_dir` 只在实际 build/rebuild 时非 None。`samples_per_second` 是 apply 调用吞吐。
 
-### 动态后台：open / FilterRun
+### 生成-读取：bind / produce / open / open_live（推荐）
+
+`FilterRule.bind()` 分离显式 decision 生产与读取视图，返回 `DecisionView`：
 
 ```python
-from anydataset.filter import FilterDecision, FilterRule, FilterRunStatus
-
-def quality_factory():
-    return lambda sample: "review" if needs_review(sample) else is_good(sample)
-
-
-def dataset_factory():
-    return build_dataset()
-
-
 rule = FilterRule(
     "quality_v1",
     quality_factory,
     version="parse-v3",
 )
+decisions = rule.bind(
+    dataset_factory=dataset_factory,
+    labels="accept",
+    max_new_samples=100_000,
+)
+status = decisions.produce(device="cpu", batch_size=1024, num_workers=2)
+with decisions.open() as train:      # 快照视图：固定已发布前缀
+    first = train[0]
+with decisions.open_live() as live:  # 增长视图：持续观察新发布窗口
+    first = live[0]
+```
+
+每个 `produce()` 调用原子发布至多下一个缺失 decision window；`open()` 固定并拼接调用时
+可见的最长连续已发布前缀（快照视图）；`open_live()` 返回观察增长的前缀（增长视图）。
+已打开的快照 reader 永不增长，重开才能看到更新的 watermark；增长 reader 只增不减。
+未发布后缀是 unresolved，不是 reject。`select()` 用不同 terminal label 复用同一批已发布
+decisions，默认 label 是 `accept`。每个发布 window 保持输入 count、order 和 `sample_id`；
+selection 是 terminal 的，可能返回更少样本。
+
+### FilterRun（兼容入口）
+
+`FilterRule.open()` 返回 `FilterRun`，其 `dataset` 是 `open_live()` 的兼容前身，后台扫描
+在同一进程内进行：
+
+```python
+from anydataset.filter import FilterDecision, FilterRule, FilterRunStatus
+
 run = rule.open(
     dataset_factory=dataset_factory,
     labels="accept",
@@ -119,33 +138,8 @@ run.close()
 `FilterRun` 暴露：`dataset`（live ordered intersection）、`status`
 （`RUNNING`/`COMPLETE`/`FAILED`）、`wait()`、`close()`，以及等价于 `close()` 的
 context-manager 生命周期。规则 factory 在真正执行 predicate 的进程内调用；冷 `open()`
-立即启动扫描，ready 兼容 cache 返回完整 run 而不构造 predicate。
-
-### 快照发布：bind / produce / load（推荐）
-
-`FilterRule.bind()` 分离显式 decision 生产与固定前缀消费：
-
-```python
-rule = FilterRule(
-    "quality_v1",
-    quality_factory,
-    version="parse-v3",
-)
-decisions = rule.bind(
-    dataset_factory=dataset_factory,
-    labels="accept",
-    max_new_samples=100_000,
-)
-status = decisions.produce(device="cpu", batch_size=1024, num_workers=2)
-with decisions.load() as train:
-    first = train[0]
-```
-
-每个 `produce()` 调用原子发布至多下一个缺失 decision window；`load()` 固定并拼接调用
-时可见的最长连续已发布前缀。已打开的 reader 永不增长，重开才能看到更新的 watermark；
-未发布后缀是 unresolved，不是 reject。`select()` 用不同 terminal label 复用同一批已发布
-decisions，默认 label 是 `accept`。每个发布 window 保持输入 count、order 和 `sample_id`；
-selection 是 terminal 的，可能返回更少样本。
+立即启动扫描，ready 兼容 cache 返回完整 run 而不构造 predicate。新代码优先使用
+`bind()` + `open()`/`open_live()`。
 
 ## 缓存与 identity
 
@@ -222,27 +216,58 @@ partition index 文件按 `max_shard_samples`（默认 1,000,000）分片，避�
 
 ## 一边生成一边读取
 
-过滤的在线模式遵循与[物化](02_materialization.md#一边生成一边读取)相同的并发契约：
-读取端只能看到**已提交的 decision fragments**，私有未提交尾部对读者永不可见。推荐入口是
-快照式 `bind()/produce()/load()`（与物化 `open()/produce()` 同构）；`FilterRule.open()`
-返回的 `FilterRun` 是 legacy 兼容入口，其 live 前缀是历史行为，新流水线优先使用
-`bind()`。
+过滤的在线模式与[物化](02_materialization.md#一边生成一边读取)使用**同一套读取视图契约**，
+提供两个一等公民读取视图：**快照视图**（固定前缀）与**增长视图**（只增不减）。两者共享
+同一并发契约：读取端只能看到已提交的 decision fragments，私有未提交尾部对读者永不可见。
 
-### bind/load 的发布窗口（与物化一致）
+### 两种读取视图（与物化对齐）
 
-`bind()` + 显式 `produce()` + `load()` 是快照式模式：生产与消费用不可变发布窗口解耦，
-每个 `produce()` 原子发布至多下一个缺失窗口，`load()` 读取调用时可见的**最长连续已发布
-前缀**（= 所有已提交 decision fragments 的拼接）。
+| 读取视图 | 语义 | 过滤侧 | 物化侧对应 | 适用 |
+| --- | --- | --- | --- | --- |
+| **快照视图** | 打开时刻固定前缀，长度不变；重开/重载见新提交 | `DecisionView.open()`（由 `load()` 对齐，保留 `load()` 兼容别名） | `ViewMaterializer.open()` | 标准训练（epoch 边界刷新）、需要稳定长度 |
+| **增长视图** | 打开后持续观察提交，长度只增不减；读取端始终看到所有已提交前缀 | `DecisionView.open_live()`（新增；`FilterRule.open()`/`FilterRun` 是它的兼容前身） | `ViewMaterializer.open_live()` | 持续消费：增量训练、在线评估、监控 |
+
+```text
+                过滤 DecisionView             物化 ViewMaterializer
+生产            produce()                     produce()
+快照读取        open()（原 load()）            open()
+增长读取        open_live()                   open_live()
+状态            status()                      status()
+标签选择        select()                      —
+```
+
+生产侧两侧对称：`produce()` 是唯一生产入口，每个调用原子发布至多下一个缺失窗口。
+`open()` 固定已发布前缀；`open_live()` 观察增长，未提交后缀是 unresolved，不是 reject。
+`select()` 用不同 terminal label 复用同一批已发布 decisions，默认 label 是 `accept`。
+`FilterRule.open()`/`FilterRun` 保留为兼容路径，新代码使用 `open_live()`。
+
+### 快照视图：open()
+
+`open()`（原 `load()`）读取调用时可见的**最长连续已发布前缀**（= 所有已提交 decision
+fragments 的拼接）：
 
 - 已打开的 reader 永不增长；重开才能看到更新的 watermark。
 - 未发布后缀是 unresolved，不是 reject。
 - 适合“离线预处理生成 decisions + 训练进程每 epoch 固定读前缀”的工作流，与物化侧
-  `produce()`/`open()` 的用法一致。
+  `open()` 的用法一致。
 
-### FilterRun 的 legacy live 前缀
+### 增长视图：open_live()
 
-`FilterRule.open()` 返回的 `run.dataset` 是历史兼容入口：后台扫描在同一进程内进行，dataset
-在扫描期间即可读：
+`open_live()` 在每次读取前重新检查已发布 watermark，发现新窗口就追加（只增不减），并在
+完整覆盖后冻结长度。
+
+- `__len__`：返回**当前已提交长度**，不阻塞；长度随 `produce()` 发布增长。
+- `__getitem__(index)`：index 在当前已提交前缀内时直接返回；超出已提交前缀时，发出
+  `RuntimeWarning`（说明该位置尚未提交、正在等待），然后阻塞等待直到 watermark 越过该
+  index 再返回；可传 `timeout` 时超时抛错。
+- `wait_until(count, timeout=None)`：显式等待至少 `count` 个样本已提交，供调用方先
+  wait 再进入稳定读取。
+- 读取期间若产生新的已发布窗口立即可见；写入端私有尾部永不暴露。
+
+### FilterRun（兼容前身）
+
+`FilterRule.open()` 返回的 `run.dataset` 是 `open_live()` 的兼容前身：后台扫描在同一进程内
+进行，dataset 在扫描期间即可读：
 
 - 未知 decision 是 unresolved state，不是 reject。
 - 正索引访问只等待解析该返回位置所需的 decisions；已提交 chunks 立即可见。
@@ -254,8 +279,8 @@ partition index 文件按 `max_shard_samples`（默认 1,000,000）分片，避�
   generation 仍是 Parquet partition/metrics。
 - 写或扫描失败是 sticky；已完成的 Arrow chunks 保留用于诊断。
 
-`FilterRun` 的 live 增长视图只在“后台任务 + 同一进程尽早消费”这一 legacy 场景使用；需要
-固定前缀快照时改用 `bind()/load()`。
+`FilterRun` 的同一进程 live 视图保留用于历史兼容；跨进程或需要显式 timeout 的持续消费
+使用 `open_live()`。
 
 ### RejectReplaceDataset 在线替换
 
