@@ -231,6 +231,9 @@ class GpuSampler:
 
 def main() -> None:
     args = parse_args()
+    if args.analyze_existing:
+        _analyze_existing(args)
+        return
     config = BenchmarkConfig(
         output_dir=args.output_dir,
         runtime_home=args.runtime_home,
@@ -281,6 +284,13 @@ def main() -> None:
         fixed = _fixed_read_report(translations, config.samples)
         gpu_report = sampler.stop()
         sampler_stopped = True
+        materializer_summaries = _materializer_summaries(config.runtime_home)
+        tokens = _translation_token_report(
+            translations,
+            config=config,
+            materializer_summaries=materializer_summaries,
+            producer_elapsed=producer_elapsed,
+        )
         report = {
             "backend": config.backend,
             "model": config.model if config.backend == "qwen" else None,
@@ -308,7 +318,8 @@ def main() -> None:
             "reader": reader_report["report"],
             "fixed_collection": fixed,
             "gpu": gpu_report,
-            "materializer_run_summaries": _materializer_summaries(config.runtime_home),
+            "tokens": tokens,
+            "materializer_run_summaries": materializer_summaries,
         }
         args.report.parent.mkdir(parents=True, exist_ok=True)
         args.report.write_text(
@@ -334,6 +345,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--runtime-home", type=Path, required=True)
     parser.add_argument("--report", type=Path, required=True)
+    parser.add_argument("--analyze-existing", action="store_true")
     parser.add_argument("--devices", nargs=2, default=("cuda:0", "cuda:1"))
     parser.add_argument("--backend", choices=("qwen", "echo"), default="qwen")
     parser.add_argument("--model", default=DEFAULT_MODEL)
@@ -352,7 +364,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--read-timeout", type=_positive_float, default=900.0)
     parser.add_argument("--poll-interval", type=_positive_float, default=0.05)
     args = parser.parse_args()
-    if args.output_dir.exists():
+    if args.analyze_existing and not args.output_dir.is_dir():
+        parser.error(f"existing output directory does not exist: {args.output_dir}")
+    if args.analyze_existing and not args.report.is_file():
+        parser.error(f"existing report does not exist: {args.report}")
+    if not args.analyze_existing and args.output_dir.exists():
         parser.error(f"output directory already exists: {args.output_dir}")
     if args.output_dir == args.runtime_home or args.output_dir == args.report:
         parser.error("output, runtime, and report paths must be distinct")
@@ -363,6 +379,49 @@ def parse_args() -> argparse.Namespace:
     if len(set(args.devices)) != 2:
         parser.error("the benchmark requires two distinct devices")
     return args
+
+
+def _analyze_existing(args: argparse.Namespace) -> None:
+    report = json.loads(args.report.read_text(encoding="utf-8"))
+    if not isinstance(report, Mapping):
+        raise TypeError("benchmark report must contain a JSON object")
+    config = BenchmarkConfig(
+        output_dir=args.output_dir,
+        runtime_home=args.runtime_home,
+        backend=_report_string(report, "backend"),
+        model=_report_string(report, "model"),
+        revision=_report_optional_string(report, "revision"),
+        cache_dir=args.cache_dir,
+        local_files_only=args.local_files_only,
+        max_new_tokens=_report_int(report, "max_new_tokens"),
+        samples=_report_int(report, "samples_per_branch"),
+        batch_size=_report_int(report, "batch_size"),
+        fragment_samples=_report_int(report, "fragment_samples"),
+        write_workers=_report_int(report, "write_workers"),
+        read_timeout=args.read_timeout,
+        poll_interval=args.poll_interval,
+    )
+    os.environ["ANYDATASET_HOME"] = str(config.runtime_home)
+    translations, _source = _translation(config)
+    raw_summaries = report.get("materializer_run_summaries")
+    if not isinstance(raw_summaries, list):
+        raise TypeError("benchmark report is missing materializer run summaries")
+    producer_elapsed = report.get("producer_elapsed_seconds")
+    if not isinstance(producer_elapsed, int | float) or producer_elapsed <= 0:
+        raise ValueError("benchmark report has invalid producer elapsed time")
+    tokens = _translation_token_report(
+        translations,
+        config=config,
+        materializer_summaries=raw_summaries,
+        producer_elapsed=float(producer_elapsed),
+    )
+    updated = dict(report)
+    updated["tokens"] = tokens
+    args.report.write_text(
+        json.dumps(updated, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    print(json.dumps(tokens, indent=2, sort_keys=True))
 
 
 def _translation(config: BenchmarkConfig):
@@ -564,6 +623,234 @@ def _fixed_read_report(translations: Any, samples: int) -> dict[str, object]:
         dataset.close()
 
 
+def _translation_token_report(
+    translations: Any,
+    *,
+    config: BenchmarkConfig,
+    materializer_summaries: Sequence[Mapping[str, Any]],
+    producer_elapsed: float,
+) -> dict[str, object] | None:
+    if config.backend != "qwen":
+        return None
+    tokenizer, prompt = _qwen_tokenizer(config)
+    provider_seconds = _provider_seconds(materializer_summaries)
+    dataset = translations.open()
+    try:
+        branches: dict[str, dict[str, int | float]] = {}
+        for segment in dataset.segments:
+            branch_id = segment.segment_id.rsplit(":", 1)[-1]
+            try:
+                source_role, generated_role, target_language = _TOKEN_BRANCHES[
+                    branch_id
+                ]
+            except KeyError as error:
+                raise ValueError(
+                    f"unsupported benchmark token branch: {branch_id}"
+                ) from error
+            counts = _branch_token_counts(
+                segment.dataset,
+                count=segment.sample_count,
+                batch_size=config.batch_size,
+                source_role=source_role,
+                generated_role=generated_role,
+                target_language=target_language,
+                tokenizer=tokenizer,
+                prompt=prompt,
+            )
+            seconds = provider_seconds[branch_id]
+            generated = counts["generated_text_tokens"]
+            padded = counts["padded_prompt_tokens"] + generated
+            branches[branch_id] = {
+                **counts,
+                "provider_seconds": seconds,
+                "generated_text_tokens_per_provider_second": generated / seconds,
+                "padded_prompt_plus_generated_tokens_per_provider_second": (
+                    padded / seconds
+                ),
+            }
+    finally:
+        dataset.close()
+    generated_total = sum(
+        int(branch["generated_text_tokens"]) for branch in branches.values()
+    )
+    prompt_total = sum(int(branch["prompt_tokens"]) for branch in branches.values())
+    padded_prompt_total = sum(
+        int(branch["padded_prompt_tokens"]) for branch in branches.values()
+    )
+    return {
+        "counting_method": (
+            "actual materialized text re-encoded with the pinned Qwen tokenizer; "
+            "prompt counts reconstruct the exact chat template and provider batches"
+        ),
+        "branches": branches,
+        "aggregate": {
+            "prompt_tokens": prompt_total,
+            "padded_prompt_tokens": padded_prompt_total,
+            "generated_text_tokens": generated_total,
+            "aggregate_generated_text_tokens_per_provider_second": sum(
+                float(branch["generated_text_tokens_per_provider_second"])
+                for branch in branches.values()
+            ),
+            "generated_text_tokens_per_controller_second": (
+                generated_total / producer_elapsed
+            ),
+            "padded_prompt_plus_generated_tokens_per_controller_second": (
+                (padded_prompt_total + generated_total) / producer_elapsed
+            ),
+        },
+    }
+
+
+def _qwen_tokenizer(config: BenchmarkConfig) -> tuple[Any, Any]:
+    source = config.model
+    if config.local_files_only:
+        hub = importlib.import_module("huggingface_hub")
+        source = hub.snapshot_download(
+            repo_id=config.model,
+            cache_dir=(None if config.cache_dir is None else str(config.cache_dir)),
+            local_files_only=True,
+            revision=config.revision,
+        )
+    transformers = importlib.import_module("transformers")
+    tokenizer = transformers.AutoTokenizer.from_pretrained(
+        source,
+        local_files_only=config.local_files_only,
+    )
+    translation = importlib.import_module("anytrain.translation.qwen")
+    return tokenizer, translation.translation_prompt
+
+
+def _branch_token_counts(
+    dataset: Any,
+    *,
+    count: int,
+    batch_size: int,
+    source_role: Role,
+    generated_role: Role,
+    target_language: Lang,
+    tokenizer: Any,
+    prompt: Any,
+) -> dict[str, int | float]:
+    source_tokens = 0
+    prompt_tokens = 0
+    padded_prompt_tokens = 0
+    generated_tokens = 0
+    for start in range(0, count, batch_size):
+        samples = [
+            dataset[index] for index in range(start, min(count, start + batch_size))
+        ]
+        source_texts: list[str] = []
+        prompts: list[str] = []
+        outputs: list[str] = []
+        for sample in samples:
+            source = _text(sample, source_role)
+            item = sample[source_role, Modality.TEXT]
+            if not isinstance(item, TextItem):
+                raise TypeError("translation token source is not a TextItem")
+            source_language = item.meta.get(TextMeta.LANG)
+            if not isinstance(source_language, Lang):
+                raise TypeError("translation token source has no language")
+            source_texts.append(source)
+            prompts.append(
+                prompt(
+                    source,
+                    source_language=source_language.value,
+                    target_language=target_language.value,
+                    tokenizer=tokenizer,
+                )
+            )
+            outputs.append(_text(sample, generated_role))
+        source_tokens += sum(
+            _token_lengths(
+                tokenizer,
+                source_texts,
+                add_special_tokens=False,
+                padding=False,
+            )
+        )
+        prompt_encoding = tokenizer(
+            prompts,
+            add_special_tokens=True,
+            padding=True,
+        )
+        prompt_ids = _token_rows(prompt_encoding, "input_ids")
+        prompt_masks = _token_rows(prompt_encoding, "attention_mask")
+        padded_prompt_tokens += sum(len(row) for row in prompt_ids)
+        prompt_tokens += sum(sum(row) for row in prompt_masks)
+        generated_tokens += sum(
+            _token_lengths(
+                tokenizer,
+                outputs,
+                add_special_tokens=False,
+                padding=False,
+            )
+        )
+    return {
+        "source_text_tokens": source_tokens,
+        "prompt_tokens": prompt_tokens,
+        "padded_prompt_tokens": padded_prompt_tokens,
+        "prompt_padding_tokens": padded_prompt_tokens - prompt_tokens,
+        "generated_text_tokens": generated_tokens,
+        "generated_text_tokens_per_row": generated_tokens / count,
+    }
+
+
+def _token_lengths(
+    tokenizer: Any,
+    texts: Sequence[str],
+    *,
+    add_special_tokens: bool,
+    padding: bool,
+) -> list[int]:
+    encoding = tokenizer(
+        list(texts),
+        add_special_tokens=add_special_tokens,
+        padding=padding,
+    )
+    return [len(row) for row in _token_rows(encoding, "input_ids")]
+
+
+def _token_rows(encoding: Any, key: str) -> list[list[int]]:
+    try:
+        value = encoding[key]
+    except (KeyError, TypeError) as error:
+        raise TypeError(f"tokenizer output is missing {key}") from error
+    if not isinstance(value, Sequence) or isinstance(value, (str, bytes)):
+        raise TypeError(f"tokenizer {key} must be a sequence")
+    rows: list[list[int]] = []
+    for row in value:
+        if not isinstance(row, Sequence) or isinstance(row, (str, bytes)):
+            raise TypeError(f"tokenizer {key} rows must be sequences")
+        if any(not isinstance(token, int) for token in row):
+            raise TypeError(f"tokenizer {key} values must be integers")
+        rows.append(list(row))
+    return rows
+
+
+def _provider_seconds(
+    summaries: Sequence[Mapping[str, Any]],
+) -> dict[str, float]:
+    result: dict[str, float] = {}
+    for event in summaries:
+        fields = event.get("fields")
+        if not isinstance(fields, Mapping):
+            continue
+        output_dir = fields.get("output_dir")
+        seconds = fields.get("provider_seconds")
+        if not isinstance(output_dir, str):
+            continue
+        if not isinstance(seconds, int | float) or seconds <= 0:
+            continue
+        result[Path(output_dir).name] = float(seconds)
+    missing = set(_TOKEN_BRANCHES) - set(result)
+    if missing:
+        raise ValueError(
+            "materializer summaries are missing provider time for: "
+            + ", ".join(sorted(missing))
+        )
+    return result
+
+
 def _materializer_summaries(runtime_home: Path) -> list[dict[str, object]]:
     summaries: list[dict[str, object]] = []
     for path in sorted((runtime_home / "logs").glob("*/events.jsonl")):
@@ -632,6 +919,29 @@ def _mean(values: Sequence[float]) -> float:
     return sum(values) / len(values) if values else 0.0
 
 
+def _report_string(report: Mapping[str, Any], key: str) -> str:
+    value = report.get(key)
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"benchmark report has invalid {key}")
+    return value
+
+
+def _report_optional_string(report: Mapping[str, Any], key: str) -> str | None:
+    value = report.get(key)
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"benchmark report has invalid {key}")
+    return value
+
+
+def _report_int(report: Mapping[str, Any], key: str) -> int:
+    value = report.get(key)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"benchmark report has invalid {key}")
+    return value
+
+
 def _positive_int(value: str) -> int:
     result = int(value)
     if result <= 0:
@@ -687,6 +997,11 @@ _TEXTS = (
         "Dataset indexes remain stable after appending a new source",
     ),
 )
+
+_TOKEN_BRANCHES = {
+    "zh-en": (Role.SOURCE, Role.TARGET, Lang.EN),
+    "en-zh": (Role.TARGET, Role.SOURCE, Lang.ZH),
+}
 
 
 if __name__ == "__main__":
