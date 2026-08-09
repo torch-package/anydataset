@@ -13,6 +13,7 @@ from tempfile import mkdtemp
 from typing import TypeVar
 
 from ..._io.atomic import cleanup_dir, replace_dir
+from ..._runtime.logging import write_warning
 from ..._runtime.resume import (
     CompactIndexes,
     compact_completed_index_entries,
@@ -472,7 +473,16 @@ def _bounded_store_roots(
             level += 1
         yield current
     finally:
-        cleanup_dir(tmpdir)
+        try:
+            cleanup_dir(tmpdir)
+        except OSError as exc:
+            write_warning(
+                "store",
+                "merge temporary directory cleanup failed; leaving it in place: "
+                f"path={tmpdir!s} error={exc!r}",
+                event="merge_cleanup_failed",
+                fields={"path": tmpdir, "error": repr(exc)},
+            )
 
 
 def _commit_roots_to_tmp(

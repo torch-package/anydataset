@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import os
 import tarfile
 import tempfile
@@ -769,6 +770,31 @@ class DatasetWriterTest(unittest.TestCase):
             )
             self.assertEqual(dict(read_store_manifest(output).provenance), provenance)
             self.assertFalse(any(root.glob(".dataset-merge-*")))
+
+    def test_fragment_commit_keeps_result_when_merge_cleanup_is_busy(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            fragments, _ = _audio_fragments(root, ({},) * 5)
+            output = root / "dataset"
+
+            with (
+                mock.patch.object(store_parts, "_MERGE_FAN_IN", 2),
+                mock.patch.object(
+                    store_parts,
+                    "cleanup_dir",
+                    side_effect=OSError(errno.EBUSY, "merge still busy"),
+                ),
+                mock.patch.object(store_parts, "write_warning") as warning,
+            ):
+                commit_store_fragments(
+                    output,
+                    fragments,
+                    dataset_id="toy-audio",
+                    expected_sample_count=5,
+                )
+
+            self.assertTrue(dataset_ready_path(output).exists())
+            warning.assert_called_once()
 
     def test_fragment_commit_bounds_merge_to_requested_sample_range(self):
         with tempfile.TemporaryDirectory() as tmpdir:
