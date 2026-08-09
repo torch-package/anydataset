@@ -34,6 +34,10 @@ manifests.
 `predicate_calls`; `split_call_ratio` is `oom_count / predicate_calls` at the
 time of that OOM.
 
+`materializer_provider_oom_split` reports the same cumulative fields with
+`provider_calls` replacing `predicate_calls`; recursive retry calls are counted
+in the worker and run summaries rather than collapsed into the outer batch.
+
 `filter_progress` is emitted at most once every 30 seconds when scan or writer
 progress changes, and once at run exit. It records scan/writer counts and rates,
 resume/target counts, writer pending depth, maximum pending depth, accumulated

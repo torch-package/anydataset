@@ -30,6 +30,7 @@ from ..._runtime.parallel import (
 from ..._runtime.performance import (
     PipelineWorkerStats,
     aggregate_worker_summaries,
+    rate,
 )
 from ..._runtime.progress import (
     Progress,
@@ -1838,20 +1839,48 @@ class ViewMaterializer:
         provider: MaterializerProvider,
         *,
         worker_id: int = 0,
+        performance: PipelineWorkerStats | None = None,
     ) -> Iterator[Sample]:
+        provider_calls = 0
+        oom_count = 0
+
+        def call(batch: Sequence[Sample]) -> tuple[Sample, ...]:
+            nonlocal provider_calls
+            provider_calls += 1
+            started = time.perf_counter()
+            try:
+                return tuple(self._samples_with_batch_provider(batch, provider))
+            finally:
+                if performance is not None:
+                    performance.record_operation(
+                        len(batch),
+                        time.perf_counter() - started,
+                    )
+
         def on_oom(batch_size: int, left_size: int, right_size: int) -> None:
+            nonlocal oom_count
+            oom_count += 1
+            if performance is not None:
+                performance.oom_count += 1
+            split_call_ratio = rate(oom_count, provider_calls)
             write_progress_message(
                 "materialize views",
                 "provider OOM: "
                 f"worker={worker_id} provider={type(provider).__name__} "
                 f"batch_size={batch_size}; retrying as {left_size}+{right_size} "
-                "after cache cleanup",
+                "after cache cleanup; "
+                f"oom_count={oom_count} "
+                f"provider_calls={provider_calls} "
+                f"split/call={split_call_ratio:.6f}",
             )
             write_warning(
                 "materializer",
                 "provider OOM split: "
                 f"worker={worker_id} provider={type(provider).__name__} "
-                f"batch_size={batch_size} retry={left_size}+{right_size}",
+                f"batch_size={batch_size} retry={left_size}+{right_size} "
+                f"oom_count={oom_count} "
+                f"provider_calls={provider_calls} "
+                f"split/call={split_call_ratio:.6f}",
                 event="materializer_provider_oom_split",
                 fields={
                     "worker": worker_id,
@@ -1859,12 +1888,15 @@ class ViewMaterializer:
                     "batch_size": batch_size,
                     "left_size": left_size,
                     "right_size": right_size,
+                    "oom_count": oom_count,
+                    "provider_calls": provider_calls,
+                    "split_call_ratio": split_call_ratio,
                 },
             )
 
         yield from with_resilient_batch_provider(
             samples,
-            lambda batch: tuple(self._samples_with_batch_provider(batch, provider)),
+            call,
             on_oom=on_oom,
         )
 
@@ -2239,12 +2271,14 @@ class _FragmentStrategy:
         provider: MaterializerProvider,
         *,
         worker_id: int,
+        performance: PipelineWorkerStats | None,
     ) -> Sequence[Sample]:
         return tuple(
             self.materializer._resilient_samples_with_batch_provider(
                 samples,
                 provider,
                 worker_id=worker_id,
+                performance=performance,
             )
         )
 

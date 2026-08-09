@@ -36,6 +36,7 @@ class FragmentStrategy(Protocol):
         provider: MaterializerProvider,
         *,
         worker_id: int,
+        performance: PipelineWorkerStats | None,
     ) -> Sequence[Sample]: ...
 
 
@@ -298,7 +299,6 @@ class FragmentBatchWriter:
         if self.performance is not None:
             self.performance.processed_samples += len(outputs)
             self.performance.selected_samples += len(outputs)
-            self.performance.record_operation(len(outputs), provider_elapsed)
         put_stage_progress(
             self.progress,
             worker_id=self.worker_id,
@@ -313,25 +313,32 @@ class FragmentBatchWriter:
         batch: Sequence[tuple[int, Sample]],
     ) -> tuple[tuple[int, Sample], ...]:
         if not self.strategy.uses_batch_provider(self.provider):
-            return tuple(
-                (
-                    index,
-                    self.strategy.materialize_sample(sample, self.provider),
-                )
-                for index, sample in batch
-            )
+            indexed_outputs: list[tuple[int, Sample]] = []
+            for index, sample in batch:
+                started = time.perf_counter()
+                try:
+                    output = self.strategy.materialize_sample(sample, self.provider)
+                finally:
+                    if self.performance is not None:
+                        self.performance.record_scalar_operations(
+                            1,
+                            time.perf_counter() - started,
+                        )
+                indexed_outputs.append((index, output))
+            return tuple(indexed_outputs)
 
         indexes = tuple(index for index, _sample in batch)
         samples = tuple(sample for _index, sample in batch)
-        outputs = tuple(
+        materialized = tuple(
             self.strategy.materialize_batch(
                 samples,
                 self.provider,
                 worker_id=self.worker_id,
+                performance=self.performance,
             )
         )
-        validate_batch_outputs(outputs, len(samples))
-        return tuple(zip(indexes, outputs, strict=True))
+        validate_batch_outputs(materialized, len(samples))
+        return tuple(zip(indexes, materialized, strict=True))
 
     def _output_sink(self) -> FragmentOutputSink:
         return FragmentOutputSink(

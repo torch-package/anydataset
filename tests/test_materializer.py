@@ -867,16 +867,50 @@ class ViewMaterializerTest(unittest.TestCase):
         self.assertIn(
             "materialize views: provider OOM: worker=0 "
             "provider=_SplitOnOomBatchProvider batch_size=4; "
-            "retrying as 2+2 after cache cleanup",
+            "retrying as 2+2 after cache cleanup; "
+            "oom_count=1 provider_calls=1 split/call=1.000000",
             stdout.getvalue(),
         )
-        oom_event = [
+        oom_events = [
             entry
             for entry in events
             if entry["event"] == "materializer_provider_oom_split"
+        ]
+        self.assertEqual(len(oom_events), 3)
+        self.assertEqual(
+            oom_events[0]["fields"]["provider"],
+            "_SplitOnOomBatchProvider",
+        )
+        self.assertEqual(oom_events[0]["fields"]["batch_size"], 4)
+        self.assertEqual(oom_events[0]["fields"]["oom_count"], 1)
+        self.assertEqual(oom_events[0]["fields"]["provider_calls"], 1)
+        self.assertEqual(oom_events[0]["fields"]["split_call_ratio"], 1.0)
+        self.assertEqual(oom_events[-1]["fields"]["oom_count"], 3)
+        self.assertEqual(oom_events[-1]["fields"]["provider_calls"], 5)
+        self.assertAlmostEqual(
+            oom_events[-1]["fields"]["split_call_ratio"],
+            3 / 5,
+        )
+        worker_summary = [
+            entry["fields"]
+            for entry in events
+            if entry["event"] == "materializer_worker_summary"
         ][0]
-        self.assertEqual(oom_event["fields"]["provider"], "_SplitOnOomBatchProvider")
-        self.assertEqual(oom_event["fields"]["batch_size"], 4)
+        self.assertEqual(worker_summary["provider_calls"], 7)
+        self.assertEqual(worker_summary["provider_samples"], 12)
+        self.assertEqual(worker_summary["provider_batch_size_min"], 1)
+        self.assertEqual(worker_summary["provider_batch_size_max"], 4)
+        self.assertEqual(worker_summary["oom_count"], 3)
+        self.assertAlmostEqual(worker_summary["split_call_ratio"], 3 / 7)
+        run_summary = [
+            entry["fields"]
+            for entry in events
+            if entry["event"] == "materializer_run_summary"
+        ][-1]
+        self.assertEqual(run_summary["provider_calls"], 7)
+        self.assertEqual(run_summary["provider_samples"], 12)
+        self.assertEqual(run_summary["oom_count"], 3)
+        self.assertAlmostEqual(run_summary["split_call_ratio"], 3 / 7)
         committed_event = [
             entry for entry in events if entry["event"] == "materializer_committed"
         ][0]

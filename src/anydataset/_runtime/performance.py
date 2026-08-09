@@ -208,6 +208,7 @@ def aggregate_worker_summaries(
     writer_jobs = _sum_int(summaries, "writer_jobs")
     writer_seconds = _sum_float(summaries, "writer_job_seconds")
     setup_seconds = _sum_float(summaries, f"{operation}_setup_seconds")
+    oom_count = _sum_int(summaries, "oom_count")
     fields: dict[str, object] = {
         "worker_count": len(summaries),
         "processed_samples": _sum_int(summaries, "processed_samples"),
@@ -251,7 +252,8 @@ def aggregate_worker_summaries(
         "writer_backpressure_seconds": _sum_float(
             summaries, "writer_backpressure_seconds"
         ),
-        "oom_count": _sum_int(summaries, "oom_count"),
+        "oom_count": oom_count,
+        "split_call_ratio": rate(oom_count, operation_calls),
         "output_queue_blocked_seconds": _sum_float(
             summaries, "output_queue_blocked_seconds"
         ),
