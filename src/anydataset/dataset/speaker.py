@@ -19,6 +19,7 @@ from ..types import (
     TextMeta,
     TextView,
 )
+from .abc import MapStyleABC
 
 SpeakerMode = Literal["aligned", "cycle"]
 TextRef = tuple[Role, Modality]
@@ -62,7 +63,7 @@ class SpeakerAssignment:
         return self._mode
 
 
-class SpeakerIdDataset:
+class SpeakerIdDataset(MapStyleABC):
     """Add speaker views to one or more text items without changing length."""
 
     def __init__(
@@ -75,6 +76,7 @@ class SpeakerIdDataset:
             assignments,
             dataset_length=len(dataset),
         )
+        self._closed = False
 
     @property
     def dataset(self) -> MapDataset:
@@ -85,10 +87,59 @@ class SpeakerIdDataset:
         return MappingProxyType(self._assignments)
 
     def __len__(self) -> int:
+        self._ensure_open()
         return len(self.dataset)
 
     def __getitem__(self, index: int) -> Sample:
-        sample = dict(self.dataset[index])
+        self._ensure_open()
+        return self._assign(index, self.dataset[index])
+
+    def __getitems__(self, indexes: Sequence[int]) -> list[Sample]:
+        self._ensure_open()
+        positions = tuple(indexes)
+        getitems = getattr(self.dataset, "__getitems__", None)
+        if callable(getitems):
+            values = getitems(positions)
+            if not isinstance(values, Sequence):
+                raise TypeError("speaker input batch must return a sequence.")
+            samples = list(cast(Sequence[Sample], values))
+            if len(samples) != len(positions):
+                raise ValueError("speaker input batch returned the wrong sample count.")
+        else:
+            samples = [self.dataset[index] for index in positions]
+        return [
+            self._assign(index, sample)
+            for index, sample in zip(positions, samples, strict=True)
+        ]
+
+    @property
+    def sealed(self) -> bool:
+        self._ensure_open()
+        value = getattr(self.dataset, "sealed", True)
+        if type(value) is not bool:
+            raise TypeError("speaker input sealed must be a boolean when provided.")
+        return value
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        close = getattr(self._dataset, "close", None)
+        if callable(close):
+            close()
+
+    def __enter__(self) -> SpeakerIdDataset:
+        self._ensure_open()
+        enter = getattr(self.dataset, "__enter__", None)
+        if callable(enter):
+            enter()
+        return self
+
+    def __exit__(self, exc_type, exc, traceback) -> None:
+        self.close()
+
+    def _assign(self, index: int, value: Sample) -> Sample:
+        sample = dict(value)
         for text_ref, assignment in self._assignments.items():
             speaker_id = _speaker_for_index(
                 index,
@@ -108,6 +159,10 @@ class SpeakerIdDataset:
                 meta=item.meta,
             )
         return sample
+
+    def _ensure_open(self) -> None:
+        if self._closed:
+            raise RuntimeError("SpeakerIdDataset is closed.")
 
 
 class SpeakerCartesianDataset:

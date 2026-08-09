@@ -4,6 +4,7 @@ from typing import Optional
 
 import torch
 
+from anydataset.dataset import DatasetUniverse, MapStyleABC
 from anydataset.dataset.speaker import (
     GroupedSpeakerAudioDataset,
     SpeakerAudioBlock,
@@ -26,6 +27,38 @@ from anydataset.types import (
     TextMeta,
     TextView,
 )
+
+
+class _GrowingTextDataset(MapStyleABC):
+    def __init__(self, text_ref: tuple[Role, Modality]) -> None:
+        self.text_ref = text_ref
+        self.sealed = False
+        self.closed = False
+        self.batch_reads: list[tuple[int, ...]] = []
+
+    def __len__(self) -> int:
+        return 2
+
+    def __getitem__(self, index: int):
+        return {
+            self.text_ref: TextItem(
+                views={TextView.TEXT: f"text-{index}"},
+            )
+        }
+
+    def __getitems__(self, indexes):
+        positions = tuple(indexes)
+        self.batch_reads.append(positions)
+        return [self[index] for index in positions]
+
+    def sample_id(self, index: int) -> str:
+        return f"text-{index}"
+
+    def global_index(self, index: int) -> int:
+        return 10 + index
+
+    def close(self) -> None:
+        self.closed = True
 
 
 class SpeakerIdDatasetTest(unittest.TestCase):
@@ -154,6 +187,47 @@ class SpeakerIdDatasetTest(unittest.TestCase):
         item = restored[0][text_ref]
         assert isinstance(item, TextItem)
         self.assertEqual(item.views[TextView.SPEAKERS], "Vivian")
+
+    def test_assignment_wrapper_preserves_growing_lifecycle(self):
+        text_ref = (Role.DEFAULT, Modality.TEXT)
+        source = _GrowingTextDataset(text_ref)
+        wrapped = SpeakerIdDataset(
+            source,
+            {text_ref: SpeakerAssignment(("Vivian",), mode="cycle")},
+        )
+        universe = DatasetUniverse(
+            wrapped,
+            sample_identity=source,
+            index_identity=source,
+        )
+
+        self.assertIsInstance(wrapped, MapStyleABC)
+        self.assertFalse(wrapped.sealed)
+        self.assertEqual(universe.sample_id(0), "text-0")
+        self.assertEqual(universe.global_index(0), 10)
+        source.sealed = True
+        self.assertTrue(wrapped.sealed)
+
+        universe.close()
+        self.assertTrue(source.closed)
+        with self.assertRaisesRegex(RuntimeError, "closed"):
+            len(wrapped)
+
+    def test_assignment_wrapper_preserves_batch_order_and_duplicates(self):
+        text_ref = (Role.DEFAULT, Modality.TEXT)
+        source = _GrowingTextDataset(text_ref)
+        wrapped = SpeakerIdDataset(
+            source,
+            {text_ref: SpeakerAssignment(("Vivian", "Ryan"), mode="cycle")},
+        )
+
+        values = wrapped.__getitems__((1, 0, 1))
+
+        self.assertEqual(
+            [value[text_ref].views[TextView.SPEAKERS] for value in values],
+            ["Ryan", "Vivian", "Ryan"],
+        )
+        self.assertEqual(source.batch_reads, [(1, 0, 1)])
 
     def test_cartesian_dataset_repeats_each_text_for_all_speakers(self):
         dataset = [
