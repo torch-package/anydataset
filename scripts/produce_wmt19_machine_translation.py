@@ -146,7 +146,6 @@ class QwenPromptCost:
 
 def main() -> None:
     args = parse_args()
-    os.environ["ANYDATASET_HOME"] = str(args.runtime_home)
     translations, source = _translation(args)
     branch = source.branch(args.branch)
     before = branch.status()
@@ -191,7 +190,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--branch", choices=("zh-en", "en-zh"), required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
-    parser.add_argument("--runtime-home", type=Path, required=True)
+    parser.add_argument("--staging-dir", type=Path, required=True)
     parser.add_argument("--report", type=Path)
     parser.add_argument("--status", action="store_true")
     parser.add_argument("--device", default="cuda:0")
@@ -218,8 +217,8 @@ def parse_args() -> argparse.Namespace:
     args = parser.parse_args()
     if not args.device.startswith("cuda:") and not args.status:
         parser.error("production requires a cuda device")
-    if args.output_dir == args.runtime_home:
-        parser.error("output-dir and runtime-home must be distinct")
+    if args.output_dir == args.staging_dir:
+        parser.error("output-dir and staging-dir must be distinct")
     return args
 
 
@@ -237,7 +236,7 @@ def _translation(args: argparse.Namespace):
     )
     translations = machine_translation(
         output_dir=args.output_dir,
-        staging_dir=args.runtime_home / "staging",
+        staging_dir=args.staging_dir,
         provider_factory=TranslationProviderFactory(backend_factory),
         provider_id=provider_id,
         dataset_id=args.dataset_id,
