@@ -22,6 +22,12 @@ class _Spec:
     frame_rates: tuple[float | None, ...] = ()
 
 
+@dataclass(frozen=True)
+class _PaddedCodes:
+    codes: dict[str, torch.Tensor]
+    lengths: torch.Tensor
+
+
 class _Tokenizer:
     def __init__(
         self,
@@ -37,7 +43,53 @@ class _Tokenizer:
         return self._tokenize(audio, sample_rate)
 
 
+class _PaddedTokenizer(_Tokenizer):
+    def __init__(self, *, invalid_lengths: bool = False) -> None:
+        super().__init__(
+            _Spec(("rvq_0",), (32,), frame_rates=(50.0,)),
+            lambda _audio, _rate: (_ for _ in ()).throw(
+                AssertionError("ordinary tokenize must not be called")
+            ),
+        )
+        self.invalid_lengths = invalid_lengths
+        self.padded_calls: list[tuple[tuple[int, ...], int, tuple[int, ...]]] = []
+
+    def tokenize_padded(
+        self,
+        audio: torch.Tensor,
+        sample_rate: int,
+        lengths: torch.Tensor,
+    ) -> _PaddedCodes:
+        self.padded_calls.append(
+            (tuple(audio.shape), sample_rate, tuple(int(value) for value in lengths))
+        )
+        code_lengths = torch.div(lengths + 1, 2, rounding_mode="floor")
+        if self.invalid_lengths:
+            code_lengths = code_lengths + audio.size(-1)
+        return _PaddedCodes(
+            codes={"rvq_0": audio[:, 0, ::2].to(torch.int64)},
+            lengths=code_lengths,
+        )
+
+
+class _BackendTokenizer(_Tokenizer):
+    def __init__(self) -> None:
+        super().__init__(
+            _Spec(("rvq_0",), (32,), frame_rates=(50.0,)),
+            lambda audio, _rate: {"rvq_0": audio[:, 0].to(torch.int64)},
+        )
+        self.backend = torch.nn.Linear(1, 1)
+
+
 class AudioTokenizerProviderTest(unittest.TestCase):
+    def test_provider_puts_module_backend_in_evaluation_mode(self):
+        tokenizer = _BackendTokenizer()
+        self.assertTrue(tokenizer.backend.training)
+
+        AudioTokenizerProvider(tokenizer, AudioView.STABLE)
+
+        self.assertFalse(tokenizer.backend.training)
+
     def test_frame_streams_stack_on_codebook_axis(self):
         tokenizer = _Tokenizer(
             _Spec(("rvq_0", "rvq_1"), (16, 16), frame_rates=(50.0, 50.0)),
@@ -102,6 +154,35 @@ class AudioTokenizerProviderTest(unittest.TestCase):
         outputs = AudioTokenizerProvider(tokenizer, AudioView.STABLE).call_batch(batch)
         self.assertEqual(tokenizer.calls, [((2, 1, 3), 16_000), ((1, 1, 2), 24_000)])
         self.assertTrue(torch.equal(outputs[1][:, 0], torch.tensor([4, 5])))
+
+    def test_padded_capability_batches_variable_lengths_once_per_rate(self):
+        tokenizer = _PaddedTokenizer()
+        batch = _batch(
+            _sample(torch.tensor([1.0, 2.0, 3.0]), 16_000),
+            _sample(torch.tensor([4.0, 5.0]), 16_000),
+            _sample(torch.tensor([6.0, 7.0, 8.0, 9.0]), 16_000),
+        )
+
+        outputs = AudioTokenizerProvider(tokenizer, AudioView.STABLE).call_batch(batch)
+
+        self.assertEqual(
+            tokenizer.padded_calls,
+            [((3, 1, 4), 16_000, (3, 2, 4))],
+        )
+        self.assertEqual([tuple(output.shape) for output in outputs], [(2, 1), (1, 1), (2, 1)])
+        self.assertTrue(torch.equal(outputs[0][:, 0], torch.tensor([1, 3])))
+        self.assertTrue(torch.equal(outputs[1][:, 0], torch.tensor([4])))
+        self.assertTrue(torch.equal(outputs[2][:, 0], torch.tensor([6, 8])))
+
+    def test_padded_capability_rejects_code_lengths_beyond_stream(self):
+        tokenizer = _PaddedTokenizer(invalid_lengths=True)
+        batch = _batch(
+            _sample(torch.tensor([1.0, 2.0, 3.0]), 16_000),
+            _sample(torch.tensor([4.0, 5.0]), 16_000),
+        )
+
+        with self.assertRaisesRegex(ValueError, "exceed the code stream extent"):
+            AudioTokenizerProvider(tokenizer, AudioView.STABLE).call_batch(batch)
 
     def test_provider_rejects_unsigned_streams(self):
         tokenizer = _Tokenizer(

@@ -6,11 +6,12 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Union
 
-from ..types import AudioMeta, AudioView, TextMeta, TextView
 from ..dataset.abc import AnyDataset
+from ..dataset.morphology import load_audio_file, prepare_audio
+from ..rowmap import labels, sample_from_row
+from ..types import AudioMeta, AudioView, TextMeta, TextView
 from ..types import Spec
 from ..types.item import Transforms
-from ..rowmap import labels, sample_from_row
 
 
 _LANGUAGE_ROOT_FIELD = "__anydataset_root__"
@@ -51,9 +52,11 @@ class CommonVoice(AnyDataset):
         languages: Languages | None = None,
         langs: Languages | None = None,
         version: str | None = None,
+        sample_rate: int | None = None,
         transforms: Transforms | None = None,
         **load_options: Any,
     ) -> None:
+        resolved_sample_rate = _sample_rate(sample_rate)
         dataset_spec = create_spec(
             split=split,
             root=root,
@@ -65,14 +68,18 @@ class CommonVoice(AnyDataset):
         )
         super().__init__(
             spec=dataset_spec,
-            parse_fn=_CommonVoiceParser(Path(dataset_spec.path)),
+            parse_fn=_CommonVoiceParser(
+                Path(dataset_spec.path),
+                sample_rate=resolved_sample_rate,
+            ),
             transforms=transforms,
         )
 
 
 class _CommonVoiceParser:
-    def __init__(self, language_root: Path) -> None:
+    def __init__(self, language_root: Path, *, sample_rate: int | None) -> None:
         self.language_root = language_root
+        self.sample_rate = sample_rate
 
     def __call__(self, row: Mapping[str, Any]):
         if _LANGUAGE_ROOT_FIELD not in row:
@@ -82,11 +89,27 @@ class _CommonVoiceParser:
         language_root = Path(str(row[_LANGUAGE_ROOT_FIELD]))
         enriched = dict(row)
         enriched.pop(_LANGUAGE_ROOT_FIELD, None)
-        enriched["audio_path"] = str(language_root / "clips" / str(row["path"]))
+        audio_path = language_root / "clips" / str(row["path"])
+        if self.sample_rate is None:
+            audio_field = "audio_path"
+            audio_view = AudioView.FILE
+            enriched[audio_field] = str(audio_path)
+        else:
+            audio_field = "audio_waveform"
+            audio_view = AudioView.WAVEFORM
+            waveform, sample_rate = prepare_audio(
+                load_audio_file(audio_path),
+                sample_rate=self.sample_rate,
+                channels=1,
+            )
+            enriched[audio_field] = {
+                "array": waveform,
+                "sampling_rate": sample_rate,
+            }
         return sample_from_row(
             enriched,
             audio={
-                "audio_path": AudioView.FILE,
+                audio_field: audio_view,
                 "client_id": AudioMeta.SPEAKER_ID,
                 **{field: labels(field) for field in _AUDIO_LABEL_FIELDS},
             },
@@ -95,6 +118,16 @@ class _CommonVoiceParser:
                 "locale": TextMeta.LANG,
             },
         )
+
+
+def _sample_rate(value: int | None) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError("Common Voice sample_rate must be an integer or None.")
+    if value <= 0:
+        raise ValueError("Common Voice sample_rate must be positive.")
+    return value
 
 
 def create_spec(
