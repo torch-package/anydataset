@@ -5,7 +5,10 @@ A filter materializes one decision for every sample in a complete
 shrink the input of a later transform. Selected labels become a `SelectionView`
 only at the returned dataset boundary.
 
-The dynamic entrance is `FilterRule.open()`. It returns a `FilterRun` whose
+The dynamic entrance is `FilterRule.open()` (design direction: renamed to
+`FilterRule.open_run()` with `open()` kept as a deprecated compatibility alias;
+new code should use `FilterRule.bind()` + `DecisionView.open()` / `open_live()`).
+It returns a `FilterRun` whose
 `dataset` is usable while the full-universe predicate scan continues in the
 background:
 
@@ -25,7 +28,7 @@ rule = FilterRule(
     quality_factory,
     version="parse-v3",
 )
-run = rule.open(
+run = rule.open(  # open_run() after the rename; open() stays as deprecated alias
     dataset_factory=dataset_factory,
     labels="accept",
     device="cpu",
@@ -69,7 +72,8 @@ filtered = rule.apply(
 `FilterRule.apply()` blocks until the canonical Parquet generation is ready and
 returns the historical `FilteredDataset` surface, including metrics and apply
 reports. `FilterRule.open()`/`FilterRun` remains a compatibility entrance for
-background same-process scans whose live prefix grows during the run.
+background same-process scans whose live prefix grows during the run (design
+renames it to `open_run()` with `open()` as a deprecated alias).
 Snapshot-backed pipelines should use `bind()` with explicit `produce()` calls,
 then read through `DecisionView.open()` (fixed-prefix snapshot) or
 `DecisionView.open_live()` (growing prefix). That two-view contract is identical
@@ -164,7 +168,7 @@ filter cache through universe provenance, while a different selection does not.
 For a mutable or application-owned input, pass a non-empty `input_id`:
 
 ```python
-run = rule.open(
+run = rule.open(  # open_run() after the rename; open() stays as deprecated alias
     dataset_factory=dataset_factory,
     input_id="base-plus-local-annotations-v3",
 )
@@ -182,9 +186,10 @@ identity. When those values do not match, the rule is recomputed.
 `partitions.json` stores labels, counts, and Parquet shard names. Each partition
 row stores an index in the current universe's coordinate system; it is not a
 cross-transform lineage key. Selection rebasing uses `sample_id` instead.
-`FilterRule.open/apply(..., max_shard_samples=...)`
-controls the maximum number of indices written to one shard; the default is
-1,000,000. `FilterRule.open/apply(..., commit_samples=...)` controls how many
+`FilterRule.open_run/apply(..., max_shard_samples=...)` (or the deprecated
+`open` alias) controls the maximum number of indices written to one shard; the
+default is
+1,000,000. `FilterRule.open_run/apply(..., commit_samples=...)` controls how many
 samples are scanned before one in-memory label batch is committed to the shard
 writer; the default is 100,000. Cache construction writes those bounded batches
 incrementally, so it does not need to hold every accepted index in one Python
@@ -246,7 +251,7 @@ multi-device runs, each worker also writes lifecycle and failure details under
 `$ANYDATASET_HOME/logs/<timestamp>-<pid>/filter/part-xxxxx.log`; rank 0 mirrors
 ordinary lifecycle logs to stdout and errors to stderr.
 
-`FilterRule.open/apply(..., device="auto")` resolves all visible CUDA devices, or CPU
+`FilterRule.open_run/apply(..., device="auto")` resolves all visible CUDA devices, or CPU
 when CUDA is unavailable. One resolved device runs in the calling process;
 multiple devices start one worker per device using
 `Runtime.process_start_method`, which defaults to `"spawn"`. Pass `device="cpu"`
@@ -278,7 +283,7 @@ def dataset_factory():
     return build_dataset()
 
 
-run = rule.open(
+run = rule.open(  # open_run() after the rename; open() stays as deprecated alias
     dataset_factory=dataset_factory,
     device=("cuda:0", "cuda:1"),
 )

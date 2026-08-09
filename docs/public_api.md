@@ -99,8 +99,10 @@ samples. `select()` changes labels without rerunning predicates, and the default
 label is `accept`.
 
 `FilterRule.open()` and `FilterRule.apply()` remain compatibility surfaces for
-the older background and blocking cache workflows. New snapshot-backed
-resources should use `bind()` and explicit producer calls.
+the older background and blocking cache workflows (design renames `open()` to
+`open_run()` with `open()` kept as a deprecated alias). New snapshot-backed
+resources should use `bind()` and explicit producer calls, then read through
+`DecisionView.open()` (snapshot) or `DecisionView.open_live()` (growing prefix).
 
 `ViewMaterializer.open()` is a read-only consumer entrance. It opens a legacy
 ready store or a fixed committed prefix without

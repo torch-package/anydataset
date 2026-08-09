@@ -117,13 +117,13 @@ selection 是 terminal 的，可能返回更少样本。
 
 ### FilterRun（兼容入口）
 
-`FilterRule.open()` 返回 `FilterRun`，其 `dataset` 是 `open_live()` 的兼容前身，后台扫描
-在同一进程内进行：
+`FilterRule.open_run()` 返回 `FilterRun`，其 `dataset` 是 `open_live()` 的兼容前身，后台
+扫描在同一进程内进行（`FilterRule.open()` 保留为 deprecated 兼容别名）：
 
 ```python
 from anydataset.filter import FilterDecision, FilterRule, FilterRunStatus
 
-run = rule.open(
+run = rule.open_run(
     dataset_factory=dataset_factory,
     labels="accept",
     device="cpu",
@@ -137,9 +137,9 @@ run.close()
 
 `FilterRun` 暴露：`dataset`（live ordered intersection）、`status`
 （`RUNNING`/`COMPLETE`/`FAILED`）、`wait()`、`close()`，以及等价于 `close()` 的
-context-manager 生命周期。规则 factory 在真正执行 predicate 的进程内调用；冷 `open()`
-立即启动扫描，ready 兼容 cache 返回完整 run 而不构造 predicate。新代码优先使用
-`bind()` + `open()`/`open_live()`。
+context-manager 生命周期。规则 factory 在真正执行 predicate 的进程内调用；冷
+`open_run()` 立即启动扫描，ready 兼容 cache 返回完整 run 而不构造 predicate。新代码
+优先使用 `bind()` + `open()`/`open_live()`。
 
 ## 缓存与 identity
 
@@ -225,7 +225,7 @@ partition index 文件按 `max_shard_samples`（默认 1,000,000）分片，避�
 | 读取视图 | 语义 | 过滤侧 | 物化侧对应 | 适用 |
 | --- | --- | --- | --- | --- |
 | **快照视图** | 打开时刻固定前缀，长度不变；重开/重载见新提交 | `DecisionView.open()`（由 `load()` 对齐，保留 `load()` 兼容别名） | `ViewMaterializer.open()` | 标准训练（epoch 边界刷新）、需要稳定长度 |
-| **增长视图** | 打开后持续观察提交，长度只增不减；读取端始终看到所有已提交前缀 | `DecisionView.open_live()`（新增；`FilterRule.open()`/`FilterRun` 是它的兼容前身） | `ViewMaterializer.open_live()` | 持续消费：增量训练、在线评估、监控 |
+| **增长视图** | 打开后持续观察提交，长度只增不减；读取端始终看到所有已提交前缀 | `DecisionView.open_live()`（新增；`FilterRule.open_run()`/`FilterRun` 是它的兼容前身） | `ViewMaterializer.open_live()` | 持续消费：增量训练、在线评估、监控 |
 
 ```text
                 过滤 DecisionView             物化 ViewMaterializer
@@ -239,7 +239,11 @@ partition index 文件按 `max_shard_samples`（默认 1,000,000）分片，避�
 生产侧两侧对称：`produce()` 是唯一生产入口，每个调用原子发布至多下一个缺失窗口。
 `open()` 固定已发布前缀；`open_live()` 观察增长，未提交后缀是 unresolved，不是 reject。
 `select()` 用不同 terminal label 复用同一批已发布 decisions，默认 label 是 `accept`。
-`FilterRule.open()`/`FilterRun` 保留为兼容路径，新代码使用 `open_live()`。
+`FilterRule.open_run()`/`FilterRun` 保留为兼容路径，新代码使用 `open_live()`。
+
+**方法名语义全局统一**：`open()` 在任何类上都表示快照视图（固定前缀），`open_live()`
+在任何类上都表示增长视图——不因类而异。`FilterRule.open()` 因此不再承担增长语义，改名为
+`open_run()` 并保留 `open()` 为 deprecated 兼容别名。
 
 ### 快照视图：open()
 
@@ -266,8 +270,9 @@ fragments 的拼接）：
 
 ### FilterRun（兼容前身）
 
-`FilterRule.open()` 返回的 `run.dataset` 是 `open_live()` 的兼容前身：后台扫描在同一进程内
-进行，dataset 在扫描期间即可读：
+`FilterRule.open_run()`（`FilterRule.open()` 保留为 deprecated 兼容别名）返回的
+`run.dataset` 是 `open_live()` 的兼容前身：后台扫描在同一进程内进行，dataset 在扫描期间
+即可读：
 
 - 未知 decision 是 unresolved state，不是 reject。
 - 正索引访问只等待解析该返回位置所需的 decisions；已提交 chunks 立即可见。
