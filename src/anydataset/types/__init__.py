@@ -8,7 +8,7 @@ from types import MappingProxyType
 from typing import Any, Callable, Mapping, Union
 
 from . import item
-from .._compat import StrEnum
+from enum import StrEnum
 from .._immutable import Immutable
 from .._source_identity import (
     physical_load_options as _source_physical_load_options,

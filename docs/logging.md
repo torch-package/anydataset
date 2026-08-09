@@ -75,8 +75,8 @@ treated as an opaque boundary; the event does not inspect provider internals.
 resolved devices, resume/target/completed counts, execution settings, total
 wall-clock elapsed time, and `wall_clock_samples_per_second`. Snapshot producers
 use the same event with `operation="produce"` and include accumulated snapshot
-publish time. Final store publication also adds `publish_seconds` to
-`materializer_published`.
+commit time. Final store commits also add `commit_seconds` to
+`materializer_committed`.
 
 For multi-worker setup, `provider_load_seconds` is the sum of worker setup time;
 `provider_load_seconds_max` is the slowest worker and therefore the useful

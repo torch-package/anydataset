@@ -877,11 +877,11 @@ class ViewMaterializerTest(unittest.TestCase):
         ][0]
         self.assertEqual(oom_event["fields"]["provider"], "_SplitOnOomBatchProvider")
         self.assertEqual(oom_event["fields"]["batch_size"], 4)
-        published_event = [
-            entry for entry in events if entry["event"] == "materializer_published"
+        committed_event = [
+            entry for entry in events if entry["event"] == "materializer_committed"
         ][0]
-        self.assertEqual(published_event["fields"]["expected"], 4)
-        self.assertEqual(published_event["fields"]["path"], str(target))
+        self.assertEqual(committed_event["fields"]["expected"], 4)
+        self.assertEqual(committed_event["fields"]["path"], str(target))
 
     def test_materializer_clears_cuda_cache_before_splitting_oom_batch(self):
         provider = _SplitOnOomBatchProvider()
@@ -1715,12 +1715,12 @@ class ViewMaterializerTest(unittest.TestCase):
             self.assertGreaterEqual(run["provider_service_samples_per_second"], 0.0)
             self.assertGreaterEqual(run["wall_clock_samples_per_second"], 0.0)
 
-            published = [
+            committed = [
                 entry["fields"]
                 for entry in events
-                if entry["event"] == "materializer_published"
+                if entry["event"] == "materializer_committed"
             ][-1]
-            self.assertGreaterEqual(published["publish_seconds"], 0.0)
+            self.assertGreaterEqual(committed["commit_seconds"], 0.0)
 
     def test_materializer_three_devices_do_not_initialize_distributed(self):
         with tempfile.TemporaryDirectory() as tmpdir:

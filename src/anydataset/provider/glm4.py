@@ -19,7 +19,7 @@ class GLM4Provider(AudioTokenizerProvider):
         device: str | torch.device | None = None,
     ) -> None:
         try:
-            from anytrain.codec import load_audio_tokenizer
+            from anytrain.audio.tokenizer import load_audio_tokenizer
         except ImportError as exc:
             raise ImportError(
                 "GLM4Provider requires the current AnyTrain package. Install "

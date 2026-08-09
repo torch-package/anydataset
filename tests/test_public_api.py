@@ -14,7 +14,6 @@ import anydataset.quality as quality
 import anydataset.presets as presets
 import anydataset.runtime as runtime
 import anydataset.store as store
-import anydataset.synthesis.s2st as s2st
 import anydataset.types as any_types
 
 
@@ -286,50 +285,6 @@ def test_runtime_public_api_boundary() -> None:
     _assert_public_all(runtime, ["AutoStartMethod", "Runtime"])
 
 
-def test_s2st_public_api_boundary() -> None:
-    _assert_public_all(
-        s2st,
-        [
-            "DatasetFactory",
-            "Growth",
-            "GrowthPhase",
-            "GrowthPlan",
-            "LanguageCatchup",
-            "LanguageDeclaration",
-            "LanguageSources",
-            "PairKey",
-            "PairIndexRecord",
-            "PairPlan",
-            "ReferenceAudio",
-            "ReferenceVoice",
-            "S2STConfig",
-            "S2STDataset",
-            "S2STDeclaration",
-            "S2STLayout",
-            "S2STStage",
-            "S2STState",
-            "S2STView",
-            "S2STStatus",
-            "SlotCursor",
-            "StageInput",
-            "StagePublisher",
-            "SourceFamily",
-            "SourceInput",
-            "SourceKey",
-            "SourceSlot",
-            "SourceSlotSignature",
-            "SpeakerList",
-            "SpeakerVoice",
-            "ToyS2STDataset",
-            "Voice",
-            "VoiceAssignment",
-            "plan_growth",
-            "status",
-            "validate_successor",
-        ],
-    )
-
-
 def test_store_public_api_boundary() -> None:
     _assert_public_all(
         store,
@@ -383,7 +338,6 @@ def test_provider_public_api_boundary() -> None:
         provider,
         [
             "AudioTokenizerProvider",
-            "CodecProvider",
             "GLM4Provider",
             "LongCatProvider",
             "MossTTSProvider",

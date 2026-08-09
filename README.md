@@ -154,13 +154,13 @@ config = plan.effective_config()
 dataloader = plan.build()
 ```
 
+The lower-level `dataset.dataloader(...)` entry point remains available when a
+builder is unnecessary:
+
 The `remote_audio` preset currently uses 2,048-sample planning and locality
 windows, materializes callable metadata costs once, and keeps the default 20%
 padding-ratio bound. Override those values through `.batching(...)` when a
 measured workload favors a different throughput/locality tradeoff.
-
-The lower-level `dataset.dataloader(...)` entry point remains available when a
-loading plan is unnecessary:
 
 ```python
 from anydataset import AnyDataset
@@ -402,13 +402,13 @@ transforms, before collation.
 
 ## Dynamic Filter Decisions
 
-`FilterRule.open()` evaluates a rule over a complete map-style
-`DatasetUniverse` and exposes a live `SelectionView` while the full scan runs in
-background. Upstream selections affect only the returned ordered intersection;
-they do not reduce predicate coverage or enter filter identity.
+`FilterRule.bind()` separates explicit decision production from fixed-prefix
+consumption. The rule still makes one decision for every input sample; the
+selected labels only affect the returned view and never change decision
+coverage or filter identity.
 
 ```python
-from anydataset.filter import FilterDecision, FilterRule, FilterRunStatus
+from anydataset.filter import FilterDecision, FilterRule
 
 def quality_factory():
     return lambda sample: "review" if needs_review(sample) else is_good(sample)
@@ -423,16 +423,14 @@ rule = FilterRule(
     quality_factory,
     version="parse-v3",
 )
-run = rule.open(
+decisions = rule.bind(
     dataset_factory=dataset_factory,
     labels="accept",
-    device="cpu",
+    max_new_samples=100_000,
 )
-train = run.dataset
-first = train[0]
-run.wait()
-assert run.status is FilterRunStatus.COMPLETE
-run.close()
+status = decisions.produce(device="cpu", batch_size=1024, num_workers=2)
+with decisions.load() as train:
+    first = train[0]
 ```
 
 `True` maps to `"accept"` and `False` maps to `"reject"`. String and enum
@@ -442,11 +440,17 @@ fields add explicit predicate, parser, and transform identity. Changing any of
 these fields selects a different cache. When omitted, `rule_id` defaults to
 `name` and the legacy name-only cache path remains compatible.
 
-Unknown decisions are unresolved, not reject. Positive indexed access waits only
-for decisions needed to resolve that position; `len()`, negative indexing, and
-shuffle planning wait for complete decision coverage. `FilterRule.apply()`
-remains the blocking compatibility entrance and returns `FilteredDataset` after
-the canonical Parquet generation is ready.
+Each `produce()` call publishes at most the next missing decision window.
+`load()` reads the longest contiguous committed prefix visible at that call; an
+already opened reader never grows, and reopening is required to observe a newer
+watermark. An unpublished suffix is unresolved, not reject. `select()` reuses
+the same published decisions with different terminal labels, and the default
+selection is `accept`.
+
+`FilterRule.open()` and `FilterRule.apply()` remain compatibility entrances for
+the older background and blocking cache workflows. New snapshot-backed
+pipelines should use `bind()`, explicit `produce()` calls, and fixed-prefix
+`load()` readers.
 
 Use `FilterRule.apply_with_report(...)` when a caller needs wall-clock
 observability for a specific apply call without storing run state on the
@@ -510,10 +514,10 @@ into the final cache when all samples are covered. `write_workers` defaults to
 one background writer so predicate execution can overlap with parquet writes;
 `write_prefetch` bounds pending write jobs.
 
-A live `FilterRun` also writes completed `(index, label)` chunks as immutable
-Arrow IPC decision fragments before exposing them to the live selection. These
-are private control-plane records; completed generations remain Parquet and
-canonical sample payloads remain tar.
+The legacy `FilterRun` compatibility path writes completed `(index, label)`
+chunks as immutable Arrow IPC decision fragments before exposing them to its
+background selection. These are private control-plane records; completed
+generations remain Parquet and canonical sample payloads remain tar.
 
 Predicates can return `FilterDecision` when a filter should also cache
 per-sample JSON metrics:
@@ -907,13 +911,13 @@ and explicitly retain the fields needed by the next stage.
 `ViewMaterializer.open()` is the read-only consumer entrance. It opens a legacy
 ready store or the fixed prefix named by `catalog.json`; it never constructs the
 provider, writer, or producer lease. If no catalog exists it returns an empty
-logical prefix. Reopen at the next epoch boundary to observe later snapshots;
+logical prefix. Reopen at the next epoch boundary to observe later commits;
 an already opened dataset never changes length. If the input is a
-`SelectionView`, its stable `sample_id` lineage is projected onto the published
+`SelectionView`, its stable `sample_id` lineage is projected onto the committed
 prefix, so an unmaterialized source suffix is allowed.
 
 The separate `produce()` entrance owns one provider lifetime and one
-`<output>/.producer.lock` lease. Durable fragments are published as immutable
+`<output>/.producer.lock` lease. Durable fragments are committed as immutable
 delta segments and appended atomically to the catalog; consumers concatenate
 those segments into the logical `0..latest` prefix. Reruns may extend an
 upstream input prefix but cannot shrink or change its identity. Only the
@@ -933,8 +937,8 @@ For GPU-backed providers, pass `device` to the explicit producer. The consumer
 does not expose device policy. Producers use resumable fragments:
 completed provider batches are grouped into checkpoint chunks under a hidden
 sibling resume directory, and reruns skip completed store-local `sample_index`
-before atomically committing the final store. `commit_samples` controls that
-checkpoint granularity and defaults to `max(batch_size, 1024)` to avoid
+before atomically committing the final store. `commit_samples` controls
+checkpoint and visibility granularity and defaults to `max(batch_size, 1024)` to avoid
 excessive small resume files; lower it when a workload needs finer recovery
 points.
 Resume compatibility derives an automatic callable identity for each factory
@@ -948,7 +952,7 @@ are also written to final store provenance and participate in downstream
 complete-universe filter identity. Selection state is excluded.
 
 `produce()` can be rerun without changing the input identity. It reuses durable
-fragments, appends newly completed dense ranges, and returns a
+fragments, commits newly completed dense ranges, and returns a
 `MaterializationStatus` for the currently opened source prefix:
 
 ```python
@@ -962,9 +966,9 @@ assert status.completed_samples == status.expected_samples
 ```
 
 `max_new_samples` and `sample_indexes` remain supported by the legacy offline
-`write()` API for map-style datasets only. A partial live run is not readable
-until its producer appends a catalog entry. Legacy one-off preview publication
-is still available through `snapshot()`:
+`write()` API for map-style datasets only. A partial live run is readable after
+each committed dense interval. Legacy one-off preview materialization is still
+available through `snapshot()`:
 
 ```python
 preview = materializer.snapshot(

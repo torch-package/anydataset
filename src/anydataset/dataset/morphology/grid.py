@@ -8,7 +8,6 @@ from typing import Any, cast
 import torch
 from torch import Tensor
 
-from ..._compat import strict_zip
 from ...types import AudioView, TextItem, TextView
 from ..speaker import SpeakerAudioBlock, SpeakerAudioGrid
 from .types import SpeechGridBatch
@@ -163,7 +162,7 @@ def speech_grid_collate(samples: Sequence[SpeechGridBatch]) -> SpeechGridBatch:
         if sample.lengths.device != lengths_device:
             raise ValueError("speech_grid_collate requires uniform lengths devices.")
         for batch_index, (speakers, sample_texts) in enumerate(
-            strict_zip(sample.speaker_ids, sample.texts)
+            zip(sample.speaker_ids, sample.texts, strict=True)
         ):
             n_speaker = len(speakers)
             n_text = len(sample_texts)

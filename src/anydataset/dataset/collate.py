@@ -2,12 +2,11 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from enum import auto
+from enum import StrEnum, auto
 from typing import Any, Union, cast
 
 import torch
 
-from .._compat import StrEnum
 from ..types import item
 
 FieldKey = Union[

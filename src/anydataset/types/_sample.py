@@ -5,7 +5,7 @@ from typing import Any, TypeVar
 
 import torch
 
-from .._compat import StrEnum
+from enum import StrEnum
 from .item import (
     AudioItem,
     AudioReq,

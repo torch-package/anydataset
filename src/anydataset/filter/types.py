@@ -5,9 +5,8 @@ from dataclasses import dataclass
 from enum import Enum
 import math
 from pathlib import Path
-from typing import Any, Protocol, TypedDict, Union, runtime_checkable
+from typing import Any, NotRequired, Protocol, TypedDict, Union, runtime_checkable
 
-from .._compat import NotRequired
 from .._runtime.devices import Devices
 from ..dataset.abc import MapStyleABC
 from ..runtime import Runtime
