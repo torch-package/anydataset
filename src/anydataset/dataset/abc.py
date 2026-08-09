@@ -28,6 +28,7 @@ from ._shuffle import index_groups, shuffle_index_groups
 if TYPE_CHECKING:
     from ..cache import CacheManager
     from ..types.item import Sample, Schema, Transforms
+    from .loading import LoadingPlan
     from .source import DatasetSource
     from torch.utils.data import DataLoader, Sampler
 
@@ -244,6 +245,7 @@ class MapStyleABC(_DatasetOperations, Dataset, ABC):
         planning_window: int = 256,
         distributed_plan_window: int = 32,
         distributed_plan_sync: Literal["epoch", "window"] = "epoch",
+        locality_window: int | None = None,
         max_batch_samples: int | None = None,
         max_padding_ratio: float = 0.2,
         drop_distributed_tail: bool = True,
@@ -263,11 +265,19 @@ class MapStyleABC(_DatasetOperations, Dataset, ABC):
             planning_window=planning_window,
             distributed_plan_window=distributed_plan_window,
             distributed_plan_sync=distributed_plan_sync,
+            locality_window=locality_window,
             max_batch_samples=max_batch_samples,
             max_padding_ratio=max_padding_ratio,
             drop_distributed_tail=drop_distributed_tail,
             **loader_kwargs,
         )
+
+    def loading(self, preset: str = "sequential") -> LoadingPlan:
+        """Return a configurable loading plan builder for this dataset."""
+
+        from .loading import LoadingPlan
+
+        return LoadingPlan.create(self, preset=preset)
 
     def cost_row(self, index: int) -> Any:
         """Return the lightweight row passed to callable dataloader costs."""

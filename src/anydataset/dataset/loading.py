@@ -1,0 +1,319 @@
+"""Public loading-plan builder for map-style dataset DataLoaders.
+
+The builder keeps batching presets, cost metadata, and PyTorch runtime kwargs
+as one auditable value before constructing the concrete DataLoader.  It is a
+thin public layer over :meth:`MapStyleABC.dataloader`; it does not introduce a
+second planner or change dataset ordering semantics.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass, field, replace
+from math import isfinite
+from typing import TYPE_CHECKING, Any, Literal, cast
+
+if TYPE_CHECKING:
+    from torch.utils.data import DataLoader, Sampler
+
+    from .abc import MapStyleABC
+
+
+LoadingPreset = Literal["sequential", "cost_aware", "remote_audio"]
+DistributedPlanSync = Literal["epoch", "window"]
+CostFn = Callable[[Any], int]
+
+
+_PRESETS: tuple[LoadingPreset, ...] = ("sequential", "cost_aware", "remote_audio")
+
+
+@dataclass(frozen=True)
+class LoadingPlan:
+    """Configurable map-style dataset loading plan.
+
+    Use :meth:`MapStyleABC.loading` to create plans.  Builder methods return a
+    new immutable plan so callers can share a base preset and apply local
+    overrides without mutating the original configuration.
+    """
+
+    dataset: MapStyleABC
+    preset: LoadingPreset
+    cost_source: None | Iterable[int] | CostFn = None
+    max_batch_memory: int | None = None
+    materialize_callable_costs: bool = False
+    shuffle: bool = False
+    sampler: Sampler[int] | None = None
+    seed: int = 0
+    epoch: int = 0
+    planning_window: int = 256
+    distributed_plan_window: int = 32
+    distributed_plan_sync: DistributedPlanSync = "epoch"
+    locality_window: int | None = None
+    max_batch_samples: int | None = None
+    max_padding_ratio: float = 0.2
+    drop_distributed_tail: bool = True
+    loader_kwargs: Mapping[str, Any] = field(default_factory=dict)
+
+    @classmethod
+    def create(cls, dataset: MapStyleABC, *, preset: str = "sequential") -> LoadingPlan:
+        """Create a loading plan with named production defaults."""
+
+        selected = _preset(preset)
+        if selected == "sequential":
+            return cls(
+                dataset=dataset,
+                preset=selected,
+                cost_source=None,
+                max_padding_ratio=0.0,
+            )
+        if selected == "cost_aware":
+            return cls(dataset=dataset, preset=selected)
+        return cls(
+            dataset=dataset,
+            preset=selected,
+            planning_window=2048,
+            locality_window=2048,
+            max_padding_ratio=0.2,
+            materialize_callable_costs=True,
+        )
+
+    def costs(
+        self,
+        costs: Iterable[int] | CostFn,
+        *,
+        max_batch_memory: int | None = None,
+        materialize_callable_costs: bool | None = None,
+    ) -> LoadingPlan:
+        """Set explicit sample costs used by cost-aware planning."""
+
+        return replace(
+            self,
+            cost_source=costs,
+            max_batch_memory=(
+                self.max_batch_memory
+                if max_batch_memory is None
+                else _positive_int("max_batch_memory", max_batch_memory)
+            ),
+            materialize_callable_costs=(
+                self.materialize_callable_costs
+                if materialize_callable_costs is None
+                else _bool("materialize_callable_costs", materialize_callable_costs)
+            ),
+        )
+
+    def batching(
+        self,
+        *,
+        batch_size: int | None = None,
+        max_batch_memory: int | None = None,
+        planning_window: int | None = None,
+        locality_window: int | None = None,
+        max_batch_samples: int | None = None,
+        max_padding_ratio: float | None = None,
+        distributed_plan_window: int | None = None,
+        distributed_plan_sync: DistributedPlanSync | None = None,
+        drop_distributed_tail: bool | None = None,
+        shuffle: bool | None = None,
+        sampler: Sampler[int] | None = None,
+        seed: int | None = None,
+        epoch: int | None = None,
+    ) -> LoadingPlan:
+        """Override planning, locality, shuffle, and distributed batching knobs."""
+
+        if batch_size is not None and max_batch_memory is not None:
+            raise ValueError("batch_size and max_batch_memory are mutually exclusive.")
+        if batch_size is not None and self.cost_source is not None:
+            raise ValueError("batch_size is only valid for unit-cost loading plans.")
+        memory = self.max_batch_memory
+        if batch_size is not None:
+            memory = _positive_int("batch_size", batch_size)
+        if max_batch_memory is not None:
+            memory = _positive_int("max_batch_memory", max_batch_memory)
+        return replace(
+            self,
+            max_batch_memory=memory,
+            planning_window=(
+                self.planning_window
+                if planning_window is None
+                else _positive_int("planning_window", planning_window)
+            ),
+            locality_window=(
+                self.locality_window
+                if locality_window is None
+                else _positive_int("locality_window", locality_window)
+            ),
+            max_batch_samples=(
+                self.max_batch_samples
+                if max_batch_samples is None
+                else _positive_int("max_batch_samples", max_batch_samples)
+            ),
+            max_padding_ratio=(
+                self.max_padding_ratio
+                if max_padding_ratio is None
+                else _non_negative_float("max_padding_ratio", max_padding_ratio)
+            ),
+            distributed_plan_window=(
+                self.distributed_plan_window
+                if distributed_plan_window is None
+                else _positive_int("distributed_plan_window", distributed_plan_window)
+            ),
+            distributed_plan_sync=(
+                self.distributed_plan_sync
+                if distributed_plan_sync is None
+                else _distributed_plan_sync(distributed_plan_sync)
+            ),
+            drop_distributed_tail=(
+                self.drop_distributed_tail
+                if drop_distributed_tail is None
+                else _bool("drop_distributed_tail", drop_distributed_tail)
+            ),
+            shuffle=self.shuffle if shuffle is None else _bool("shuffle", shuffle),
+            sampler=self.sampler if sampler is None else sampler,
+            seed=self.seed if seed is None else _int("seed", seed),
+            epoch=self.epoch if epoch is None else _non_negative_int("epoch", epoch),
+        )
+
+    def runtime(self, **loader_kwargs: Any) -> LoadingPlan:
+        """Set or override PyTorch DataLoader runtime keyword arguments."""
+
+        merged = dict(self.loader_kwargs)
+        merged.update(loader_kwargs)
+        return replace(self, loader_kwargs=merged)
+
+    def build(self) -> DataLoader[Any]:
+        """Construct the concrete PyTorch DataLoader."""
+
+        if self.max_batch_memory is None:
+            raise ValueError(
+                "loading plan requires batch_size or max_batch_memory before build()."
+            )
+        if self.preset == "remote_audio" and self.cost_source is None:
+            raise ValueError("remote_audio loading preset requires explicit costs.")
+        return self.dataset.dataloader(
+            costs=self.cost_source,
+            max_batch_memory=self.max_batch_memory,
+            materialize_callable_costs=self.materialize_callable_costs,
+            shuffle=self.shuffle,
+            sampler=self.sampler,
+            seed=self.seed,
+            epoch=self.epoch,
+            planning_window=self.planning_window,
+            distributed_plan_window=self.distributed_plan_window,
+            distributed_plan_sync=self.distributed_plan_sync,
+            locality_window=self.locality_window,
+            max_batch_samples=self.max_batch_samples,
+            max_padding_ratio=self.max_padding_ratio,
+            drop_distributed_tail=self.drop_distributed_tail,
+            **self.loader_kwargs,
+        )
+
+    def effective_config(self) -> dict[str, Any]:
+        """Return a serializable summary of the effective loading configuration."""
+
+        cost_source = (
+            None
+            if self.cost_source is None
+            else "callable"
+            if callable(self.cost_source)
+            else type(self.cost_source).__name__
+        )
+        return {
+            "preset": self.preset,
+            "cost_source": cost_source,
+            "max_batch_memory": self.max_batch_memory,
+            "materialize_callable_costs": self.materialize_callable_costs,
+            "shuffle": self.shuffle,
+            "sampler": None if self.sampler is None else type(self.sampler).__name__,
+            "seed": self.seed,
+            "epoch": self.epoch,
+            "planning_window": self.planning_window,
+            "distributed_plan_window": self.distributed_plan_window,
+            "distributed_plan_sync": self.distributed_plan_sync,
+            "locality_window": self.locality_window,
+            "max_batch_samples": self.max_batch_samples,
+            "max_padding_ratio": self.max_padding_ratio,
+            "drop_distributed_tail": self.drop_distributed_tail,
+            "loader_kwargs": {
+                key: _describe(value)
+                for key, value in sorted(self.loader_kwargs.items())
+            },
+        }
+
+    def explain(self) -> tuple[str, ...]:
+        """Return concise human-readable notes for logs and benchmark reports."""
+
+        notes = [
+            f"preset={self.preset}",
+            (
+                "unit-cost batches"
+                if self.cost_source is None
+                else "explicit cost-aware batches"
+            ),
+            f"max_batch_memory={self.max_batch_memory}",
+            f"planning_window={self.planning_window}",
+        ]
+        if self.locality_window is not None:
+            notes.append(f"locality_window={self.locality_window}")
+        if self.materialize_callable_costs:
+            notes.append("callable costs materialized once per loader")
+        if self.preset == "remote_audio":
+            notes.append("remote audio preset preserves source locality within windows")
+        return tuple(notes)
+
+
+def _preset(value: str) -> LoadingPreset:
+    if value in _PRESETS:
+        return cast(LoadingPreset, value)
+    choices = ", ".join(_PRESETS)
+    raise ValueError(f"unsupported loading preset {value!r}; expected one of {choices}.")
+
+
+def _distributed_plan_sync(value: str) -> DistributedPlanSync:
+    if value in ("epoch", "window"):
+        return cast(DistributedPlanSync, value)
+    raise ValueError("distributed_plan_sync must be 'epoch' or 'window'.")
+
+
+def _bool(name: str, value: bool) -> bool:
+    if not isinstance(value, bool):
+        raise TypeError(f"{name} must be a bool.")
+    return value
+
+
+def _int(name: str, value: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} must be an integer.")
+    return value
+
+
+def _non_negative_int(name: str, value: int) -> int:
+    value = _int(name, value)
+    if value < 0:
+        raise ValueError(f"{name} must be non-negative.")
+    return value
+
+
+def _positive_int(name: str, value: int) -> int:
+    value = _int(name, value)
+    if value <= 0:
+        raise ValueError(f"{name} must be positive.")
+    return value
+
+
+def _non_negative_float(name: str, value: float) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"{name} must be a number.")
+    converted = float(value)
+    if not isfinite(converted) or converted < 0.0:
+        raise ValueError(f"{name} must be finite and non-negative.")
+    return converted
+
+
+def _describe(value: Any) -> Any:
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if callable(value):
+        module = getattr(value, "__module__", type(value).__module__)
+        name = getattr(value, "__qualname__", type(value).__qualname__)
+        return f"{module}.{name}"
+    return type(value).__name__

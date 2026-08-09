@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 import random
 from collections.abc import Sequence
 from unittest import mock
@@ -11,7 +12,7 @@ import pytest
 import torch
 
 from anydataset import AnyDataset, Source, Spec
-from anydataset.dataset import AppendOnlyMapStyleABC, MapStyleABC
+from anydataset.dataset import AppendOnlyMapStyleABC, LoadingPlan, MapStyleABC
 from anydataset.dataset.batching import (
     _MAX_CALLABLE_COST_CACHE,
     _CallableCosts,
@@ -29,6 +30,92 @@ def _dataset(rows, *, parse_fn=lambda row: row):
     )
     dataset._dataset = rows
     return dataset
+
+
+def test_loading_plan_is_public() -> None:
+    assert anydataset.dataset.LoadingPlan is LoadingPlan
+    parameters = inspect.signature(LoadingPlan.batching).parameters
+    assert parameters["locality_window"].default is None
+    assert parameters["max_batch_samples"].default is None
+
+
+def test_loading_builds_sequential_dataloader() -> None:
+    dataloader = (
+        _dataset([1, 2, 3])
+        .loading()
+        .batching(batch_size=2)
+        .runtime(collate_fn=list)
+        .build()
+    )
+
+    assert list(dataloader) == [[1, 2], [3]]
+
+
+def test_loading_cost_aware_plan_matches_dataloader() -> None:
+    dataloader = (
+        _dataset([4, 1, 3, 2])
+        .loading("cost_aware")
+        .costs([4, 1, 3, 2], max_batch_memory=8)
+        .batching(planning_window=4)
+        .runtime(collate_fn=list)
+        .build()
+    )
+
+    assert list(dataloader) == [[4, 3], [1, 2]]
+
+
+def test_remote_audio_requires_costs() -> None:
+    config = _dataset([1]).loading("remote_audio").effective_config()
+    assert config["planning_window"] == 2048
+    assert config["locality_window"] == 2048
+    assert config["materialize_callable_costs"] is True
+
+    with pytest.raises(ValueError, match="requires explicit costs"):
+        _dataset([1]).loading("remote_audio").batching(
+            max_batch_memory=1
+        ).build()
+
+
+def test_loading_effective_config_records_preset_and_overrides() -> None:
+    plan = (
+        _dataset([1])
+        .loading("remote_audio")
+        .costs([1], max_batch_memory=4)
+        .batching(planning_window=512, locality_window=128)
+        .runtime(num_workers=2, collate_fn=list)
+    )
+
+    config = plan.effective_config()
+
+    assert config["preset"] == "remote_audio"
+    assert config["planning_window"] == 512
+    assert config["locality_window"] == 128
+    assert config["loader_kwargs"] == {
+        "collate_fn": "builtins.list",
+        "num_workers": 2,
+    }
+    assert "locality_window=128" in plan.explain()
+
+
+def test_locality_window_bounds_cost_planner_reordering() -> None:
+    dataloader = _dataset([0, 1, 2, 3]).dataloader(
+        costs=[1, 100, 1, 100],
+        max_batch_memory=101,
+        planning_window=4,
+        locality_window=2,
+        max_padding_ratio=1.0,
+    )
+
+    assert list(dataloader.batch_sampler) == [[0, 1], [2, 3]]
+
+
+def test_requires_positive_locality_window() -> None:
+    with pytest.raises(ValueError, match="locality_window"):
+        _dataset([1]).dataloader(
+            costs=None,
+            max_batch_memory=1,
+            locality_window=0,
+        )
 
 
 def test_cost_does_not_parse_sample() -> None:

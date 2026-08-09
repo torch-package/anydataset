@@ -220,7 +220,10 @@ store 的 map-style `__getitem__` 保持全局下标随机访问语义，不隐�
 shuffle，再在 group 内 shuffle 样本；batch planner 只在同一个 group 内组 batch。
 `sharded_csv` 和 `tsv` 使用 Parquet row group 作为同类 index group，避免全量样本
 index list 和跨 row group 随机读取；其他 map-style dataset 使用有界连续 index group。planner
-只维护 `planning_window` 个候选。callable cost 默认按采样顺序 lazy 读取；显式开启
+只维护 `planning_window` 个候选。可选 `locality_window` 先把 dataset-owned index group
+切成更小的连续窗口，再在每个窗口内复用同一个 cost planner，限制 cost 重排造成的跨文件
+随机读取；它不预读 payload，也不改变 rank sample ownership。callable cost 默认按采样顺序
+lazy 读取；显式开启
 `materialize_callable_costs` 时，第一个 iterator 先按全局下标 `0..N-1` 顺序物化整数
 cost sequence，后续 shuffle 只随机访问内存中的 cost，训练 payload 顺序不变，且 cost
 sequence 跨 iterator/epoch 复用。

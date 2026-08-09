@@ -137,12 +137,37 @@ must have the same length as the dataset;
 values are read lazily before the corresponding samples are materialized
 through `parse_fn`.
 
+For reusable training configurations, build the dataloader through an immutable
+loading plan. `sequential` uses unit costs, `cost_aware` exposes the general
+dynamic planner, and `remote_audio` requires explicit costs while bounding
+cost-based reordering to source-local windows.
+
+```python
+plan = (
+    dataset.loading(preset="remote_audio")
+    .costs(lambda row: row["frames"], max_batch_memory=64_000)
+    .batching(shuffle=True)
+    .runtime(collate_fn=collate, num_workers=4)
+)
+
+config = plan.effective_config()
+dataloader = plan.build()
+```
+
+The `remote_audio` preset currently uses 2,048-sample planning and locality
+windows, materializes callable metadata costs once, and keeps the default 20%
+padding-ratio bound. Override those values through `.batching(...)` when a
+measured workload favors a different throughput/locality tradeoff.
+
+The lower-level `dataset.dataloader(...)` entry point remains available when a
+loading plan is unnecessary:
+
 ```python
 from anydataset import AnyDataset
 
 
 dataset = AnyDataset(spec, parse_fn=parse)
-loader = dataset.dataloader(
+dataloader = dataset.dataloader(
     costs=lambda row: row["frames"],
     max_batch_memory=64_000,
     planning_window=256,
@@ -166,6 +191,9 @@ number of samples per planned batch. Planning keeps only a bounded lookahead;
 stopping an epoch early does not read costs for the unseen tail. A complete
 epoch necessarily reads every selected sample cost once, so expensive lengths
 should be persisted in row metadata instead of derived by materializing samples.
+`locality_window` optionally splits each dataset-owned index group into smaller
+source-order windows before applying that same planner, bounding reordered
+physical reads without changing sample ownership or the order inside a batch.
 Callable costs remain lazy by default. For manifests whose random row access is
 expensive, `materialize_callable_costs=True` makes the first iterator scan
 global indexes `0..N-1` once, stores the resulting integer cost sequence, and

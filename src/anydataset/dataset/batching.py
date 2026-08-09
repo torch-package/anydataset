@@ -157,6 +157,7 @@ class _BatchSampler(Sampler[list[int]]):
         planning_window: int = 256,
         distributed_plan_window: int = 32,
         distributed_plan_sync: _DistributedPlanSync = "epoch",
+        locality_window: int | None = None,
         max_batch_samples: int | None = None,
         max_padding_ratio: float = 0.2,
         drop_distributed_tail: bool = True,
@@ -181,6 +182,11 @@ class _BatchSampler(Sampler[list[int]]):
         )
         self.distributed_plan_sync: _DistributedPlanSync = _distributed_plan_sync(
             distributed_plan_sync
+        )
+        self.locality_window = (
+            None
+            if locality_window is None
+            else _positive_int("locality_window", locality_window)
         )
         self.max_batch_samples = (
             None
@@ -231,14 +237,18 @@ class _BatchSampler(Sampler[list[int]]):
         if self.materialize_callable_costs and isinstance(costs, _CallableCosts):
             costs = costs.materialize()
         for indexes in self._index_groups():
-            records = (_record(costs, index) for index in indexes)
-            yield from _plans(
-                records,
-                max_batch_memory=self.max_batch_memory,
-                planning_window=self.planning_window,
-                max_batch_samples=self.max_batch_samples,
-                max_padding_ratio=self.max_padding_ratio,
-            )
+            for local_indexes in _locality_index_groups(
+                indexes,
+                self.locality_window,
+            ):
+                records = (_record(costs, index) for index in local_indexes)
+                yield from _plans(
+                    records,
+                    max_batch_memory=self.max_batch_memory,
+                    planning_window=self.planning_window,
+                    max_batch_samples=self.max_batch_samples,
+                    max_padding_ratio=self.max_padding_ratio,
+                )
 
     def __len__(self) -> int:
         raise TypeError("dataloader batch count is unavailable before planning.")
@@ -321,6 +331,7 @@ class _DataLoader(TorchDataLoader):
         planning_window: int = 256,
         distributed_plan_window: int = 32,
         distributed_plan_sync: _DistributedPlanSync = "epoch",
+        locality_window: int | None = None,
         max_batch_samples: int | None = None,
         max_padding_ratio: float = 0.2,
         drop_distributed_tail: bool = True,
@@ -344,6 +355,7 @@ class _DataLoader(TorchDataLoader):
             planning_window=planning_window,
             distributed_plan_window=distributed_plan_window,
             distributed_plan_sync=distributed_plan_sync,
+            locality_window=locality_window,
             max_batch_samples=max_batch_samples,
             max_padding_ratio=max_padding_ratio,
             drop_distributed_tail=drop_distributed_tail,
@@ -583,6 +595,23 @@ def _select_candidate(
         f"index={oldest.record.index} memory={oldest.record.cost} "
         f"budget={max_batch_memory}."
     )
+
+
+def _locality_index_groups(
+    indexes: Iterable[int],
+    locality_window: int | None,
+) -> Iterator[Iterable[int]]:
+    if locality_window is None:
+        yield indexes
+        return
+    batch: list[int] = []
+    for index in indexes:
+        batch.append(index)
+        if len(batch) == locality_window:
+            yield tuple(batch)
+            batch = []
+    if batch:
+        yield tuple(batch)
 
 
 def _padding_ratio(cost: int, max_cost: int, count: int) -> float:

@@ -28,8 +28,10 @@ Use these paths for application code:
   mapping contracts.
 - `anydataset.presets`: built-in dataset preset classes.
 - `anydataset.dataset`: dataset base classes including `AppendOnlyMapStyleABC`
-  and `DatasetGrowth`, index selection, generic collate helpers, and morphology
-  collate/view contracts. Focused universe and selection extension contracts are
+  and `DatasetGrowth`, the `LoadingPlan` builder, index selection, generic
+  collate helpers, and morphology collate/view contracts, plus
+  `SnapshotCatalogDataset` / `SnapshotSegment` for composing immutable dense
+  snapshot prefixes. Focused universe and selection extension contracts are
   listed below.
 - `anydataset.filter`: cached filter rules, published-prefix `DecisionView` /
   `DecisionStatus`, scalar and batch filter predicate contracts, explicit
@@ -134,6 +136,10 @@ These paths are intended for users extending anydataset:
   `IndexIdentity`. `DatasetUniverse` is the complete map-style sample space for
   operation coverage; stable lineage must come from `sample_id()`, not a dense
   position.
+- `anydataset.dataset.SnapshotCatalogDataset` and `SnapshotSegment` compose a
+  fixed dense prefix from immutable map-style datasets. Dataset-specific
+  catalog schemas, generation stages and publication policies remain in the
+  owning workspace or downstream project.
 - `anydataset.dataset.view` exports the `Selection` protocol, `DecisionSet`,
   `StaticSelection`, `SelectionView`, and `UnknownDecisionError`. These types
   describe membership and ordered return-boundary intersection; they do not
