@@ -45,7 +45,8 @@ Use these paths for application code:
   and cleanup. A selected input may return a `SelectionView` projected onto the
   committed prefix rather than the bare concatenated snapshot dataset.
 - `anydataset.runtime`: process/device runtime configuration.
-- `anydataset.provider`: built-in model/provider classes.
+- `anydataset.provider`: built-in model/provider classes, including canonical
+  translation request/provider helpers and named audio-tokenizer providers.
 - `anydataset.provider_service`: provider process server and remote provider /
   filter client factories.
 - `anydataset.quality`: quality rule-building utilities for text,

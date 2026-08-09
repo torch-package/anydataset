@@ -226,6 +226,13 @@ mapping。batch provider 遇到 OOM 时，materializer 清理缓存并按原顺�
 mapping；batch sample provider 实现 `call_batch(samples)` 并返回每个输入样本一个
 canonical sample mapping。
 
+LLM 翻译使用同一边界。`translation_request(sample, target_language)` 把目标语言绑定为
+空 target text item；调用方注入只接收 canonical `Lang` 的 backend，
+`TranslationProvider` 负责 source/target 文本和语言校验并返回稀疏 target sample。
+`SampleMaterializer` 继续拥有输入保留、schema、`sample_id` lineage、resume 和 commit。
+Qwen 等 runtime 的模型侧语言名映射属于调用方的 backend adapter，不能进入 canonical
+sample 或 AnyDataset provider identity。
+
 ## 模态增加物化
 
 `ModalityMaterializer` 在相同 role 下补缺失模态。provider 声明输出 view，materializer

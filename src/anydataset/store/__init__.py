@@ -18,7 +18,10 @@ from .materialize.materializer import (
     MaterializationStatus,
     ModalityMaterializer,
     SampleMaterializer,
+    TranslationMaterializer,
     ViewMaterializer,
+    translation_schema,
+    translation_source_schema,
 )
 from .indexes import rebuild_store_payload_indexes
 from .migration import migrate_store
@@ -48,9 +51,12 @@ __all__ = [
     "rebuild_store_payload_indexes",
     "SampleMaterializer",
     "SampleProvider",
+    "TranslationMaterializer",
     "validate_store_payloads",
     "validate_store_view_payloads",
     "ViewMaterializer",
     "ViewProvider",
     "ViewTransform",
+    "translation_schema",
+    "translation_source_schema",
 ]

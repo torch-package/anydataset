@@ -4,28 +4,42 @@ from importlib import import_module
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from .bicodec import BiCodecProvider
     from .codec import AudioTokenizerProvider
     from .glm4 import GLM4Provider
     from .longcat import LongCatProvider
     from .moss_tts import MossTTSProvider
     from .qwen_tts import QwenTTSProvider
+    from .translation import (
+        TranslationBackend,
+        TranslationProvider,
+        translation_request,
+    )
     from .whisper import WhisperASRProvider
 
 __all__ = [
     "AudioTokenizerProvider",
+    "BiCodecProvider",
     "GLM4Provider",
     "LongCatProvider",
     "MossTTSProvider",
     "QwenTTSProvider",
+    "TranslationBackend",
+    "TranslationProvider",
     "WhisperASRProvider",
+    "translation_request",
 ]
 
 _PROVIDER_MODULES = {
     "AudioTokenizerProvider": ".codec",
+    "BiCodecProvider": ".bicodec",
     "GLM4Provider": ".glm4",
     "LongCatProvider": ".longcat",
     "MossTTSProvider": ".moss_tts",
     "QwenTTSProvider": ".qwen_tts",
+    "TranslationBackend": ".translation",
+    "TranslationProvider": ".translation",
+    "translation_request": ".translation",
     "WhisperASRProvider": ".whisper",
 }
 

@@ -308,11 +308,14 @@ def test_store_public_api_boundary() -> None:
             "rebuild_store_payload_indexes",
             "SampleMaterializer",
             "SampleProvider",
+            "TranslationMaterializer",
             "validate_store_payloads",
             "validate_store_view_payloads",
             "ViewMaterializer",
             "ViewProvider",
             "ViewTransform",
+            "translation_schema",
+            "translation_source_schema",
         ],
     )
     _assert_not_exported(
@@ -336,11 +339,15 @@ def test_provider_public_api_boundary() -> None:
         provider,
         [
             "AudioTokenizerProvider",
+            "BiCodecProvider",
             "GLM4Provider",
             "LongCatProvider",
             "MossTTSProvider",
             "QwenTTSProvider",
+            "TranslationBackend",
+            "TranslationProvider",
             "WhisperASRProvider",
+            "translation_request",
         ],
     )
     _assert_not_exported(
