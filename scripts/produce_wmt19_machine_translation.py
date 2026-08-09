@@ -14,7 +14,7 @@ from typing import Any
 
 from anydataset import AnyDataset, Lang, Preset, machine_translation
 from anydataset.provider import TranslationProviderFactory
-from anydataset.types import Modality, Role, Sample, TextItem, TextMeta, TextView
+from anydataset.types import Modality, Role, TextItem, TextMeta, TextView
 
 
 DEFAULT_DATASET_REVISION = "c8a87a86736e7bf10c74c22e9033eba9146774e9"
@@ -86,6 +86,7 @@ class QwenBackend:
 @dataclass
 class QwenPromptCost:
     source_role: Role
+    source_language: Lang
     target_language: Lang
     model: str
     revision: str
@@ -94,28 +95,18 @@ class QwenPromptCost:
     max_new_tokens: int
     _tokenizer: Any = field(default=None, init=False, repr=False)
 
-    def __call__(self, sample: Sample) -> int:
+    def __call__(self, row: Any) -> int:
         translation = importlib.import_module("anytrain.translation.qwen")
 
-        item = sample.get((self.source_role, Modality.TEXT))
-        if not isinstance(item, TextItem):
-            raise TypeError(
-                f"WMT19 {self.source_role.value} text must contain a TextItem."
-            )
-        text = item.views.get(TextView.TEXT)
+        text = self._text(row)
         if not isinstance(text, str) or not text.strip():
             raise ValueError(
                 f"WMT19 {self.source_role.value} text must be non-empty."
             )
-        source_language = item.meta.get(TextMeta.LANG)
-        if not isinstance(source_language, Lang) or source_language is Lang.UND:
-            raise ValueError(
-                f"WMT19 {self.source_role.value} text requires a declared language."
-            )
         tokenizer = self._load_tokenizer()
         prompt = translation.translation_prompt(
             text,
-            source_language=source_language.value,
+            source_language=self.source_language.value,
             target_language=self.target_language.value,
             tokenizer=tokenizer,
         )
@@ -126,6 +117,23 @@ class QwenPromptCost:
         if not isinstance(input_ids, Sequence) or isinstance(input_ids, (str, bytes)):
             raise TypeError("Qwen tokenizer input_ids must be a sequence.")
         return len(input_ids) + self.max_new_tokens
+
+    def _text(self, row: Any) -> object:
+        if not isinstance(row, Mapping):
+            raise TypeError("WMT19 cost row must be a mapping.")
+        item = row.get((self.source_role, Modality.TEXT))
+        if isinstance(item, TextItem):
+            language = item.meta.get(TextMeta.LANG)
+            if language is not self.source_language:
+                raise ValueError(
+                    f"WMT19 {self.source_role.value} text must declare "
+                    f"{self.source_language.value}."
+                )
+            return item.views.get(TextView.TEXT)
+        values = row.get("translation")
+        if not isinstance(values, Mapping):
+            raise TypeError("WMT19 raw cost row requires a translation mapping.")
+        return values.get(self.source_language.value)
 
     def _load_tokenizer(self) -> Any:
         if self._tokenizer is None:
@@ -257,6 +265,7 @@ def _translation(args: argparse.Namespace):
         branch_id="zh-en",
         costs=QwenPromptCost(
             Role.SOURCE,
+            Lang.ZH,
             Lang.EN,
             args.model,
             args.model_revision,
@@ -273,6 +282,7 @@ def _translation(args: argparse.Namespace):
         branch_id="en-zh",
         costs=QwenPromptCost(
             Role.TARGET,
+            Lang.EN,
             Lang.ZH,
             args.model,
             args.model_revision,

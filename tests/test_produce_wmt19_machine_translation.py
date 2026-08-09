@@ -24,6 +24,7 @@ class _Tokenizer:
 def test_qwen_prompt_cost_includes_generation_budget() -> None:
     cost = QwenPromptCost(
         source_role=Role.SOURCE,
+        source_language=Lang.ZH,
         target_language=Lang.EN,
         model="unused",
         revision="unused",
@@ -40,6 +41,24 @@ def test_qwen_prompt_cost_includes_generation_budget() -> None:
     }
 
     value = cost(sample)
+
+    assert value > 32
+
+
+def test_qwen_prompt_cost_reads_lightweight_wmt19_row() -> None:
+    cost = QwenPromptCost(
+        source_role=Role.TARGET,
+        source_language=Lang.EN,
+        target_language=Lang.ZH,
+        model="unused",
+        revision="unused",
+        cache_dir=None,
+        local_files_only=True,
+        max_new_tokens=32,
+    )
+    cost._tokenizer = _Tokenizer()
+
+    value = cost({"translation": {"zh": "unused", "en": "source sentence"}})
 
     assert value > 32
 
