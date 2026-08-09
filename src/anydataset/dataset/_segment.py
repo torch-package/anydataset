@@ -1,4 +1,4 @@
-"""Internal routing for datasets assembled from incremental snapshots."""
+"""Routing for datasets assembled from immutable dense segments."""
 
 from __future__ import annotations
 
@@ -15,31 +15,31 @@ from .universe import SampleIdentity
 
 
 @dataclass(frozen=True)
-class SnapshotSegment:
-    """One immutable dense increment in a loaded snapshot catalog."""
+class DatasetSegment:
+    """One immutable dense increment in a loaded dataset prefix."""
 
-    snapshot_id: str
+    segment_id: str
     start: int
     sample_count: int
     dataset: MapStyleABC
 
     def __post_init__(self) -> None:
-        if not isinstance(self.snapshot_id, str) or not self.snapshot_id:
-            raise ValueError("snapshot_id must be a non-empty string.")
+        if not isinstance(self.segment_id, str) or not self.segment_id:
+            raise ValueError("segment_id must be a non-empty string.")
         if isinstance(self.start, bool) or not isinstance(self.start, int):
-            raise TypeError("snapshot start must be an integer.")
+            raise TypeError("segment start must be an integer.")
         if self.start < 0:
-            raise ValueError("snapshot start must be non-negative.")
+            raise ValueError("segment start must be non-negative.")
         if isinstance(self.sample_count, bool) or not isinstance(self.sample_count, int):
-            raise TypeError("snapshot sample_count must be an integer.")
+            raise TypeError("segment sample_count must be an integer.")
         if self.sample_count <= 0:
-            raise ValueError("snapshot sample_count must be positive.")
+            raise ValueError("segment sample_count must be positive.")
         if not isinstance(self.dataset, MapStyleABC):
-            raise TypeError("snapshot dataset must be a MapStyleABC.")
+            raise TypeError("segment dataset must be a MapStyleABC.")
         if not isinstance(self.dataset, SampleIdentity):
-            raise TypeError("snapshot dataset must provide sample_id().")
+            raise TypeError("segment dataset must provide sample_id().")
         if len(self.dataset) != self.sample_count:
-            raise ValueError("snapshot dataset length does not match sample_count.")
+            raise ValueError("segment dataset length does not match sample_count.")
 
     @property
     def stop(self) -> int:
@@ -47,36 +47,35 @@ class SnapshotSegment:
 
 
 @runtime_checkable
-class SnapshotPartitioned(Protocol):
+class SegmentPartitioned(Protocol):
     """Expose immutable dense segments for one loaded logical dataset."""
 
     @property
-    def snapshot_segments(self) -> Sequence[SnapshotSegment]: ...
+    def segments(self) -> Sequence[DatasetSegment]: ...
 
 
-class SnapshotCatalogDataset(MapStyleABC):
+class SegmentedDataset(MapStyleABC):
     """A map-style concatenation of all increments in one loaded catalog.
 
     The constructor captures one catalog state. It never polls for later
-    entries; callers reconstruct the owning resource to load the catalog again
-    from its first snapshot.
+    entries; callers reconstruct the owning resource to load the catalog again.
     """
 
     def __init__(
         self,
-        segments: Sequence[SnapshotSegment],
+        segments: Sequence[DatasetSegment],
         *,
         sealed: bool,
         universe_id: str | None = None,
     ) -> None:
         values, start = _validated_segments(segments)
         if type(sealed) is not bool:
-            raise TypeError("snapshot catalog sealed must be a boolean.")
+            raise TypeError("segment catalog sealed must be a boolean.")
         if universe_id is not None and (
             not isinstance(universe_id, str) or not universe_id
         ):
             raise ValueError(
-                "snapshot catalog universe_id must be non-empty or None."
+                "segment catalog universe_id must be non-empty or None."
             )
         self._segments = values
         self._stops = tuple(segment.stop for segment in values)
@@ -86,17 +85,17 @@ class SnapshotCatalogDataset(MapStyleABC):
         self._closed = False
 
     @property
-    def snapshot_segments(self) -> tuple[SnapshotSegment, ...]:
+    def segments(self) -> tuple[DatasetSegment, ...]:
         self._ensure_open()
         return self._segments
 
     @property
-    def snapshot_ids(self) -> tuple[str, ...]:
-        return tuple(segment.snapshot_id for segment in self.snapshot_segments)
+    def segment_ids(self) -> tuple[str, ...]:
+        return tuple(segment.segment_id for segment in self.segments)
 
     @property
-    def snapshot_count(self) -> int:
-        return len(self.snapshot_segments)
+    def segment_count(self) -> int:
+        return len(self.segments)
 
     @property
     def sealed(self) -> bool:
@@ -121,7 +120,7 @@ class SnapshotCatalogDataset(MapStyleABC):
         identity = cast(SampleIdentity, segment.dataset)
         value = identity.sample_id(local_index)
         if not isinstance(value, str) or not value:
-            raise ValueError("snapshot sample_id() must return a non-empty string.")
+            raise ValueError("segment sample_id() must return a non-empty string.")
         return value
 
     def global_index(self, index: int) -> int:
@@ -152,7 +151,7 @@ class SnapshotCatalogDataset(MapStyleABC):
         if error is not None:
             raise error
 
-    def __enter__(self) -> SnapshotCatalogDataset:
+    def __enter__(self) -> SegmentedDataset:
         self._ensure_open()
         return self
 
@@ -164,7 +163,7 @@ class SnapshotCatalogDataset(MapStyleABC):
     ) -> None:
         self.close()
 
-    def _locate(self, index: int) -> tuple[SnapshotSegment, int]:
+    def _locate(self, index: int) -> tuple[DatasetSegment, int]:
         self._ensure_open()
         normalized = _position(index, len(self))
         segment_index = bisect_right(self._stops, normalized)
@@ -173,39 +172,39 @@ class SnapshotCatalogDataset(MapStyleABC):
 
     def _ensure_open(self) -> None:
         if self._closed:
-            raise RuntimeError("SnapshotCatalogDataset is closed.")
+            raise RuntimeError("SegmentedDataset is closed.")
 
 
-def snapshot_segments(
+def dataset_segments(
     dataset: MapStyleABC,
     *,
-    fallback_snapshot_id: str,
-) -> tuple[SnapshotSegment, ...]:
-    """Return dataset-owned segments or adapt one map dataset as one snapshot."""
+    fallback_segment_id: str,
+) -> tuple[DatasetSegment, ...]:
+    """Return dataset-owned segments or adapt one map dataset as one segment."""
 
-    if not isinstance(fallback_snapshot_id, str) or not fallback_snapshot_id:
-        raise ValueError("fallback_snapshot_id must be a non-empty string.")
-    if isinstance(dataset, SnapshotPartitioned):
-        segments, sample_count = _validated_segments(dataset.snapshot_segments)
+    if not isinstance(fallback_segment_id, str) or not fallback_segment_id:
+        raise ValueError("fallback_segment_id must be a non-empty string.")
+    if isinstance(dataset, SegmentPartitioned):
+        segments, sample_count = _validated_segments(dataset.segments)
         if sample_count != len(dataset):
             raise ValueError(
-                "snapshot segments do not cover the complete logical dataset."
+                "segments do not cover the complete logical dataset."
             )
         return segments
     if len(dataset) == 0:
         return ()
-    return (SnapshotSegment(fallback_snapshot_id, 0, len(dataset), dataset),)
+    return (DatasetSegment(fallback_segment_id, 0, len(dataset), dataset),)
 
 
 def _batch_segment_read(
-    segments: Sequence[SnapshotSegment],
+    segments: Sequence[DatasetSegment],
     stops: Sequence[int],
     positions: Sequence[int],
 ) -> list[Sample]:
     """Batch-read normalized logical positions across one loaded segment prefix.
 
-    Shared by the fixed ``SnapshotCatalogDataset`` and the growing
-    ``LiveSnapshotDataset``. ``positions`` must be normalized (non-negative).
+    Shared by fixed and growing segmented datasets. ``positions`` must be
+    normalized (non-negative).
     """
 
     if not positions:
@@ -225,31 +224,31 @@ def _batch_segment_read(
         if callable(getitems):
             resolved = getitems(local_indexes)
             if not isinstance(resolved, Sequence):
-                raise TypeError("snapshot batch read must return a sequence.")
+                raise TypeError("segment batch read must return a sequence.")
             values = cast(Sequence[Sample], resolved)
         else:
             values = [dataset[index] for index in local_indexes]
         if len(values) != len(local_indexes):
-            raise ValueError("snapshot batch read returned the wrong sample count.")
+            raise ValueError("segment batch read returned the wrong sample count.")
         for (output_index, _local), value in zip(selected, values):
             output[output_index] = value
     return [cast(Sample, value) for value in output]
 
 
 def _validated_segments(
-    segments: Sequence[SnapshotSegment],
-) -> tuple[tuple[SnapshotSegment, ...], int]:
+    segments: Sequence[DatasetSegment],
+) -> tuple[tuple[DatasetSegment, ...], int]:
     values = tuple(segments)
     start = 0
-    snapshot_ids: set[str] = set()
+    segment_ids: set[str] = set()
     for segment in values:
-        if not isinstance(segment, SnapshotSegment):
-            raise TypeError("segments must contain SnapshotSegment values.")
+        if not isinstance(segment, DatasetSegment):
+            raise TypeError("segments must contain DatasetSegment values.")
         if segment.start != start:
-            raise ValueError("snapshot segments must form a dense prefix.")
-        if segment.snapshot_id in snapshot_ids:
-            raise ValueError("snapshot ids must be unique within one prefix.")
-        snapshot_ids.add(segment.snapshot_id)
+            raise ValueError("segments must form a dense prefix.")
+        if segment.segment_id in segment_ids:
+            raise ValueError("segment ids must be unique within one prefix.")
+        segment_ids.add(segment.segment_id)
         start = segment.stop
     return values, start
 
@@ -259,7 +258,7 @@ def _position(index: int, length: int) -> int:
     if position < 0:
         position += length
     if position < 0 or position >= length:
-        raise IndexError("snapshot index out of range")
+        raise IndexError("segment index out of range")
     return position
 
 

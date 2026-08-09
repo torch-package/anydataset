@@ -1,7 +1,8 @@
 """Low-overhead counters shared by dataset runtime performance logs.
 
-The counters measure stage boundaries owned by AnyDataset. They deliberately do
-not inspect provider or predicate internals, device telemetry, or sample data.
+The counters measure stage boundaries owned by AnyDataset. Local CUDA providers
+may also attach Torch allocator telemetry; provider internals, external device
+processes, and sample data remain outside this boundary.
 """
 
 from __future__ import annotations
@@ -9,6 +10,8 @@ from __future__ import annotations
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+
+from .device_memory import TorchCudaMemoryTracker
 
 
 def mean(total: int | float, count: int | float) -> float:
@@ -86,6 +89,20 @@ class PipelineWorkerStats:
     writer_backpressure_seconds: float = 0.0
     oom_count: int = 0
     output_queue_blocked_seconds: float = 0.0
+    device_memory: TorchCudaMemoryTracker | None = field(
+        default=None,
+        init=False,
+        repr=False,
+    )
+
+    def start_device_memory(self) -> None:
+        """Start allocator telemetry before constructing a local provider."""
+
+        if self.device is None or self.device_memory is not None:
+            return
+        tracker = TorchCudaMemoryTracker(self.device)
+        tracker.start()
+        self.device_memory = tracker
 
     def record_loader(self, batch_size: int, elapsed: float) -> None:
         self.loader.record(batch_size, elapsed)
@@ -185,6 +202,8 @@ class PipelineWorkerStats:
         }
         if self.device is not None:
             fields["device"] = self.device
+        if self.device_memory is not None:
+            fields.update(self.device_memory.fields())
         if operation == "provider":
             fields["provider_load_seconds"] = self.setup_seconds
         if error_type is not None:
@@ -267,6 +286,32 @@ def aggregate_worker_summaries(
         fields["provider_load_seconds_max"] = _summary_max_float(
             summaries, "provider_load_seconds"
         )
+    fields.update(_aggregate_torch_cuda_memory(summaries))
+    return fields
+
+
+def _aggregate_torch_cuda_memory(
+    summaries: Sequence[Mapping[str, object]],
+) -> dict[str, object]:
+    tracked = tuple(
+        summary
+        for summary in summaries
+        if summary.get("torch_cuda_memory_scope") == "provider_lifetime"
+    )
+    if not tracked:
+        return {}
+    fields: dict[str, object] = {
+        "torch_cuda_memory_scope": "provider_lifetime",
+        "torch_cuda_memory_worker_count": len(tracked),
+    }
+    for key in (
+        "torch_cuda_memory_allocated_bytes",
+        "torch_cuda_memory_reserved_bytes",
+        "torch_cuda_peak_allocated_bytes",
+        "torch_cuda_peak_reserved_bytes",
+    ):
+        fields[f"{key}_sum"] = _sum_int(tracked, key)
+        fields[f"{key}_max"] = _summary_max_value(tracked, key)
     return fields
 
 

@@ -47,7 +47,7 @@ class FragmentBatchConfig:
     provenance: Mapping[str, str]
     max_shard_samples: int
     max_shard_bytes: int | None
-    commit_samples: int
+    fragment_samples: int
     write_workers: int
     write_prefetch: int | None
     writer_start_method: StartMethod
@@ -136,8 +136,8 @@ class FragmentOutputSink:
             self._pending_outputs.append(
                 sample_record(self.sample_identity, index, sample)
             )
-        while len(self._pending_outputs) >= self.config.commit_samples:
-            self._submit_pending(self.config.commit_samples)
+        while len(self._pending_outputs) >= self.config.fragment_samples:
+            self._submit_pending(self.config.fragment_samples)
 
     def flush(self) -> None:
         if self._closed:

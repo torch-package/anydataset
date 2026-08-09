@@ -31,7 +31,7 @@ decisions = rule.bind(
     max_new_samples=100_000,
 )
 status = decisions.produce(device="cpu", batch_size=1024, num_workers=2)
-with decisions.open() as train:      # snapshot view: fixed published prefix
+with decisions.open() as train:      # fixed view: fixed published prefix
     first = train[0]
 with decisions.open_live() as live:  # live view: growing prefix, warn-and-wait
     first = live[0]
@@ -41,7 +41,7 @@ The rule factory is called inside the process that executes the predicate. The
 predicate receives the full canonical `Sample` produced by the current stage's
 complete universe.
 
-Snapshot view `open()` pins the longest contiguous published decision prefix
+Fixed view `open()` pins the longest contiguous published decision prefix
 visible at the call: an already opened reader never grows, and reopening sees a
 newer watermark. Live view `open_live()` re-checks publications before each
 access: `len()` returns the current published selection count, indexing past the
@@ -62,8 +62,8 @@ filtered = rule.apply(
 
 `FilterRule.apply()` blocks until the canonical Parquet generation is ready and
 returns the historical `FilteredDataset` surface, including metrics and apply
-reports. Snapshot-backed pipelines should use `bind()` with explicit `produce()`
-calls, then read through `DecisionView.open()` (fixed-prefix snapshot) or
+reports. Incremental pipelines should use `bind()` with explicit `produce()`
+calls, then read through `DecisionView.open()` (fixed prefix) or
 `DecisionView.open_live()` (growing prefix). That two-view contract is identical
 to `ViewMaterializer.open()`/`open_live()`/`produce()` and is described in the
 [filtering module](features/03_filtering.md#一边生成一边读取).
@@ -108,7 +108,7 @@ compatible. The library does not infer semantic changes in a model, predicate,
 parse function, or preprocessing recipe, so callers must update `version` or
 `content_id` when those outputs can change.
 
-The other identity input is the complete universe snapshot. Selection labels,
+The other identity input is the complete universe version. Selection labels,
 upstream filter generations, returned sample count, and selection order are
 excluded. For application-owned logical universes, a non-empty `input_id` is
 required and must change when universe content, order, or sample lineage changes.
@@ -165,8 +165,8 @@ decisions = rule.bind(
 status = decisions.produce(device="cpu")
 ```
 
-`input_id` is the caller-managed semantic version of the complete universe
-snapshot. It supplements automatic class, physical `Spec`, store provenance,
+`input_id` is the caller-managed semantic version of the complete universe. It
+supplements automatic class, physical `Spec`, store provenance,
 sample-count, and lineage identity; it does not replace them. Change it when
 universe content, ordering, or `sample_id` membership changes. The same ID may be
 used with different selections over that unchanged universe.
@@ -193,7 +193,7 @@ Each completed cache is published as a new immutable generation. The writer
 first atomically renames the completed generation into `generations/`, then
 atomically replaces `current.json`. Readers resolve that pointer once and expose
 the resolved generation as `FilteredDataset.cache_path`; metrics and partition
-reads therefore stay on the same snapshot even when another call publishes a
+reads therefore stay on the same generation even when another call publishes a
 new generation.
 
 Every live filtered cache and exported `dataset_factory` holds a shared OS file

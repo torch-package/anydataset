@@ -1,4 +1,4 @@
-"""Append-only snapshot catalogs for online materialization.
+"""Append-only segment catalogs for online materialization.
 
 The catalog root is the coordination address shared by one explicit producer
 and any number of read-only consumers.  Every catalog entry names an immutable
@@ -19,9 +19,9 @@ from threading import Lock
 from types import TracebackType
 from typing import Any, cast
 
-from ...dataset._snapshot import (
-    SnapshotCatalogDataset,
-    SnapshotSegment,
+from ...dataset._segment import (
+    DatasetSegment,
+    SegmentedDataset,
     _batch_segment_read,
 )
 from ...dataset.abc import MapStyleABC
@@ -34,14 +34,14 @@ from ..part.commit import commit_store_fragments
 from ..paths import dataset_ready_path
 from ..reader import StoreDataset, read_store_dataset
 
-CATALOG_SCHEMA_VERSION = 1
+CATALOG_SCHEMA_VERSION = 2
 CATALOG_FILENAME = "catalog.json"
-SNAPSHOTS_DIRNAME = "snapshots"
+SEGMENTS_DIRNAME = "segments"
 PRODUCER_LOCK_FILENAME = ".producer.lock"
 
 
 @dataclass(frozen=True)
-class SnapshotEntry:
+class SegmentEntry:
     revision: int
     start: int
     sample_count: int
@@ -53,11 +53,11 @@ class SnapshotEntry:
 
 
 @dataclass(frozen=True)
-class SnapshotCatalog:
+class SegmentCatalog:
     dataset_id: str
     split: str | None
     provenance: Mapping[str, str]
-    entries: tuple[SnapshotEntry, ...] = ()
+    entries: tuple[SegmentEntry, ...] = ()
     sealed: bool = False
 
     @property
@@ -65,20 +65,20 @@ class SnapshotCatalog:
         return 0 if not self.entries else self.entries[-1].stop
 
 
-class SnapshotDataset(SnapshotCatalogDataset):
+class FixedSegmentDataset(SegmentedDataset):
     """A fixed map-style concatenation of immutable materialization segments."""
 
     def __init__(
         self,
         *,
         root: Path,
-        catalog: SnapshotCatalog,
+        catalog: SegmentCatalog,
         stores: tuple[StoreDataset, ...],
         views: tuple[tuple[Role, Modality, View], ...],
     ) -> None:
         segments = tuple(
-            SnapshotSegment(
-                snapshot_id=f"materialized-{entry.revision}",
+            DatasetSegment(
+                segment_id=f"materialized-{entry.revision}",
                 start=entry.start,
                 sample_count=entry.sample_count,
                 dataset=store,
@@ -100,7 +100,7 @@ class SnapshotDataset(SnapshotCatalogDataset):
             self._views,
         )
 
-class LiveSnapshotDataset(MapStyleABC):
+class LiveSegmentDataset(MapStyleABC):
     """A growing map-style concatenation of committed materialization segments.
 
     Re-reads the catalog before each access, appends newly committed segments
@@ -130,7 +130,7 @@ class LiveSnapshotDataset(MapStyleABC):
         self._views = _schema_views(schema)
         self._timeout = timeout
         self._poll_interval = poll_interval
-        self._segments: list[SnapshotSegment] = []
+        self._segments: list[DatasetSegment] = []
         self._stores: list[StoreDataset] = []
         self._stops: list[int] = []
         self._sample_count = 0
@@ -171,8 +171,8 @@ class LiveSnapshotDataset(MapStyleABC):
                 try:
                     self._stores.append(store)
                     self._segments.append(
-                        SnapshotSegment(
-                            snapshot_id=f"materialized-{entry.revision}",
+                        DatasetSegment(
+                            segment_id=f"materialized-{entry.revision}",
                             start=entry.start,
                             sample_count=entry.sample_count,
                             dataset=store,
@@ -190,7 +190,7 @@ class LiveSnapshotDataset(MapStyleABC):
         if target <= self._sample_count:
             return
         warnings.warn(
-            "Live snapshot position is not committed yet; waiting for the "
+            "Live segment position is not committed yet; waiting for the "
             f"producer to reach sample {target}.",
             RuntimeWarning,
             stacklevel=3,
@@ -205,7 +205,7 @@ class LiveSnapshotDataset(MapStyleABC):
                 return
             if deadline is not None and time.monotonic() >= deadline:
                 raise TimeoutError(
-                    f"Live snapshot did not commit sample {target} within timeout."
+                    f"Live segment did not commit sample {target} within timeout."
                 )
 
     def wait_until(
@@ -224,12 +224,12 @@ class LiveSnapshotDataset(MapStyleABC):
                 return
             if self._sealed:
                 raise IndexError(
-                    f"Live snapshot is sealed at {self._sample_count}; cannot reach "
+                    f"Live segment is sealed at {self._sample_count}; cannot reach "
                     f"{count} committed samples."
                 )
             if deadline is not None and time.monotonic() >= deadline:
                 raise TimeoutError(
-                    f"Live snapshot did not commit {count} samples within timeout."
+                    f"Live segment did not commit {count} samples within timeout."
                 )
             time.sleep(self._poll_interval)
 
@@ -246,14 +246,14 @@ class LiveSnapshotDataset(MapStyleABC):
         if position < 0:
             position += length
         if position < 0:
-            raise IndexError("live snapshot index out of range")
+            raise IndexError("live segment index out of range")
         if position >= length:
             self._wait_for(position + 1)
             self._refresh()
             length = self._sample_count
         if position >= length:
             raise IndexError(
-                f"Live snapshot index {position} is beyond the sealed committed "
+                f"Live segment index {position} is beyond the sealed committed "
                 f"prefix of length {length}."
             )
         segment, local_index = self._locate_position(position)
@@ -272,7 +272,7 @@ class LiveSnapshotDataset(MapStyleABC):
             length = self._sample_count
         if any(position >= length for position in positions):
             raise IndexError(
-                "Live snapshot index is beyond the sealed committed prefix."
+                "Live segment index is beyond the sealed committed prefix."
             )
         return _batch_segment_read(self._segments, self._stops, positions)
 
@@ -284,12 +284,12 @@ class LiveSnapshotDataset(MapStyleABC):
         if position < 0:
             position += length
         if position < 0 or position >= length:
-            raise IndexError("live snapshot index out of range")
+            raise IndexError("live segment index out of range")
         segment, local_index = self._locate_position(position)
         identity = cast(SampleIdentity, segment.dataset)
         value = identity.sample_id(local_index)
         if not isinstance(value, str) or not value:
-            raise ValueError("live snapshot sample_id() must return a non-empty string.")
+            raise ValueError("live segment sample_id() must return a non-empty string.")
         return value
 
     def global_index(self, index: int) -> int:
@@ -305,7 +305,7 @@ class LiveSnapshotDataset(MapStyleABC):
         if position < 0:
             position += length
         if position < 0 or position >= length:
-            raise IndexError("live snapshot index out of range")
+            raise IndexError("live segment index out of range")
         segment, local_index = self._locate_position(position)
         return segment.dataset.cost_row(local_index)
 
@@ -340,7 +340,7 @@ class LiveSnapshotDataset(MapStyleABC):
         if error is not None:
             raise error
 
-    def __enter__(self) -> LiveSnapshotDataset:
+    def __enter__(self) -> LiveSegmentDataset:
         self._ensure_open()
         return self
 
@@ -357,10 +357,10 @@ class LiveSnapshotDataset(MapStyleABC):
         if position < 0:
             position += length
         if position < 0:
-            raise IndexError("live snapshot index out of range")
+            raise IndexError("live segment index out of range")
         return position
 
-    def _locate_position(self, position: int) -> tuple[SnapshotSegment, int]:
+    def _locate_position(self, position: int) -> tuple[DatasetSegment, int]:
         self._ensure_open()
         segment_index = bisect_right(self._stops, position)
         segment = self._segments[segment_index]
@@ -368,10 +368,10 @@ class LiveSnapshotDataset(MapStyleABC):
 
     def _ensure_open(self) -> None:
         if self._closed:
-            raise RuntimeError("LiveSnapshotDataset is closed.")
+            raise RuntimeError("LiveSegmentDataset is closed.")
 
 
-class SnapshotCommitter:
+class SegmentPublisher:
     """Commit durable dense fragment prefixes while a producer lease is held."""
 
     def __init__(
@@ -383,22 +383,16 @@ class SnapshotCommitter:
         split: str | None,
         provenance: Mapping[str, str],
         schema: Schema,
-        commit_samples: int,
         max_shard_samples: int | None,
         max_shard_bytes: int | None,
         completed: Collection[int],
     ) -> None:
-        if isinstance(commit_samples, bool) or not isinstance(commit_samples, int):
-            raise TypeError("commit_samples must be an integer.")
-        if commit_samples <= 0:
-            raise ValueError("commit_samples must be positive.")
         self.root = Path(root).expanduser()
         self.fragments_dir = Path(fragments_dir).expanduser()
         self.dataset_id = dataset_id
         self.split = split
         self.provenance = normalize_provenance(provenance)
         self.views = _schema_views(schema)
-        self.commit_samples = commit_samples
         self.max_shard_samples = max_shard_samples
         self.max_shard_bytes = max_shard_bytes
         catalog = load_catalog(
@@ -409,7 +403,7 @@ class SnapshotCommitter:
             missing_ok=True,
         )
         if catalog is None:
-            catalog = SnapshotCatalog(
+            catalog = SegmentCatalog(
                 dataset_id=dataset_id,
                 split=split,
                 provenance=self.provenance,
@@ -417,7 +411,7 @@ class SnapshotCommitter:
             _initialize_catalog_root(self.root)
             write_catalog(self.root, catalog)
         else:
-            validated = open_snapshot_dataset(
+            validated = open_segmented_dataset(
                 self.root,
                 dataset_id=dataset_id,
                 split=split,
@@ -425,7 +419,7 @@ class SnapshotCommitter:
                 schema=schema,
             )
             validated.close()
-        self.catalog: SnapshotCatalog = catalog
+        self.catalog: SegmentCatalog = catalog
         self.commit_seconds = 0.0
         self._completed = set(completed)
         self._dense_stop = 0
@@ -444,24 +438,22 @@ class SnapshotCommitter:
         self._completed.update(indexes)
         while self._dense_stop in self._completed:
             self._dense_stop += 1
-        while self._dense_stop - self.sample_count >= self.commit_samples:
-            self.commit(force=False)
+        self.publish()
 
-    def commit(self, *, force: bool) -> None:
+    def publish(self) -> None:
+        """Publish every newly durable sample in the dense staging prefix."""
+
         start = self.catalog.sample_count
-        available_stop = self._dense_stop
-        if available_stop <= start:
+        stop = self._dense_stop
+        if stop <= start:
             return
-        if not force and available_stop - start < self.commit_samples:
-            return
-        stop = available_stop if force else start + self.commit_samples
         if self.catalog.sealed:
             raise ValueError("Cannot append to a sealed materialization catalog.")
         started = time.perf_counter()
         try:
             revision = len(self.catalog.entries)
             relative = (
-                f"{SNAPSHOTS_DIRNAME}/{revision:08d}-{start:012d}-{stop:012d}"
+                f"{SEGMENTS_DIRNAME}/{revision:08d}-{start:012d}-{stop:012d}"
             )
             target = self.root / relative
             count = stop - start
@@ -486,8 +478,8 @@ class SnapshotCommitter:
                     max_shard_bytes=self.max_shard_bytes,
                     provenance=self.provenance,
                 )
-            entry = SnapshotEntry(revision, start, count, relative)
-            self.catalog = SnapshotCatalog(
+            entry = SegmentEntry(revision, start, count, relative)
+            self.catalog = SegmentCatalog(
                 dataset_id=self.catalog.dataset_id,
                 split=self.catalog.split,
                 provenance=self.catalog.provenance,
@@ -501,10 +493,10 @@ class SnapshotCommitter:
     def seal(self) -> None:
         if self.catalog.sealed:
             return
-        self.commit(force=True)
+        self.publish()
         if self.catalog.sample_count != self._dense_stop:
             raise ValueError("Cannot seal an incomplete materialization catalog.")
-        self.catalog = SnapshotCatalog(
+        self.catalog = SegmentCatalog(
             dataset_id=self.catalog.dataset_id,
             split=self.catalog.split,
             provenance=self.catalog.provenance,
@@ -518,7 +510,7 @@ def producer_lock_path(root: str | Path) -> Path:
     return Path(root).expanduser() / PRODUCER_LOCK_FILENAME
 
 
-def open_live_snapshot_dataset(
+def open_live_segmented_dataset(
     root: str | Path,
     *,
     dataset_id: str,
@@ -527,10 +519,10 @@ def open_live_snapshot_dataset(
     schema: Schema,
     timeout: float | None = None,
     poll_interval: float = 0.1,
-) -> LiveSnapshotDataset:
+) -> LiveSegmentDataset:
     """Open a growing materialized prefix backed by the append-only catalog."""
 
-    return LiveSnapshotDataset(
+    return LiveSegmentDataset(
         root=root,
         dataset_id=dataset_id,
         split=split,
@@ -541,14 +533,14 @@ def open_live_snapshot_dataset(
     )
 
 
-def open_snapshot_dataset(
+def open_segmented_dataset(
     root: str | Path,
     *,
     dataset_id: str,
     split: str | None,
     provenance: Mapping[str, str],
     schema: Schema,
-) -> SnapshotDataset:
+) -> FixedSegmentDataset:
     path = Path(root).expanduser()
     views = _schema_views(schema)
     catalog = load_catalog(
@@ -571,7 +563,7 @@ def open_snapshot_dataset(
                 raise ValueError(
                     f"Materialization root exists without {CATALOG_FILENAME}: {path}"
                 )
-        catalog = SnapshotCatalog(
+        catalog = SegmentCatalog(
             dataset_id=dataset_id,
             split=split,
             provenance=normalize_provenance(provenance),
@@ -592,7 +584,7 @@ def open_snapshot_dataset(
         for store in stores:
             store.close()
         raise
-    return SnapshotDataset(
+    return FixedSegmentDataset(
         root=path,
         catalog=catalog,
         stores=tuple(stores),
@@ -607,7 +599,7 @@ def load_catalog(
     split: str | None,
     provenance: Mapping[str, str],
     missing_ok: bool = False,
-) -> SnapshotCatalog | None:
+) -> SegmentCatalog | None:
     path = Path(root).expanduser() / CATALOG_FILENAME
     if not path.is_file():
         if missing_ok:
@@ -623,14 +615,14 @@ def load_catalog(
     return catalog
 
 
-def write_catalog(root: str | Path, catalog: SnapshotCatalog) -> Path:
+def write_catalog(root: str | Path, catalog: SegmentCatalog) -> Path:
     path = Path(root).expanduser()
     path.mkdir(parents=True, exist_ok=True)
     write_json(path / CATALOG_FILENAME, _catalog_dict(catalog))
     return path / CATALOG_FILENAME
 
 
-def _catalog_dict(catalog: SnapshotCatalog) -> dict[str, Any]:
+def _catalog_dict(catalog: SegmentCatalog) -> dict[str, Any]:
     return {
         "schema_version": CATALOG_SCHEMA_VERSION,
         "dataset_id": catalog.dataset_id,
@@ -649,7 +641,7 @@ def _catalog_dict(catalog: SnapshotCatalog) -> dict[str, Any]:
     }
 
 
-def _catalog_from_dict(value: object) -> SnapshotCatalog:
+def _catalog_from_dict(value: object) -> SegmentCatalog:
     if not isinstance(value, Mapping):
         raise TypeError("Materialization catalog must be a mapping.")
     expected_fields = {
@@ -661,7 +653,7 @@ def _catalog_from_dict(value: object) -> SnapshotCatalog:
         "entries",
     }
     if set(value) != expected_fields:
-        raise ValueError("Materialization catalog fields do not match schema v1.")
+        raise ValueError("Materialization catalog fields do not match schema v2.")
     if value["schema_version"] != CATALOG_SCHEMA_VERSION:
         raise ValueError("Unsupported materialization catalog schema_version.")
     dataset_id = value["dataset_id"]
@@ -677,7 +669,7 @@ def _catalog_from_dict(value: object) -> SnapshotCatalog:
     if not isinstance(raw_entries, list):
         raise TypeError("Materialization catalog entries must be a list.")
     provenance = normalize_provenance(cast(Mapping[str, str], value["provenance"]))
-    entries: list[SnapshotEntry] = []
+    entries: list[SegmentEntry] = []
     start = 0
     for revision, raw in enumerate(raw_entries):
         if not isinstance(raw, Mapping) or set(raw) != {
@@ -687,7 +679,7 @@ def _catalog_from_dict(value: object) -> SnapshotCatalog:
             "store_path",
         }:
             raise ValueError("Materialization catalog entry fields are invalid.")
-        entry = SnapshotEntry(
+        entry = SegmentEntry(
             revision=_integer(raw["revision"], "revision", minimum=0),
             start=_integer(raw["start"], "start", minimum=0),
             sample_count=_integer(
@@ -701,7 +693,7 @@ def _catalog_from_dict(value: object) -> SnapshotCatalog:
             )
         entries.append(entry)
         start = entry.stop
-    return SnapshotCatalog(dataset_id, split, provenance, tuple(entries), sealed)
+    return SegmentCatalog(dataset_id, split, provenance, tuple(entries), sealed)
 
 
 def _validate_segment_store(
@@ -717,33 +709,33 @@ def _validate_segment_store(
     manifest = dataset.manifest
     try:
         if manifest.dataset_id != dataset_id or manifest.split != split:
-            raise ValueError("Snapshot store identity does not match its catalog.")
+            raise ValueError("Segment store identity does not match its catalog.")
         if dict(manifest.provenance) != normalize_provenance(provenance):
-            raise ValueError("Snapshot store provenance does not match its catalog.")
+            raise ValueError("Segment store provenance does not match its catalog.")
         if len(dataset) != sample_count:
-            raise ValueError("Snapshot store sample_count does not match its catalog.")
+            raise ValueError("Segment store sample_count does not match its catalog.")
         return dataset
     except BaseException:
         dataset.close()
         raise
 
 
-def _entry_path(root: Path, entry: SnapshotEntry) -> Path:
+def _entry_path(root: Path, entry: SegmentEntry) -> Path:
     path = (root / entry.store_path).resolve()
-    snapshots = (root / SNAPSHOTS_DIRNAME).resolve()
-    if path.parent != snapshots:
-        raise ValueError("Materialization snapshot store_path escapes snapshots/.")
+    segments = (root / SEGMENTS_DIRNAME).resolve()
+    if path.parent != segments:
+        raise ValueError("Materialization segment store_path escapes segments/.")
     return path
 
 
 def _relative_store_path(value: object) -> str:
     if not isinstance(value, str) or not value:
-        raise ValueError("Snapshot store_path must be a non-empty string.")
+        raise ValueError("Segment store_path must be a non-empty string.")
     path = Path(value)
-    if path.is_absolute() or path.parts[:1] != (SNAPSHOTS_DIRNAME,):
-        raise ValueError("Snapshot store_path must be below snapshots/.")
+    if path.is_absolute() or path.parts[:1] != (SEGMENTS_DIRNAME,):
+        raise ValueError("Segment store_path must be below segments/.")
     if len(path.parts) != 2 or path.parts[1] in {"", ".", ".."}:
-        raise ValueError("Snapshot store_path must name one snapshots/ child.")
+        raise ValueError("Segment store_path must name one segments/ child.")
     return value
 
 
@@ -754,7 +746,7 @@ def _initialize_catalog_root(root: Path) -> None:
     unexpected = {
         item.name
         for item in root.iterdir()
-        if item.name not in {PRODUCER_LOCK_FILENAME, SNAPSHOTS_DIRNAME}
+        if item.name not in {PRODUCER_LOCK_FILENAME, SEGMENTS_DIRNAME}
     }
     if unexpected:
         raise ValueError(f"Materialization root is not empty: {root}")
@@ -775,17 +767,17 @@ def _schema_views(schema: Schema) -> tuple[tuple[Role, Modality, View], ...]:
 
 def _integer(value: object, name: str, *, minimum: int) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
-        raise TypeError(f"Snapshot catalog {name} must be an integer.")
+        raise TypeError(f"Segment catalog {name} must be an integer.")
     if value < minimum:
-        raise ValueError(f"Snapshot catalog {name} must be at least {minimum}.")
+        raise ValueError(f"Segment catalog {name} must be at least {minimum}.")
     return value
 
 
 __all__ = [
-    "SnapshotCatalog",
-    "SnapshotDataset",
-    "SnapshotEntry",
-    "SnapshotCommitter",
-    "open_snapshot_dataset",
+    "SegmentCatalog",
+    "FixedSegmentDataset",
+    "SegmentEntry",
+    "SegmentPublisher",
+    "open_segmented_dataset",
     "producer_lock_path",
 ]

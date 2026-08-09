@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Protocol
+from typing import ClassVar, Protocol
 
 from ..types import Lang, Modality, Role, Sample, TextItem, TextMeta, TextView
 
@@ -29,6 +29,8 @@ class TranslationProvider:
     sparse target samples; ``SampleMaterializer`` owns source retention,
     schema selection, lineage, and resumable writes.
     """
+
+    output: ClassVar[TextView] = TextView.TEXT
 
     backend: TranslationBackend
     source_role: Role = Role.SOURCE
@@ -67,13 +69,17 @@ class TranslationProvider:
         if isinstance(outputs, (str, bytes)) or not isinstance(outputs, Sequence):
             raise TypeError("translation backend must return a sequence of strings.")
         if len(outputs) != len(samples):
-            raise ValueError("translation backend output count must match the input batch.")
+            raise ValueError(
+                "translation backend output count must match the input batch."
+            )
 
         target_ref = (self.target_role, Modality.TEXT)
         result: list[Sample] = []
         for output, target_language in zip(outputs, target_languages, strict=True):
             if not isinstance(output, str) or not output.strip():
-                raise ValueError("translation backend outputs must be non-empty strings.")
+                raise ValueError(
+                    "translation backend outputs must be non-empty strings."
+                )
             result.append(
                 {
                     target_ref: TextItem(
@@ -85,13 +91,61 @@ class TranslationProvider:
         return tuple(result)
 
 
-def translation_request(sample: Sample, target_language: Lang) -> Sample:
-    """Bind a target language to a canonical source sample."""
+@dataclass(frozen=True)
+class TranslationProviderFactory:
+    """Create one translation provider and backend per selected device."""
+
+    backend_factory: Callable[[str], TranslationBackend]
+    source_role: Role = Role.SOURCE
+    target_role: Role = Role.TARGET
+
+    def __post_init__(self) -> None:
+        if not callable(self.backend_factory):
+            raise TypeError("backend_factory must be callable.")
+        if self.source_role is self.target_role:
+            raise ValueError("source_role and target_role must be distinct.")
+
+    def __call__(self, device: str) -> TranslationProvider:
+        if not isinstance(device, str) or not device:
+            raise ValueError("device must be a non-empty string.")
+        return TranslationProvider(
+            self.backend_factory(device),
+            source_role=self.source_role,
+            target_role=self.target_role,
+        )
+
+    def with_roles(
+        self,
+        *,
+        source_role: Role,
+        target_role: Role,
+    ) -> TranslationProviderFactory:
+        """Bind one materialization branch to its input and generated roles."""
+
+        return TranslationProviderFactory(
+            self.backend_factory,
+            source_role=source_role,
+            target_role=target_role,
+        )
+
+
+def translation_request(
+    sample: Sample,
+    target_language: Lang,
+    *,
+    source_role: Role = Role.SOURCE,
+    target_role: Role = Role.TARGET,
+) -> Sample:
+    """Bind a generated text role and language to one source sample."""
 
     if not isinstance(target_language, Lang) or target_language is Lang.UND:
         raise ValueError("target_language must be a declared Lang value.")
-    _text_item(sample, Role.SOURCE, require_text=True)
-    target_ref = (Role.TARGET, Modality.TEXT)
+    if not isinstance(source_role, Role) or not isinstance(target_role, Role):
+        raise TypeError("translation roles must be Role values.")
+    if source_role is target_role:
+        raise ValueError("translation source and target roles must differ.")
+    _text_item(sample, source_role, require_text=True)
+    target_ref = (target_role, Modality.TEXT)
     existing = sample.get(target_ref)
     if existing is not None:
         if not isinstance(existing, TextItem):
@@ -100,7 +154,9 @@ def translation_request(sample: Sample, target_language: Lang) -> Sample:
             raise ValueError("translation request target text is already populated.")
         current = existing.meta.get(TextMeta.LANG)
         if current is not None and current is not target_language:
-            raise ValueError("translation request target language conflicts with the sample.")
+            raise ValueError(
+                "translation request target language conflicts with the sample."
+            )
         target = TextItem(
             views=existing.views,
             meta={**existing.meta, TextMeta.LANG: target_language},
@@ -136,4 +192,9 @@ def _language(item: TextItem, role: Role) -> Lang:
     return value
 
 
-__all__ = ["TranslationBackend", "TranslationProvider", "translation_request"]
+__all__ = [
+    "TranslationBackend",
+    "TranslationProvider",
+    "TranslationProviderFactory",
+    "translation_request",
+]

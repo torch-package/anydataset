@@ -21,7 +21,8 @@ API unless they are listed here.
 Use these paths for application code:
 
 - `anydataset`: top-level dataset construction, specs, presets, filters, and
-  language helpers.
+  language helpers, plus monolingual text and multi-branch machine-translation
+  workflow builders.
 - `anydataset.types`: canonical sample, item, schema, role, modality, view,
   metadata, source, preset, language types, encoded `FileBytes` payloads, and
   the structured audio-token `SemanticAcousticView` and `SemanticGlobalView`
@@ -30,8 +31,8 @@ Use these paths for application code:
 - `anydataset.dataset`: dataset base classes including `AppendOnlyMapStyleABC`
   and `DatasetGrowth`, the `LoadingPlan` builder, index selection, generic
   collate helpers, and morphology
-  collate/view contracts, plus `SnapshotCatalogDataset` / `SnapshotSegment` for
-  composing immutable dense snapshot prefixes. Focused universe and selection
+  collate/view contracts, plus `SegmentedDataset` / `DatasetSegment` for
+  composing immutable dense segment prefixes. Focused universe and selection
   extension contracts are listed below.
 - `anydataset.filter`: cached filter rules, published-prefix `DecisionView` /
   `DecisionStatus`, scalar and batch filter predicate contracts, explicit
@@ -39,14 +40,15 @@ Use these paths for application code:
   and cleanup entry points.
 - `anydataset.store`: canonical store writing; view, modality, and complete-sample
   materializers and provider protocols; scalar and batch transform types;
-  materialization status and the fixed-prefix snapshot-backed map-style datasets
+  materialization status and the fixed-prefix segment-backed map-style datasets
   returned by `ViewMaterializer.open()`;
   explicit store migration; payload integrity checks; and retained-file leasing
   and cleanup. A selected input may return a `SelectionView` projected onto the
-  committed prefix rather than the bare concatenated snapshot dataset.
+  committed prefix rather than the bare concatenated segment dataset.
 - `anydataset.runtime`: process/device runtime configuration.
 - `anydataset.provider`: built-in model/provider classes, including canonical
-  translation request/provider helpers and named audio-tokenizer providers.
+  translation request/provider helpers, the device-aware
+  `TranslationProviderFactory`, and named audio-tokenizer providers.
 - `anydataset.provider_service`: provider process server and remote provider /
   filter client factories.
 - `anydataset.quality`: quality rule-building utilities for text,
@@ -92,22 +94,22 @@ Derived operations distinguish complete execution from returned selection:
 `FilterRule.bind(max_new_samples=...)` returns a `DecisionView` over one input
 prefix and sets its maximum committed window size. Each `produce()` call
 atomically publishes at most the next missing sample window. `DecisionView.open()`
-pins and joins the longest contiguous published decision prefix (snapshot view);
+pins and joins the longest contiguous published decision prefix (fixed view);
 `DecisionView.open_live()` returns a growing prefix that re-checks publications
 before each access, warns and blocks when indexing past the published watermark
 (optional timeout), and supports `wait_until(count, timeout=None)`. A reader never
-sees the private writer tail, and an already opened snapshot view never grows; a
+sees the private writer tail, and an already opened fixed view never grows; a
 later `open()` sees a newer committed watermark. Every published window preserves
 input count, order, and `sample_id`; selection is terminal and may return fewer
 samples. `select()` changes labels without rerunning predicates, and the default
 label is `accept`.
 
 `FilterRule.bind()` returns a `DecisionView`; `FilterRule.apply()` is the
-blocking compatibility surface. Snapshot-backed resources should use `bind()` and
+blocking compatibility surface. Incremental resources should use `bind()` and
 explicit producer calls, then read through
-`DecisionView.open()` (snapshot) or `DecisionView.open_live()` (growing prefix).
+`DecisionView.open()` (fixed prefix) or `DecisionView.open_live()` (growing prefix).
 
-`ViewMaterializer.open()` is a read-only snapshot consumer entrance. It opens a
+`ViewMaterializer.open()` is a read-only fixed-prefix consumer entrance. It opens a
 legacy ready store or a fixed committed prefix without
 constructing a provider, writer, or lease. Reopen at an epoch boundary to see
 later publications; an opened dataset has stable length. With `input_id_factory`,
@@ -136,7 +138,7 @@ These paths are intended for users extending anydataset:
   `IndexIdentity`. `DatasetUniverse` is the complete map-style sample space for
   operation coverage; stable lineage must come from `sample_id()`, not a dense
   position.
-- `anydataset.dataset.SnapshotCatalogDataset` and `SnapshotSegment` compose a
+- `anydataset.dataset.SegmentedDataset` and `DatasetSegment` compose a
   fixed dense prefix from immutable map-style datasets. Dataset-specific
   catalog schemas, generation stages and publication policies remain in the
   owning workspace or downstream project.

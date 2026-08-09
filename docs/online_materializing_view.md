@@ -4,7 +4,7 @@
 
 An online materialized view has explicit roles:
 
-- `ViewMaterializer.open()` — read-only snapshot consumer (fixed prefix).
+- `ViewMaterializer.open()` — read-only fixed-prefix consumer.
 - `ViewMaterializer.open_live()` — read-only live consumer (growing prefix).
 - `ViewMaterializer.produce()` — the only producer entrance.
 
@@ -18,27 +18,31 @@ that instant. Its length remains fixed for the dataset lifetime. Training code
 reopens the entrance at each epoch boundary and therefore sees the newest
 prefix without first asking whether the root changed.
 
-The catalog plus its immutable snapshot stores is the canonical dataset format.
+The catalog plus its immutable segment stores is the canonical dataset format.
 No compact or merge step is required after full coverage; readers keep routing
-the fixed prefix across its snapshot segments.
+the fixed prefix across its segments.
 
-Snapshot segmentation is a dataset property, not a filter feature. Other
+Segmentation is a dataset property, not a filter feature. Other
 one-to-one operations may consume the same fixed segment sequence, while a
-non-empty plain map-style dataset is adapted as one logical snapshot. An empty
+non-empty plain map-style dataset is adapted as one logical segment. An empty
 dataset is already the complete empty prefix.
 
 ## Logical model
 
 `catalog.json` is an atomic append-only manifest. Each entry names one
-immutable canonical store below `snapshots/` and records its global
+immutable canonical store below `segments/` and records its global
 `[start, stop)` range. A segment contains only that delta and uses local dense
 indexes `0..stop-start-1`; the consumer concatenates all catalog entries into
 the logical dataset `0..latest`.
 
+The segment layout uses catalog schema version 2. Version-1 catalogs are
+rejected explicitly and must be regenerated; they are never opened through
+path or type aliases.
+
 ```text
 physical root
 ├── catalog.json
-└── snapshots/
+└── segments/
     ├── 00000000-000000000000-000000050000/  # [0, 50k)
     ├── 00000001-000000050000-000000100000/  # [50k, 100k)
     └── 00000002-000000100000-000000127381/  # [100k, 127381)
@@ -54,13 +58,13 @@ ready store remains readable as one sealed store.
 ## Public entrances
 
 There are two read-only consumer views plus one producer entrance, sharing one
-concurrency contract: **readers only see committed fragments; private
-uncommitted tails are never exposed**. The API is aligned with the filtering
+concurrency contract: **readers only see published segments; private fragments
+are never exposed**. The API is aligned with the filtering
 side (`DecisionView.open()` / `open_live()` / `produce()`):
 
 | Read view | Semantics | Entrance |
 | --- | --- | --- |
-| Snapshot | Fixed prefix at open time; length never changes; reopen sees newer commits | `open()` |
+| Fixed | Fixed prefix at open time; length never changes; reopen sees newer commits | `open()` |
 | Live | Prefix grows as the producer commits; length is monotonic; readers always see every committed fragment | `open_live()` |
 
 ```python
@@ -83,7 +87,7 @@ materializer.produce(
     max_new_samples=50_000,
 )
 
-# Repeat explicitly when the job intends to advance through more snapshots.
+# Repeat explicitly when the job intends to advance the committed prefix.
 
 # Training process: reopen this at every epoch boundary.
 with materializer.open(dataset_factory=source_factory) as dataset:
@@ -95,7 +99,7 @@ committed prefix and never constructs a provider. `produce()` owns device
 selection, one provider process per selected device, staging writes, and commits.
 
 The selected catalog revision is fixed when `open()` returns. A concurrent
-producer may append later revisions, but an already opened snapshot dataset does
+producer may append later revisions, but an already opened fixed dataset does
 not observe them and does not need to synchronize with them.
 
 `open_live()` returns a growing dataset instead: it re-reads the catalog before
@@ -137,7 +141,7 @@ One materialization is identified by:
 Every catalog entry and delta store must match this identity. Reusing a
 physical root with a different identity is a hard error. Physical paths,
 device, batch size, process topology, cache location, service endpoint,
-snapshot size, and writer concurrency are execution details and do not enter
+segment size, and writer concurrency are execution details and do not enter
 the semantic identity.
 
 When an explicit semantic ID is absent, resume compatibility fingerprints the
@@ -159,20 +163,22 @@ device and each device receives a disjoint shard of the bounded missing-index
 window. Providers are independent; the producer does not initialize a
 distributed process group.
 
-Provider output first enters private resumable fragments. Only durable dense
-coverage can be committed. Once the next dense `commit_samples` range is
-durable, the committer appends an immutable segment and atomically advances the
-catalog watermark. One call computes at most `max_new_samples` missing rows,
-while every completed commit becomes visible to new readers immediately. If a
-failed call leaves a dense tail shorter than one commit interval, that tail
-remains private and the next call resumes it. Catalog writes are atomic, so
-consumers see either the previous catalog or the next complete catalog entry,
-never a partial entry.
+Provider output first enters private resumable fragments. `fragment_samples`
+controls the maximum in-memory checkpoint batch before one immutable fragment
+is written. Every durable fragment is reported to the producer immediately.
+The producer computes the longest dense prefix covered by all reported
+fragments, writes that newly readable range as one immutable segment, and
+atomically advances the catalog watermark. Out-of-order durable rows beyond a
+gap remain private until the gap is filled. One call computes at most
+`max_new_samples` missing rows, and every catalog publication becomes visible
+to growing readers immediately. Catalog writes are atomic, so consumers see
+either the previous catalog or the next complete catalog entry, never a partial
+entry.
 
 With multiple devices, workers report each durable fragment to the parent
-producer that owns the lease and catalog. Per-worker fragment thresholds are
-derived from the global `commit_samples` cadence, so adding devices does not
-delay the first visible snapshot by one full interval per device.
+producer that owns the lease and catalog. Per-worker fragment sizes are derived
+from the configured `fragment_samples`; publication has no second size
+threshold and advances whenever those reports extend the dense prefix.
 
 A failed provider run leaves only its uncommitted fragments private. A later run
 with compatible identity reuses durable coverage and computes only missing
@@ -211,8 +217,8 @@ waits for, signals, or releases a producer.
 
 ## Offline boundary
 
-The existing `write()` and `snapshot()` APIs remain offline materialization
-tools with their existing preview behavior. They do not define
+The existing `write()` and `preview()` APIs remain offline materialization
+tools. They do not define
 the online consumer lifecycle. Online callers should use only `open()` or
 `open_live()` for consumption and `produce()` for generation.
 
@@ -223,10 +229,10 @@ the online consumer lifecycle. Online callers should use only `open()` or
 - A dataset opened before a later commit keeps its original length.
 - Reopening at the next epoch observes the latest committed prefix.
 - Every committed segment is an immutable delta, while the logical dataset is the
-  concatenation from index zero through the latest snapshot.
+  concatenation from index zero through the latest segment.
 - Provider failure cannot expose an uncommitted fragment.
-- Every commit interval advances the visible prefix; repeated calls continue
-  from the committed watermark.
+- Every durable fragment completion publishes the newly available dense prefix;
+  repeated calls continue from the committed watermark.
 - Producer reruns reuse durable fragments and support append-only input growth.
 - A second producer and every identity mismatch fail explicitly.
 - Selection projection permits an uncommitted source suffix but rejects unknown

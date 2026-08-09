@@ -1,4 +1,4 @@
-"""One-to-one filter decisions aligned to dataset-owned snapshot segments."""
+"""One-to-one filter decisions aligned to dataset-owned segments."""
 
 from __future__ import annotations
 
@@ -16,8 +16,8 @@ from typing import Any, cast
 
 from typing_extensions import Unpack
 
-from ..dataset._snapshot import SnapshotSegment
-from ..dataset._snapshot import snapshot_segments as dataset_snapshot_segments
+from ..dataset._segment import DatasetSegment
+from ..dataset._segment import dataset_segments as owned_dataset_segments
 from ..dataset.abc import MapStyleABC
 from ..dataset.universe import DatasetUniverse, SampleIdentity
 from ..dataset.view import Selection, SelectionView, rebase_selection
@@ -52,7 +52,7 @@ class DecisionStatus:
 class DecisionView:
     """One filter rule bound to a complete one-to-one sample universe.
 
-    Input snapshots remain the semantic partition boundary. Large snapshots are
+    Input segments remain the semantic partition boundary. Large segments are
     divided into bounded immutable decision windows so readers can pin the
     longest committed prefix without observing the writer's private tail.
     """
@@ -93,7 +93,7 @@ class DecisionView:
         return replace(self, labels=normalized_labels(labels))
 
     def status(self) -> DecisionStatus:
-        """Inspect published per-snapshot decisions without running the rule."""
+        """Inspect published per-segment decisions without running the rule."""
 
         source, universe = _source(self.dataset_factory())
         try:
@@ -134,7 +134,7 @@ class DecisionView:
                 input_id=self.input_id,
                 max_new_samples=self.max_new_samples,
             )
-            target: SnapshotSegment | None = None
+            target: DatasetSegment | None = None
             for segment in segments:
                 ready = _ready(
                     segment,
@@ -189,7 +189,7 @@ class DecisionView:
     def open(self) -> SelectionView:
         """Open the fixed decision prefix and apply the configured labels.
 
-        This is the snapshot view: the returned ``SelectionView`` pins the
+        This fixed view returns a ``SelectionView`` that pins the
         longest contiguous published decision prefix visible at this call. It
         never grows; reopen (or call ``open_live()``) to observe newer
         publications.
@@ -214,7 +214,7 @@ class DecisionView:
             )
             if segments and covered_samples == 0:
                 raise FileNotFoundError(
-                    f"No decision snapshot is published for filter {self.rule.name!r}."
+                    f"No decision prefix is published for filter {self.rule.name!r}."
                 )
             decision_universe = (
                 source.universe
@@ -246,7 +246,7 @@ class DecisionView:
         """Open a growing decision prefix and apply the configured labels.
 
         This is the live view: the returned ``LiveDecisionView`` re-checks
-        published decision snapshots before each access and grows as the
+        published decision segments before each access and grows as the
         producer publishes new windows. ``len()`` returns the current published
         selection count without blocking; indexing past it emits a
         ``RuntimeWarning`` and blocks until the producer publishes that position
@@ -274,7 +274,7 @@ class _OpenedDatasetFactory:
 
 
 @dataclass(frozen=True)
-class _SnapshotWindow(MapStyleABC):
+class _SegmentWindow(MapStyleABC):
     """Read one immutable local range without owning the underlying dataset."""
 
     dataset: MapStyleABC
@@ -283,22 +283,22 @@ class _SnapshotWindow(MapStyleABC):
 
     def __post_init__(self) -> None:
         if not isinstance(self.dataset, MapStyleABC):
-            raise TypeError("snapshot window dataset must be a MapStyleABC.")
+            raise TypeError("segment window dataset must be a MapStyleABC.")
         if not isinstance(self.dataset, SampleIdentity):
-            raise TypeError("snapshot window dataset must provide sample_id().")
+            raise TypeError("segment window dataset must provide sample_id().")
         if isinstance(self.start, bool) or not isinstance(self.start, int):
-            raise TypeError("snapshot window start must be an integer.")
+            raise TypeError("segment window start must be an integer.")
         if self.start < 0:
-            raise ValueError("snapshot window start must be non-negative.")
+            raise ValueError("segment window start must be non-negative.")
         if isinstance(self.sample_count, bool) or not isinstance(
             self.sample_count,
             int,
         ):
-            raise TypeError("snapshot window sample_count must be an integer.")
+            raise TypeError("segment window sample_count must be an integer.")
         if self.sample_count <= 0:
-            raise ValueError("snapshot window sample_count must be positive.")
+            raise ValueError("segment window sample_count must be positive.")
         if self.start + self.sample_count > len(self.dataset):
-            raise ValueError("snapshot window exceeds the dataset length.")
+            raise ValueError("segment window exceeds the dataset length.")
 
     def __len__(self) -> int:
         return self.sample_count
@@ -312,9 +312,9 @@ class _SnapshotWindow(MapStyleABC):
         if callable(getitems):
             values = getitems(local)
             if not isinstance(values, Sequence):
-                raise TypeError("snapshot window batch read must return a sequence.")
+                raise TypeError("segment window batch read must return a sequence.")
             if len(values) != len(local):
-                raise ValueError("snapshot window batch read returned the wrong count.")
+                raise ValueError("segment window batch read returned the wrong count.")
             return list(cast(Sequence[Sample], values))
         return [self.dataset[index] for index in local]
 
@@ -322,7 +322,7 @@ class _SnapshotWindow(MapStyleABC):
         identity = cast(SampleIdentity, self.dataset)
         value = identity.sample_id(self.start + _position(index, len(self)))
         if not isinstance(value, str) or not value:
-            raise ValueError("snapshot window sample_id() must be non-empty.")
+            raise ValueError("segment window sample_id() must be non-empty.")
         return value
 
     def global_index(self, index: int) -> int:
@@ -382,7 +382,7 @@ class _DecisionSelection:
 class LiveDecisionView(MapStyleABC):
     """A growing decision view over one complete universe.
 
-    Re-checks published decision snapshots before each access and appends newly
+    Re-checks published decision segments before each access and appends newly
     published selections (append-only, never replays old ones). ``len()``
     returns the current published selection count without blocking. Indexing
     past the published watermark emits a ``RuntimeWarning`` and blocks until
@@ -622,13 +622,13 @@ def _segments(
     *,
     input_id: str | None,
     max_new_samples: int,
-) -> tuple[SnapshotSegment, ...]:
-    identity = _dataset_snapshot_id(dataset, input_id=input_id)
-    source = dataset_snapshot_segments(
+) -> tuple[DatasetSegment, ...]:
+    identity = _dataset_segment_id(dataset, input_id=input_id)
+    source = owned_dataset_segments(
         dataset,
-        fallback_snapshot_id=identity,
+        fallback_segment_id=identity,
     )
-    output: list[SnapshotSegment] = []
+    output: list[DatasetSegment] = []
     for segment in source:
         if segment.sample_count <= max_new_samples:
             output.append(segment)
@@ -637,26 +637,26 @@ def _segments(
         while local_start < segment.sample_count:
             count = min(max_new_samples, segment.sample_count - local_start)
             output.append(
-                SnapshotSegment(
-                    snapshot_id=_window_snapshot_id(segment, local_start, count),
+                DatasetSegment(
+                    segment_id=_window_segment_id(segment, local_start, count),
                     start=segment.start + local_start,
                     sample_count=count,
-                    dataset=_SnapshotWindow(segment.dataset, local_start, count),
+                    dataset=_SegmentWindow(segment.dataset, local_start, count),
                 )
             )
             local_start += count
     return tuple(output)
 
 
-def _window_snapshot_id(
-    segment: SnapshotSegment,
+def _window_segment_id(
+    segment: DatasetSegment,
     local_start: int,
     sample_count: int,
 ) -> str:
     payload = json.dumps(
         {
-            "schema": "anydataset-decision-window-v1",
-            "snapshot_id": segment.snapshot_id,
+            "schema": "anydataset-decision-window-v2",
+            "segment_id": segment.segment_id,
             "segment_samples": segment.sample_count,
             "start": local_start,
             "sample_count": sample_count,
@@ -664,10 +664,10 @@ def _window_snapshot_id(
         sort_keys=True,
         separators=(",", ":"),
     ).encode()
-    return f"decision-window-v1:{hashlib.sha256(payload).hexdigest()}"
+    return f"decision-window-v2:{hashlib.sha256(payload).hexdigest()}"
 
 
-def _dataset_snapshot_id(dataset: MapStyleABC, *, input_id: str | None) -> str:
+def _dataset_segment_id(dataset: MapStyleABC, *, input_id: str | None) -> str:
     identity = getattr(dataset, "universe_id", None)
     value = identity() if callable(identity) else None
     if value is None:
@@ -684,22 +684,22 @@ def _dataset_snapshot_id(dataset: MapStyleABC, *, input_id: str | None) -> str:
     return value
 
 
-def _segment_input_id(base: str | None, segment: SnapshotSegment) -> str:
+def _segment_input_id(base: str | None, segment: DatasetSegment) -> str:
     payload = json.dumps(
         {
-            "schema": "anydataset-decision-segment-v1",
+            "schema": "anydataset-decision-segment-v2",
             "base": base,
-            "snapshot_id": segment.snapshot_id,
+            "segment_id": segment.segment_id,
             "sample_count": segment.sample_count,
         },
         sort_keys=True,
         separators=(",", ":"),
     ).encode()
-    return f"decision-segment-v1:{hashlib.sha256(payload).hexdigest()}"
+    return f"decision-segment-v2:{hashlib.sha256(payload).hexdigest()}"
 
 
 def _ready(
-    segment: SnapshotSegment,
+    segment: DatasetSegment,
     rule: FilterRule,
     *,
     input_id: str | None,
@@ -717,7 +717,7 @@ def _ready(
 
 
 def _published_selection(
-    segments: Sequence[SnapshotSegment],
+    segments: Sequence[DatasetSegment],
     *,
     rule: FilterRule,
     labels: tuple[str, ...],
@@ -728,7 +728,7 @@ def _published_selection(
 ) -> tuple[list[int], int, list[GenerationLease], int]:
     """Scan segments from ``start_loaded`` onward, appending published labels.
 
-    Shared by the snapshot view (from the first segment) and the live view
+    Shared by the fixed view (from the first segment) and the live view
     (incrementally from the loaded watermark). Returns
     ``(indices, covered_samples, leases, loaded_count)`` and stops at the first
     segment without a ready generation (the private writer tail).
@@ -740,7 +740,7 @@ def _published_selection(
     loaded = start_loaded
     for segment in segments[start_loaded:]:
         if segment.start != covered:
-            raise ValueError("Decision snapshot prefix changed between reads.")
+            raise ValueError("Decision segment prefix changed between reads.")
         ready = _ready(
             segment,
             rule,

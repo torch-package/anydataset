@@ -74,16 +74,38 @@ reader batch wait, provider call/sample/batch counts, accumulated provider
 service time, writer job latency, maximum pending depth, writer backpressure,
 worker wall time, and both service-time and wall-clock throughput. A provider is
 treated as an opaque boundary; the event does not inspect provider internals.
-For multi-device snapshot production, `commit_samples` remains the global
-catalog cadence and `fragment_samples` records the derived private threshold
-used by that worker.
+When the worker owns a local CUDA provider, it resets Torch's peak allocator
+counters immediately before provider construction and also records:
+
+- `torch_cuda_memory_allocated_bytes` and
+  `torch_cuda_memory_reserved_bytes` at worker exit;
+- `torch_cuda_peak_allocated_bytes` and
+  `torch_cuda_peak_reserved_bytes` over the complete provider lifetime,
+  including model load;
+- `torch_cuda_memory_scope="provider_lifetime"` so consumers do not confuse
+  these fields with process-total or device-total telemetry.
+
+CPU workers and remote provider clients omit these fields instead of reporting
+misleading zeroes.
+
+For multi-device segment production, `fragment_samples` records each worker's
+private durable-write threshold. Catalog publication has no second sample-count
+threshold: every fragment completion attempts to advance the dense prefix.
 
 `materializer_run_summary` aggregates completed worker summaries and adds the
 resolved devices, resume/target/completed counts, execution settings, total
-wall-clock elapsed time, and `wall_clock_samples_per_second`. Snapshot producers
-use the same event with `operation="produce"` and include accumulated snapshot
+wall-clock elapsed time, and `wall_clock_samples_per_second`. Segment producers
+use the same event with `operation="produce"` and include accumulated segment
 commit time. Final store commits also add `commit_seconds` to
 `materializer_committed`.
+
+CUDA-backed run summaries add `torch_cuda_memory_worker_count` and `*_max` /
+`*_sum` aggregates for each current and peak allocator byte counter. The
+`torch_cuda_peak_*_max` fields are the largest observed per-worker peaks and are
+the relevant per-device capacity signals. The sum of independent worker peaks
+is a capacity upper bound; the workers need not reach those peaks
+simultaneously. Exit-time current-allocation aggregates are diagnostic values,
+not peak-capacity measurements.
 
 For multi-worker setup, `provider_load_seconds` is the sum of worker setup time;
 `provider_load_seconds_max` is the slowest worker and therefore the useful
@@ -96,11 +118,16 @@ per-worker service-efficiency denominator, not aggregate wall throughput.
 `wall_clock_samples_per_second` divides current-run samples by coordinator or
 worker wall time and is the field to use for end-to-end capacity planning.
 
-The timings are deliberately coarse, low-overhead wall-clock counters. They are
+The timings and allocator counters are deliberately coarse, low-overhead
+runtime diagnostics. Torch CUDA allocator bytes do not include CUDA context,
+driver, NCCL, non-Torch allocations, or other processes, so they must not be
+compared directly with `nvidia-smi` process-total or device-total memory. An
+external lifecycle-bounded collector remains necessary when that total is the
+measurement target. The wall-clock counters are
 intended to distinguish reader starvation, predicate cost, inter-process queue
 blocking, and writer backpressure. Predicate-specific internal stages remain
-the predicate owner's responsibility, and GPU telemetry remains outside the
-mandatory runtime rather than hard-coding an NVIDIA-specific collector.
+the predicate owner's responsibility; AnyDataset does not hard-code an
+NVIDIA-specific external collector.
 
 Stdout progress remains a separate interactive surface. TTY sessions use tqdm;
 non-interactive jobs print periodic one-line progress summaries so scheduler logs

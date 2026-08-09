@@ -17,6 +17,7 @@ from ..._runtime.logging import run_logs_dir, write_info, write_warning
 from ..._runtime.parallel import (
     ProcessHandle,
     can_select_indexes,
+    cost_aware_sample_index_loader,
     free_port,
     iter_shard,
     multiprocessing_context,
@@ -96,11 +97,11 @@ from .resume import (
     prepare_materializer_resume_dir,
     stored_resume_metadata,
 )
-from .snapshots import (
-    SnapshotDataset,
-    SnapshotCommitter,
-    open_live_snapshot_dataset,
-    open_snapshot_dataset,
+from .segments import (
+    FixedSegmentDataset,
+    SegmentPublisher,
+    open_live_segmented_dataset,
+    open_segmented_dataset,
     producer_lock_path,
 )
 from .worker import FragmentComplete, WorkerConfig, materialize_worker
@@ -135,13 +136,13 @@ _COMMIT_PROGRESS_STAGES = (
     "merge-views",
     "link-shards",
 )
-DEFAULT_COMMIT_SAMPLES = 1024
+DEFAULT_FRAGMENT_SAMPLES = 1024
 
 
-def _parallel_fragment_samples(commit_samples: int, worker_count: int) -> int:
-    """Bound per-worker fragments near one global snapshot interval."""
+def _parallel_fragment_samples(fragment_samples: int, worker_count: int) -> int:
+    """Bound per-worker fragments near one global segment interval."""
 
-    return max(1, (commit_samples + worker_count - 1) // worker_count)
+    return max(1, (fragment_samples + worker_count - 1) // worker_count)
 
 
 @dataclass(frozen=True)
@@ -170,6 +171,7 @@ class MaterializationStatus:
             return None
         return self.expected_samples - self.completed_samples
 
+
 @dataclass
 class ViewMaterializer:
     output_dir: str | Path
@@ -177,7 +179,9 @@ class ViewMaterializer:
     max_shard_samples: int = DEFAULT_MAX_SHARD_SAMPLES
     max_shard_bytes: int | None = DEFAULT_MAX_SHARD_BYTES
     batch_size: int = 1
-    commit_samples: int | None = None
+    costs: Sequence[int] | Callable[[Any], int] | None = None
+    max_batch_memory: int | None = None
+    fragment_samples: int | None = None
     num_workers: int = 0
     prefetch_factor: int | None = None
     write_workers: int = 1
@@ -202,10 +206,26 @@ class ViewMaterializer:
             self.max_shard_bytes,
         )
         self.batch_size = positive_int("batch_size", self.batch_size)
-        if self.commit_samples is None:
-            self.commit_samples = max(self.batch_size, DEFAULT_COMMIT_SAMPLES)
+        if self.costs is not None and not callable(self.costs):
+            if isinstance(self.costs, (str, bytes, bytearray)) or not isinstance(
+                self.costs,
+                Sequence,
+            ):
+                raise TypeError("costs must be a sequence, callable, or None.")
+            self.costs = tuple(self.costs)
+        self.max_batch_memory = optional_positive_int(
+            "max_batch_memory",
+            self.max_batch_memory,
+        )
+        if self.costs is not None and self.max_batch_memory is None:
+            raise ValueError("max_batch_memory is required when costs are configured.")
+        if self.fragment_samples is None:
+            self.fragment_samples = max(self.batch_size, DEFAULT_FRAGMENT_SAMPLES)
         else:
-            self.commit_samples = positive_int("commit_samples", self.commit_samples)
+            self.fragment_samples = positive_int(
+                "fragment_samples",
+                self.fragment_samples,
+            )
         self.num_workers = non_negative_int("num_workers", self.num_workers)
         self.prefetch_factor = optional_positive_int(
             "prefetch_factor",
@@ -338,16 +358,14 @@ class ViewMaterializer:
         if dataset_ready_path(root).is_file():
             ready = self._ready_dataset()
             if ready is None:
-                raise RuntimeError(
-                    "ready materialization store could not be opened."
-                )
+                raise RuntimeError("ready materialization store could not be opened.")
             return ready
         if self.input_id is None:
             raise RuntimeError("materialization input_id was not resolved.")
         schema = self.schema
         if schema is None:
             raise RuntimeError("materialization schema was not resolved.")
-        return open_live_snapshot_dataset(
+        return open_live_segmented_dataset(
             root,
             dataset_id=self._dataset_id,
             split=self.split,
@@ -390,7 +408,7 @@ class ViewMaterializer:
         dataset = self._consumer_dataset()
         try:
             count = len(dataset)
-            finalized = not isinstance(dataset, SnapshotDataset) or dataset.sealed
+            finalized = not isinstance(dataset, FixedSegmentDataset) or dataset.sealed
             return MaterializationStatus(
                 output_dir=Path(self.output_dir).expanduser(),
                 expected_samples=expected,
@@ -546,7 +564,7 @@ class ViewMaterializer:
         schema = self.schema
         if schema is None:
             raise RuntimeError("materialization schema was not resolved.")
-        return open_snapshot_dataset(
+        return open_segmented_dataset(
             root,
             dataset_id=self._dataset_id,
             split=self.split,
@@ -567,9 +585,9 @@ class ViewMaterializer:
         self._validate_online_contract()
         devices = resolve_devices(device)
         if max_new_samples is None:
-            max_new_samples = self.commit_samples
+            max_new_samples = self.fragment_samples
         if max_new_samples is None:
-            raise RuntimeError("materializer commit_samples was not initialized.")
+            raise RuntimeError("materializer fragment_samples was not initialized.")
         max_new_samples = positive_int("max_new_samples", max_new_samples)
         if len(devices) > 1 or self.num_workers > 0:
             validate_process_parent(
@@ -607,23 +625,21 @@ class ViewMaterializer:
                 validate_process_value(
                     "dataset_factory",
                     dataset_factory,
-                    context="multi-device snapshot production",
+                    context="multi-device segment production",
                     start_method=self.runtime.process_start_method,
                 )
                 validate_process_value(
                     "provider_factory",
                     provider_factory,
-                    context="multi-device snapshot production",
+                    context="multi-device segment production",
                     start_method=self.runtime.process_start_method,
                 )
             dataset, source_view = _materialization_input(dataset_factory())
             _validate_materializable_input(dataset)
             if not can_select_indexes(dataset):
-                raise TypeError(
-                    "Snapshot producers require a map-style source dataset."
-                )
+                raise TypeError("Segment producers require a map-style source dataset.")
             self._resolve_input_id(_materialization_identity_input(dataset))
-            expected = dataset_sample_count(dataset, context="snapshot producer")
+            expected = dataset_sample_count(dataset, context="segment producer")
             fragments_dir = prepare_materializer_resume_dir(
                 self.output_dir,
                 self._resume_metadata(
@@ -646,32 +662,31 @@ class ViewMaterializer:
             )
             schema = self.schema
             if schema is None:
-                raise RuntimeError("snapshot producer schema was not resolved.")
-            commit_samples = self.commit_samples
-            if commit_samples is None:
-                raise RuntimeError("materializer commit_samples was not initialized.")
-            committer = SnapshotCommitter(
+                raise RuntimeError("segment producer schema was not resolved.")
+            fragment_samples = self.fragment_samples
+            if fragment_samples is None:
+                raise RuntimeError("materializer fragment_samples was not initialized.")
+            publisher = SegmentPublisher(
                 self.output_dir,
                 fragments_dir,
                 dataset_id=self._dataset_id,
                 split=self.split,
                 provenance=self._provenance,
                 schema=schema,
-                commit_samples=commit_samples,
                 max_shard_samples=self.max_shard_samples,
                 max_shard_bytes=self.max_shard_bytes,
                 completed=completed,
             )
-            committed_before = committer.sample_count
-            committer.commit(force=True)
-            if committer.sample_count > committed_before:
+            committed_before = publisher.sample_count
+            publisher.publish()
+            if publisher.sample_count > committed_before:
                 if indexes_complete(completed, expected) and _input_is_sealed(dataset):
-                    committer.seal()
+                    publisher.seal()
                 status = MaterializationStatus(
                     output_dir=Path(self.output_dir).expanduser(),
                     expected_samples=expected,
-                    completed_samples=committer.sample_count,
-                    sealed=committer.catalog.sealed,
+                    completed_samples=publisher.sample_count,
+                    sealed=publisher.catalog.sealed,
                 )
                 self._log_run_summary(
                     expected=expected,
@@ -681,7 +696,7 @@ class ViewMaterializer:
                     finalize=status.sealed,
                     elapsed=time.perf_counter() - run_started,
                     operation="produce",
-                    commit_seconds=committer.commit_seconds,
+                    commit_seconds=publisher.commit_seconds,
                 )
                 return status
             missing = tuple(
@@ -706,11 +721,13 @@ class ViewMaterializer:
                         prefetch_factor=self.prefetch_factor,
                         device=device,
                     )
+                    if self.runtime.uses_local_device:
+                        performance.start_device_memory()
                     worker_status = "complete"
                     error_type: str | None = None
                     try:
                         with ProgressDashboard(
-                            desc="produce materialized snapshots",
+                            desc="produce materialized segments",
                             total=expected,
                             count_stage="writer",
                             initial=len(completed),
@@ -725,7 +742,10 @@ class ViewMaterializer:
                                 )
                             performance.operation_name = type(provider).__name__
                             self._validate_provider_output(provider)
-                            if self.num_workers > 0:
+                            if (
+                                self.num_workers > 0
+                                or self.max_batch_memory is not None
+                            ):
                                 env = set_single_worker_environment(
                                     device,
                                     device_env="ANYDATASET_MATERIALIZE_DEVICE",
@@ -743,7 +763,7 @@ class ViewMaterializer:
                                         expected=expected,
                                         progress=progress,
                                         performance=performance,
-                                        on_fragment_complete=committer.record,
+                                        on_fragment_complete=publisher.record,
                                     )
                                 finally:
                                     restore_environment(env)
@@ -764,7 +784,7 @@ class ViewMaterializer:
                                     sample_identity=dataset,
                                     progress=progress,
                                     performance=performance,
-                                    on_fragment_complete=committer.record,
+                                    on_fragment_complete=publisher.record,
                                 )
                     except BaseException as exc:
                         worker_status = (
@@ -808,11 +828,11 @@ class ViewMaterializer:
                         missing_indexes=missing,
                         finalize=False,
                         fragment_samples=_parallel_fragment_samples(
-                            commit_samples,
+                            fragment_samples,
                             len(devices),
                         ),
-                        on_fragment_complete=committer.record,
-                        desc="produce materialized snapshots",
+                        on_fragment_complete=publisher.record,
+                        desc="produce materialized segments",
                     )
             completed = compact_completed_fragment_indexes(
                 fragments_dir,
@@ -820,15 +840,14 @@ class ViewMaterializer:
                 split=self.split,
                 expected=expected,
             )
-            committer.record(completed)
-            committer.commit(force=True)
+            publisher.record(completed)
             if indexes_complete(completed, expected) and _input_is_sealed(dataset):
-                committer.seal()
+                publisher.seal()
             status = MaterializationStatus(
                 output_dir=Path(self.output_dir).expanduser(),
                 expected_samples=expected,
-                completed_samples=committer.sample_count,
-                sealed=committer.catalog.sealed,
+                completed_samples=publisher.sample_count,
+                sealed=publisher.catalog.sealed,
             )
             self._log_run_summary(
                 expected=expected,
@@ -839,7 +858,7 @@ class ViewMaterializer:
                 elapsed=time.perf_counter() - run_started,
                 worker_fields=worker_fields,
                 operation="produce",
-                commit_seconds=committer.commit_seconds,
+                commit_seconds=publisher.commit_seconds,
             )
             return status
         finally:
@@ -887,7 +906,7 @@ class ViewMaterializer:
                 finalize=finalize,
             )
 
-    def snapshot(
+    def preview(
         self,
         output_dir: str | Path,
         *,
@@ -900,7 +919,7 @@ class ViewMaterializer:
         source = Path(self.output_dir).expanduser()
         if target.resolve() == source.resolve():
             raise ValueError(
-                "snapshot output_dir must differ from materializer output_dir."
+                "preview output_dir must differ from materializer output_dir."
             )
         with FileLock(materializer_lock_path(source)):
             fragments_dir = materializer_fragments_dir(
@@ -911,7 +930,7 @@ class ViewMaterializer:
             try:
                 _validate_materializable_input(dataset)
                 self._resolve_input_id(_materialization_identity_input(dataset))
-                expected = dataset_sample_count(dataset, context="snapshot")
+                expected = dataset_sample_count(dataset, context="preview")
                 expected_metadata = self._resume_metadata(
                     dataset,
                     dataset_factory=dataset_factory,
@@ -922,7 +941,7 @@ class ViewMaterializer:
                 )
                 if stored_resume_metadata(fragments_dir) != expected_metadata:
                     raise ValueError(
-                        "Snapshot materializer identity does not match the resume state."
+                        "Segment materializer identity does not match the resume state."
                     )
                 completed = compact_completed_fragment_indexes(
                     fragments_dir,
@@ -931,12 +950,10 @@ class ViewMaterializer:
                     expected=expected,
                 )
                 if not completed:
-                    raise ValueError(
-                        "No completed materialization samples to snapshot."
-                    )
+                    raise ValueError("No completed materialization samples to preview.")
                 if completed[0] != 0 or completed[-1] != len(completed) - 1:
                     raise ValueError(
-                        "A materialization snapshot requires a dense completed prefix "
+                        "A materialization preview requires a dense completed prefix "
                         "starting at sample index 0."
                     )
                 return commit_store_fragments(
@@ -1196,6 +1213,8 @@ class ViewMaterializer:
             prefetch_factor=self.prefetch_factor,
             device=device,
         )
+        if self.runtime.uses_local_device:
+            performance.start_device_memory()
         worker_status = "complete"
         error_type: str | None = None
         worker_summary: Mapping[str, object] | None = None
@@ -1214,7 +1233,7 @@ class ViewMaterializer:
                     performance.setup_seconds = time.perf_counter() - setup_started
                 performance.operation_name = type(provider).__name__
                 self._validate_provider_output(provider)
-                if self.num_workers > 0:
+                if self.num_workers > 0 or self.max_batch_memory is not None:
                     env = set_single_worker_environment(
                         device,
                         device_env="ANYDATASET_MATERIALIZE_DEVICE",
@@ -1379,7 +1398,7 @@ class ViewMaterializer:
                 "pending": status.pending_samples,
                 "finalized": status.sealed,
                 "batch_size": self.batch_size,
-                "commit_samples": self.commit_samples,
+                "fragment_samples": self.fragment_samples,
                 "max_shard_bytes": self.max_shard_bytes,
                 "num_workers": self.num_workers,
                 "write_workers": self.write_workers,
@@ -1422,7 +1441,7 @@ class ViewMaterializer:
                 "devices": list(devices),
                 "worker_count": worker_count,
                 "batch_size": self.batch_size,
-                "commit_samples": self.commit_samples,
+                "fragment_samples": self.fragment_samples,
                 "num_workers": self.num_workers,
                 "prefetch_factor": self.prefetch_factor,
                 "write_workers": self.write_workers,
@@ -1430,9 +1449,7 @@ class ViewMaterializer:
                 "finalize": finalize,
                 "elapsed_seconds": elapsed,
                 **(
-                    {}
-                    if commit_seconds is None
-                    else {"commit_seconds": commit_seconds}
+                    {} if commit_seconds is None else {"commit_seconds": commit_seconds}
                 ),
                 "wall_clock_samples_per_second": (
                     run_samples / elapsed if elapsed > 0 else 0.0
@@ -1455,7 +1472,7 @@ class ViewMaterializer:
             {
                 "expected_samples": expected,
                 "target_samples": target,
-                "commit_samples": self.commit_samples,
+                "fragment_samples": self.fragment_samples,
                 "write_workers": self.write_workers,
                 "write_prefetch": self.write_prefetch,
             }
@@ -1500,7 +1517,7 @@ class ViewMaterializer:
                 "parts": parts,
                 "commit_seconds": commit_seconds,
                 "batch_size": self.batch_size,
-                "commit_samples": self.commit_samples,
+                "fragment_samples": self.fragment_samples,
                 "max_shard_bytes": self.max_shard_bytes,
                 "num_workers": self.num_workers,
                 "write_workers": self.write_workers,
@@ -1615,6 +1632,19 @@ class ViewMaterializer:
         use_map_style_loader: bool | None = None,
         sample_indexes: Sequence[int] | None = None,
     ) -> DataLoader:
+        if self.max_batch_memory is not None:
+            return cost_aware_sample_index_loader(
+                dataset_factory,
+                costs=self.costs,
+                max_batch_memory=self.max_batch_memory,
+                max_batch_samples=self.batch_size,
+                dataset=dataset,
+                sample_count=sample_count,
+                sample_indexes=sample_indexes,
+                num_workers=self.num_workers,
+                prefetch_factor=self.prefetch_factor,
+                start_method=self.runtime.reader_worker_start_method,
+            )
         return sample_index_loader(
             dataset_factory,
             dataset=dataset,
@@ -1646,11 +1676,11 @@ class ViewMaterializer:
         on_fragment_complete: Callable[[tuple[int, ...]], None] | None = None,
         desc: str = "materialize views",
     ) -> Mapping[str, object]:
-        commit_samples = self.commit_samples
-        if commit_samples is None:
-            raise RuntimeError("materializer commit_samples was not initialized.")
+        default_fragment_samples = self.fragment_samples
+        if default_fragment_samples is None:
+            raise RuntimeError("materializer fragment_samples was not initialized.")
         if fragment_samples is None:
-            fragment_samples = commit_samples
+            fragment_samples = default_fragment_samples
         else:
             fragment_samples = positive_int("fragment_samples", fragment_samples)
         context = multiprocessing_context(self.runtime.process_start_method)
@@ -1671,7 +1701,8 @@ class ViewMaterializer:
                         max_shard_samples=self.max_shard_samples,
                         max_shard_bytes=self.max_shard_bytes,
                         batch_size=self.batch_size,
-                        commit_samples=commit_samples,
+                        costs=self.costs,
+                        max_batch_memory=self.max_batch_memory,
                         fragment_samples=fragment_samples,
                         num_workers=self.num_workers,
                         prefetch_factor=self.prefetch_factor,
@@ -1717,9 +1748,8 @@ class ViewMaterializer:
                 started.append(worker)
 
             def handle_message(message: object) -> None:
-                if (
-                    on_fragment_complete is not None
-                    and isinstance(message, FragmentComplete)
+                if on_fragment_complete is not None and isinstance(
+                    message, FragmentComplete
                 ):
                     on_fragment_complete(message.indexes)
 
@@ -1857,16 +1887,16 @@ class ViewMaterializer:
         writer.write(batches)
 
     def _fragment_config(self) -> FragmentBatchConfig:
-        commit_samples = self.commit_samples
-        if commit_samples is None:
-            raise RuntimeError("materializer commit_samples was not initialized.")
+        fragment_samples = self.fragment_samples
+        if fragment_samples is None:
+            raise RuntimeError("materializer fragment_samples was not initialized.")
         return FragmentBatchConfig(
             dataset_id=self._dataset_id,
             split=self.split,
             provenance=self._provenance,
             max_shard_samples=self.max_shard_samples,
             max_shard_bytes=self.max_shard_bytes,
-            commit_samples=commit_samples,
+            fragment_samples=fragment_samples,
             write_workers=self.write_workers,
             write_prefetch=self.write_prefetch,
             writer_start_method=self.runtime.writer_worker_start_method,

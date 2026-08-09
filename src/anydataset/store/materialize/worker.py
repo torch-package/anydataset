@@ -43,7 +43,8 @@ class WorkerConfig:
     max_shard_samples: int
     max_shard_bytes: int | None
     batch_size: int
-    commit_samples: int
+    costs: Sequence[int] | Callable[[Any], int] | None
+    max_batch_memory: int | None
     fragment_samples: int
     num_workers: int
     prefetch_factor: int | None
@@ -131,6 +132,7 @@ def materialize_worker(
         try:
             if config.runtime.uses_local_device:
                 set_torch_device(config.device)
+                performance.start_device_memory()
             logger.info("loading provider on %s", config.device)
             setup_started = time.perf_counter()
             try:
@@ -194,7 +196,6 @@ def materialize_worker(
                         config.num_shards,
                         config.shard_id,
                     ),
-                    "commit_samples": config.commit_samples,
                     "fragment_samples": config.fragment_samples,
                     "write_workers": config.write_workers,
                     "write_prefetch": config.write_prefetch,
@@ -246,7 +247,9 @@ def worker_materializer(config: WorkerConfig) -> MaterializerWorker:
         "max_shard_samples": config.max_shard_samples,
         "max_shard_bytes": config.max_shard_bytes,
         "batch_size": config.batch_size,
-        "commit_samples": config.fragment_samples,
+        "costs": config.costs,
+        "max_batch_memory": config.max_batch_memory,
+        "fragment_samples": config.fragment_samples,
         "num_workers": config.num_workers,
         "prefetch_factor": config.prefetch_factor,
         "write_workers": config.write_workers,

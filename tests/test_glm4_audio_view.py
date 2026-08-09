@@ -100,7 +100,7 @@ class Glm4AudioViewTest(unittest.TestCase):
             )
         )
 
-    def test_incremental_materialization_snapshot_round_trips_glm4(self):
+    def test_incremental_materialization_preview_round_trips_glm4(self):
         samples = (
             _waveform_sample(torch.tensor([[1.0, 2.0]])),
             _waveform_sample(torch.tensor([[3.0]])),
@@ -111,8 +111,8 @@ class Glm4AudioViewTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
             target = root / "target"
-            snapshot = root / "snapshot"
-            materializer = ViewMaterializer(target, commit_samples=1)
+            preview = root / "preview"
+            materializer = ViewMaterializer(target, fragment_samples=1)
 
             with _fake_anytrain():
                 status = materializer.write(
@@ -126,17 +126,17 @@ class Glm4AudioViewTest(unittest.TestCase):
                 self.assertEqual(status.completed_samples, 1)
                 self.assertEqual(status.pending_samples, 1)
 
-                materializer.snapshot(
-                    snapshot,
+                materializer.preview(
+                    preview,
                     dataset_factory=dataset_factory,
                     provider_factory=provider_factory,
                 )
 
             self.assertEqual(
-                read_store_views(snapshot),
+                read_store_views(preview),
                 ((Role.DEFAULT, Modality.AUDIO, AudioView.GLM4),),
             )
-            with read_store_dataset(snapshot) as dataset:
+            with read_store_dataset(preview) as dataset:
                 codes = dataset[0][_AUDIO_REF].views[AudioView.GLM4]
                 self.assertTrue(torch.equal(codes, torch.tensor([[1], [2]])))
 

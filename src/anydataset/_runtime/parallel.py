@@ -12,7 +12,7 @@ import multiprocessing
 import os
 import pickle
 import socket
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import islice
 from pathlib import Path
@@ -30,6 +30,7 @@ from multiprocessing.context import (
 import torch
 from torch.utils.data import DataLoader, Dataset, IterableDataset, Sampler
 
+from ..dataset.abc import MapStyleABC
 from .logging import run_logs_dir, set_run_logs_dir
 from .resume import ComplementIndexes
 from .sharding import (
@@ -101,6 +102,43 @@ class MapStyleSampleIndexDataset(Dataset):
 
     def __getitem__(self, index: int) -> tuple[int, Any]:
         return index, self.dataset[index]
+
+
+class CostAwareSampleIndexDataset(MapStyleABC):
+    """Expose indexed samples while delegating lightweight source costs."""
+
+    def __init__(
+        self,
+        dataset_factory: DatasetFactory,
+        dataset: MapStyleABC | None = None,
+    ) -> None:
+        self.dataset_factory = dataset_factory
+        self._dataset = dataset
+
+    def __getstate__(self) -> dict[str, Any]:
+        return {"dataset_factory": self.dataset_factory}
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        self.dataset_factory = state["dataset_factory"]
+        self._dataset = None
+
+    @property
+    def dataset(self) -> MapStyleABC:
+        if self._dataset is None:
+            value = self.dataset_factory()
+            if not isinstance(value, MapStyleABC):
+                raise TypeError("cost-aware materialization requires MapStyleABC.")
+            self._dataset = value
+        return self._dataset
+
+    def __len__(self) -> int:
+        return len(self.dataset)
+
+    def __getitem__(self, index: int) -> Any:
+        return index, self.dataset[index]
+
+    def cost_row(self, index: int) -> Any:
+        return self.dataset.cost_row(index)
 
 
 @dataclass(frozen=True)
@@ -301,6 +339,57 @@ def sample_index_loader(
         prefetch_factor=prefetch_factor,
         start_method=start_method,
         dataset=dataset,
+    )
+
+
+def cost_aware_sample_index_loader(
+    dataset_factory: DatasetFactory,
+    *,
+    costs: None | Iterable[int] | Callable[[Any], int],
+    max_batch_memory: int,
+    max_batch_samples: int | None,
+    dataset: Any | None = None,
+    sample_count: int | None = None,
+    sample_indexes: Sequence[int] | None = None,
+    num_workers: int,
+    prefetch_factor: int | None = None,
+    start_method: StartMethod = "spawn",
+) -> DataLoader:
+    """Load indexed materialization batches with the dataset cost planner."""
+
+    if dataset is None:
+        dataset = dataset_factory()
+    if not isinstance(dataset, MapStyleABC):
+        raise TypeError("cost-aware materialization requires MapStyleABC.")
+    if sample_count is not None and len(dataset) != sample_count:
+        raise ValueError("materialization sample_count changed before cost planning.")
+    shard = runtime_shard()
+    indexes: Sequence[int]
+    if sample_indexes is None:
+        indexes = range(len(dataset))
+    else:
+        indexes = sample_indexes
+    sampler = SelectedIndexSampler(
+        indexes,
+        num_shards=shard.rank_count,
+        shard_id=shard.rank_index,
+    )
+    indexed = CostAwareSampleIndexDataset(dataset_factory, dataset)
+    kwargs = _sample_index_loader_kwargs(
+        dataset_factory,
+        batch_size=1,
+        num_workers=num_workers,
+        prefetch_factor=prefetch_factor,
+        start_method=start_method,
+    )
+    del kwargs["batch_size"]
+    return indexed.dataloader(
+        costs=costs,
+        max_batch_memory=max_batch_memory,
+        sampler=sampler,
+        max_batch_samples=max_batch_samples,
+        drop_distributed_tail=False,
+        **kwargs,
     )
 
 

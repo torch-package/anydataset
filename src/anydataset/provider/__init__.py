@@ -13,6 +13,7 @@ if TYPE_CHECKING:
     from .translation import (
         TranslationBackend,
         TranslationProvider,
+        TranslationProviderFactory,
         translation_request,
     )
     from .whisper import WhisperASRProvider
@@ -26,6 +27,7 @@ __all__ = [
     "QwenTTSProvider",
     "TranslationBackend",
     "TranslationProvider",
+    "TranslationProviderFactory",
     "WhisperASRProvider",
     "translation_request",
 ]
@@ -39,6 +41,7 @@ _PROVIDER_MODULES = {
     "QwenTTSProvider": ".qwen_tts",
     "TranslationBackend": ".translation",
     "TranslationProvider": ".translation",
+    "TranslationProviderFactory": ".translation",
     "translation_request": ".translation",
     "WhisperASRProvider": ".whisper",
 }

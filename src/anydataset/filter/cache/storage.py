@@ -188,7 +188,7 @@ def _manifest_file(value: object, context: str) -> _ManifestFile:
 def read_partitions(path: Path) -> dict[str, _Index]:
     path = Path(path)
     try:
-        before = _partition_snapshot(path)
+        before = _partition_fingerprint(path)
         manifest = load_partition_manifest(path / "partitions.json")
         shard_cache = _IndexShardCache()
         partitions: dict[str, _Index] = {}
@@ -205,11 +205,11 @@ def read_partitions(path: Path) -> dict[str, _Index]:
                 partition.count,
                 shard_cache,
             )
-        after = _partition_snapshot(path)
+        after = _partition_fingerprint(path)
     except FileNotFoundError as exc:
-        raise _snapshot_changed(path) from exc
+        raise _partition_changed(path) from exc
     if before != after:
-        raise _snapshot_changed(path)
+        raise _partition_changed(path)
     return partitions
 
 
@@ -643,13 +643,13 @@ def _read_index_file(file: _IndexFile) -> array[int]:
     try:
         before = _fingerprint(file.path)
         if before != file.fingerprint:
-            raise _snapshot_changed(file.path)
+            raise _partition_changed(file.path)
         values = read_index_rows(file.path)
         after = _fingerprint(file.path)
     except FileNotFoundError as exc:
-        raise _snapshot_changed(file.path) from exc
+        raise _partition_changed(file.path) from exc
     if before != after or after != file.fingerprint:
-        raise _snapshot_changed(file.path)
+        raise _partition_changed(file.path)
     if len(values) != file.count:
         raise ValueError(
             "Filter partition shard row count does not match its manifest: "
@@ -681,7 +681,7 @@ def _iter_index_batches(file: _IndexFile) -> Iterator[Any]:
     try:
         before = _fingerprint(file.path)
         if before != file.fingerprint:
-            raise _snapshot_changed(file.path)
+            raise _partition_changed(file.path)
         _, pq = pyarrow()
         parquet = pq.ParquetFile(file.path)
         if parquet.metadata is None or parquet.metadata.num_rows != file.count:
@@ -704,9 +704,9 @@ def _iter_index_batches(file: _IndexFile) -> Iterator[Any]:
             parquet.close()
         after = _fingerprint(file.path)
     except FileNotFoundError as exc:
-        raise _snapshot_changed(file.path) from exc
+        raise _partition_changed(file.path) from exc
     if before != after or after != file.fingerprint:
-        raise _snapshot_changed(file.path)
+        raise _partition_changed(file.path)
     if count != file.count:
         raise ValueError(
             "Filter partition shard row count does not match its manifest: "
@@ -714,7 +714,9 @@ def _iter_index_batches(file: _IndexFile) -> Iterator[Any]:
         )
 
 
-def _partition_snapshot(path: Path) -> tuple[_FileFingerprint, _FileFingerprint]:
+def _partition_fingerprint(
+    path: Path,
+) -> tuple[_FileFingerprint, _FileFingerprint]:
     return _fingerprint(path / "partitions.json"), _fingerprint(path / ".ready")
 
 
@@ -729,8 +731,8 @@ def _fingerprint(path: Path) -> _FileFingerprint:
     )
 
 
-def _snapshot_changed(path: Path) -> RuntimeError:
-    return RuntimeError(f"Filter cache snapshot changed while reading {path}.")
+def _partition_changed(path: Path) -> RuntimeError:
+    return RuntimeError(f"Filter cache files changed while reading {path}.")
 
 
 class _PartitionWriteState:

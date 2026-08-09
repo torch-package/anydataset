@@ -49,14 +49,14 @@ from anydataset._runtime.resume import resume_dir
 
 
 class ViewMaterializerTest(unittest.TestCase):
-    def test_default_commit_is_bounded_independently_of_shard_size(self):
+    def test_default_fragment_is_bounded_independently_of_shard_size(self):
         materializer = ViewMaterializer(
             Path("target"),
             max_shard_samples=12_345,
             batch_size=8,
         )
 
-        self.assertEqual(materializer.commit_samples, 1024)
+        self.assertEqual(materializer.fragment_samples, 1024)
 
     def test_fragment_writer_skips_previously_completed_indexes(self):
         sample = _audio_sample(torch.tensor([[1.0]]))
@@ -75,7 +75,7 @@ class ViewMaterializerTest(unittest.TestCase):
                     provenance={},
                     max_shard_samples=10,
                     max_shard_bytes=None,
-                    commit_samples=1,
+                    fragment_samples=1,
                     write_workers=0,
                     write_prefetch=None,
                     writer_start_method="spawn",
@@ -111,7 +111,7 @@ class ViewMaterializerTest(unittest.TestCase):
                     provenance={},
                     max_shard_samples=10,
                     max_shard_bytes=None,
-                    commit_samples=2,
+                    fragment_samples=2,
                     write_workers=0,
                     write_prefetch=None,
                     writer_start_method="spawn",
@@ -147,7 +147,7 @@ class ViewMaterializerTest(unittest.TestCase):
                     provenance={},
                     max_shard_samples=10,
                     max_shard_bytes=None,
-                    commit_samples=2,
+                    fragment_samples=2,
                     write_workers=0,
                     write_prefetch=None,
                     writer_start_method="spawn",
@@ -183,7 +183,7 @@ class ViewMaterializerTest(unittest.TestCase):
                     provenance={},
                     max_shard_samples=10,
                     max_shard_bytes=None,
-                    commit_samples=2,
+                    fragment_samples=2,
                     write_workers=0,
                     write_prefetch=None,
                     writer_start_method="spawn",
@@ -213,7 +213,7 @@ class ViewMaterializerTest(unittest.TestCase):
                         provenance={},
                         max_shard_samples=10,
                         max_shard_bytes=None,
-                        commit_samples=2,
+                        fragment_samples=2,
                         write_workers=0,
                         write_prefetch=None,
                         writer_start_method="spawn",
@@ -252,7 +252,7 @@ class ViewMaterializerTest(unittest.TestCase):
                     provenance={},
                     max_shard_samples=10,
                     max_shard_bytes=None,
-                    commit_samples=2,
+                    fragment_samples=2,
                     write_workers=0,
                     write_prefetch=None,
                     writer_start_method="spawn",
@@ -280,7 +280,7 @@ class ViewMaterializerTest(unittest.TestCase):
         first = ViewMaterializer(
             target,
             batch_size=2,
-            commit_samples=2,
+            fragment_samples=2,
             num_workers=0,
             prefetch_factor=None,
             write_workers=1,
@@ -290,7 +290,7 @@ class ViewMaterializerTest(unittest.TestCase):
         second = ViewMaterializer(
             target,
             batch_size=8,
-            commit_samples=8,
+            fragment_samples=8,
             num_workers=4,
             prefetch_factor=2,
             write_workers=3,
@@ -328,7 +328,7 @@ class ViewMaterializerTest(unittest.TestCase):
                 target,
                 split="train",
                 batch_size=2,
-                commit_samples=2,
+                fragment_samples=2,
                 input_id="source-v1",
                 provider_id="codec-v1",
             )
@@ -809,6 +809,41 @@ class ViewMaterializerTest(unittest.TestCase):
                     provider_factory=_StaticProviderFactory(_StringRefBatchProvider()),
                     devices="cpu",
                 )
+
+    def test_materializer_starts_cuda_memory_tracking_before_provider_load(self):
+        order: list[str] = []
+        provider = _Provider()
+
+        def provider_factory(_device: str):
+            order.append("provider")
+            return provider
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            target = Path(tmpdir) / "target"
+            with (
+                mock.patch(
+                    "anydataset.store.materialize.materializer.set_torch_device"
+                ),
+                mock.patch(
+                    "anydataset.store.materialize.materializer."
+                    "PipelineWorkerStats.start_device_memory",
+                    autospec=True,
+                    side_effect=lambda _stats: order.append("memory"),
+                ),
+            ):
+                ViewMaterializer(
+                    target,
+                    input_id="source-v1",
+                    provider_id="provider-v1",
+                ).write(
+                    dataset_factory=_DatasetFactory(
+                        (_audio_sample(torch.tensor([[1.0]])),)
+                    ),
+                    provider_factory=provider_factory,
+                    devices="cuda:0",
+                )
+
+        self.assertEqual(order[:2], ["memory", "provider"])
 
     def test_materializer_splits_oom_batch_and_recaptures_padding(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -1928,7 +1963,7 @@ class ViewMaterializerTest(unittest.TestCase):
                     target,
                     split="train",
                     batch_size=2,
-                    commit_samples=2,
+                    fragment_samples=2,
                 ).write(
                     dataset_factory=factory,
                     provider_factory=_FailOnceBatchProviderFactory(calls),
@@ -1945,7 +1980,7 @@ class ViewMaterializerTest(unittest.TestCase):
                 target,
                 split="train",
                 batch_size=2,
-                commit_samples=2,
+                fragment_samples=2,
             ).write(
                 dataset_factory=factory,
                 provider_factory=_FailOnceBatchProviderFactory(calls),
@@ -1984,7 +2019,7 @@ class ViewMaterializerTest(unittest.TestCase):
             materializer = ViewMaterializer(
                 target,
                 split="train",
-                commit_samples=2,
+                fragment_samples=2,
             )
 
             first = materializer.write(
@@ -2051,11 +2086,11 @@ class ViewMaterializerTest(unittest.TestCase):
                 list(range(5)),
             )
 
-    def test_materializer_snapshot_publishes_dense_prefix(self):
+    def test_materializer_preview_publishes_dense_prefix(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
             target = root / "target"
-            snapshot = root / "snapshot"
+            preview = root / "preview"
             samples = tuple(
                 _audio_sample(torch.tensor([[float(index)]])) for index in range(5)
             )
@@ -2070,14 +2105,14 @@ class ViewMaterializerTest(unittest.TestCase):
                 max_new_samples=2,
                 finalize=False,
             )
-            materializer.snapshot(
-                snapshot,
+            materializer.preview(
+                preview,
                 dataset_factory=dataset_factory,
                 provider_factory=provider_factory,
             )
 
             self.assertFalse(target.exists())
-            self.assertEqual(len(read_store_dataset(snapshot)), 2)
+            self.assertEqual(len(read_store_dataset(preview)), 2)
             self.assertTrue((root / ".target.resume").exists())
 
             materializer.write(
@@ -2086,9 +2121,9 @@ class ViewMaterializerTest(unittest.TestCase):
                 devices="cpu",
             )
             self.assertEqual(len(read_store_dataset(target)), 5)
-            self.assertEqual(len(read_store_dataset(snapshot)), 2)
+            self.assertEqual(len(read_store_dataset(preview)), 2)
 
-    def test_materializer_snapshot_rejects_sparse_completion(self):
+    def test_materializer_preview_rejects_sparse_completion(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
             target = root / "target"
@@ -2108,8 +2143,8 @@ class ViewMaterializerTest(unittest.TestCase):
             )
 
             with self.assertRaisesRegex(ValueError, "dense completed prefix"):
-                materializer.snapshot(
-                    root / "snapshot",
+                materializer.preview(
+                    root / "preview",
                     dataset_factory=dataset_factory,
                     provider_factory=provider_factory,
                 )
@@ -2141,18 +2176,18 @@ class ViewMaterializerTest(unittest.TestCase):
                 )
             )
 
-    def test_sample_materializer_snapshots_complete_dense_prefix(self):
+    def test_sample_materializer_previews_complete_dense_prefix(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
             target = root / "target"
-            snapshot = root / "snapshot"
+            preview = root / "preview"
             samples = tuple(_text_sample(f"text-{index}") for index in range(4))
             dataset_factory = _DatasetFactory(samples)
             provider_factory = _SampleProviderFactory()
             materializer = SampleMaterializer(
                 target,
                 split="train",
-                commit_samples=2,
+                fragment_samples=2,
             )
 
             status = materializer.write(
@@ -2163,13 +2198,13 @@ class ViewMaterializerTest(unittest.TestCase):
                 finalize=False,
             )
             self.assertIsInstance(status, MaterializationStatus)
-            materializer.snapshot(
-                snapshot,
+            materializer.preview(
+                preview,
                 dataset_factory=dataset_factory,
                 provider_factory=provider_factory,
             )
 
-            self.assertEqual(len(read_store_dataset(snapshot)), 2)
+            self.assertEqual(len(read_store_dataset(preview)), 2)
             self.assertFalse(target.exists())
 
             materializer.write(
@@ -2189,7 +2224,7 @@ class ViewMaterializerTest(unittest.TestCase):
                 target,
                 split="train",
                 max_shard_bytes=10_240,
-                commit_samples=1,
+                fragment_samples=1,
             ).write(
                 dataset_factory=_DatasetFactory(samples),
                 provider_factory=_FileSampleProviderFactory(),
@@ -2227,7 +2262,7 @@ class ViewMaterializerTest(unittest.TestCase):
             materializer = ViewMaterializer(
                 target,
                 split="train",
-                commit_samples=1,
+                fragment_samples=1,
                 max_shard_bytes=10_240,
             )
 
@@ -2268,7 +2303,7 @@ class ViewMaterializerTest(unittest.TestCase):
                     target,
                     split="train",
                     batch_size=2,
-                    commit_samples=2,
+                    fragment_samples=2,
                 ).write(
                     dataset_factory=_DatasetFactory(samples),
                     provider_factory=_FailOnceTTSBatchProviderFactory(calls),
@@ -2279,7 +2314,7 @@ class ViewMaterializerTest(unittest.TestCase):
                 target,
                 split="train",
                 batch_size=2,
-                commit_samples=2,
+                fragment_samples=2,
             ).write(
                 dataset_factory=_DatasetFactory(samples),
                 provider_factory=_FailOnceTTSBatchProviderFactory(calls),
@@ -2380,7 +2415,7 @@ class ViewMaterializerTest(unittest.TestCase):
                     target,
                     split="train",
                     batch_size=2,
-                    commit_samples=2,
+                    fragment_samples=2,
                 ).write(
                     dataset_factory=_DatasetFactory(samples),
                     provider_factory=_FailOnceBatchProviderFactory(calls),
@@ -2391,7 +2426,7 @@ class ViewMaterializerTest(unittest.TestCase):
                 target,
                 split="train",
                 batch_size=2,
-                commit_samples=2,
+                fragment_samples=2,
             ).write(
                 dataset_factory=_DatasetFactory(samples),
                 provider_factory=_BatchProviderFactory(offset=100),
@@ -2435,7 +2470,7 @@ class ViewMaterializerTest(unittest.TestCase):
                     target,
                     split="train",
                     batch_size=2,
-                    commit_samples=2,
+                    fragment_samples=2,
                 ).write(
                     dataset_factory=dataset_factory,
                     provider_factory=_FailOnceBatchProviderFactory(calls),
@@ -2450,7 +2485,7 @@ class ViewMaterializerTest(unittest.TestCase):
                 target,
                 split="train",
                 batch_size=2,
-                commit_samples=2,
+                fragment_samples=2,
             ).write(
                 dataset_factory=dataset_factory,
                 provider_factory=_FailOnceBatchProviderFactory(calls),

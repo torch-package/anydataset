@@ -1,10 +1,15 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import dataclass
 
 import pytest
 
-from anydataset.provider import TranslationProvider, translation_request
+from anydataset.provider import (
+    TranslationProvider,
+    TranslationProviderFactory,
+    translation_request,
+)
 from anydataset.store import TranslationMaterializer, translation_schema
 from anydataset.types import Lang, Modality, Role, Sample, TextItem, TextMeta, TextView
 
@@ -34,18 +39,30 @@ def test_translation_provider_materializes_sparse_target_samples() -> None:
 
     outputs = provider.call_batch(samples)
 
-    assert backend.calls == [
-        (["你好", "世界"], [Lang.ZH, Lang.ZH], [Lang.EN, Lang.EN])
-    ]
+    assert backend.calls == [(["你好", "世界"], [Lang.ZH, Lang.ZH], [Lang.EN, Lang.EN])]
     assert [
-        output[Role.TARGET, Modality.TEXT].views[TextView.TEXT]
-        for output in outputs
+        output[Role.TARGET, Modality.TEXT].views[TextView.TEXT] for output in outputs
     ] == ["Hello", "World"]
     assert all(set(output) == {(Role.TARGET, Modality.TEXT)} for output in outputs)
     assert all(
         output[Role.TARGET, Modality.TEXT].meta[TextMeta.LANG] is Lang.EN
         for output in outputs
     )
+    assert provider.output is TextView.TEXT
+
+
+def test_translation_provider_factory_constructs_device_backend() -> None:
+    factory = TranslationProviderFactory(_BackendFactory()).with_roles(
+        source_role=Role.DEFAULT,
+        target_role=Role.TARGET,
+    )
+
+    provider = factory("cuda:3")
+
+    assert isinstance(provider.backend, _DeviceTranslator)
+    assert provider.backend.device == "cuda:3"
+    assert provider.source_role is Role.DEFAULT
+    assert provider.target_role is Role.TARGET
 
 
 def test_translation_request_preserves_source_and_binds_empty_target() -> None:
@@ -57,6 +74,25 @@ def test_translation_request_preserves_source_and_binds_empty_target() -> None:
     target = request[Role.TARGET, Modality.TEXT]
     assert target.views == {}
     assert target.meta == {TextMeta.LANG: Lang.FR}
+
+
+def test_translation_request_accepts_arbitrary_distinct_roles() -> None:
+    sample = {
+        (Role.DEFAULT, Modality.TEXT): TextItem(
+            views={TextView.TEXT: "hello"},
+            meta={TextMeta.LANG: Lang.EN},
+        )
+    }
+
+    request = translation_request(
+        sample,
+        Lang.ZH,
+        source_role=Role.DEFAULT,
+        target_role=Role.SOURCE,
+    )
+
+    assert request[Role.DEFAULT, Modality.TEXT] is sample[Role.DEFAULT, Modality.TEXT]
+    assert request[Role.SOURCE, Modality.TEXT].meta == {TextMeta.LANG: Lang.ZH}
 
 
 def test_translation_provider_rejects_invalid_backend_output() -> None:
@@ -83,9 +119,7 @@ def test_translation_materializer_owns_default_canonical_contract() -> None:
 
     assert materializer.output is TextView.TEXT
     assert materializer.keep_schema == {
-        (Role.SOURCE, Modality.TEXT): translation_schema()[
-            Role.SOURCE, Modality.TEXT
-        ]
+        (Role.SOURCE, Modality.TEXT): translation_schema()[Role.SOURCE, Modality.TEXT]
     }
     assert materializer.schema == translation_schema()
 
@@ -97,3 +131,23 @@ def _source(text: str, language: Lang) -> Sample:
             meta={TextMeta.LANG: language},
         )
     }
+
+
+@dataclass(frozen=True)
+class _BackendFactory:
+    def __call__(self, device: str) -> _DeviceTranslator:
+        return _DeviceTranslator(device)
+
+
+@dataclass(frozen=True)
+class _DeviceTranslator:
+    device: str
+
+    def translate(
+        self,
+        texts: Sequence[str],
+        source_languages: Sequence[Lang],
+        target_languages: Sequence[Lang],
+    ) -> Sequence[str]:
+        del source_languages, target_languages
+        return tuple(texts)

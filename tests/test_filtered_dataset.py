@@ -761,12 +761,12 @@ class FilteredDatasetTest(unittest.TestCase):
             )
             self.assertEqual(pointer["generation"], results[0].cache_path.name)
 
-    def test_rule_apply_rechecks_if_cache_snapshot_disappears(self):
-        _register_rows_source("unit_test_filter_snapshot_recheck")
-        dataset = _dataset("unit_test_filter_snapshot_recheck", [0])
+    def test_rule_apply_rechecks_if_cache_files_disappear(self):
+        _register_rows_source("unit_test_filter_file_recheck")
+        dataset = _dataset("unit_test_filter_file_recheck", [0])
         calls = []
         rule = FilterRule(
-            "snapshot_recheck",
+            "file_recheck",
             lambda: lambda sample: calls.append(_value(sample)) or True,
         )
         first = rule.apply(dataset_factory=lambda: dataset, device="cpu")
@@ -807,8 +807,8 @@ class FilteredDatasetTest(unittest.TestCase):
                         current_filter_generation(root)
 
     def test_live_lazy_index_keeps_immutable_generation(self):
-        _register_rows_source("unit_test_filter_live_snapshot")
-        dataset = _dataset("unit_test_filter_live_snapshot", [0, 1, 2, 3])
+        _register_rows_source("unit_test_filter_live_generation")
+        dataset = _dataset("unit_test_filter_live_generation", [0, 1, 2, 3])
         rule = FilterRule(
             "all_with_metrics",
             lambda: (

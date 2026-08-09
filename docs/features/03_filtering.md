@@ -1,7 +1,7 @@
 # 模块三：过滤——规则、decision cache 与在线替换
 
 本模块覆盖 `anydataset` 的过滤能力：predicate 契约、入口（阻塞 `apply` / 生成-读取
-`bind`+`produce` 配合 `open()` 快照与 `open_live()` 增长）、decision cache 与 identity、
+`bind`+`produce` 配合 `open()` 固定视图与 `open_live()` 增长视图）、decision cache 与 identity、
 质量规则，以及**一边生成一边读取**的在线替换与两种读取视图。
 
 相关模块文档：
@@ -102,15 +102,15 @@ decisions = rule.bind(
     max_new_samples=100_000,
 )
 status = decisions.produce(device="cpu", batch_size=1024, num_workers=2)
-with decisions.open() as train:      # 快照视图：固定已发布前缀
+with decisions.open() as train:      # 固定视图：固定已发布前缀
     first = train[0]
 with decisions.open_live() as live:  # 增长视图：持续观察新发布窗口
     first = live[0]
 ```
 
 每个 `produce()` 调用原子发布至多下一个缺失 decision window；`open()` 固定并拼接调用时
-可见的最长连续已发布前缀（快照视图）；`open_live()` 返回观察增长的前缀（增长视图）。
-已打开的快照 reader 永不增长，重开才能看到更新的 watermark；增长 reader 只增不减。
+可见的最长连续已发布前缀（固定视图）；`open_live()` 返回观察增长的前缀（增长视图）。
+已打开的固定 reader 永不增长，重开才能看到更新的 watermark；增长 reader 只增不减。
 未发布后缀是 unresolved，不是 reject。`select()` 用不同 terminal label 复用同一批已发布
 decisions，默认 label 是 `accept`。每个发布 window 保持输入 count、order 和 `sample_id`；
 selection 是 terminal 的，可能返回更少样本。
@@ -154,7 +154,7 @@ $ANYDATASET_HOME/
 sample count 和 store manifest provenance 决定；`SelectionView` 只贡献其 universe，
 不贡献 selection。因此 materializer input 或 provider version 变化通过 universe
 provenance 选择新 filter cache，而不同 selection 不会。业务管理的逻辑输入用非空
-`input_id` 版本化完整输入快照（内容、顺序或 lineage 变化时更新）；该 ID 补充而不替代
+`input_id` 版本化完整输入版本（内容、顺序或 lineage 变化时更新）；该 ID 补充而不替代
 自动 identity。
 
 `FilterRule.name` 是 human-readable 名称并保持 cache identity 的一部分；可选
@@ -164,7 +164,7 @@ decision cache。省略时 `rule_id` 默认取 `name`，legacy name-only path �
 必须在这些输出可能变化时更新 `version` 或 `content_id`。`rebuild=True` 在同一声明
 identity 下强制新 generation。
 
-filter operation identity 由完整 universe snapshot 和 rule identity 决定，不包含上游
+filter operation identity 由完整 universe version 和 rule identity 决定，不包含上游
 rule generation、selected labels、selection 顺序或返回长度。同一 universe 上不同
 selection 可复用同一份 decision cache；一对一 transform 后按稳定 `sample_id` rebase
 decision。
@@ -172,7 +172,7 @@ decision。
 每个完成的 cache 作为不可变 generation 发布。writer 先原子 rename 完成的 generation
 到 `generations/`，再原子替换 `current.json`。reader 解析一次该指针并暴露解析后的
 generation 为 `FilteredDataset.cache_path`，即使另一个调用发布新 generation，metrics
-和 partition 读取仍停留在同一 snapshot。每个 live filtered cache 和导出的
+和 partition 读取仍停留在同一 generation。每个 live filtered cache 和导出的
 `dataset_factory` 在 generation 的 `.lease` 文件上持有共享 OS 文件锁。发布和
 `cleanup_filter_generations(...)` 取 rule writer lock，只删除能独占锁定的非 current
 generation；进程退出由内核释放 lease，不依赖 PID file、heartbeat 或 timeout。
@@ -191,20 +191,20 @@ partition index 文件按 `max_shard_samples`（默认 1,000,000）分片，避�
 ## 一边生成一边读取
 
 过滤的在线模式与[物化](02_materialization.md#一边生成一边读取)使用**同一套读取视图契约**，
-提供两个一等公民读取视图：**快照视图**（固定前缀）与**增长视图**（只增不减）。两者共享
+提供两个一等公民读取视图：**固定视图**（固定前缀）与**增长视图**（只增不减）。两者共享
 同一并发契约：读取端只能看到已提交的 decision fragments，私有未提交尾部对读者永不可见。
 
 ### 两种读取视图（与物化对齐）
 
 | 读取视图 | 语义 | 过滤侧 | 物化侧对应 | 适用 |
 | --- | --- | --- | --- | --- |
-| **快照视图** | 打开时刻固定前缀，长度不变；重开/重载见新提交 | `DecisionView.open()` | `ViewMaterializer.open()` | 标准训练（epoch 边界刷新）、需要稳定长度 |
+| **固定视图** | 打开时刻固定前缀，长度不变；重开/重载见新提交 | `DecisionView.open()` | `ViewMaterializer.open()` | 标准训练（epoch 边界刷新）、需要稳定长度 |
 | **增长视图** | 打开后持续观察提交，长度只增不减；读取端始终看到所有已提交前缀 | `DecisionView.open_live()` | `ViewMaterializer.open_live()` | 持续消费：增量训练、在线评估、监控 |
 
 ```text
                 过滤 DecisionView             物化 ViewMaterializer
 生产            produce()                     produce()
-快照读取        open()                       open()
+固定读取        open()                       open()
 增长读取        open_live()                   open_live()
 状态            status()                      status()
 标签选择        select()                      —
@@ -214,12 +214,12 @@ partition index 文件按 `max_shard_samples`（默认 1,000,000）分片，避�
 `open()` 固定已发布前缀；`open_live()` 观察增长，未提交后缀是 unresolved，不是 reject。
 `select()` 用不同 terminal label 复用同一批已发布 decisions，默认 label 是 `accept`。
 
-**方法名语义全局统一**：`open()` 在任何类上都表示快照视图（固定前缀），`open_live()`
+**方法名语义全局统一**：`open()` 在任何类上都表示固定视图（固定前缀），`open_live()`
 在任何类上都表示增长视图——不因类而异。过滤侧唯一入口是 `FilterRule.bind()` + 
 `DecisionView.open()` / `open_live()`；物化侧唯一入口是 `ViewMaterializer.open()` /
 `open_live()`。
 
-### 快照视图：open()
+### 固定视图：open()
 
 `open()` 读取调用时可见的**最长连续已发布前缀**（= 所有已提交 decision
 fragments 的拼接）：

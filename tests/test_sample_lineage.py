@@ -171,7 +171,7 @@ def test_materializer_preserves_source_sample_ids(tmp_path: Path) -> None:
         _StableDataset(("source-a", "source-b", "source-c"))
     )
 
-    ViewMaterializer(target, split="train", commit_samples=1).write(
+    ViewMaterializer(target, split="train", fragment_samples=1).write(
         dataset_factory=_StoreFactory(source),
         provider_factory=_ProviderFactory(),
         devices=("cpu:0", "cpu:1"),
@@ -196,7 +196,7 @@ def test_materializer_preserves_universe_identity_outside_payload_dataset(
         target,
         split="train",
         input_id="source-v1",
-        commit_samples=1,
+        fragment_samples=1,
     ).write(
         dataset_factory=_SelectionFactory(sample_ids),
         provider_factory=_ProviderFactory(),

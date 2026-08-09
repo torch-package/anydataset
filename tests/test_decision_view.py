@@ -7,15 +7,14 @@ from typing import cast
 
 import pytest
 
-from anydataset.dataset import MapStyleABC
-from anydataset.dataset._snapshot import SnapshotCatalogDataset, SnapshotSegment
+from anydataset.dataset import DatasetSegment, MapStyleABC, SegmentedDataset
 from anydataset.filter import FilterRule
 from anydataset.types import Modality, Role, Sample, TextItem, TextView
 
 
 class _Rows(MapStyleABC):
-    def __init__(self, snapshot_id: str, values: Sequence[int]) -> None:
-        self.snapshot_id = snapshot_id
+    def __init__(self, segment_id: str, values: Sequence[int]) -> None:
+        self.segment_id = segment_id
         self.values = tuple(values)
 
     def __len__(self) -> int:
@@ -35,16 +34,16 @@ class _Rows(MapStyleABC):
         return f"sample-{self.values[index]}"
 
     def universe_id(self) -> str:
-        return f"rows:{self.snapshot_id}"
+        return f"rows:{self.segment_id}"
 
 
-def _source() -> SnapshotCatalogDataset:
+def _source() -> SegmentedDataset:
     first = _Rows("first", (0, 1, 2))
     second = _Rows("second", (3, 4))
-    return SnapshotCatalogDataset(
+    return SegmentedDataset(
         (
-            SnapshotSegment("first", 0, len(first), first),
-            SnapshotSegment("second", len(first), len(second), second),
+            DatasetSegment("first", 0, len(first), first),
+            DatasetSegment("second", len(first), len(second), second),
         ),
         sealed=False,
         universe_id="rows-prefix",
@@ -89,7 +88,7 @@ def test_decisions_publish_one_internal_segment_per_call(
         assert [_value(sample) for sample in review] == [1, 3]
 
 
-def test_snapshot_id_separates_segments_with_the_same_universe_identity(
+def test_segment_id_separates_segments_with_the_same_universe_identity(
     tmp_path: Path,
     monkeypatch,
 ) -> None:
@@ -97,11 +96,11 @@ def test_snapshot_id_separates_segments_with_the_same_universe_identity(
     first = _Rows("shared", (0, 1))
     second = _Rows("shared", (2, 3))
 
-    def source() -> SnapshotCatalogDataset:
-        return SnapshotCatalogDataset(
+    def source() -> SegmentedDataset:
+        return SegmentedDataset(
             (
-                SnapshotSegment("first", 0, len(first), first),
-                SnapshotSegment("second", len(first), len(second), second),
+                DatasetSegment("first", 0, len(first), first),
+                DatasetSegment("second", len(first), len(second), second),
             ),
             sealed=True,
             universe_id="rows-prefix",
@@ -118,14 +117,14 @@ def test_snapshot_id_separates_segments_with_the_same_universe_identity(
         assert [_value(sample) for sample in accepted] == [0, 2]
 
 
-def test_decision_snapshot_completes_when_selected_partition_is_empty(
+def test_decision_segment_completes_when_selected_partition_is_empty(
     tmp_path: Path,
     monkeypatch,
 ) -> None:
     monkeypatch.setenv("ANYDATASET_HOME", str(tmp_path / "home"))
     view = FilterRule("reject-all", lambda: lambda _sample: "reject").bind(
-        dataset_factory=lambda: SnapshotCatalogDataset(
-            (SnapshotSegment("only", 0, 2, _Rows("only", (0, 1))),),
+        dataset_factory=lambda: SegmentedDataset(
+            (DatasetSegment("only", 0, 2, _Rows("only", (0, 1))),),
             sealed=True,
             universe_id="only-prefix",
         )
@@ -139,7 +138,7 @@ def test_decision_snapshot_completes_when_selected_partition_is_empty(
         assert len(accepted) == 0
 
 
-def test_plain_map_dataset_is_one_logical_snapshot(
+def test_plain_map_dataset_is_one_logical_segment(
     tmp_path: Path,
     monkeypatch,
 ) -> None:

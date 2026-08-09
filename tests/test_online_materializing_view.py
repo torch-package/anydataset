@@ -15,10 +15,14 @@ from anydataset.dataset.abc import MapStyleABC
 from anydataset.dataset.universe import DatasetUniverse
 from anydataset.dataset.view import DecisionSet, SelectionView
 from anydataset.store import DatasetWriter, MaterializationStatus, ViewMaterializer
-from anydataset.store.materialize.snapshots import (
+from anydataset.store.materialize.segments import (
     CATALOG_FILENAME,
+    CATALOG_SCHEMA_VERSION,
+    SEGMENTS_DIRNAME,
+    SegmentPublisher,
     producer_lock_path,
 )
+from anydataset.store.part.writer import DatasetFragmentWriter
 from anydataset.types import (
     AudioItem,
     AudioMeta,
@@ -167,7 +171,7 @@ def _materializer(output: Path, staging: Path, **options: Any) -> ViewMaterializ
         provider_id="provider-v1",
         output=AudioView.LONGCAT,
         schema=_SCHEMA,
-        commit_samples=1,
+        fragment_samples=1,
         write_workers=0,
         **options,
     )
@@ -179,11 +183,27 @@ def _codes(sample: Any) -> int:
     return int(value["semantic_codes"].item())
 
 
+def _materialized_sample(index: int) -> Sample:
+    return cast(
+        Sample,
+        {
+            _REF: AudioItem(
+                views={
+                    AudioView.LONGCAT: {
+                        "semantic_codes": torch.tensor([[index + 10]])
+                    }
+                },
+                meta={},
+            )
+        },
+    )
+
+
 def _fail_factory() -> Any:
     raise AssertionError("consumer must not construct its source")
 
 
-def test_consumer_open_is_read_only_before_first_snapshot(tmp_path: Path) -> None:
+def test_consumer_open_is_read_only_before_first_segment(tmp_path: Path) -> None:
     materializer = _materializer(tmp_path / "output", tmp_path / "staging")
 
     dataset = materializer.open(dataset_factory=_fail_factory)
@@ -193,6 +213,28 @@ def test_consumer_open_is_read_only_before_first_snapshot(tmp_path: Path) -> Non
         dataset.close()
 
     assert not (tmp_path / "output" / CATALOG_FILENAME).exists()
+
+
+def test_version_one_catalog_is_explicitly_rejected(tmp_path: Path) -> None:
+    output = tmp_path / "output"
+    output.mkdir()
+    (output / CATALOG_FILENAME).write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "dataset_id": "train",
+                "split": "train",
+                "provenance": {},
+                "sealed": False,
+                "entries": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    materializer = _materializer(output, tmp_path / "staging")
+
+    with pytest.raises(ValueError, match="Unsupported materialization catalog"):
+        materializer.open(dataset_factory=_fail_factory)
 
 
 def test_reopened_epoch_sees_new_prefix_while_old_epoch_is_fixed(
@@ -298,7 +340,7 @@ def test_producer_logs_shared_worker_and_run_performance(
     assert run["commit_seconds"] >= 0.0
 
 
-def test_multi_device_producer_publishes_global_commit_intervals(
+def test_multi_device_producer_publishes_dense_segment_prefixes(
     tmp_path: Path,
 ) -> None:
     source = _SourceFactory(_SourceState(5))
@@ -311,7 +353,7 @@ def test_multi_device_producer_publishes_global_commit_intervals(
         provider_id="provider-v1",
         output=AudioView.LONGCAT,
         schema=_SCHEMA,
-        commit_samples=2,
+        fragment_samples=2,
         write_workers=0,
     )
 
@@ -331,12 +373,66 @@ def test_multi_device_producer_publishes_global_commit_intervals(
     catalog = json.loads(
         (tmp_path / "output" / CATALOG_FILENAME).read_text(encoding="utf-8")
     )
-    assert [entry["sample_count"] for entry in catalog["entries"]] == [2, 2, 1]
+    assert catalog["schema_version"] == CATALOG_SCHEMA_VERSION
+    assert sum(entry["sample_count"] for entry in catalog["entries"]) == 5
+    assert all(
+        entry["store_path"].startswith(f"{SEGMENTS_DIRNAME}/")
+        for entry in catalog["entries"]
+    )
     dataset = materializer.open(dataset_factory=_fail_factory)
     try:
         assert [_codes(dataset[index]) for index in range(5)] == [10, 11, 12, 13, 14]
     finally:
         dataset.close()
+
+
+def test_each_durable_fragment_publishes_its_dense_prefix(tmp_path: Path) -> None:
+    output = tmp_path / "output"
+    fragments = tmp_path / "staging" / "fragments"
+    fragments.mkdir(parents=True)
+    materializer = _materializer(output, tmp_path / "staging")
+    provenance = materializer._provenance
+
+    def write_fragment(name: str, indexes: tuple[int, ...]) -> None:
+        DatasetFragmentWriter(
+            fragments / name,
+            dataset_id="train",
+            split="train",
+            fragment_id=name,
+            max_shard_samples=10,
+            max_shard_bytes=None,
+            provenance=provenance,
+        ).write(
+            tuple(
+                (index, f"source-{index}", _materialized_sample(index))
+                for index in indexes
+            )
+        )
+
+    write_fragment("even", (0, 2))
+    publisher = SegmentPublisher(
+        output,
+        fragments,
+        dataset_id="train",
+        split="train",
+        provenance=provenance,
+        schema=_SCHEMA,
+        max_shard_samples=10,
+        max_shard_bytes=None,
+        completed=(),
+    )
+    live = materializer.open_live(dataset_factory=_fail_factory, poll_interval=0.005)
+    try:
+        publisher.record((0, 2))
+        assert len(live) == 1
+        assert _codes(live[0]) == 10
+
+        write_fragment("odd", (1, 3))
+        publisher.record((1, 3))
+        assert len(live) == 4
+        assert [_codes(live[index]) for index in range(4)] == [10, 11, 12, 13]
+    finally:
+        live.close()
 
 
 def test_provider_failure_keeps_committed_prefix_readable(tmp_path: Path) -> None:

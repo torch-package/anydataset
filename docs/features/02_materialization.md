@@ -7,9 +7,9 @@
 - **模态增加**：`ModalityMaterializer` 在相同 role 下补缺失模态（例如文本 → 音频 TTS）。
 
 两类物化都支持**一边生成一边读取**，提供两种与[模块三](03_filtering.md#一边生成一边读取)
-对齐的读取视图：`open()` 读取**打开时刻所有已提交 segments** 的固定快照前缀；
-`open_live()` 返回只增不减的增长前缀。两者共享同一并发契约：读取端只看到已提交
-fragments，私有未提交尾部对读者永不可见。
+对齐的读取视图：`open()` 读取**打开时刻所有已提交 segments** 的固定前缀；
+`open_live()` 返回只增不减的增长前缀。两者共享同一并发契约：读取端只看到已发布
+segments，私有 fragments 对读者永不可见。
 
 相关模块文档：
 
@@ -71,7 +71,7 @@ restored = dataset[0]
   `dataset_factory`，让每个进程构造自己的 dataset。
 - `max_shard_samples` 限制每个 view shard 的成员数；`max_shard_bytes` 可选限制预估
   tar 大小（含 header、padding、end blocks）。两项都适用于直接写、并行 part 写、
-  可续跑 materializer、snapshot 和最终 repack。单个超过字节上限的 payload 保留为
+  可续跑 materializer、preview 和最终 repack。单个超过字节上限的 payload 保留为
   一个 oversized singleton shard，不拆分不拒绝。
 - `AnyDataset.from_store(..., views=...)` 只加载选中的 view manifest 和 payload。
   该选择在 pickle/spawn 后保留，并参与 filter cache identity；物理 `Spec` 仍标识
@@ -226,12 +226,28 @@ mapping。batch provider 遇到 OOM 时，materializer 清理缓存并按原顺�
 mapping；batch sample provider 实现 `call_batch(samples)` 并返回每个输入样本一个
 canonical sample mapping。
 
-LLM 翻译使用同一边界。`translation_request(sample, target_language)` 把目标语言绑定为
-空 target text item；调用方注入只接收 canonical `Lang` 的 backend，
-`TranslationProvider` 负责 source/target 文本和语言校验并返回稀疏 target sample。
-`SampleMaterializer` 继续拥有输入保留、schema、`sample_id` lineage、resume 和 commit。
+LLM 翻译使用同一边界。`translation_request()` 为调用方选择的生成 role 绑定目标语言；
+调用方注入只接收 canonical `Lang` 的 backend，`TranslationProvider` 负责配置的输入/生成
+role 文本和语言校验并返回稀疏输出 sample。`TranslationMaterializer` 在
+`SampleMaterializer` 上固定单个 branch 的 role pair schema，并继续拥有输入保留、
+`sample_id` lineage、resume 和 commit。
 Qwen 等 runtime 的模型侧语言名映射属于调用方的 backend adapter，不能进入 canonical
 sample 或 AnyDataset provider identity。
+
+多语言工作流使用顶层 `machine_translation()`。`add_source(source_id, factory)` 一次绑定
+一个可重放的 map-style `AnyDataset`；当前 source 内可调用多次 `lang()`，因此同一个 WMT19
+source 可以把中英两个 role 分别送给 LLM 并行翻译，无监督语料也可以直接使用
+`Role.DEFAULT`。role 投影保留原 dataset 的 identity、cost 和 shuffle 契约；配置 `costs` /
+`max_batch_memory` 后，provider 生产复用 cost-aware planner。每个 branch 拥有独立 producer
+lock、fragment resume 和 segment catalog，并可显式分配到不同设备并行运行。
+
+source 之间采用 append-only 状态机：当前 source 的全部 branch 完成并显式 `seal()` 后才能
+`add_source()`；sealed source 不能再加语言或继续生产。这样新增 source 始终追加到 collection
+尾部，既有全局 index 不移动。每个 `lang()` 可持有独立 `selection_factory`，语言特定的
+`SelectionView` 只在 `open()` 时按 `sample_id` 投影，provider 始终覆盖完整 source universe。
+固定 collection 读取按持久化 source/branch 顺序扁平组合，并用 `source_id:branch_id` 限定
+全局 `sample_id`。完整示例和边界见
+[`../machine_translation.md`](../machine_translation.md)。
 
 ## 模态增加物化
 
@@ -309,7 +325,7 @@ speaker 分配由调用方先组合 speaker dataset 完成。
 universe/store 内的 dense `sample_index` 跳过已完成样本；所有样本覆盖后再原子提交最终
 store 并清理 resume 目录。fragment 仍使用普通 store 校验，损坏或语义不匹配时显式报错。
 
-- `commit_samples` 控制 checkpoint 粒度，默认 `max(batch_size, 1024)`。最终提交按
+- `fragment_samples` 控制 checkpoint fragment 粒度，默认 `max(batch_size, 1024)`。最终提交按
   `max_shard_samples` / 可选 `max_shard_bytes` 流式重新打包 tar，因此 checkpoint 粒度
   不决定发布 store 的 shard 数量。
 - 调用方可通过 `max_new_samples` 或显式递增的 `sample_indexes` 配合 `finalize=False`
@@ -330,20 +346,20 @@ store 并清理 resume 目录。fragment 仍使用普通 store 校验，损坏�
   自己的 fragment 归并成一个 rank part。主进程最终只归并这些 part，并负责全局索引覆盖
   校验、统一 manifest 和原子 ready 标记。
 
-### Snapshot 与一次性预览
+### 一次性预览
 
-`snapshot()` 提供一次性 preview 物化：
+`preview()` 提供一次性预览物化：
 
 ```python
-preview = materializer.snapshot(
+preview = materializer.preview(
     "/data/my_anydataset_audio-50k",
     dataset_factory=dataset_factory,
     provider_factory=provider_factory,
 )
 ```
 
-需要读取阶段性稠密前缀时，可以从 resume fragment 发布独立 snapshot；snapshot 校验
-dataset/provider identity，不修改 resume 状态。
+preview 从 resume fragment 发布独立 canonical store，校验 dataset/provider identity，
+但不修改 resume 状态。
 
 ### Provider server 进程隔离
 
@@ -359,7 +375,7 @@ provider 和设备状态；materializer 进程只读 dataset、组 batch、通�
 公开入口默认值优先保证跨 provider、跨平台的可用性和可恢复性，不把某个 workspace 的
 生产吞吐配置固化为库默认值。高吞吐任务应在调用方 workflow/job wrapper 中显式设置
 `batch_size`、`num_workers`、`prefetch_factor`、`write_workers`、`write_prefetch`、
-`commit_samples`、`max_shard_samples`、`max_shard_bytes` 和 `devices`。性能边界与基准
+`fragment_samples`、`max_shard_samples`、`max_shard_bytes` 和 `devices`。性能边界与基准
 见 [`../performance.md`](../performance.md)。
 
 ## 一边生成一边读取
@@ -370,17 +386,17 @@ provider 和设备状态；materializer 进程只读 dataset、组 batch、通�
 ### 两种读取视图（物化/过滤对齐）
 
 所有“边生成边读”能力提供两个一等公民读取视图，共享同一并发契约：
-**读取端只能看到已提交的 fragments，私有未提交尾部对读者永不可见**。
+**读取端只能看到已发布的 segments，私有 fragments 对读者永不可见**。
 
 | 读取视图 | 语义 | 物化侧 | 过滤侧 | 适用 |
 | --- | --- | --- | --- | --- |
-| **快照视图** | 打开时刻固定前缀，长度不变；重开/重载见新提交 | `ViewMaterializer.open()` | `DecisionView.open()` | 标准训练（epoch 边界刷新）、需要稳定长度的场景 |
+| **固定视图** | 打开时刻固定前缀，长度不变；重开/重载见新提交 | `ViewMaterializer.open()` | `DecisionView.open()` | 标准训练（epoch 边界刷新）、需要稳定长度的场景 |
 | **增长视图** | 打开后持续观察提交，长度只增不减；读取端始终看到所有已提交前缀 | `ViewMaterializer.open_live()` | `DecisionView.open_live()` | 持续消费：增量训练、在线评估、监控 |
 
 ```text
                 物化 ViewMaterializer         过滤 DecisionView
 生产            produce()                     produce()
-快照读取        open()                        open()
+固定读取        open()                        open()
 增长读取        open_live()                   open_live()
 状态            status()                      status()
 标签选择        —                             select()
@@ -388,7 +404,7 @@ provider 和设备状态；materializer 进程只读 dataset、组 batch、通�
 
 生产侧两侧对称：`produce()` 是唯一生产入口，追加不可变提交段。读取侧 `open()` 固定前缀，
 `open_live()` 观察增长；`open()`/`open_live()` 都绝不构造 provider、绝不获得 producer
-lease。**方法名语义全局统一**：`open()` 表示快照视图、`open_live()` 表示增长视图，不因类
+lease。**方法名语义全局统一**：`open()` 表示固定视图、`open_live()` 表示增长视图，不因类
 而异（见[模块三](03_filtering.md#一边生成一边读取)）。
 
 ### 增长视图语义
@@ -406,7 +422,7 @@ segment（只增不减，不重放旧段），并在 catalog sealed 后冻结长
   `timeout` 控制，避免无限挂起。
 - `close()` 释放已打开 segment readers；不等待 producer。
 
-与快照视图一样，`open_live()` 校验 catalog 的 `dataset_id`、`split`、provenance 和 schema
+与固定视图一样，`open_live()` 校验 catalog 的 `dataset_id`、`split`、provenance 和 schema
 identity，读取端永不看到未 commit 的私有 fragment。
 
 ### 生产方与读取方隔离
@@ -421,7 +437,7 @@ check 协调。
 | | 生产方 | 读取方 |
 | --- | --- | --- |
 | 入口 | `produce()` | `open()` / `open_live()` |
-| 需要的参数 | `device`、`provider_factory`、`max_new_samples`；写入侧 `batch_size`、`num_workers`、`write_workers`、`commit_samples` 等 | **无**（只轮询已提交 catalog，不持有 GPU、模型或批量配置） |
+| 需要的参数 | `device`、`provider_factory`、`max_new_samples`；写入侧 `batch_size`、`num_workers`、`write_workers`、`fragment_samples` 等 | **无**（只轮询已提交 catalog，不持有 GPU、模型或批量配置） |
 | 典型运行环境 | 独立 producer job / 后台进程 | 训练进程 / 评估进程 |
 
 读取入口 `open()`/`open_live()` 绝不构造 provider、绝不获得 producer lease，也不接受
@@ -457,16 +473,19 @@ with materializer.open(dataset_factory=source_factory) as dataset:
 
 ### 逻辑模型
 
-`catalog.json` 是原子 append-only manifest。每个 entry 命名 `snapshots/` 下的一个不可变
+`catalog.json` 是原子 append-only manifest。每个 entry 命名 `segments/` 下的一个不可变
 canonical store 并记录其全局 `[start, stop)` 范围。每个 segment 只含该 delta，使用
 局部 dense index `0..stop-start-1`；消费者把所有 catalog entries 拼接成逻辑 dataset
 `0..latest`。root 或 catalog 缺失是合法的空前缀，打开它不创建目录、catalog、provider、
 writer 或 lock。
 
+segment layout 使用 catalog schema version 2；version 1 catalog 显式拒绝并要求重新生成，
+不通过路径别名或类型别名静默读取。
+
 ```text
 physical root
 ├── catalog.json
-└── snapshots/
+└── segments/
     ├── 00000000-000000000000-000000050000/  # [0, 50k)
     ├── 00000001-000000050000-000000100000/  # [50k, 100k)
     └── 00000002-000000100000-000000127381/  # [100k, 127381)
@@ -478,11 +497,13 @@ consumer opened after revision 2 -> fixed logical dataset [0, 127381)
 ### 不可见性与一致性
 
 - 每个 `produce()` 调用持有 `<root>/.producer.lock`，同一 root 的第二个 producer 被拒绝。
-- provider 输出先进入私有可续跑 fragment；只有 durable dense coverage 才能被 commit。
-  一旦下一个稠密 `commit_samples` 范围 durable，committer 追加一个不可变 segment 并
-  原子推进 catalog watermark。
-- 每次调用最多计算 `max_new_samples` 个缺失行，而每个完成的 commit 立即对新 reader
-  可见。失败的调用留下的短于一个 commit interval 的稠密尾部保持私有，下一次调用续跑。
+- provider 输出先进入私有可续跑 fragment；`fragment_samples` 只控制 fragment 写盘粒度。
+  每个 fragment durable 后立即上报；producer 计算所有已上报 fragment 覆盖的最长稠密
+  前缀，把新增范围发布为不可变 segment，并原子推进 catalog watermark。乱序完成但位于
+  空洞之后的样本继续保持私有，直到空洞补齐。
+- 每次调用最多计算 `max_new_samples` 个缺失行，而每次 catalog 发布立即对增长 reader
+  可见。失败调用留下的内存尾部尚未 durable；已经 durable 但位于空洞之后的 fragment
+  保持私有，下一次调用复用并补齐空洞。
 - catalog 写入原子，消费者看到的是上一个完整 catalog 或下一个完整 entry，绝无部分
   entry。
 - 失败的 provider run 只留下未 commit 的私有 fragment。兼容 identity 的后续 run 复用
@@ -491,7 +512,7 @@ consumer opened after revision 2 -> fixed logical dataset [0, 127381)
 - source 暴露 `sealed=True` 且完整覆盖已 commit 时 catalog sealed；没有 `sealed` 属性的
   普通 map-style source 在完整 commit 后同样按 fixed+sealed 处理；只有显式
   `sealed=False` 的 source 才保持可追加。
-- 快照视图 `open()` 固定选中的 catalog revision，之后追加的 revision 对已打开 dataset
+- 固定视图 `open()` 固定选中的 catalog revision，之后追加的 revision 对已打开 dataset
   不可见，也不需要同步；增长视图 `open_live()` 在每次读取前观察新 revision。两个入口
   都从不接受 provider 或 device；`status()` 只检查已提交前缀，从不构造 provider。
 
@@ -500,7 +521,7 @@ consumer opened after revision 2 -> fixed logical dataset [0, 127381)
 一个物化由以下项标识：`dataset_id`、`split`、`input_id`、`provider_id`、输出 view 与
 schema contract。每个 catalog entry 和 delta store 必须匹配该 identity；用不同 identity
 复用物理 root 是硬错误。物理路径、device、batch size、进程拓扑、cache 位置、service
-endpoint、snapshot size 和 writer 并发是执行细节，不进入语义 identity。未提供显式
+endpoint、segment size 和 writer 并发是执行细节，不进入语义 identity。未提供显式
 semantic ID 时，resume 兼容性对相应 factory 做 fingerprint；提供 ID 后该 ID 是权威，
 调用方必须在 source 或 provider 语义变化时更新。
 
@@ -525,14 +546,15 @@ source universe 的 selection row 是错误。
 
 - 打开未初始化 root 返回长度 0 且不写任何东西。
 - 打开同一兼容 root 返回其 catalog 命名的前缀。
-- 快照视图：在后续 commit 前打开的 dataset 保持原长度；下一个 epoch 重开观察到最新前缀。
+- 固定视图：在后续 commit 前打开的 dataset 保持原长度；下一个 epoch 重开观察到最新前缀。
 - 增长视图：`len()` 返回当前已提交长度；producer 提交后再次访问观察到增长的前缀。
 - 增长视图：读取未提交 index 发出 `RuntimeWarning` 并等待，提交后返回；超时或 sealed
   后按文档契约报错。
-- 每个 committed segment 是不可变 delta，逻辑 dataset 是从 index 0 到最新 snapshot 的
+- 每个 committed segment 是不可变 delta，逻辑 dataset 是从 index 0 到最新 segment 的
   拼接。
 - provider 失败不能暴露未 commit 的 fragment。
-- 每个 commit interval 推进可见前缀；重复调用从 committed watermark 继续。
+- 每个 durable fragment 完成后立即发布新增的稠密前缀；重复调用从 committed watermark
+  继续。
 - producer 重跑复用 durable fragments 并支持 append-only 输入增长。
 - 第二个 producer 和任何 identity 不匹配显式失败。
 

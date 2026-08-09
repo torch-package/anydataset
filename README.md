@@ -92,7 +92,7 @@ generate-while-read semantics where applicable.
 | Module | Scope |
 | --- | --- |
 | [1. Dataset & cost-aware dataloader](docs/features/01_dataset_dataloader.md) | Core data model (`Spec`/`Source`/`Preset`/`Sample`/`Schema`/`View`/`Meta`), `DatasetUniverse` and `SelectionView`, source registration, cost-aware dynamic batching, DDP plan synchronization, schema collation. |
-| [2. Materialization](docs/features/02_materialization.md) | Store format and writing, view-transform materialization (`ViewMaterializer`, `SampleMaterializer`), modality-addition materialization (`ModalityMaterializer`, speaker conditioning), resumable fragment pipelines, and generate-while-read via two aligned read views: `open()` (fixed snapshot) and `open_live()` (growing prefix, warn-and-wait). |
+| [2. Materialization](docs/features/02_materialization.md) | Store format and writing, view-transform materialization (`ViewMaterializer`, `SampleMaterializer`), modality-addition materialization (`ModalityMaterializer`, speaker conditioning), resumable fragment pipelines, and generate-while-read via two aligned read views: `open()` (fixed prefix) and `open_live()` (growing prefix, warn-and-wait). |
 | [3. Filtering](docs/features/03_filtering.md) | Predicate contract, filter entrances (`apply` / `bind`+`produce` with `open()` / `open_live()`), decision cache identity and generations, quality rules, and generate-while-read aligned with materialization plus `RejectReplaceDataset`. |
 
 Additional focused documents:
@@ -102,6 +102,8 @@ Additional focused documents:
 - [Online reject-replace](docs/online_filter.md) — `RejectReplaceDataset`.
 - [Provider process service](docs/provider_service.md) — remote provider/filter
   execution.
+- [Machine translation](docs/machine_translation.md) — sequential AnyDataset
+  sources, concurrent cost-aware language branches, and stable flat reads.
 - [Performance notes](docs/performance.md) — performance boundaries and
   benchmark entry points.
 - [Logging](docs/logging.md) — source/materializer/filter run logs.

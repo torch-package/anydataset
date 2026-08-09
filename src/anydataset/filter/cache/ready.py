@@ -72,7 +72,7 @@ def not_ready_reason(
     try:
         actual = read_json(metadata_path)
     except FileNotFoundError:
-        return "cache snapshot changed during readiness check"
+        return "cache files changed during readiness check"
     except (json.JSONDecodeError, UnicodeError) as exc:
         return f"rule metadata is invalid: {exc}"
     if not isinstance(actual, Mapping):
@@ -82,7 +82,7 @@ def not_ready_reason(
     try:
         manifest = load_partition_manifest(manifest_path)
     except FileNotFoundError:
-        return "cache snapshot changed during readiness check"
+        return "cache files changed during readiness check"
     except (UnicodeError, TypeError, ValueError) as exc:
         return f"partition manifest is invalid: {exc}"
     expected_count = int(expected["base"]["sample_count"])
@@ -96,7 +96,7 @@ def not_ready_reason(
             if not metrics_ready(metrics_path(path), expected_count=expected_count):
                 return "metrics cache is missing or incomplete"
         except FileNotFoundError:
-            return "cache snapshot changed during readiness check"
+            return "cache files changed during readiness check"
         except (UnicodeError, TypeError, ValueError) as exc:
             return f"metrics manifest is invalid: {exc}"
     return None

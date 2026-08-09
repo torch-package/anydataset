@@ -1,0 +1,188 @@
+# Machine Translation
+
+Machine translation is an append-only collection of sequential sources. One
+source binds one replayable map-style `AnyDataset` factory and may contain
+several language branches. Branches within the current source can run
+concurrently; the next source can be added only after the current source is
+complete and explicitly sealed.
+
+## Source lifecycle
+
+```text
+add_source -> add lang branches -> produce concurrently -> seal -> add_source
+```
+
+The lifecycle has the following invariants:
+
+- one `source_id` is bound once per runtime configuration to one factory;
+- the factory must be replayable because workers, `status()`, and `open()` may
+  call it independently;
+- only the last source may be unsealed;
+- an unsealed source blocks `add_source()`;
+- a sealed source cannot add languages or produce more samples;
+- source growth or changed physical contents require a new versioned
+  `source_id`.
+
+The durable `sources.json` catalog records source and branch order. It does not
+serialize Python factories and is not a dataset snapshot. Reconstructing a
+process binds the same source IDs and branches again; each materializer still
+validates its physical universe and lineage.
+
+## WMT19 in both directions
+
+One WMT19 factory is one source. Its Chinese and English roles become two
+language branches that can be assigned to different devices:
+
+```python
+from anydataset import AnyDataset, Lang, machine_translation
+from anydataset.provider import TranslationProviderFactory
+from anydataset.types import Role
+
+
+def wmt19():
+    return AnyDataset.preset(
+        "wmt19",
+        source_lang=Lang.ZH,
+        target_lang=Lang.EN,
+    )
+
+
+translations = machine_translation(
+    output_dir="/data/translations",
+    provider_factory=TranslationProviderFactory(backend_factory),
+    provider_id="qwen-translation-v3",
+    batch_size=32,
+    fragment_samples=1024,
+)
+
+wmt = translations.add_source("wmt19-zh-en-v1", wmt19)
+wmt.lang(
+    Lang.EN,
+    from_role=Role.SOURCE,
+    into=Role.TARGET,
+    selection_factory=zh_selection_factory,
+    costs=zh_token_cost,
+    max_batch_memory=16_384,
+)
+wmt.lang(
+    Lang.ZH,
+    from_role=Role.TARGET,
+    into=Role.SOURCE,
+    selection_factory=en_selection_factory,
+    costs=en_token_cost,
+    max_batch_memory=16_384,
+)
+
+status = wmt.produce(
+    assignments={
+        Lang.EN: "cuda:0",
+        Lang.ZH: ("cuda:1", "cuda:2"),
+    },
+    max_new_samples=50_000,
+)
+while not all(branch.sealed for branch in status.values()):
+    status = wmt.produce(
+        assignments={Lang.EN: "cuda:0", Lang.ZH: ("cuda:1", "cuda:2")},
+        max_new_samples=50_000,
+    )
+wmt.seal()
+```
+
+The first branch projects WMT19's Chinese `Role.SOURCE` item and generates an
+English `Role.TARGET` item. The second projects the English `Role.TARGET` item
+and generates a Chinese `Role.SOURCE` item. The unused role is not passed to the
+provider as a reference translation.
+
+After `wmt.seal()`, another physical corpus can be appended:
+
+```python
+web = translations.add_source("web-zh-v4", web_zh_factory)
+web.lang(Lang.EN)
+```
+
+Calling `add_source()` before `wmt.seal()` is an error. Adding another language
+to `wmt` after sealing is also an error.
+
+## Unsupervised corpora
+
+Inputs do not need a source/target role pair. The defaults read
+`Role.DEFAULT` and add generated `Role.TARGET` text:
+
+```python
+web = translations.add_source("web-zh-v4", web_zh_factory)
+web.lang(
+    Lang.EN,
+    costs=text_token_cost,
+    max_batch_memory=16_384,
+)
+```
+
+Source languages are read from each selected `TextItem`'s `TextMeta.LANG`.
+Paths, source IDs, and role names never substitute for canonical language
+metadata.
+
+## Selection and costs
+
+Each `lang()` may provide its own `selection_factory`, allowing different role-
+or language-specific quality rules over the same source. Every language branch
+unwraps that selection for production and covers the complete source universe.
+Fixed `open()` projects it back by stable `sample_id`, so changing accepted
+labels does not invalidate generated translations. A source factory may itself
+return a `SelectionView`, but branch-specific selections are preferred when its
+languages use different rules.
+
+Role projection delegates source `sample_id`, `global_index`, `cost_row`, and
+dataset-owned shuffle ordering. `costs` receives the lightweight
+`cost_row(index)` value. `max_batch_memory` controls the cost budget and the
+collection's `batch_size` remains the maximum number of samples per provider
+call. Resume and fragment publication continue to use global source indexes even
+when cost planning changes batch composition.
+
+## Production ownership
+
+Each `(source_id, branch_id)` owns an independent output directory, producer
+lock, fragment resume area, and segment catalog. Language branches within the
+current source run in independent non-daemon processes. Assigning several
+devices to one branch additionally enables materializer index sharding.
+
+Language assignment keys are accepted only when exactly one branch in the
+source generates that language. Use an explicit `branch_id` when a source has
+several branches for the same target language. Dataset, backend, provider, and
+cost factories must be picklable for process-backed execution.
+
+## Reading and indexes
+
+`MachineTranslation.open()` follows durable source order and branch order,
+capturing each branch's current fixed segment prefix. New sources are appended
+at the end, so indexes belonging to sealed sources never move. Every global
+`sample_id` is qualified as `source_id:branch_id:source_sample_id`.
+
+```python
+with translations.open() as dataset:
+    sample = dataset[0]
+
+with wmt.open() as wmt_dataset:
+    sample = wmt_dataset[0]
+
+with wmt.branch(Lang.EN).open() as zh_to_en:
+    sample = zh_to_en[0]
+```
+
+An already opened dataset remains a fixed prefix when another source is later
+registered. `TranslationBranch.open_live()` exposes the complete growing
+unselected universe of one language branch. There is no flat collection live
+view.
+
+## Materialization reuse
+
+Translation remains a specialization of complete-sample materialization:
+
+1. a branch projection retains its configured source text role and adds an
+   empty generated text item with the requested language;
+2. `TranslationProvider` returns sparse generated text for the configured role;
+3. `TranslationMaterializer` fixes that branch's configured role pair;
+4. `SampleMaterializer` owns merge, lineage, cost-aware loading, fragments,
+   resume, segments, and publication.
+
+Later text-to-waveform and waveform-to-codes stages use the same execution layer
+through `ModalityMaterializer` and `ViewMaterializer`.
