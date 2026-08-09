@@ -298,6 +298,47 @@ def test_producer_logs_shared_worker_and_run_performance(
     assert run["commit_seconds"] >= 0.0
 
 
+def test_multi_device_producer_publishes_global_commit_intervals(
+    tmp_path: Path,
+) -> None:
+    source = _SourceFactory(_SourceState(5))
+    materializer = ViewMaterializer(
+        tmp_path / "output",
+        staging_dir=tmp_path / "staging",
+        split="train",
+        dataset_id="train",
+        input_id="source-v1",
+        provider_id="provider-v1",
+        output=AudioView.LONGCAT,
+        schema=_SCHEMA,
+        commit_samples=2,
+        write_workers=0,
+    )
+
+    status = materializer.produce(
+        dataset_factory=source,
+        provider_factory=_ProviderFactory(_ProviderState()),
+        device=("cpu:0", "cpu:1"),
+        max_new_samples=5,
+    )
+
+    assert status == MaterializationStatus(
+        output_dir=tmp_path / "output",
+        expected_samples=5,
+        completed_samples=5,
+        sealed=True,
+    )
+    catalog = json.loads(
+        (tmp_path / "output" / CATALOG_FILENAME).read_text(encoding="utf-8")
+    )
+    assert [entry["sample_count"] for entry in catalog["entries"]] == [2, 2, 1]
+    dataset = materializer.open(dataset_factory=_fail_factory)
+    try:
+        assert [_codes(dataset[index]) for index in range(5)] == [10, 11, 12, 13, 14]
+    finally:
+        dataset.close()
+
+
 def test_provider_failure_keeps_committed_prefix_readable(tmp_path: Path) -> None:
     state = _SourceState(3)
     materializer = _materializer(tmp_path / "output", tmp_path / "staging")

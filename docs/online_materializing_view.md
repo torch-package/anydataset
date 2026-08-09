@@ -79,7 +79,7 @@ materializer = ViewMaterializer(
 materializer.produce(
     dataset_factory=source_factory,
     provider_factory=provider_factory,
-    device="cuda:0",
+    device=("cuda:0", "cuda:1"),
     max_new_samples=50_000,
 )
 
@@ -92,7 +92,7 @@ with materializer.open(dataset_factory=source_factory) as dataset:
 
 `open()` never accepts a provider or device. `status()` also inspects only the
 committed prefix and never constructs a provider. `produce()` owns device
-selection, model construction, staging writes, and commits.
+selection, one provider process per selected device, staging writes, and commits.
 
 The selected catalog revision is fixed when `open()` returns. A concurrent
 producer may append later revisions, but an already opened snapshot dataset does
@@ -154,8 +154,10 @@ renumbers every segment locally while preserving each source `sample_id`.
 Each `produce()` call holds `<root>/.producer.lock` for that bounded invocation.
 A second producer for the same root is rejected. The call computes at most
 `max_new_samples` rows and may commit multiple internal segments before it
-returns. If computation is needed, one provider is constructed for the
-invocation and closed before return.
+returns. If computation is needed, one provider is constructed per selected
+device and each device receives a disjoint shard of the bounded missing-index
+window. Providers are independent; the producer does not initialize a
+distributed process group.
 
 Provider output first enters private resumable fragments. Only durable dense
 coverage can be committed. Once the next dense `commit_samples` range is
@@ -166,6 +168,11 @@ failed call leaves a dense tail shorter than one commit interval, that tail
 remains private and the next call resumes it. Catalog writes are atomic, so
 consumers see either the previous catalog or the next complete catalog entry,
 never a partial entry.
+
+With multiple devices, workers report each durable fragment to the parent
+producer that owns the lease and catalog. Per-worker fragment thresholds are
+derived from the global `commit_samples` cadence, so adding devices does not
+delay the first visible snapshot by one full interval per device.
 
 A failed provider run leaves only its uncommitted fragments private. A later run
 with compatible identity reuses durable coverage and computes only missing
@@ -205,7 +212,7 @@ waits for, signals, or releases a producer.
 ## Offline boundary
 
 The existing `write()` and `snapshot()` APIs remain offline materialization
-tools with their existing multi-device and preview behavior. They do not define
+tools with their existing preview behavior. They do not define
 the online consumer lifecycle. Online callers should use only `open()` or
 `open_live()` for consumption and `produce()` for generation.
 

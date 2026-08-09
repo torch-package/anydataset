@@ -44,6 +44,7 @@ class WorkerConfig:
     max_shard_bytes: int | None
     batch_size: int
     commit_samples: int
+    fragment_samples: int
     num_workers: int
     prefetch_factor: int | None
     write_workers: int
@@ -68,13 +69,29 @@ class WorkerConfig:
     master_addr: str
     master_port: str
     finalize: bool
+    report_fragments: bool
+
+
+@dataclass(frozen=True)
+class FragmentComplete:
+    """One immutable fragment made durable by a device worker."""
+
+    indexes: tuple[int, ...]
+
+
+@dataclass(frozen=True)
+class _FragmentReporter:
+    progress: ProgressWriter[object]
+
+    def __call__(self, indexes: tuple[int, ...]) -> None:
+        self.progress.put(FragmentComplete(indexes))
 
 
 def materialize_worker(
     config: WorkerConfig,
     dataset_factory: DatasetFactory,
     provider_factory: ProviderFactory,
-    progress: ProgressWriter[Progress],
+    progress: ProgressWriter[object],
     barrier: Any,
 ) -> None:
     with use_run_logs_dir(config.logs_dir):
@@ -136,6 +153,9 @@ def materialize_worker(
                 progress=progress,
                 worker_id=config.shard_id,
                 performance=performance,
+                on_fragment_complete=(
+                    _FragmentReporter(progress) if config.report_fragments else None
+                ),
             )
             if config.finalize:
                 logger.info("waiting to merge shard %s fragments", config.shard_id)
@@ -175,6 +195,7 @@ def materialize_worker(
                         config.shard_id,
                     ),
                     "commit_samples": config.commit_samples,
+                    "fragment_samples": config.fragment_samples,
                     "write_workers": config.write_workers,
                     "write_prefetch": config.write_prefetch,
                 }
@@ -225,7 +246,7 @@ def worker_materializer(config: WorkerConfig) -> MaterializerWorker:
         "max_shard_samples": config.max_shard_samples,
         "max_shard_bytes": config.max_shard_bytes,
         "batch_size": config.batch_size,
-        "commit_samples": config.commit_samples,
+        "commit_samples": config.fragment_samples,
         "num_workers": config.num_workers,
         "prefetch_factor": config.prefetch_factor,
         "write_workers": config.write_workers,

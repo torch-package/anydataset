@@ -103,7 +103,7 @@ from .snapshots import (
     open_snapshot_dataset,
     producer_lock_path,
 )
-from .worker import WorkerConfig, materialize_worker
+from .worker import FragmentComplete, WorkerConfig, materialize_worker
 from .modality import with_modality_provider
 from .types import (
     BatchModalityProviderLike,
@@ -136,6 +136,12 @@ _COMMIT_PROGRESS_STAGES = (
     "link-shards",
 )
 DEFAULT_COMMIT_SAMPLES = 1024
+
+
+def _parallel_fragment_samples(commit_samples: int, worker_count: int) -> int:
+    """Bound per-worker fragments near one global snapshot interval."""
+
+    return max(1, (commit_samples + worker_count - 1) // worker_count)
 
 
 @dataclass(frozen=True)
@@ -553,30 +559,32 @@ class ViewMaterializer:
         *,
         dataset_factory: DatasetFactory,
         provider_factory: ProviderFactory,
-        device: str = "cpu",
+        device: Devices = "cpu",
         max_new_samples: int | None = None,
     ) -> MaterializationStatus:
         """Materialize a bounded sample prefix under one producer lease."""
 
         self._validate_online_contract()
-        if not isinstance(device, str) or not device:
-            raise ValueError("device must be a non-empty string.")
+        devices = resolve_devices(device)
         if max_new_samples is None:
             max_new_samples = self.commit_samples
         if max_new_samples is None:
             raise RuntimeError("materializer commit_samples was not initialized.")
         max_new_samples = positive_int("max_new_samples", max_new_samples)
-        if self.num_workers > 0:
+        if len(devices) > 1 or self.num_workers > 0:
             validate_process_parent(
-                context=f"{type(self).__name__} producer with DataLoader workers"
+                context=(
+                    f"{type(self).__name__} producer with multiple devices or "
+                    "DataLoader workers"
+                )
             )
-        if self.runtime.uses_local_device:
-            set_torch_device(device)
+        if len(devices) == 1 and self.runtime.uses_local_device:
+            set_torch_device(devices[0])
         with FileLock(producer_lock_path(self.output_dir)):
             return self._produce_locked(
                 dataset_factory=dataset_factory,
                 provider_factory=provider_factory,
-                device=device,
+                devices=devices,
                 max_new_samples=max_new_samples,
             )
 
@@ -585,15 +593,29 @@ class ViewMaterializer:
         *,
         dataset_factory: DatasetFactory,
         provider_factory: ProviderFactory,
-        device: str,
+        devices: tuple[str, ...],
         max_new_samples: int,
     ) -> MaterializationStatus:
         run_started = time.perf_counter()
         worker_summary: Mapping[str, object] | None = None
+        worker_fields: Mapping[str, object] | None = None
         dataset: Any | None = None
         source_view: SelectionView | None = None
         provider: MaterializerProvider | None = None
         try:
+            if len(devices) > 1:
+                validate_process_value(
+                    "dataset_factory",
+                    dataset_factory,
+                    context="multi-device snapshot production",
+                    start_method=self.runtime.process_start_method,
+                )
+                validate_process_value(
+                    "provider_factory",
+                    provider_factory,
+                    context="multi-device snapshot production",
+                    start_method=self.runtime.process_start_method,
+                )
             dataset, source_view = _materialization_input(dataset_factory())
             _validate_materializable_input(dataset)
             if not can_select_indexes(dataset):
@@ -655,7 +677,7 @@ class ViewMaterializer:
                     expected=expected,
                     resumed=committed_before,
                     run_samples=status.completed_samples - committed_before,
-                    devices=(device,),
+                    devices=devices,
                     finalize=status.sealed,
                     elapsed=time.perf_counter() - run_started,
                     operation="produce",
@@ -673,90 +695,124 @@ class ViewMaterializer:
                     missing=missing,
                     use_map_style_loader=True,
                 )
-                performance = PipelineWorkerStats(
-                    worker=0,
-                    operation="provider",
-                    operation_name=type(provider_factory).__name__,
-                    requested_batch_size=self.batch_size,
-                    num_workers=self.num_workers,
-                    prefetch_factor=self.prefetch_factor,
-                    device=device,
-                )
-                worker_status = "complete"
-                error_type: str | None = None
-                try:
-                    with ProgressDashboard(
-                        desc="produce materialized snapshots",
-                        total=expected,
-                        count_stage="writer",
-                        initial=len(completed),
-                        stages=_PROGRESS_STAGES,
-                    ) as progress:
-                        setup_started = time.perf_counter()
-                        try:
-                            provider = provider_factory(device)
-                        finally:
-                            performance.setup_seconds = (
-                                time.perf_counter() - setup_started
-                            )
-                        performance.operation_name = type(provider).__name__
-                        self._validate_provider_output(provider)
-                        if self.num_workers > 0:
-                            env = set_single_worker_environment(
-                                device,
-                                device_env="ANYDATASET_MATERIALIZE_DEVICE",
-                            )
+                if len(devices) == 1:
+                    device = devices[0]
+                    performance = PipelineWorkerStats(
+                        worker=0,
+                        operation="provider",
+                        operation_name=type(provider_factory).__name__,
+                        requested_batch_size=self.batch_size,
+                        num_workers=self.num_workers,
+                        prefetch_factor=self.prefetch_factor,
+                        device=device,
+                    )
+                    worker_status = "complete"
+                    error_type: str | None = None
+                    try:
+                        with ProgressDashboard(
+                            desc="produce materialized snapshots",
+                            total=expected,
+                            count_stage="writer",
+                            initial=len(completed),
+                            stages=_PROGRESS_STAGES,
+                        ) as progress:
+                            setup_started = time.perf_counter()
                             try:
-                                self._write_resumable_loader_batches(
+                                provider = provider_factory(device)
+                            finally:
+                                performance.setup_seconds = (
+                                    time.perf_counter() - setup_started
+                                )
+                            performance.operation_name = type(provider).__name__
+                            self._validate_provider_output(provider)
+                            if self.num_workers > 0:
+                                env = set_single_worker_environment(
+                                    device,
+                                    device_env="ANYDATASET_MATERIALIZE_DEVICE",
+                                )
+                                try:
+                                    self._write_resumable_loader_batches(
+                                        provider,
+                                        dataset_factory=dataset_factory,
+                                        dataset=dataset,
+                                        sample_count=expected,
+                                        use_map_style_loader=True,
+                                        completed_indexes=completed,
+                                        sample_indexes=missing,
+                                        fragments_dir=fragments_dir,
+                                        expected=expected,
+                                        progress=progress,
+                                        performance=performance,
+                                        on_fragment_complete=committer.record,
+                                    )
+                                finally:
+                                    restore_environment(env)
+                            else:
+                                self._write_resumable_indexed_batches(
+                                    sample_index_batches(
+                                        _missing_sample_records(
+                                            dataset,
+                                            missing,
+                                            use_map_style_loader=True,
+                                        ),
+                                        self.batch_size,
+                                    ),
                                     provider,
-                                    dataset_factory=dataset_factory,
-                                    dataset=dataset,
-                                    sample_count=expected,
-                                    use_map_style_loader=True,
-                                    completed_indexes=completed,
-                                    sample_indexes=missing,
                                     fragments_dir=fragments_dir,
                                     expected=expected,
+                                    completed_indexes=completed,
+                                    sample_identity=dataset,
                                     progress=progress,
                                     performance=performance,
                                     on_fragment_complete=committer.record,
                                 )
-                            finally:
-                                restore_environment(env)
-                        else:
-                            self._write_resumable_indexed_batches(
-                                sample_index_batches(
-                                    _missing_sample_records(
-                                        dataset,
-                                        missing,
-                                        use_map_style_loader=True,
-                                    ),
-                                    self.batch_size,
-                                ),
-                                provider,
-                                fragments_dir=fragments_dir,
-                                expected=expected,
-                                completed_indexes=completed,
-                                sample_identity=dataset,
-                                progress=progress,
-                                performance=performance,
-                                on_fragment_complete=committer.record,
-                            )
-                except BaseException as exc:
-                    worker_status = (
-                        "interrupted"
-                        if isinstance(exc, (GeneratorExit, KeyboardInterrupt))
-                        else "failed"
+                    except BaseException as exc:
+                        worker_status = (
+                            "interrupted"
+                            if isinstance(exc, (GeneratorExit, KeyboardInterrupt))
+                            else "failed"
+                        )
+                        error_type = type(exc).__name__
+                        raise
+                    finally:
+                        worker_summary = self._log_worker_summary(
+                            performance,
+                            status=worker_status,
+                            error_type=error_type,
+                            expected=expected,
+                            target=len(missing),
+                        )
+                    worker_fields = aggregate_worker_summaries(
+                        (worker_summary,), operation="provider"
                     )
-                    error_type = type(exc).__name__
-                    raise
-                finally:
-                    worker_summary = self._log_worker_summary(
-                        performance,
-                        status=worker_status,
-                        error_type=error_type,
+                else:
+                    execution_factory: DatasetFactory = (
+                        _UniverseDatasetFactory(dataset_factory)
+                        if source_view is not None
+                        else dataset_factory
+                    )
+                    logs_dir = run_logs_dir()
+                    worker_logs_dir = logs_dir / "materializer"
+                    logs_dir.mkdir(parents=True, exist_ok=True)
+                    worker_fields = self._run_parallel_parts(
+                        dataset_factory=execution_factory,
+                        provider_factory=provider_factory,
+                        devices=devices,
+                        logs_dir=logs_dir,
+                        worker_logs_dir=worker_logs_dir,
+                        fragments_dir=fragments_dir,
                         expected=expected,
-                        target=len(missing),
+                        use_map_style_loader=True,
+                        completed_indexes=completed,
+                        completed_count=len(completed),
+                        missing_indexes=missing,
+                        finalize=False,
+                        fragment_samples=_parallel_fragment_samples(
+                            commit_samples,
+                            len(devices),
+                        ),
+                        on_fragment_complete=committer.record,
+                        desc="produce materialized snapshots",
                     )
             completed = compact_completed_fragment_indexes(
                 fragments_dir,
@@ -764,6 +820,7 @@ class ViewMaterializer:
                 split=self.split,
                 expected=expected,
             )
+            committer.record(completed)
             committer.commit(force=True)
             if indexes_complete(completed, expected) and _input_is_sealed(dataset):
                 committer.seal()
@@ -777,16 +834,10 @@ class ViewMaterializer:
                 expected=expected,
                 resumed=committed_before,
                 run_samples=status.completed_samples - committed_before,
-                devices=(device,),
+                devices=devices,
                 finalize=status.sealed,
                 elapsed=time.perf_counter() - run_started,
-                worker_fields=(
-                    None
-                    if worker_summary is None
-                    else aggregate_worker_summaries(
-                        (worker_summary,), operation="provider"
-                    )
-                ),
+                worker_fields=worker_fields,
                 operation="produce",
                 commit_seconds=committer.commit_seconds,
             )
@@ -1591,10 +1642,17 @@ class ViewMaterializer:
         missing_indexes: Sequence[int],
         completed_indexes: Sequence[int] | None = None,
         finalize: bool = True,
+        fragment_samples: int | None = None,
+        on_fragment_complete: Callable[[tuple[int, ...]], None] | None = None,
+        desc: str = "materialize views",
     ) -> Mapping[str, object]:
         commit_samples = self.commit_samples
         if commit_samples is None:
             raise RuntimeError("materializer commit_samples was not initialized.")
+        if fragment_samples is None:
+            fragment_samples = commit_samples
+        else:
+            fragment_samples = positive_int("fragment_samples", fragment_samples)
         context = multiprocessing_context(self.runtime.process_start_method)
         progress = context.Queue()
         barrier = context.Barrier(len(devices))
@@ -1614,6 +1672,7 @@ class ViewMaterializer:
                         max_shard_bytes=self.max_shard_bytes,
                         batch_size=self.batch_size,
                         commit_samples=commit_samples,
+                        fragment_samples=fragment_samples,
                         num_workers=self.num_workers,
                         prefetch_factor=self.prefetch_factor,
                         write_workers=self.write_workers,
@@ -1638,6 +1697,7 @@ class ViewMaterializer:
                         master_addr=master_addr,
                         master_port=master_port,
                         finalize=finalize,
+                        report_fragments=on_fragment_complete is not None,
                     ),
                     dataset_factory,
                     provider_factory,
@@ -1655,16 +1715,25 @@ class ViewMaterializer:
             for worker in workers:
                 worker.start()
                 started.append(worker)
+
+            def handle_message(message: object) -> None:
+                if (
+                    on_fragment_complete is not None
+                    and isinstance(message, FragmentComplete)
+                ):
+                    on_fragment_complete(message.indexes)
+
             summaries = watch_workers(
                 workers,
                 progress,
-                desc="materialize views",
+                desc=desc,
                 early_exit_message="View materialization worker exited early.",
                 failure_prefix="View materialization worker",
                 total=expected,
                 count_stage="writer",
                 initial=completed_count,
                 stages=_PROGRESS_STAGES,
+                on_message=handle_message,
             )
             completed = True
         finally:
@@ -2472,6 +2541,7 @@ class MaterializerWorker:
         progress: ProgressSink,
         worker_id: int,
         performance: PipelineWorkerStats | None = None,
+        on_fragment_complete: Callable[[tuple[int, ...]], None] | None = None,
     ) -> None:
         self.materializer._validate_provider_output(provider)
         dataset, _ = _materialization_input(dataset_factory())
@@ -2489,6 +2559,7 @@ class MaterializerWorker:
                 progress=progress,
                 worker_id=worker_id,
                 performance=performance,
+                on_fragment_complete=on_fragment_complete,
             )
         finally:
             _close_resource(dataset)

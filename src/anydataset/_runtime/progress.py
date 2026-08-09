@@ -9,7 +9,7 @@ from __future__ import annotations
 import multiprocessing
 import sys
 import time
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from queue import Empty
 from types import TracebackType
@@ -104,6 +104,7 @@ def watch_workers(
     count_stage: str | None = None,
     initial: int = 0,
     stages: tuple[str, ...] = (),
+    on_message: Callable[[object], None] | None = None,
 ) -> tuple[Mapping[str, object], ...]:
     done = 0
     summaries: list[Mapping[str, object]] = []
@@ -121,6 +122,8 @@ def watch_workers(
                 if _dead_worker(workers):
                     raise RuntimeError(early_exit_message)
                 continue
+            if on_message is not None:
+                on_message(message)
             if not isinstance(message, Progress):
                 continue
             dashboard.put(message)

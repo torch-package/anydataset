@@ -74,6 +74,9 @@ reader batch wait, provider call/sample/batch counts, accumulated provider
 service time, writer job latency, maximum pending depth, writer backpressure,
 worker wall time, and both service-time and wall-clock throughput. A provider is
 treated as an opaque boundary; the event does not inspect provider internals.
+For multi-device snapshot production, `commit_samples` remains the global
+catalog cadence and `fragment_samples` records the derived private threshold
+used by that worker.
 
 `materializer_run_summary` aggregates completed worker summaries and adds the
 resolved devices, resume/target/completed counts, execution settings, total
