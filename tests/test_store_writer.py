@@ -770,6 +770,63 @@ class DatasetWriterTest(unittest.TestCase):
             self.assertEqual(dict(read_store_manifest(output).provenance), provenance)
             self.assertFalse(any(root.glob(".dataset-merge-*")))
 
+    def test_fragment_commit_bounds_merge_to_requested_sample_range(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            fragments = root / "fragments"
+            output = root / "dataset"
+            for index in range(5):
+                fragment = fragments / f"batch-{index:012d}-{index:012d}-a"
+                DatasetFragmentWriter(
+                    fragment,
+                    dataset_id="toy-audio",
+                    fragment_id=fragment.name,
+                ).write(
+                    [
+                        (
+                            index,
+                            audio_sample(
+                                waveform=torch.tensor([[float(index)]]),
+                                sample_rate=4,
+                            ),
+                        )
+                    ]
+                )
+
+            intermediate_merges = 0
+            commit_roots = store_parts._commit_roots_to_tmp
+
+            def capture_merges(*args, **kwargs):
+                nonlocal intermediate_merges
+                if kwargs.get("dense") is False:
+                    intermediate_merges += 1
+                return commit_roots(*args, **kwargs)
+
+            with (
+                mock.patch.object(store_parts, "_MERGE_FAN_IN", 2),
+                mock.patch.object(
+                    store_parts,
+                    "_commit_roots_to_tmp",
+                    side_effect=capture_merges,
+                ),
+            ):
+                commit_store_fragments(
+                    output,
+                    fragments,
+                    dataset_id="toy-audio",
+                    expected_sample_count=2,
+                    sample_start=2,
+                )
+
+            self.assertEqual(intermediate_merges, 0)
+            self.assertEqual(
+                [entry.sample_id for entry in read_samples_manifest(output)],
+                [
+                    "000000000002-toy-audio",
+                    "000000000003-toy-audio",
+                ],
+            )
+
     def test_commit_parts_derives_matching_input_provenance(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)

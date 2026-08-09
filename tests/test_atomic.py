@@ -1,15 +1,45 @@
 from __future__ import annotations
 
+import errno
 import os
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
-from anydataset._io.atomic import replace_dir
+from anydataset._io.atomic import cleanup_dir, replace_dir
 
 
 class AtomicDirectoryTest(unittest.TestCase):
+    def test_cleanup_dir_retries_transient_shared_filesystem_error(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            target = Path(tmpdir) / "target"
+            target.mkdir()
+            (target / "value.txt").write_text("value", encoding="utf-8")
+            real_rmtree = shutil.rmtree
+            calls = 0
+
+            def transient_rmtree(path: Path) -> None:
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    raise OSError(errno.ENOTEMPTY, "directory not empty")
+                real_rmtree(path)
+
+            with (
+                mock.patch(
+                    "anydataset._io.atomic.shutil.rmtree",
+                    side_effect=transient_rmtree,
+                ),
+                mock.patch("anydataset._io.atomic.time.sleep") as sleep,
+            ):
+                cleanup_dir(target)
+
+            self.assertEqual(calls, 2)
+            sleep.assert_called_once()
+            self.assertFalse(target.exists())
+
     def test_replace_dir_keeps_empty_target_until_atomic_replace(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)

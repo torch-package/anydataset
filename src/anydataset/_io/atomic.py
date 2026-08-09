@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import errno
 import os
 import shutil
+import time
 import uuid
 from collections.abc import Callable
 from pathlib import Path
@@ -10,6 +12,11 @@ from typing import TypeVar
 from .files import fsync_directory
 
 ValueT = TypeVar("ValueT")
+_CLEANUP_ATTEMPTS = 5
+_CLEANUP_RETRY_DELAY_SECONDS = 0.2
+_CLEANUP_RETRY_ERRNOS = {errno.ENOTEMPTY, errno.EBUSY}
+if hasattr(errno, "ESTALE"):
+    _CLEANUP_RETRY_ERRNOS.add(errno.ESTALE)
 
 
 def replace_dir(target: str | Path, write: Callable[[Path], ValueT]) -> Path:
@@ -41,5 +48,18 @@ def tmp_dir(path: Path) -> Path:
 
 
 def cleanup_dir(path: Path) -> None:
-    if path.exists():
-        shutil.rmtree(path)
+    last_error: OSError | None = None
+    for attempt in range(_CLEANUP_ATTEMPTS):
+        try:
+            shutil.rmtree(path)
+            return
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            if exc.errno not in _CLEANUP_RETRY_ERRNOS:
+                raise
+            last_error = exc
+            if attempt + 1 < _CLEANUP_ATTEMPTS:
+                time.sleep(_CLEANUP_RETRY_DELAY_SECONDS)
+    if last_error is not None:
+        raise last_error

@@ -9,10 +9,10 @@ from dataclasses import dataclass
 from heapq import heappop, heappush
 from itertools import chain
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import mkdtemp
 from typing import TypeVar
 
-from ..._io.atomic import replace_dir
+from ..._io.atomic import cleanup_dir, replace_dir
 from ..._runtime.resume import (
     CompactIndexes,
     compact_completed_index_entries,
@@ -227,6 +227,13 @@ def commit_store_fragments(
         if fragments_root.is_dir()
         else ()
     )
+    if expected_sample_count is not None:
+        sample_stop = sample_start + expected_sample_count
+        fragment_infos = tuple(
+            info
+            for info in fragment_infos
+            if any(sample_start <= index < sample_stop for index in info.indexes)
+        )
     fragments = tuple(info.path for info in fragment_infos)
     if not fragments:
         raise ValueError(f"No materialized fragments found: {fragments_dir}")
@@ -432,17 +439,20 @@ def _bounded_store_roots(
 
     output = Path(output_dir)
     output.parent.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(
-        prefix=f".{output.name}-merge-",
-        dir=str(output.parent),
-    ) as tmpdir:
+    tmpdir = Path(
+        mkdtemp(
+            prefix=f".{output.name}-merge-",
+            dir=str(output.parent),
+        )
+    )
+    try:
         current = stores
         level = 0
         while len(current) > _MERGE_FAN_IN:
             merged: list[Path] = []
             for run, start in enumerate(range(0, len(current), _MERGE_FAN_IN)):
                 batch = current[start : start + _MERGE_FAN_IN]
-                path = Path(tmpdir) / f"level-{level:03d}-run-{run:06d}"
+                path = tmpdir / f"level-{level:03d}-run-{run:06d}"
 
                 def write(root: Path, batch: tuple[Path, ...] = batch) -> Path:
                     return _commit_roots_to_tmp(
@@ -461,6 +471,8 @@ def _bounded_store_roots(
             current = tuple(merged)
             level += 1
         yield current
+    finally:
+        cleanup_dir(tmpdir)
 
 
 def _commit_roots_to_tmp(
