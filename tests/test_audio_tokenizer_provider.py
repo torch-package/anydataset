@@ -25,7 +25,7 @@ class _Spec:
 @dataclass(frozen=True)
 class _PaddedCodes:
     codes: dict[str, torch.Tensor]
-    lengths: torch.Tensor
+    lengths: object
 
 
 class _Tokenizer:
@@ -69,6 +69,36 @@ class _PaddedTokenizer(_Tokenizer):
         return _PaddedCodes(
             codes={"rvq_0": audio[:, 0, ::2].to(torch.int64)},
             lengths=code_lengths,
+        )
+
+
+class _PaddedSemanticGlobalTokenizer(_Tokenizer):
+    def __init__(self) -> None:
+        super().__init__(
+            _Spec(("semantic", "global"), (32, 32), frame_rates=(50.0, None)),
+            lambda _audio, _rate: (_ for _ in ()).throw(
+                AssertionError("ordinary tokenize must not be called")
+            ),
+        )
+        self.padded_calls = 0
+
+    def tokenize_padded(
+        self,
+        audio: torch.Tensor,
+        sample_rate: int,
+        lengths: torch.Tensor,
+    ) -> _PaddedCodes:
+        del sample_rate, lengths
+        self.padded_calls += 1
+        return _PaddedCodes(
+            codes={
+                "semantic": audio[:, 0, :4].to(torch.int64),
+                "global": torch.arange(3, dtype=torch.int64).expand(audio.size(0), -1),
+            },
+            lengths={
+                "semantic": torch.tensor([2, 4], dtype=torch.int64),
+                "global": torch.tensor([3, 3], dtype=torch.int64),
+            },
         )
 
 
@@ -183,6 +213,21 @@ class AudioTokenizerProviderTest(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "exceed the code stream extent"):
             AudioTokenizerProvider(tokenizer, AudioView.STABLE).call_batch(batch)
+
+    def test_padded_capability_trims_each_stream_independently(self):
+        tokenizer = _PaddedSemanticGlobalTokenizer()
+        batch = _batch(
+            _sample(torch.tensor([1.0, 2.0, 3.0]), 16_000),
+            _sample(torch.tensor([4.0, 5.0, 6.0, 7.0]), 16_000),
+        )
+
+        outputs = AudioTokenizerProvider(tokenizer, AudioView.BICODEC).call_batch(batch)
+
+        self.assertEqual(tokenizer.padded_calls, 1)
+        self.assertEqual(tuple(outputs[0]["semantic"].shape), (2, 1))
+        self.assertEqual(tuple(outputs[0]["global"].shape), (3, 1))
+        self.assertEqual(tuple(outputs[1]["semantic"].shape), (4, 1))
+        self.assertEqual(tuple(outputs[1]["global"].shape), (3, 1))
 
     def test_provider_rejects_unsigned_streams(self):
         tokenizer = _Tokenizer(

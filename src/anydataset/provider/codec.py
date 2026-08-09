@@ -307,16 +307,16 @@ def _trimmed_token_views(
     lengths: object,
 ) -> tuple[_TokenView, ...]:
     batch_size = streams[spec.names[0]].size(0)
-    maximum = min(stream.size(1) for stream in streams.values())
-    valid_lengths = _code_lengths(
+    stream_lengths = _stream_lengths(
         lengths,
+        names=spec.names,
+        streams=streams,
         batch_size=batch_size,
-        maximum=maximum,
     )
     outputs: list[_TokenView] = []
-    for index, length in enumerate(valid_lengths):
+    for index in range(batch_size):
         sample_streams = {
-            name: stream[index : index + 1, :length].contiguous()
+            name: stream[index : index + 1, : stream_lengths[name][index]].contiguous()
             for name, stream in streams.items()
         }
         values = _token_views(sample_streams, spec)
@@ -326,21 +326,52 @@ def _trimmed_token_views(
     return tuple(outputs)
 
 
+def _stream_lengths(
+    value: object,
+    *,
+    names: tuple[str, ...],
+    streams: Mapping[str, torch.Tensor],
+    batch_size: int,
+) -> dict[str, tuple[int, ...]]:
+    if isinstance(value, Mapping):
+        if set(value) != set(names):
+            raise ValueError("Padded audio code lengths must match code_spec streams.")
+        return {
+            name: _code_lengths(
+                value[name],
+                batch_size=batch_size,
+                maximum=streams[name].size(1),
+                name=name,
+            )
+            for name in names
+        }
+    shared = _code_lengths(
+        value,
+        batch_size=batch_size,
+        maximum=min(stream.size(1) for stream in streams.values()),
+        name="streams",
+    )
+    return {name: shared for name in names}
+
+
 def _code_lengths(
     value: object,
     *,
     batch_size: int,
     maximum: int,
+    name: str,
 ) -> tuple[int, ...]:
     if not isinstance(value, torch.Tensor) or value.ndim != 1:
-        raise ValueError("Padded audio code lengths must have shape [batch].")
+        raise ValueError(f"Padded audio code lengths for {name!r} must have shape [batch].")
     if value.numel() != batch_size:
-        raise ValueError("Padded audio code lengths must align with the code batch.")
+        raise ValueError(f"Padded audio code lengths for {name!r} must align with the code batch.")
     if value.dtype not in _SIGNED_INTEGER_DTYPES:
-        raise TypeError("Padded audio code lengths must contain signed integers.")
+        raise TypeError(f"Padded audio code lengths for {name!r} must contain signed integers.")
     lengths = tuple(int(length) for length in value.detach().cpu().tolist())
     if any(length <= 0 or length > maximum for length in lengths):
-        raise ValueError("Padded audio code lengths exceed the code stream extent.")
+        raise ValueError(
+            f"Padded audio code lengths for {name!r} exceed the code stream extent."
+        )
     return lengths
 
 
