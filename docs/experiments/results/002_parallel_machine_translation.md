@@ -7,7 +7,8 @@ Date: 2026-08-10
 - Host: Fudan `145`, two NVIDIA GeForce RTX 4090 D devices, `cuda:0` and
   `cuda:5`, both starting at 15 MiB used.
 - Runtime: shared `py312-cu129`, Torch 2.9.0+cu129, Transformers 4.57.3.
-- AnyDataset: implementation `50e1a7f`, benchmark `7496dda` on `main`.
+- AnyDataset: implementation `50e1a7f`, benchmark `7496dda`, token profiler
+  `854778d` on `main`.
 - Backend: `Qwen/Qwen3-0.6B` at revision
   `c1899de289a04d12100db370d81485cdf75e47ca`, bfloat16, deterministic decode,
   `max_new_tokens=32`, local shared cache only.
@@ -20,24 +21,36 @@ still varied from 11.7 to 15.0 seconds. End-to-end rates from these short runs
 therefore measure the complete process lifecycle but are not directly
 comparable as steady-state model rates.
 
+Token counts come from the actual materialized translations re-encoded by the
+pinned Qwen tokenizer. Prompt counts reconstruct the same chat template and
+provider batch boundaries; both unpadded and physically padded prompt totals
+are retained in each raw report. Generated-text tokens exclude the prompt and
+special tokens removed from the stored translation.
+
 ## Results
 
-All runs used 16-sample fragments. Provider throughput is per branch/device;
-controller throughput counts both branches and includes spawn, model load,
-generation, fragment commits, and teardown.
+All runs used 16-row fragments. Provider output throughput excludes model load;
+controller output throughput includes spawn, model load, generation, fragment
+commits, and teardown. Ranges list `en-zh` and `zh-en` branch values.
 
-| Batch | Rows / branch | Writers | Provider samples/s | Load / branch | Controller samples/s | First fragment | Torch peak / GPU | Device peak |
-| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 32 | 128 | 1 | 33.47-33.92 | 38.12-38.25 s | 5.34 | 43.80-43.82 s | 1.46 GiB | 1,993 MiB |
-| 64 | 128 | 1 | 63.91-64.65 | 14.90-15.00 s | 11.18 | 19.37 s | 1.79 GiB | 2,427 MiB |
-| 128 | 128 | 1 | 86.95-91.05 | 11.74-11.75 s | 13.21 | 16.33-16.37 s | 2.49 GiB | 3,307 MiB |
-| 256 | 256 | 1 | 158.29-164.22 | 14.97-14.98 s | 21.55 | 19.68-19.78 s | 3.83 GiB | 5,015 MiB |
-| 256 | 256 | 2 | 144.27-162.11 | 11.81-11.82 s | 24.63 | 16.97-17.13 s | 3.83 GiB | 5,015 MiB |
+| Batch | Rows / branch | Writers | Generated tokens | Output tokens/s / GPU | Aggregate provider output tokens/s | Controller output tokens/s | Torch peak / GPU |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 | 128 | 1 | 2,302 | 284-322 | 606 | 48.1 | 1.46 GiB |
+| 64 | 128 | 1 | 2,395 | 580-622 | 1,202 | 104.6 | 1.79 GiB |
+| 128 | 128 | 1 | 2,304 | 795-806 | 1,601 | 118.9 | 2.49 GiB |
+| 256 | 256 | 1 | 4,867 | 1,473-1,590 | 3,063 | 204.9 | 3.83 GiB |
+| 256 | 256 | 2 | 4,867 | 1,449-1,454 | 2,903 | 234.1 | 3.83 GiB |
 
-Batch 256 is the highest-throughput point tested. The two devices provided
-about 322 generated samples/s of aggregate provider service capacity. Device
-utilization peaked at 80-87%; lifecycle means are intentionally low because
-model loading dominates these bounded runs.
+Batch 256 is the highest provider output-token throughput point tested. Its
+branches stored 2,296 and 2,571 generated tokens, or 8.97 and 10.04 tokens per
+row. Together they processed 31,972 unpadded prompt tokens (34,304 after batch
+padding) and 4,867 generated-text tokens. Dividing padded prompt plus generated
+tokens by controller time gives 1,649 token-equivalents/s, but this diagnostic
+must not be treated as equivalent to autoregressive output tokens/s.
+
+Device utilization peaked at 80-87%; lifecycle means are intentionally low
+because model loading dominates these bounded runs. Batch 256 reached about
+5,015 MiB of total device memory and 3.83 GiB in the Torch allocator.
 
 The one-writer batch-256 run reported 0.70-0.81 seconds of writer backpressure.
 Two writers reduced that counter to 0.47-0.62 seconds, but removing provider
@@ -66,15 +79,17 @@ At batch 256 the live reader saw its first row at 19.68-19.78 seconds and
 finished both 256-row branches at 21.41-21.65 seconds. Committed-row median
 latency was 1.13-1.17 ms and p95 was about 80 ms, including waits at fragment
 boundaries. The sealed flat collection then opened in 0.15 seconds, contained
-512 qualified samples in catalog order, and scanned at 1,088 samples/s.
+all 512 qualified rows in catalog order, and scanned 13,287 stored source plus
+generated-text tokens in 0.47 seconds (about 28,228 text tokens/s).
 
 ## Recommendation
 
 For this model and 24 GiB device class, start production with `batch_size=256`,
 `fragment_samples=16`, `write_workers=1`, and a large `max_new_samples` bound so
-one model load is amortized over substantial work. Batch 128 is the lower-memory
-alternative when a smaller provider call and lower transient memory are more
-important than maximum service throughput.
+one model load is amortized over substantial work. This setting delivered the
+highest measured generated-text token throughput, not merely the highest row
+rate. Batch 128 is the lower-memory alternative when a smaller provider call
+and lower transient memory are more important than maximum service throughput.
 
 A fragment cannot become visible until the provider call containing it returns.
 `fragment_samples=16` bounds durable publication and live-read increments, but
