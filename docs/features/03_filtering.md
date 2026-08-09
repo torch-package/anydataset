@@ -115,32 +115,6 @@ with decisions.open_live() as live:  # 增长视图：持续观察新发布窗�
 decisions，默认 label 是 `accept`。每个发布 window 保持输入 count、order 和 `sample_id`；
 selection 是 terminal 的，可能返回更少样本。
 
-### FilterRun（兼容入口）
-
-`FilterRule.open_run()` 返回 `FilterRun`，其 `dataset` 是 `open_live()` 的兼容前身，后台
-扫描在同一进程内进行（`FilterRule.open()` 保留为 deprecated 兼容别名）：
-
-```python
-from anydataset.filter import FilterDecision, FilterRule, FilterRunStatus
-
-run = rule.open_run(
-    dataset_factory=dataset_factory,
-    labels="accept",
-    device="cpu",
-)
-train = run.dataset
-first = train[0]  # 只等待解析该位置所需的 decisions
-train = run.wait()  # 等待完整 decision coverage
-assert run.status is FilterRunStatus.COMPLETE
-run.close()
-```
-
-`FilterRun` 暴露：`dataset`（live ordered intersection）、`status`
-（`RUNNING`/`COMPLETE`/`FAILED`）、`wait()`、`close()`，以及等价于 `close()` 的
-context-manager 生命周期。规则 factory 在真正执行 predicate 的进程内调用；冷
-`open_run()` 立即启动扫描，ready 兼容 cache 返回完整 run 而不构造 predicate。新代码
-优先使用 `bind()` + `open()`/`open_live()`。
-
 ## 缓存与 identity
 
 filter cache 写在 `$ANYDATASET_HOME/cache/filters/<dataset_id>/<rule_id>`。
@@ -224,13 +198,13 @@ partition index 文件按 `max_shard_samples`（默认 1,000,000）分片，避�
 
 | 读取视图 | 语义 | 过滤侧 | 物化侧对应 | 适用 |
 | --- | --- | --- | --- | --- |
-| **快照视图** | 打开时刻固定前缀，长度不变；重开/重载见新提交 | `DecisionView.open()`（`load()` 保留为 deprecated 别名） | `ViewMaterializer.open()` | 标准训练（epoch 边界刷新）、需要稳定长度 |
-| **增长视图** | 打开后持续观察提交，长度只增不减；读取端始终看到所有已提交前缀 | `DecisionView.open_live()`（`FilterRule.open_run()`/`FilterRun` 是它的兼容前身） | `ViewMaterializer.open_live()` | 持续消费：增量训练、在线评估、监控 |
+| **快照视图** | 打开时刻固定前缀，长度不变；重开/重载见新提交 | `DecisionView.open()` | `ViewMaterializer.open()` | 标准训练（epoch 边界刷新）、需要稳定长度 |
+| **增长视图** | 打开后持续观察提交，长度只增不减；读取端始终看到所有已提交前缀 | `DecisionView.open_live()` | `ViewMaterializer.open_live()` | 持续消费：增量训练、在线评估、监控 |
 
 ```text
                 过滤 DecisionView             物化 ViewMaterializer
 生产            produce()                     produce()
-快照读取        open()（原 load()）            open()
+快照读取        open()                       open()
 增长读取        open_live()                   open_live()
 状态            status()                      status()
 标签选择        select()                      —
@@ -239,15 +213,15 @@ partition index 文件按 `max_shard_samples`（默认 1,000,000）分片，避�
 生产侧两侧对称：`produce()` 是唯一生产入口，每个调用原子发布至多下一个缺失窗口。
 `open()` 固定已发布前缀；`open_live()` 观察增长，未提交后缀是 unresolved，不是 reject。
 `select()` 用不同 terminal label 复用同一批已发布 decisions，默认 label 是 `accept`。
-`FilterRule.open_run()`/`FilterRun` 保留为兼容路径，新代码使用 `open_live()`。
 
 **方法名语义全局统一**：`open()` 在任何类上都表示快照视图（固定前缀），`open_live()`
-在任何类上都表示增长视图——不因类而异。`FilterRule.open()` 因此不再承担增长语义，改名为
-`open_run()` 并保留 `open()` 为 deprecated 兼容别名。
+在任何类上都表示增长视图——不因类而异。过滤侧唯一入口是 `FilterRule.bind()` + 
+`DecisionView.open()` / `open_live()`；物化侧唯一入口是 `ViewMaterializer.open()` /
+`open_live()`。
 
 ### 快照视图：open()
 
-`open()`（原 `load()`）读取调用时可见的**最长连续已发布前缀**（= 所有已提交 decision
+`open()` 读取调用时可见的**最长连续已发布前缀**（= 所有已提交 decision
 fragments 的拼接）：
 
 - 已打开的 reader 永不增长；重开才能看到更新的 watermark。
@@ -267,25 +241,6 @@ fragments 的拼接）：
 - `wait_until(count, timeout=None)`：显式等待至少 `count` 个样本已提交，供调用方先
   wait 再进入稳定读取。
 - 读取期间若产生新的已发布窗口立即可见；写入端私有尾部永不暴露。
-
-### FilterRun（兼容前身）
-
-`FilterRule.open_run()`（`FilterRule.open()` 保留为 deprecated 兼容别名）返回的
-`run.dataset` 是 `open_live()` 的兼容前身：后台扫描在同一进程内进行，dataset 在扫描期间
-即可读：
-
-- 未知 decision 是 unresolved state，不是 reject。
-- 正索引访问只等待解析该返回位置所需的 decisions；已提交 chunks 立即可见。
-- `len()`、负索引、完整 selected-index 列表和 shuffle planning 需要完整 ordered
-  selection，因此等待全量扫描完成。
-- 在线 run 把已完成 decision chunk 先写成不可变 Arrow IPC `(index, label)` fragment，
-  再发布给 live selection。Arrow fragment 只承载紧凑 control-plane 行，不是 canonical
-  sample payload，也不改变 store 的 Parquet-manifest/tar-payload 契约；最终 ready
-  generation 仍是 Parquet partition/metrics。
-- 写或扫描失败是 sticky；已完成的 Arrow chunks 保留用于诊断。
-
-`FilterRun` 的同一进程 live 视图保留用于历史兼容；跨进程或需要显式 timeout 的持续消费
-使用 `open_live()`。
 
 ### RejectReplaceDataset 在线替换
 

@@ -5,14 +5,12 @@ A filter materializes one decision for every sample in a complete
 shrink the input of a later transform. Selected labels become a `SelectionView`
 only at the returned dataset boundary.
 
-The dynamic entrance is `FilterRule.open_run()` (deprecated alias `FilterRule.open()`;
-new code should use `FilterRule.bind()` + `DecisionView.open()` / `open_live()`).
-It returns a `FilterRun` whose
-`dataset` is usable while the full-universe predicate scan continues in the
-background:
+The recommended entrance separates explicit production from the two read
+views, mirroring `ViewMaterializer.open()` / `open_live()` / `produce()`:
 
 ```python
-from anydataset.filter import FilterDecision, FilterRule, FilterRunStatus
+from anydataset.filter import FilterDecision, FilterRule
+
 
 def quality_factory():
     return lambda sample: "review" if needs_review(sample) else is_good(sample)
@@ -27,36 +25,30 @@ rule = FilterRule(
     quality_factory,
     version="parse-v3",
 )
-run = rule.open_run(  # FilterRule.open() is the deprecated alias
+decisions = rule.bind(
     dataset_factory=dataset_factory,
     labels="accept",
-    device="cpu",
+    max_new_samples=100_000,
 )
-train = run.dataset
-first = train[0]  # waits only for decisions needed to resolve this position
-train = run.wait()  # waits for complete decision coverage
-assert run.status is FilterRunStatus.COMPLETE
-run.close()
+status = decisions.produce(device="cpu", batch_size=1024, num_workers=2)
+with decisions.open() as train:      # snapshot view: fixed published prefix
+    first = train[0]
+with decisions.open_live() as live:  # live view: growing prefix, warn-and-wait
+    first = live[0]
 ```
 
 The rule factory is called inside the process that executes the predicate. The
 predicate receives the full canonical `Sample` produced by the current stage's
-complete universe. A cold `open()` starts the scan immediately. A ready
-compatible cache returns a complete run without constructing the predicate.
+complete universe.
 
-`FilterRun` exposes:
-
-- `dataset`: the live ordered intersection of upstream selections and the new
-  selected labels;
-- `status`: `RUNNING`, `COMPLETE`, or `FAILED`;
-- `wait()`: wait for complete decision coverage and return `dataset`;
-- `close()`: wait, release the generation lease, and re-raise any sticky error;
-- context-manager lifecycle equivalent to `close()`.
-
-Unknown decisions are unresolved state, not reject. Positive indexed access
-waits only for the decisions needed to identify that returned position. `len()`,
-negative indexing, complete selected-index listing, and shuffle planning require
-the complete ordered selection and therefore wait for the full scan.
+Snapshot view `open()` pins the longest contiguous published decision prefix
+visible at the call: an already opened reader never grows, and reopening sees a
+newer watermark. Live view `open_live()` re-checks publications before each
+access: `len()` returns the current published selection count, indexing past the
+published watermark emits a `RuntimeWarning` and blocks until the producer
+publishes that position (optional `timeout`), and `wait_until(count, timeout)`
+waits explicitly. Both views only see committed decisions; the private writer
+tail is never exposed. Unknown decisions are unresolved state, not reject.
 
 The existing blocking API remains available for compatibility:
 
@@ -70,11 +62,8 @@ filtered = rule.apply(
 
 `FilterRule.apply()` blocks until the canonical Parquet generation is ready and
 returns the historical `FilteredDataset` surface, including metrics and apply
-reports. `FilterRule.open_run()`/`FilterRun` is the compatibility entrance for
-background same-process scans whose live prefix grows during the run
-(`FilterRule.open()` is the deprecated alias).
-Snapshot-backed pipelines should use `bind()` with explicit `produce()` calls,
-then read through `DecisionView.open()` (fixed-prefix snapshot) or
+reports. Snapshot-backed pipelines should use `bind()` with explicit `produce()`
+calls, then read through `DecisionView.open()` (fixed-prefix snapshot) or
 `DecisionView.open_live()` (growing prefix). That two-view contract is identical
 to `ViewMaterializer.open()`/`open_live()`/`produce()` and is described in the
 [filtering module](features/03_filtering.md#一边生成一边读取).
@@ -164,14 +153,16 @@ provenance. A `SelectionView` contributes its universe, not its selected labels.
 Consequently a materializer input or provider version change selects a new
 filter cache through universe provenance, while a different selection does not.
 
-For a mutable or application-owned input, pass a non-empty `input_id`:
+For a mutable or application-owned input, pass a non-empty `input_id` to
+`bind()` (and the blocking `apply`):
 
 ```python
-run = rule.open_run(  # FilterRule.open() is the deprecated alias
+decisions = rule.bind(
     dataset_factory=dataset_factory,
+    labels="accept",
     input_id="base-plus-local-annotations-v3",
 )
-run.close()
+status = decisions.produce(device="cpu")
 ```
 
 `input_id` is the caller-managed semantic version of the complete universe
@@ -185,10 +176,10 @@ identity. When those values do not match, the rule is recomputed.
 `partitions.json` stores labels, counts, and Parquet shard names. Each partition
 row stores an index in the current universe's coordinate system; it is not a
 cross-transform lineage key. Selection rebasing uses `sample_id` instead.
-`FilterRule.open_run/apply(..., max_shard_samples=...)` (or the deprecated
-`open` alias) controls the maximum number of indices written to one shard; the
+`FilterRule.apply(..., max_shard_samples=...)`
+controls the maximum number of indices written to one shard; the
 default is
-1,000,000. `FilterRule.open_run/apply(..., commit_samples=...)` controls how many
+1,000,000. `FilterRule.apply(..., commit_samples=...)` controls how many
 samples are scanned before one in-memory label batch is committed to the shard
 writer; the default is 100,000. Cache construction writes those bounded batches
 incrementally, so it does not need to hold every accepted index in one Python
@@ -197,14 +188,6 @@ resume directory and replays them into the final cache after all samples are
 covered. `write_workers` controls background fragment writer threads; the
 default is one writer so predicate execution can overlap with parquet writes.
 `write_prefetch` bounds pending write jobs.
-
-During a live `FilterRun`, every completed decision chunk is also written as an
-immutable Arrow IPC file before it becomes visible to the live selection. These
-Arrow files contain only compact `(index, label)` control-plane rows. They are
-not canonical sample payloads and do not replace the final Parquet partition and
-metrics generation. A write or scan failure is sticky; completed Arrow chunks
-remain available for diagnosis. Canonical resume and publication still use the
-versioned filter-resume metadata and Parquet generation contract.
 
 Each completed cache is published as a new immutable generation. The writer
 first atomically renames the completed generation into `generations/`, then
@@ -250,7 +233,7 @@ multi-device runs, each worker also writes lifecycle and failure details under
 `$ANYDATASET_HOME/logs/<timestamp>-<pid>/filter/part-xxxxx.log`; rank 0 mirrors
 ordinary lifecycle logs to stdout and errors to stderr.
 
-`FilterRule.open_run/apply(..., device="auto")` resolves all visible CUDA devices, or CPU
+`FilterRule.apply(..., device="auto")` resolves all visible CUDA devices, or CPU
 when CUDA is unavailable. One resolved device runs in the calling process;
 multiple devices start one worker per device using
 `Runtime.process_start_method`, which defaults to `"spawn"`. Pass `device="cpu"`
@@ -282,11 +265,12 @@ def dataset_factory():
     return build_dataset()
 
 
-run = rule.open_run(  # FilterRule.open() is the deprecated alias
+decisions = rule.bind(
     dataset_factory=dataset_factory,
-    device=("cuda:0", "cuda:1"),
+    labels="accept",
+    input_id="logical-materialization-v1",
 )
-run.close()
+status = decisions.produce(device=("cuda:0", "cuda:1"))
 ```
 
 Both `dataset_factory` and the predicate factory stored in `FilterRule` should

@@ -35,8 +35,8 @@ Use these paths for application code:
   extension contracts are listed below.
 - `anydataset.filter`: cached filter rules, published-prefix `DecisionView` /
   `DecisionStatus`, scalar and batch filter predicate contracts, explicit
-  blocking apply reports, online reject / replace filtering, compatibility
-  `FilterRun` / `FilterRunStatus`, filter decisions, and cleanup entry points.
+  blocking apply reports, online reject / replace filtering, filter decisions,
+  and cleanup entry points.
 - `anydataset.store`: canonical store writing; view, modality, and complete-sample
   materializers and provider protocols; scalar and batch transform types;
   materialization status and the fixed-prefix snapshot-backed map-style datasets
@@ -99,14 +99,11 @@ sees the private writer tail, and an already opened snapshot view never grows; a
 later `open()` sees a newer committed watermark. Every published window preserves
 input count, order, and `sample_id`; selection is terminal and may return fewer
 samples. `select()` changes labels without rerunning predicates, and the default
-label is `accept`. `DecisionView.load()` remains a deprecated compatibility alias
-for `open()`.
+label is `accept`.
 
-`FilterRule.open_run()` starts a `FilterRun` whose live selection grows while
-decisions materialize in background (same-process compatibility mode);
-`FilterRule.open()` remains a deprecated alias for `open_run()`, and
-`FilterRule.apply()` is the blocking compatibility surface. New snapshot-backed
-resources should use `bind()` and explicit producer calls, then read through
+`FilterRule.bind()` returns a `DecisionView`; `FilterRule.apply()` is the
+blocking compatibility surface. Snapshot-backed resources should use `bind()` and
+explicit producer calls, then read through
 `DecisionView.open()` (snapshot) or `DecisionView.open_live()` (growing prefix).
 
 `ViewMaterializer.open()` is a read-only snapshot consumer entrance. It opens a
@@ -185,8 +182,8 @@ Do not depend on these paths from user code:
 - Concrete dataset helpers embedded in presets, such as FSD50K parser/load
   helpers, unless they are explicitly exported from `anydataset.presets`.
 - `anydataset.filter.cache.*`, `anydataset.filter.runtime.*`, and the concrete
-  `anydataset.filter.live` implementation module. Import `FilterRun` and
-  `FilterRunStatus` from `anydataset.filter`.
+  `anydataset.filter.live` implementation module are internal filter plumbing
+  and are not public API.
 - `anydataset.store.config`, `anydataset.store.jsonio`,
   `anydataset.store.paths`, `anydataset.store.reader`,
   `anydataset.store.manifest.*`, `anydataset.store.materialize.*`,

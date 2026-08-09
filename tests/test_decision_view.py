@@ -156,22 +156,6 @@ def test_plain_map_dataset_is_one_logical_snapshot(
         assert [_value(sample) for sample in accepted] == [0, 2]
 
 
-def test_load_alias_is_deprecated_and_matches_open(
-    tmp_path: Path,
-    monkeypatch,
-) -> None:
-    monkeypatch.setenv("ANYDATASET_HOME", str(tmp_path / "home"))
-    view = FilterRule("parity", _rule_factory).bind(dataset_factory=_source)
-    view.produce(device="cpu")
-
-    with pytest.warns(FutureWarning, match="DecisionView.load"):
-        first_prefix = view.load()
-    try:
-        assert [_value(sample) for sample in first_prefix] == [0, 2]
-    finally:
-        first_prefix.close()
-
-
 def test_open_live_grows_with_publications(
     tmp_path: Path,
     monkeypatch,

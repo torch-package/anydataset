@@ -85,7 +85,7 @@ batch = next(iter(dataloader))
 | --- | --- |
 | [1. 数据集与 cost-aware dataloader](docs/features/01_dataset_dataloader.md) | 核心数据模型（`Spec`/`Source`/`Preset`/`Sample`/`Schema`/`View`/`Meta`）、`DatasetUniverse` 与 `SelectionView`、source 注册、cost-aware 动态 batch、DDP 规划同步、schema collate。 |
 | [2. 物化](docs/features/02_materialization.md) | store 格式与写入、view 转换物化（`ViewMaterializer`、`SampleMaterializer`）、模态增加物化（`ModalityMaterializer`、speaker 条件）、可续跑 fragment 流水线，以及两种对齐读取视图的一边生成一边读取：`open()`（固定快照）与 `open_live()`（增长前缀，警告+等待）。 |
-| [3. 过滤](docs/features/03_filtering.md) | predicate 契约、过滤入口（`apply` / `bind`+`produce` 配合 `open()` / `open_live()`，legacy `FilterRun`）、decision cache identity 与 generation、质量规则，以及与物化对齐的一边生成一边读取和 `RejectReplaceDataset`。 |
+| [3. 过滤](docs/features/03_filtering.md) | predicate 契约、过滤入口（`apply` / `bind`+`produce` 配合 `open()` / `open_live()`）、decision cache identity 与 generation、质量规则，以及与物化对齐的一边生成一边读取和 `RejectReplaceDataset`。 |
 
 其他专题文档：
 

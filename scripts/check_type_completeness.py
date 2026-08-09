@@ -26,7 +26,7 @@ class TypeCounts:
         return self.ambiguous + self.unknown
 
 
-BASELINE = TypeCounts(known=2183, ambiguous=23, unknown=167)
+BASELINE = TypeCounts(known=2173, ambiguous=23, unknown=158)
 
 
 def main() -> None:

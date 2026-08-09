@@ -250,8 +250,6 @@ def test_filter_public_api_boundary() -> None:
             "FilterLabel",
             "FilterPredicate",
             "FilterRule",
-            "FilterRun",
-            "FilterRunStatus",
             "RejectReplaceDataset",
             "cleanup_filter_generations",
         ],

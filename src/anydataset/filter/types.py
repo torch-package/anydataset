@@ -27,14 +27,6 @@ FilterLabel = Union[bool, str, Enum]
 _Index = Sequence[int]
 
 
-class FilterRunStatus(str, Enum):
-    """Lifecycle state of one online filter materialization."""
-
-    RUNNING = "running"
-    COMPLETE = "complete"
-    FAILED = "failed"
-
-
 def validate_metrics(metrics: object) -> dict[str, JsonValue]:
     if not isinstance(metrics, Mapping):
         raise TypeError("filter decision metrics must be a mapping.")

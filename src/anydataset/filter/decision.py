@@ -271,20 +271,6 @@ class DecisionView:
             poll_interval=poll_interval,
         )
 
-    def load(self) -> SelectionView:
-        """Deprecated alias for :meth:`open`.
-
-        Kept for compatibility; new code should call ``open`` so that ``open``
-        everywhere means the fixed-prefix snapshot view.
-        """
-
-        warnings.warn(
-            "DecisionView.load() is deprecated; use DecisionView.open().",
-            FutureWarning,
-            stacklevel=2,
-        )
-        return self.open()
-
 
 @dataclass(frozen=True)
 class _OpenedDatasetFactory:

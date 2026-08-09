@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import warnings
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
@@ -38,7 +37,6 @@ from .types import (
 )
 
 if TYPE_CHECKING:
-    from .live import FilterRun
     from .decision import DecisionView
 
 # Keep the historical pickle entry points importable from this module.
@@ -149,48 +147,6 @@ class FilterRule:
             rule_id=self.rule_id,
             version=self.version,
             content_id=self.content_id,
-            dataset_factory=dataset_factory,
-            labels=labels,
-            **apply_kwargs,
-        )
-
-    def open_run(
-        self,
-        *,
-        dataset_factory: DatasetFactory,
-        labels: FilterLabel | Sequence[FilterLabel] | None = None,
-        **apply_kwargs: Unpack[FilterApplyKwargs],
-    ) -> FilterRun:
-        """Start a live selection while decisions materialize in background."""
-
-        from .live import open_filter
-
-        return open_filter(
-            self,
-            dataset_factory=dataset_factory,
-            labels=labels,
-            options=apply_options(apply_kwargs),
-        )
-
-    def open(
-        self,
-        *,
-        dataset_factory: DatasetFactory,
-        labels: FilterLabel | Sequence[FilterLabel] | None = None,
-        **apply_kwargs: Unpack[FilterApplyKwargs],
-    ) -> FilterRun:
-        """Deprecated alias for :meth:`open_run`.
-
-        Kept for compatibility; new code should call ``open_run`` so that
-        ``open`` everywhere means the fixed-prefix snapshot view.
-        """
-
-        warnings.warn(
-            "FilterRule.open() is deprecated; use FilterRule.open_run().",
-            FutureWarning,
-            stacklevel=2,
-        )
-        return self.open_run(
             dataset_factory=dataset_factory,
             labels=labels,
             **apply_kwargs,
