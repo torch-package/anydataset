@@ -33,7 +33,7 @@ from anydataset import (
     Spec,
     register_source,
 )
-from anydataset._compat import StrEnum
+from enum import StrEnum
 from anydataset._runtime.resume import CompactIndexes
 from anydataset.filter import (
     FilterDecision,

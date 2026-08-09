@@ -82,18 +82,9 @@ def _read_project(root: Path) -> dict[str, object]:
 
 
 def _toml_loads(text: str) -> dict[str, object]:
-    if sys.version_info >= (3, 11):
-        import tomllib
+    import tomllib
 
-        return tomllib.loads(text)
-    try:
-        import tomli
-    except ModuleNotFoundError as exc:
-        raise RuntimeError(
-            "tomli is not installed; install the dev extra before running "
-            "release checks on Python < 3.11."
-        ) from exc
-    return tomli.loads(text)
+    return tomllib.loads(text)
 
 
 def _clean_build_outputs(root: Path) -> None:

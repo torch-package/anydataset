@@ -6,7 +6,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
 
-from ..._compat import strict_zip
 from ..._runtime.parallel import StartMethod
 from ..._runtime.performance import PipelineWorkerStats
 from ..._runtime.progress import Progress, ProgressWriter, put_progress
@@ -332,7 +331,7 @@ class FragmentBatchWriter:
             )
         )
         validate_batch_outputs(outputs, len(samples))
-        return tuple(strict_zip(indexes, outputs))
+        return tuple(zip(indexes, outputs, strict=True))
 
     def _output_sink(self) -> FragmentOutputSink:
         return FragmentOutputSink(

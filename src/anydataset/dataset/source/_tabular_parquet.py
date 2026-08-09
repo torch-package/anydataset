@@ -23,7 +23,6 @@ from pyarrow.csv import ParseOptions  # pyright: ignore[reportPrivateImportUsage
 from pyarrow.csv import ReadOptions  # pyright: ignore[reportPrivateImportUsage]
 from pyarrow.csv import open_csv as read_csv  # pyright: ignore[reportPrivateImportUsage]
 
-from ..._compat import strict_zip
 from ..._runtime.logging import write_info
 from ..._runtime.parallel import multiprocessing_context
 from ..._runtime.sharding import validate_shard
@@ -201,7 +200,7 @@ def read_cache(
     if not isinstance(records, list) or len(records) != len(sources):
         return None
     validated = []
-    for source, record in strict_zip(sources, records):
+    for source, record in zip(sources, records, strict=True):
         if not isinstance(record, Mapping) or not valid_record(
             source,
             record,
@@ -587,7 +586,7 @@ def iter_part_shard(
             rows = read_group(part.path, row_group, offsets)
             if len(rows) != len(offsets):
                 raise RuntimeError("Parquet shard row selection returned wrong count.")
-            for offset, row in strict_zip(offsets, rows):
+            for offset, row in zip(offsets, rows, strict=True):
                 yield group_start + offset, row
 
 

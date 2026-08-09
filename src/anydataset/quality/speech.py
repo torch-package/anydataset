@@ -7,7 +7,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from math import isfinite
 import unicodedata
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import Any, Protocol
 
 import torch
 from torch import Tensor
@@ -17,8 +17,10 @@ from ..filter.types import JsonValue
 from ..types import AudioItem, AudioView, Modality, Role, Sample, TextItem, TextView
 from .rules import QualityLabel
 
-if TYPE_CHECKING:
-    from ..provider.codec import CodecProvider
+
+class _CodecProvider(Protocol):
+    output: AudioView
+    codec: Any
 
 
 class SpeechEvaluatorProtocol(Protocol):
@@ -68,7 +70,7 @@ class SpeechQuality:
     profile: SpeechQualityProfile = field(default_factory=SpeechQualityProfile)
     evaluator: SpeechEvaluatorProtocol | None = None
     decode_options: Mapping[str, Any] = field(default_factory=dict)
-    codec_provider: CodecProvider | None = None
+    codec_provider: _CodecProvider | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.decode_options, Mapping):
@@ -278,7 +280,7 @@ def _sample_rate(value: object) -> int:
 
 
 def _decode(
-    provider: CodecProvider,
+    provider: _CodecProvider,
     inputs: Sequence[_CodecInput],
 ) -> tuple[Tensor, ...]:
     if not inputs:

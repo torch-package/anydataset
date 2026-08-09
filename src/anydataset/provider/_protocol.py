@@ -2,13 +2,12 @@ from __future__ import annotations
 
 import traceback
 from dataclasses import dataclass
-from enum import auto
+from enum import StrEnum, auto
 from multiprocessing import AuthenticationError
 from multiprocessing.connection import Listener
 from pathlib import Path
 from typing import Any, Union
 
-from .._compat import StrEnum
 from .._runtime.devices import clear_cuda_cache, release_exception
 
 ProviderAddress = Union[str, Path, tuple[str, int]]

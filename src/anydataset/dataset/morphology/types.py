@@ -6,9 +6,6 @@ from enum import Enum, auto
 import torch
 from torch import Tensor
 
-from ..._compat import strict_zip
-
-
 class Morphology(Enum):
     """Top-level sample shape for audio-task loaders."""
 
@@ -114,7 +111,7 @@ class SpeechGridBatch:
         if len(self.speaker_ids) != batch or len(self.texts) != batch:
             raise ValueError("speaker_ids and texts must have length equal to batch.")
         for index, (speakers, sample_texts) in enumerate(
-            strict_zip(self.speaker_ids, self.texts)
+            zip(self.speaker_ids, self.texts, strict=True)
         ):
             _axis_labels(
                 speakers,

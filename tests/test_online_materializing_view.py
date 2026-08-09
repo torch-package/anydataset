@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
@@ -122,6 +123,36 @@ class _Provider:
         if samples is None:
             raise RuntimeError("provider state was not initialized")
         samples.append(index)
+        return {"semantic_codes": waveform.to(torch.int64) + 10}
+
+
+@dataclass
+class _BlockingProviderState:
+    second_started: threading.Event
+    release: threading.Event
+
+
+@dataclass(frozen=True)
+class _BlockingProviderFactory:
+    state: _BlockingProviderState
+
+    def __call__(self, device: str) -> _BlockingProvider:
+        return _BlockingProvider(self.state, device)
+
+
+@dataclass
+class _BlockingProvider:
+    state: _BlockingProviderState
+    device: str
+
+    output = AudioView.LONGCAT
+
+    def __call__(self, views: dict[Any, Any]) -> dict[str, torch.Tensor]:
+        waveform, _sample_rate = views[AudioView.WAVEFORM]
+        if int(waveform.item()) == 1:
+            self.state.second_started.set()
+            if not self.state.release.wait(timeout=5):
+                raise TimeoutError("test provider release timed out")
         return {"semantic_codes": waveform.to(torch.int64) + 10}
 
 
@@ -263,10 +294,10 @@ def test_producer_logs_shared_worker_and_run_performance(
     assert run["operation"] == "produce"
     assert run["target_samples"] == 2
     assert run["provider_samples"] == 2
-    assert run["publish_seconds"] >= 0.0
+    assert run["commit_seconds"] >= 0.0
 
 
-def test_provider_failure_does_not_expose_partial_fragment(tmp_path: Path) -> None:
+def test_provider_failure_keeps_committed_prefix_readable(tmp_path: Path) -> None:
     state = _SourceState(3)
     materializer = _materializer(tmp_path / "output", tmp_path / "staging")
 
@@ -279,12 +310,13 @@ def test_provider_failure_does_not_expose_partial_fragment(tmp_path: Path) -> No
 
     dataset = materializer.open(dataset_factory=_fail_factory)
     try:
-        assert len(dataset) == 0
+        assert len(dataset) == 1
+        assert _codes(dataset[0]) == 10
     finally:
         dataset.close()
 
 
-def test_resume_reuses_durable_fragments_and_publication_is_idempotent(
+def test_resume_continues_after_the_committed_watermark(
     tmp_path: Path,
 ) -> None:
     source = _SourceFactory(_SourceState(3))
@@ -304,13 +336,7 @@ def test_resume_reuses_durable_fragments_and_publication_is_idempotent(
         provider_factory=_ProviderFactory(resumed_state),
         max_new_samples=2,
     )
-    assert resumed.completed_samples == 1
-    assert resumed_state.samples == []
-    materializer.produce(
-        dataset_factory=source,
-        provider_factory=_ProviderFactory(resumed_state),
-        max_new_samples=2,
-    )
+    assert resumed.completed_samples == 3
     assert resumed_state.samples == [1, 2]
 
     unused = _ProviderState()
@@ -322,7 +348,48 @@ def test_resume_reuses_durable_fragments_and_publication_is_idempotent(
     assert unused.factories == 0
 
 
-def test_selection_projects_onto_published_prefix(tmp_path: Path) -> None:
+def test_reopen_observes_commits_before_producer_returns(tmp_path: Path) -> None:
+    materializer = _materializer(tmp_path / "output", tmp_path / "staging")
+    state = _BlockingProviderState(threading.Event(), threading.Event())
+    errors: list[BaseException] = []
+
+    initial = materializer.open(dataset_factory=_fail_factory)
+
+    def produce() -> None:
+        try:
+            materializer.produce(
+                dataset_factory=_SourceFactory(_SourceState(2)),
+                provider_factory=_BlockingProviderFactory(state),
+                max_new_samples=2,
+            )
+        except BaseException as error:
+            errors.append(error)
+
+    thread = threading.Thread(target=produce)
+    thread.start()
+    assert state.second_started.wait(timeout=5)
+
+    committed = materializer.open(dataset_factory=_fail_factory)
+    try:
+        assert len(initial) == 0
+        assert len(committed) == 1
+        assert _codes(committed[0]) == 10
+    finally:
+        state.release.set()
+        thread.join(timeout=5)
+        initial.close()
+        committed.close()
+
+    assert not thread.is_alive()
+    assert errors == []
+    complete = materializer.open(dataset_factory=_fail_factory)
+    try:
+        assert len(complete) == 2
+    finally:
+        complete.close()
+
+
+def test_selection_projects_onto_committed_prefix(tmp_path: Path) -> None:
     state = _SourceState(3, sealed=False)
     materializer = _materializer(tmp_path / "output", tmp_path / "staging")
     materializer.produce(
@@ -441,7 +508,7 @@ def test_legacy_ready_store_remains_readable_without_factories(tmp_path: Path) -
         dataset.close()
 
 
-def test_status_reads_only_published_catalog(tmp_path: Path) -> None:
+def test_status_reads_only_committed_catalog(tmp_path: Path) -> None:
     materializer = _materializer(tmp_path / "output", tmp_path / "staging")
     empty = materializer.status()
     assert (empty.expected_samples, empty.completed_samples, empty.sealed) == (None, 0, False)

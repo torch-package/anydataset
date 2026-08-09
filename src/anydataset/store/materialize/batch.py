@@ -9,7 +9,6 @@ from __future__ import annotations
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from typing import Any
 
-from ..._compat import strict_zip
 from ..._runtime.oom import OomCallback, iter_resilient_batch_outputs
 from ...dataset.collate import Batch, collate_fn
 from ...types.item import Item, Modality, Requirement, Role, Sample
@@ -68,7 +67,7 @@ def with_batch_view_provider(
         values_by_ref = {}
     for ref, values in values_by_ref.items():
         validate_batch_outputs(values, len(samples))
-        for index, (sample, value) in enumerate(strict_zip(samples, values)):
+        for index, (sample, value) in enumerate(zip(samples, values, strict=True)):
             outputs[index][ref] = with_view(sample[ref], output, value)
     yield from outputs
 

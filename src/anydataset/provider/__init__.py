@@ -4,7 +4,7 @@ from importlib import import_module
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from .codec import AudioTokenizerProvider, CodecProvider
+    from .codec import AudioTokenizerProvider
     from .glm4 import GLM4Provider
     from .longcat import LongCatProvider
     from .moss_tts import MossTTSProvider
@@ -13,7 +13,6 @@ if TYPE_CHECKING:
 
 __all__ = [
     "AudioTokenizerProvider",
-    "CodecProvider",
     "GLM4Provider",
     "LongCatProvider",
     "MossTTSProvider",
@@ -23,7 +22,6 @@ __all__ = [
 
 _PROVIDER_MODULES = {
     "AudioTokenizerProvider": ".codec",
-    "CodecProvider": ".codec",
     "GLM4Provider": ".glm4",
     "LongCatProvider": ".longcat",
     "MossTTSProvider": ".moss_tts",

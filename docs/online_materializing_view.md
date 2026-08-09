@@ -8,11 +8,11 @@ An online materialized view has two explicit roles:
 - `ViewMaterializer.produce()` is the only producer entrance.
 
 The physical output root is their coordination address. Entrances configured
-with the same root and compatible logical identity observe the same published
+with the same root and compatible logical identity observe the same committed
 object. They do not coordinate through a provider instance, process-local
 state, device policy, or a caller-visible update check.
 
-A consumer opens the catalog once and receives the logical prefix published at
+A consumer opens the catalog once and receives the logical prefix committed at
 that instant. Its length remains fixed for the dataset lifetime. Training code
 reopens the entrance at each epoch boundary and therefore sees the newest
 prefix without first asking whether the root changed.
@@ -80,8 +80,8 @@ with materializer.open(dataset_factory=source_factory) as dataset:
 ```
 
 `open()` never accepts a provider or device. `status()` also inspects only the
-published prefix and never constructs a provider. `produce()` owns device
-selection, model construction, staging writes, and publication.
+committed prefix and never constructs a provider. `produce()` owns device
+selection, model construction, staging writes, and commits.
 
 The selected catalog revision is fixed when `open()` returns. A concurrent
 producer may append later revisions, but an already opened dataset does not
@@ -92,7 +92,7 @@ observe them and does not need to synchronize with them.
 The producer materializes the complete map-style universe supplied by
 `dataset_factory`; caller selection does not change transform identity,
 coverage, or the physical root. If the public source is a `SelectionView`, its
-ordered `sample_id` lineage is projected onto the published output prefix only
+ordered `sample_id` lineage is projected onto the committed output prefix only
 at the consumer boundary.
 
 An unmaterialized source suffix is valid during projection. Unknown lineage,
@@ -100,7 +100,7 @@ duplicate lineage, or a selection row that is not in the source universe is an
 error. This preserves chains such as `filter -> synthesize -> filter ->
 tokenize`: each transform covers its complete stage universe, while the final
 consumer sees the ordered intersection of selections that already falls within
-the published prefix.
+the committed prefix.
 
 ## Identity
 
@@ -124,33 +124,36 @@ authoritative; callers must change it whenever source or provider semantics
 change.
 
 `sample_id` is the stable cross-stage lineage key. `sample_index` is only the
-dense ordinal within a universe or one physical delta store. Publication
+dense ordinal within a universe or one physical delta store. Each commit
 renumbers every segment locally while preserving each source `sample_id`.
 
 ## Producer execution
 
 Each `produce()` call holds `<root>/.producer.lock` for that bounded invocation.
-A second producer for the same root is rejected. The call publishes at most one
-snapshot and then returns. If computation is needed, one provider is constructed
-for the invocation and closed before return.
+A second producer for the same root is rejected. The call computes at most
+`max_new_samples` rows and may commit multiple internal segments before it
+returns. If computation is needed, one provider is constructed for the
+invocation and closed before return.
 
 Provider output first enters private resumable fragments. Only durable dense
-coverage can be published. One call computes at most `max_new_samples` missing
-rows and force-publishes that bounded prefix. If a failed earlier call already
-left durable unpublished coverage, the next call may publish that coverage and
-return without constructing a provider. Catalog writes are atomic, so consumers
-see either the previous complete catalog or the next complete catalog, never a
-partial entry.
+coverage can be committed. Once the next dense `commit_samples` range is
+durable, the committer appends an immutable segment and atomically advances the
+catalog watermark. One call computes at most `max_new_samples` missing rows,
+while every completed commit becomes visible to new readers immediately. If a
+failed call leaves a dense tail shorter than one commit interval, that tail
+remains private and the next call resumes it. Catalog writes are atomic, so
+consumers see either the previous catalog or the next complete catalog entry,
+never a partial entry.
 
-A failed provider run leaves its unpublished fragments private. A later run
+A failed provider run leaves only its uncommitted fragments private. A later run
 with compatible identity reuses durable coverage and computes only missing
 indexes. It may reopen the same input identity with a monotonically larger
 sample count and append the new suffix. Shrinking the input or changing its
 identity is rejected.
 
-If the source exposes `sealed=True` and complete coverage is published, the
+If the source exposes `sealed=True` and complete coverage is committed, the
 catalog is sealed. Ordinary map-style sources without a `sealed` property are
-also treated as fixed and sealed after complete publication. Only a source that
+also treated as fixed and sealed after complete commit. Only a source that
 explicitly exposes `sealed=False` remains appendable across producer runs.
 
 ## Consumer execution
@@ -188,14 +191,14 @@ consumption and `produce()` for generation.
 
 - Opening an uninitialized root returns length zero and performs no writes.
 - Opening the same compatible root returns the prefix named by its catalog.
-- A dataset opened before publication keeps its original length.
-- Reopening at the next epoch observes the latest published prefix.
-- Every snapshot store is an immutable delta, while the logical dataset is the
+- A dataset opened before a later commit keeps its original length.
+- Reopening at the next epoch observes the latest committed prefix.
+- Every committed segment is an immutable delta, while the logical dataset is the
   concatenation from index zero through the latest snapshot.
-- Provider failure cannot expose unpublished coverage.
-- Every producer call appends at most one snapshot; repeated calls advance the
-  prefix explicitly.
+- Provider failure cannot expose an uncommitted fragment.
+- Every commit interval advances the visible prefix; repeated calls continue
+  from the committed watermark.
 - Producer reruns reuse durable fragments and support append-only input growth.
 - A second producer and every identity mismatch fail explicitly.
-- Selection projection permits an unpublished source suffix but rejects unknown
+- Selection projection permits an uncommitted source suffix but rejects unknown
   or duplicate lineage.

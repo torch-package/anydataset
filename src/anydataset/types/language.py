@@ -1,9 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from enum import auto
-
-from .._compat import StrEnum
+from enum import StrEnum, auto
 
 
 class Lang(StrEnum):

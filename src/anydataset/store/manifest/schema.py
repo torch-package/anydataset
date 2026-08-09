@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, cast
 
-from ..._compat import StrEnum
+from enum import StrEnum
 from ..._immutable import Immutable
 from ...types.item import (
     Modality,

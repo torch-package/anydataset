@@ -12,7 +12,6 @@ from typing import Any, Literal, Optional, cast
 
 from torch.utils.data import DataLoader
 
-from ..._compat import strict_zip
 from ..._runtime.devices import Devices, resolve_devices
 from ..._runtime.logging import run_logs_dir, write_info, write_warning
 from ..._runtime.parallel import (
@@ -89,7 +88,7 @@ from .resume import (
 )
 from .snapshots import (
     SnapshotDataset,
-    SnapshotPublisher,
+    SnapshotCommitter,
     open_snapshot_dataset,
     producer_lock_path,
 )
@@ -303,7 +302,7 @@ class ViewMaterializer:
         dataset_factory: DatasetFactory | None = None,
         provider_factory: ProviderFactory | None = None,
     ) -> MaterializationStatus:
-        """Inspect the currently published consumer prefix without a provider."""
+        """Inspect the currently committed consumer prefix without a provider."""
 
         del provider_factory
         self._validate_online_contract()
@@ -313,7 +312,7 @@ class ViewMaterializer:
         if dataset_factory is not None:
             try:
                 source, source_view = _materialization_input(dataset_factory())
-                _validate_publishable_input(source)
+                _validate_materializable_input(source)
                 self._resolve_input_id(_materialization_identity_input(source))
                 expected = dataset_sample_count(
                     source,
@@ -378,7 +377,7 @@ class ViewMaterializer:
         try:
             source = source_factory()
             dataset, source_view = _materialization_input(source)
-            _validate_publishable_input(dataset)
+            _validate_materializable_input(dataset)
             if not can_select_indexes(dataset):
                 raise TypeError(
                     "Online materializing views require a map-style source dataset."
@@ -502,7 +501,7 @@ class ViewMaterializer:
         device: str = "cpu",
         max_new_samples: int | None = None,
     ) -> MaterializationStatus:
-        """Materialize and publish a bounded sample prefix under one producer lease."""
+        """Materialize a bounded sample prefix under one producer lease."""
 
         self._validate_online_contract()
         if not isinstance(device, str) or not device:
@@ -535,14 +534,13 @@ class ViewMaterializer:
         max_new_samples: int,
     ) -> MaterializationStatus:
         run_started = time.perf_counter()
-        publish_seconds = 0.0
         worker_summary: Mapping[str, object] | None = None
         dataset: Any | None = None
         source_view: SelectionView | None = None
         provider: MaterializerProvider | None = None
         try:
             dataset, source_view = _materialization_input(dataset_factory())
-            _validate_publishable_input(dataset)
+            _validate_materializable_input(dataset)
             if not can_select_indexes(dataset):
                 raise TypeError(
                     "Snapshot producers require a map-style source dataset."
@@ -572,40 +570,41 @@ class ViewMaterializer:
             schema = self.schema
             if schema is None:
                 raise RuntimeError("snapshot producer schema was not resolved.")
-            publisher = SnapshotPublisher(
+            commit_samples = self.commit_samples
+            if commit_samples is None:
+                raise RuntimeError("materializer commit_samples was not initialized.")
+            committer = SnapshotCommitter(
                 self.output_dir,
                 fragments_dir,
                 dataset_id=self._dataset_id,
                 split=self.split,
                 provenance=self._provenance,
                 schema=schema,
-                snapshot_samples=max_new_samples,
+                commit_samples=commit_samples,
                 max_shard_samples=self.max_shard_samples,
                 max_shard_bytes=self.max_shard_bytes,
                 completed=completed,
             )
-            published_before = publisher.sample_count
-            publish_started = time.perf_counter()
-            publisher.publish(force=True)
-            publish_seconds += time.perf_counter() - publish_started
-            if publisher.sample_count > published_before:
+            committed_before = committer.sample_count
+            committer.commit(force=True)
+            if committer.sample_count > committed_before:
                 if indexes_complete(completed, expected) and _input_is_sealed(dataset):
-                    publisher.seal()
+                    committer.seal()
                 status = MaterializationStatus(
                     output_dir=Path(self.output_dir).expanduser(),
                     expected_samples=expected,
-                    completed_samples=publisher.sample_count,
-                    sealed=publisher.catalog.sealed,
+                    completed_samples=committer.sample_count,
+                    sealed=committer.catalog.sealed,
                 )
                 self._log_run_summary(
                     expected=expected,
-                    resumed=published_before,
-                    run_samples=status.completed_samples - published_before,
+                    resumed=committed_before,
+                    run_samples=status.completed_samples - committed_before,
                     devices=(device,),
                     finalize=status.sealed,
                     elapsed=time.perf_counter() - run_started,
                     operation="produce",
-                    publish_seconds=publish_seconds,
+                    commit_seconds=committer.commit_seconds,
                 )
                 return status
             missing = tuple(
@@ -665,7 +664,7 @@ class ViewMaterializer:
                                     expected=expected,
                                     progress=progress,
                                     performance=performance,
-                                    on_fragment_complete=publisher.record,
+                                    on_fragment_complete=committer.record,
                                 )
                             finally:
                                 restore_environment(env)
@@ -686,7 +685,7 @@ class ViewMaterializer:
                                 sample_identity=dataset,
                                 progress=progress,
                                 performance=performance,
-                                on_fragment_complete=publisher.record,
+                                on_fragment_complete=committer.record,
                             )
                 except BaseException as exc:
                     worker_status = (
@@ -710,21 +709,19 @@ class ViewMaterializer:
                 split=self.split,
                 expected=expected,
             )
-            publish_started = time.perf_counter()
-            publisher.publish(force=True)
-            publish_seconds += time.perf_counter() - publish_started
+            committer.commit(force=True)
             if indexes_complete(completed, expected) and _input_is_sealed(dataset):
-                publisher.seal()
+                committer.seal()
             status = MaterializationStatus(
                 output_dir=Path(self.output_dir).expanduser(),
                 expected_samples=expected,
-                completed_samples=publisher.sample_count,
-                sealed=publisher.catalog.sealed,
+                completed_samples=committer.sample_count,
+                sealed=committer.catalog.sealed,
             )
             self._log_run_summary(
                 expected=expected,
-                resumed=published_before,
-                run_samples=status.completed_samples - published_before,
+                resumed=committed_before,
+                run_samples=status.completed_samples - committed_before,
                 devices=(device,),
                 finalize=status.sealed,
                 elapsed=time.perf_counter() - run_started,
@@ -736,7 +733,7 @@ class ViewMaterializer:
                     )
                 ),
                 operation="produce",
-                publish_seconds=publish_seconds,
+                commit_seconds=committer.commit_seconds,
             )
             return status
         finally:
@@ -791,7 +788,7 @@ class ViewMaterializer:
         dataset_factory: DatasetFactory,
         provider_factory: ProviderFactory,
     ) -> Path:
-        """Publish the currently completed dense prefix without closing the run."""
+        """Commit the currently completed dense prefix without closing the run."""
 
         target = Path(output_dir).expanduser()
         source = Path(self.output_dir).expanduser()
@@ -806,7 +803,7 @@ class ViewMaterializer:
             )
             dataset, source_view = _materialization_input(dataset_factory())
             try:
-                _validate_publishable_input(dataset)
+                _validate_materializable_input(dataset)
                 self._resolve_input_id(_materialization_identity_input(dataset))
                 expected = dataset_sample_count(dataset, context="snapshot")
                 expected_metadata = self._resume_metadata(
@@ -909,7 +906,7 @@ class ViewMaterializer:
             if source_view is not None
             else dataset_factory
         )
-        _validate_publishable_input(dataset)
+        _validate_materializable_input(dataset)
         self._resolve_input_id(_materialization_identity_input(dataset))
         expected = dataset_sample_count(dataset, context="resume")
         use_map_style_loader = can_select_indexes(dataset)
@@ -1032,7 +1029,7 @@ class ViewMaterializer:
             if source_view is not None
             else dataset_factory
         )
-        _validate_publishable_input(dataset)
+        _validate_materializable_input(dataset)
         self._resolve_input_id(_materialization_identity_input(dataset))
         expected = dataset_sample_count(dataset, context="resume")
         use_map_style_loader = can_select_indexes(dataset)
@@ -1235,16 +1232,16 @@ class ViewMaterializer:
             status = self._status(expected, completed)
             self._log_status(status)
             return status
-        publish_started = time.perf_counter()
+        commit_started = time.perf_counter()
         if parts:
             path = self._commit_parts(fragments_dir / ".parts")
         else:
             path = self._commit_fragments(fragments_dir, expected)
-        self._log_published(
+        self._log_committed(
             path,
             expected=expected,
             parts=parts,
-            publish_seconds=time.perf_counter() - publish_started,
+            commit_seconds=time.perf_counter() - commit_started,
         )
         return path
 
@@ -1294,7 +1291,7 @@ class ViewMaterializer:
         elapsed: float,
         worker_fields: Mapping[str, object] | None = None,
         operation: str = "write",
-        publish_seconds: float | None = None,
+        commit_seconds: float | None = None,
     ) -> None:
         worker_count = (
             0 if worker_fields is None else cast(int, worker_fields["worker_count"])
@@ -1328,8 +1325,8 @@ class ViewMaterializer:
                 "elapsed_seconds": elapsed,
                 **(
                     {}
-                    if publish_seconds is None
-                    else {"publish_seconds": publish_seconds}
+                    if commit_seconds is None
+                    else {"commit_seconds": commit_seconds}
                 ),
                 "wall_clock_samples_per_second": (
                     run_samples / elapsed if elapsed > 0 else 0.0
@@ -1374,19 +1371,19 @@ class ViewMaterializer:
         )
         return fields
 
-    def _log_published(
+    def _log_committed(
         self,
         path: Path,
         *,
         expected: int,
         parts: bool,
-        publish_seconds: float,
+        commit_seconds: float,
     ) -> None:
         write_info(
             "materializer",
-            "published materialized store: "
+            "committed materialized store: "
             f"path={path!s} expected={expected} parts={parts}",
-            event="materializer_published",
+            event="materializer_committed",
             fields={
                 "materializer": type(self).__name__,
                 "path": path,
@@ -1395,7 +1392,7 @@ class ViewMaterializer:
                 "dataset_id": self._dataset_id,
                 "expected": expected,
                 "parts": parts,
-                "publish_seconds": publish_seconds,
+                "commit_seconds": commit_seconds,
                 "batch_size": self.batch_size,
                 "commit_samples": self.commit_samples,
                 "max_shard_bytes": self.max_shard_bytes,
@@ -1778,7 +1775,7 @@ class ViewMaterializer:
         if self.keep_schema is None and self.schema is None:
             yield from outputs
             return
-        for source, output in strict_zip(sources, outputs):
+        for source, output in zip(sources, outputs, strict=True):
             yield self._output_sample(source, output)
 
     def _resilient_samples_with_batch_provider(
@@ -2129,8 +2126,8 @@ class MaterializingViewDataset(MapStyleABC):
                         for sample in sources
                     )
                 validate_batch_outputs(outputs, len(sources))
-                self._sink.submit(tuple(strict_zip(indexes, outputs)))
-            for lease, output in strict_zip(leases, outputs):
+                self._sink.submit(tuple(zip(indexes, outputs, strict=True)))
+            for lease, output in zip(leases, outputs, strict=True):
                 lease.complete(output)
             return outputs
         except BaseException as exc:
@@ -2204,7 +2201,7 @@ class SampleMaterializer(ViewMaterializer):
 
     Unlike ViewMaterializer and ModalityMaterializer, this class delegates the
     whole sample transform to the provider. It is intended for dependent
-    pipelines where a publishable unit must include multiple generated fields
+    pipelines where a committable unit must include multiple generated fields
     from the same source sample.
     """
 
@@ -2418,7 +2415,7 @@ def _missing_sample_records(
     yield from iter_shard(dataset, 1, 0)
 
 
-def _validate_publishable_input(dataset: Any) -> None:
+def _validate_materializable_input(dataset: Any) -> None:
     from ...dataset.abc import AnyDataset
     from ...types import Source
     from ..manifest.schema import STORE_SCHEMA_VERSION

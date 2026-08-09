@@ -1,12 +1,12 @@
 from __future__ import annotations
 
-import sys
 import tempfile
-import types
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import torch
+from anytrain.audio.codec import AudioCodeSpec
 
 from anydataset.dataset.collate import FieldGroup, FieldRef, collate_fn
 from anydataset.provider.glm4 import GLM4Provider
@@ -19,14 +19,6 @@ _AUDIO_REF = (Role.DEFAULT, Modality.AUDIO)
 
 
 class Glm4AudioViewTest(unittest.TestCase):
-    def test_online_provider_rejects_mismatched_tokenizer_view(self):
-        with _fake_anytrain(spec_view="stable"):
-            with self.assertRaisesRegex(
-                ValueError,
-                "spec view 'stable' does not match provider output 'glm4'",
-            ):
-                GLM4Provider(device="cpu")
-
     def test_online_provider_uses_tokenizer_only_capability(self):
         with _fake_anytrain() as fake:
             provider = GLM4Provider(device="cpu")
@@ -173,56 +165,47 @@ class _ProviderFactory:
         return GLM4Provider(device=device)
 
 
-class _FrameSpec:
-    schema = "frame"
-    frame_codebook_sizes = (16_384,)
-
-    def __init__(self, view):
-        self.view = view
-
-
 class _TokenizerBackend(torch.nn.Module):
     pass
 
 
 class _Tokenizer:
-    def __init__(self, spec_view):
-        self.spec = _FrameSpec(spec_view)
-        self.backend = _TokenizerBackend()
+    def __init__(self):
+        self.code_spec = AudioCodeSpec(
+            names=("rvq_0",),
+            vocab_sizes=(16_384,),
+            sample_rate=16_000,
+            frame_rates=(12.5,),
+        )
+        self.backend = _TokenizerBackend().eval()
         self.calls = []
 
     def tokenize(self, audio, sample_rate):
         self.calls.append((tuple(audio.shape), sample_rate))
-        return audio[:, 0].to(torch.int64).unsqueeze(-1)
+        return {"rvq_0": audio[:, 0].to(torch.int64)}
 
 
 class _fake_anytrain:
-    def __init__(self, spec_view="glm4"):
+    def __init__(self):
         self.loader_calls = []
-        self.tokenizer = _Tokenizer(spec_view)
-        self.previous = {}
+        self.tokenizer = _Tokenizer()
+        self.patcher = None
 
     def __enter__(self):
-        package = types.ModuleType("anytrain")
-        codec = types.ModuleType("anytrain.codec")
-
         def load_audio_tokenizer(name, *, device=None):
             self.loader_calls.append((name, device))
             return self.tokenizer
 
-        codec.load_audio_tokenizer = load_audio_tokenizer
-        package.codec = codec
-        modules = {"anytrain": package, "anytrain.codec": codec}
-        self.previous = {name: sys.modules.get(name) for name in modules}
-        sys.modules.update(modules)
+        self.patcher = patch(
+            "anytrain.audio.tokenizer.load_audio_tokenizer",
+            side_effect=load_audio_tokenizer,
+        )
+        self.patcher.start()
         return self
 
     def __exit__(self, exc_type, exc, tb):
-        for name, module in self.previous.items():
-            if module is None:
-                sys.modules.pop(name, None)
-            else:
-                sys.modules[name] = module
+        if self.patcher is not None:
+            self.patcher.stop()
 
 
 def _waveform_sample(waveform):

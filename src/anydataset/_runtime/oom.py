@@ -53,4 +53,4 @@ def is_oom_error(error: BaseException) -> bool:
     if not isinstance(error, RuntimeError):
         return False
     message = str(error).lower()
-    return "out of memory" in message or "cuda error: out of memory" in message
+    return "out of memory" in message

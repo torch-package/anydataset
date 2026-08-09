@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+import time
 from typing import Any, cast
 
 from ...dataset._snapshot import SnapshotCatalogDataset, SnapshotSegment
@@ -88,8 +89,8 @@ class SnapshotDataset(SnapshotCatalogDataset):
             self._views,
         )
 
-class SnapshotPublisher:
-    """Publish durable dense fragment prefixes while a producer lease is held."""
+class SnapshotCommitter:
+    """Commit durable dense fragment prefixes while a producer lease is held."""
 
     def __init__(
         self,
@@ -100,22 +101,22 @@ class SnapshotPublisher:
         split: str | None,
         provenance: Mapping[str, str],
         schema: Schema,
-        snapshot_samples: int,
+        commit_samples: int,
         max_shard_samples: int | None,
         max_shard_bytes: int | None,
         completed: Collection[int],
     ) -> None:
-        if isinstance(snapshot_samples, bool) or not isinstance(snapshot_samples, int):
-            raise TypeError("snapshot_samples must be an integer.")
-        if snapshot_samples <= 0:
-            raise ValueError("snapshot_samples must be positive.")
+        if isinstance(commit_samples, bool) or not isinstance(commit_samples, int):
+            raise TypeError("commit_samples must be an integer.")
+        if commit_samples <= 0:
+            raise ValueError("commit_samples must be positive.")
         self.root = Path(root).expanduser()
         self.fragments_dir = Path(fragments_dir).expanduser()
         self.dataset_id = dataset_id
         self.split = split
         self.provenance = normalize_provenance(provenance)
         self.views = _schema_views(schema)
-        self.snapshot_samples = snapshot_samples
+        self.commit_samples = commit_samples
         self.max_shard_samples = max_shard_samples
         self.max_shard_bytes = max_shard_bytes
         catalog = load_catalog(
@@ -143,6 +144,7 @@ class SnapshotPublisher:
             )
             validated.close()
         self.catalog: SnapshotCatalog = catalog
+        self.commit_seconds = 0.0
         self._completed = set(completed)
         self._dense_stop = 0
         while self._dense_stop in self._completed:
@@ -160,58 +162,64 @@ class SnapshotPublisher:
         self._completed.update(indexes)
         while self._dense_stop in self._completed:
             self._dense_stop += 1
-        self.publish(force=False)
+        while self._dense_stop - self.sample_count >= self.commit_samples:
+            self.commit(force=False)
 
-    def publish(self, *, force: bool) -> None:
+    def commit(self, *, force: bool) -> None:
         start = self.catalog.sample_count
-        stop = self._dense_stop
-        if stop <= start:
+        available_stop = self._dense_stop
+        if available_stop <= start:
             return
-        if not force and stop - start < self.snapshot_samples:
+        if not force and available_stop - start < self.commit_samples:
             return
+        stop = available_stop if force else start + self.commit_samples
         if self.catalog.sealed:
             raise ValueError("Cannot append to a sealed materialization catalog.")
-        revision = len(self.catalog.entries)
-        relative = (
-            f"{SNAPSHOTS_DIRNAME}/{revision:08d}-{start:012d}-{stop:012d}"
-        )
-        target = self.root / relative
-        count = stop - start
-        if target.exists():
-            _validate_segment_store(
-                target,
-                dataset_id=self.dataset_id,
-                split=self.split,
-                provenance=self.provenance,
-                sample_count=count,
-                views=self.views,
-            ).close()
-        else:
-            commit_store_fragments(
-                target,
-                self.fragments_dir,
-                dataset_id=self.dataset_id,
-                split=self.split,
-                expected_sample_count=count,
-                sample_start=start,
-                max_shard_samples=self.max_shard_samples,
-                max_shard_bytes=self.max_shard_bytes,
-                provenance=self.provenance,
+        started = time.perf_counter()
+        try:
+            revision = len(self.catalog.entries)
+            relative = (
+                f"{SNAPSHOTS_DIRNAME}/{revision:08d}-{start:012d}-{stop:012d}"
             )
-        entry = SnapshotEntry(revision, start, count, relative)
-        self.catalog = SnapshotCatalog(
-            dataset_id=self.catalog.dataset_id,
-            split=self.catalog.split,
-            provenance=self.catalog.provenance,
-            entries=self.catalog.entries + (entry,),
-            sealed=False,
-        )
-        write_catalog(self.root, self.catalog)
+            target = self.root / relative
+            count = stop - start
+            if target.exists():
+                _validate_segment_store(
+                    target,
+                    dataset_id=self.dataset_id,
+                    split=self.split,
+                    provenance=self.provenance,
+                    sample_count=count,
+                    views=self.views,
+                ).close()
+            else:
+                commit_store_fragments(
+                    target,
+                    self.fragments_dir,
+                    dataset_id=self.dataset_id,
+                    split=self.split,
+                    expected_sample_count=count,
+                    sample_start=start,
+                    max_shard_samples=self.max_shard_samples,
+                    max_shard_bytes=self.max_shard_bytes,
+                    provenance=self.provenance,
+                )
+            entry = SnapshotEntry(revision, start, count, relative)
+            self.catalog = SnapshotCatalog(
+                dataset_id=self.catalog.dataset_id,
+                split=self.catalog.split,
+                provenance=self.catalog.provenance,
+                entries=self.catalog.entries + (entry,),
+                sealed=False,
+            )
+            write_catalog(self.root, self.catalog)
+        finally:
+            self.commit_seconds += time.perf_counter() - started
 
     def seal(self) -> None:
         if self.catalog.sealed:
             return
-        self.publish(force=True)
+        self.commit(force=True)
         if self.catalog.sample_count != self._dense_stop:
             raise ValueError("Cannot seal an incomplete materialization catalog.")
         self.catalog = SnapshotCatalog(
@@ -472,7 +480,7 @@ __all__ = [
     "SnapshotCatalog",
     "SnapshotDataset",
     "SnapshotEntry",
-    "SnapshotPublisher",
+    "SnapshotCommitter",
     "open_snapshot_dataset",
     "producer_lock_path",
 ]

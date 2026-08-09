@@ -8,9 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from enum import Enum, auto
-
-from .._compat import StrEnum
+from enum import Enum, StrEnum, auto
 from .._immutable import Immutable
 from ..filter import FilterDecision
 from ..filter.rules import label as filter_label

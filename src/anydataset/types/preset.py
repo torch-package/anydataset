@@ -1,8 +1,7 @@
 from __future__ import annotations
 
-from enum import auto
+from enum import StrEnum, auto
 
-from .._compat import StrEnum
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:

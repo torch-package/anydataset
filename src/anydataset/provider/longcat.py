@@ -1,44 +1,21 @@
 from __future__ import annotations
 
-from pathlib import Path
-from typing import TYPE_CHECKING
-
 import torch
 
 from ..types.item import AudioView
-from .codec import CodecProvider
-
-if TYPE_CHECKING:
-    from anytrain.codec.longcat import LongCatDecoderName
+from .codec import AudioTokenizerProvider
 
 
-class LongCatProvider(CodecProvider):
+class LongCatProvider(AudioTokenizerProvider):
     output = AudioView.LONGCAT
 
-    def __init__(
-        self,
-        *,
-        cache_dir: str | Path | None = None,
-        decoder: LongCatDecoderName = "16k_4codebooks",
-        device: str | torch.device | None = None,
-        local_files_only: bool = False,
-        force_download: bool = False,
-    ) -> None:
+    def __init__(self, *, device: str | torch.device | None = None) -> None:
         try:
-            from anytrain.codec.longcat import LongCat
+            from anytrain.audio.tokenizer import load_audio_tokenizer
         except ImportError as exc:
             raise ImportError(
-                "LongCatProvider requires `anytrain[longcat]`; install anytrain with "
-                "its longcat extra."
+                "LongCatProvider requires AnyTrain with its LongCat dependencies."
             ) from exc
+        super().__init__(load_audio_tokenizer("longcat", device=device), self.output)
 
-        super().__init__(
-            LongCat.from_pretrained(
-                cache_dir=cache_dir,
-                decoder=decoder,
-                device=device,
-                local_files_only=local_files_only,
-                force_download=force_download,
-            ),
-            self.output,
-        )
+__all__ = ["LongCatProvider"]

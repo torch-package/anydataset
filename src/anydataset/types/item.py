@@ -2,14 +2,13 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from enum import auto
+from enum import StrEnum, auto
 from io import BytesIO
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Generic, TypeVar, Union, cast
+from typing import TYPE_CHECKING, Any, Generic, Self, TypeVar, Union, cast
 
 from typing_extensions import TypedDict
 
-from .._compat import Self, StrEnum
 from .._immutable import Immutable
 from .language import Lang
 

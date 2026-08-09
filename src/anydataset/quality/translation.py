@@ -14,8 +14,8 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from functools import cached_property
+from typing import Self
 
-from .._compat import Self
 from .._immutable import Immutable
 from .._validation import positive_float, positive_int
 from ..filter import FilterDecision

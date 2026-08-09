@@ -1,10 +1,8 @@
 from __future__ import annotations
 
 import warnings
-from enum import auto
+from enum import StrEnum, auto
 from typing import Union
-
-from ._compat import StrEnum
 
 
 class _LegacyPolicy(StrEnum):

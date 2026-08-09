@@ -29,10 +29,10 @@ Use these paths for application code:
 - `anydataset.presets`: built-in dataset preset classes.
 - `anydataset.dataset`: dataset base classes including `AppendOnlyMapStyleABC`
   and `DatasetGrowth`, the `LoadingPlan` builder, index selection, generic
-  collate helpers, and morphology collate/view contracts, plus
-  `SnapshotCatalogDataset` / `SnapshotSegment` for composing immutable dense
-  snapshot prefixes. Focused universe and selection extension contracts are
-  listed below.
+  collate helpers, and morphology
+  collate/view contracts, plus `SnapshotCatalogDataset` / `SnapshotSegment` for
+  composing immutable dense snapshot prefixes. Focused universe and selection
+  extension contracts are listed below.
 - `anydataset.filter`: cached filter rules, published-prefix `DecisionView` /
   `DecisionStatus`, scalar and batch filter predicate contracts, explicit
   blocking apply reports, online reject / replace filtering, compatibility
@@ -43,14 +43,11 @@ Use these paths for application code:
   returned by `ViewMaterializer.open()`;
   explicit store migration; payload integrity checks; and retained-file leasing
   and cleanup. A selected input may return a `SelectionView` projected onto the
-  published prefix rather than the bare concatenated snapshot dataset.
+  committed prefix rather than the bare concatenated snapshot dataset.
 - `anydataset.runtime`: process/device runtime configuration.
 - `anydataset.provider`: built-in model/provider classes.
 - `anydataset.provider_service`: provider process server and remote provider /
   filter client factories.
-- `anydataset.synthesis.s2st`: stable synthetic-S2ST source slots, growth plans,
-  views, stage publishers, pinned upstream inputs, and fixed published-prefix
-  datasets. Concrete model and workspace bindings remain outside anydataset.
 - `anydataset.quality`: quality rule-building utilities for text,
   translation, and speech filters.
 
@@ -78,7 +75,7 @@ the internal materializer modules that consume those contracts.
 Derived operations distinguish complete execution from returned selection:
 
 - internal partitioning belongs to the dataset prefix, independently of any
-  filter; materializers, S2ST stage producers, and decision producers consume
+  filter; materializers and decision producers consume
   that dataset-owned boundary without exposing it as application state;
 - a non-empty map-style dataset without explicit partition metadata is treated
   as one logical committed prefix; an empty dataset is the complete empty prefix;
@@ -91,21 +88,22 @@ Derived operations distinguish complete execution from returned selection:
 - `sample_index` is only a dense ordinal within one universe/store;
 - transform and filter identities exclude selection state.
 
-`FilterRule.bind()` returns a `DecisionView` over one fixed input prefix.
-`produce(max_new_samples=...)` atomically publishes at most the next missing
-sample window, while `load()` pins and joins the longest contiguous published
-decision prefix. A reader never sees the private writer tail, and an already
-loaded view never grows; a later `load()` sees a newer committed watermark. Every
-published window preserves input count, order, and `sample_id`; selection is
-terminal and may return fewer samples. `select()` changes labels without
-rerunning predicates, and the default label is `accept`.
+`FilterRule.bind(max_new_samples=...)` returns a `DecisionView` over one input
+prefix and sets its maximum committed window size. Each `produce()` call
+atomically publishes at most the next missing sample window, while `load()` pins
+and joins the longest contiguous published decision prefix. A reader never sees
+the private writer tail, and an already loaded view never grows; a later
+`load()` sees a newer committed watermark. Every published window preserves
+input count, order, and `sample_id`; selection is terminal and may return fewer
+samples. `select()` changes labels without rerunning predicates, and the default
+label is `accept`.
 
 `FilterRule.open()` and `FilterRule.apply()` remain compatibility surfaces for
 the older background and blocking cache workflows. New snapshot-backed
 resources should use `bind()` and explicit producer calls.
 
 `ViewMaterializer.open()` is a read-only consumer entrance. It opens a legacy
-ready store or a fixed published prefix without
+ready store or a fixed committed prefix without
 constructing a provider, writer, or lease. Reopen at an epoch boundary to see
 later publications; an opened dataset has stable length. With `input_id_factory`,
 only the input identity object is constructed to validate provenance, and a
@@ -115,14 +113,6 @@ provider/device for one bounded call and atomically appends a durable dense
 sample prefix. Repeated explicit calls advance coverage. An optional logical
 `dataset_id` decouples catalog and universe identity from the physical
 `output_dir` basename.
-
-`S2STDataset(..., stage=...)` opens the selected `source`, `translation`, or
-`tts` stage's currently published prefix. A missing stage is the empty unsealed
-prefix. The reader never waits, polls, or grows; reopen it at an explicit caller
-boundary to observe a newer append-only prefix. `StagePublisher.open_input()`
-pins a fixed upstream suffix for downstream producers, so each S2ST stage can
-advance independently while later upstream publications continue. The default
-dataset stage is `tts`.
 
 `provider_id` is global operation provenance for the AnyTrain backend plus the
 AnyDataset adapter and semantic model recipe. It is unrelated to a sample,
@@ -174,7 +164,7 @@ These paths are intended for users extending anydataset:
 
 Do not depend on these paths from user code:
 
-- `anydataset._compat`, `anydataset._immutable`, `anydataset._io.*`,
+- `anydataset._immutable`, `anydataset._io.*`,
   `anydataset._runtime.*`, and `anydataset._validation`.
 - `anydataset.dataset._shuffle` and source-specific prepare helpers or
   prepared-row implementation details.
