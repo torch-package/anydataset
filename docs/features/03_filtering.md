@@ -2,7 +2,7 @@
 
 本模块覆盖 `anydataset` 的过滤能力：predicate 契约、三种入口（阻塞 `apply` / 动态后台
 `open` / 快照发布 `bind`）、decision cache 与 identity、质量规则，以及**一边生成一边
-读取**的在线替换与流式前缀。
+读取**的在线替换与固定前缀发布。
 
 相关模块文档：
 
@@ -222,14 +222,30 @@ partition index 文件按 `max_shard_samples`（默认 1,000,000）分片，避�
 
 ## 一边生成一边读取
 
-过滤的在线模式有三层，从"流式前缀"到"廉价的 CPU 在线替换"：
+过滤的在线模式遵循与[物化](02_materialization.md#一边生成一边读取)相同的并发契约：
+读取端只能看到**已提交的 decision fragments**，私有未提交尾部对读者永不可见。推荐入口是
+快照式 `bind()/produce()/load()`（与物化 `open()/produce()` 同构）；`FilterRule.open()`
+返回的 `FilterRun` 是 legacy 兼容入口，其 live 前缀是历史行为，新流水线优先使用
+`bind()`。
 
-### FilterRun 的 live 前缀
+### bind/load 的发布窗口（与物化一致）
 
-`FilterRule.open()` 返回的 `run.dataset` 在后台全量扫描期间即可读：
+`bind()` + 显式 `produce()` + `load()` 是快照式模式：生产与消费用不可变发布窗口解耦，
+每个 `produce()` 原子发布至多下一个缺失窗口，`load()` 读取调用时可见的**最长连续已发布
+前缀**（= 所有已提交 decision fragments 的拼接）。
+
+- 已打开的 reader 永不增长；重开才能看到更新的 watermark。
+- 未发布后缀是 unresolved，不是 reject。
+- 适合“离线预处理生成 decisions + 训练进程每 epoch 固定读前缀”的工作流，与物化侧
+  `produce()`/`open()` 的用法一致。
+
+### FilterRun 的 legacy live 前缀
+
+`FilterRule.open()` 返回的 `run.dataset` 是历史兼容入口：后台扫描在同一进程内进行，dataset
+在扫描期间即可读：
 
 - 未知 decision 是 unresolved state，不是 reject。
-- 正索引访问只等待解析该返回位置所需的 decisions。
+- 正索引访问只等待解析该返回位置所需的 decisions；已提交 chunks 立即可见。
 - `len()`、负索引、完整 selected-index 列表和 shuffle planning 需要完整 ordered
   selection，因此等待全量扫描完成。
 - 在线 run 把已完成 decision chunk 先写成不可变 Arrow IPC `(index, label)` fragment，
@@ -238,11 +254,8 @@ partition index 文件按 `max_shard_samples`（默认 1,000,000）分片，避�
   generation 仍是 Parquet partition/metrics。
 - 写或扫描失败是 sticky；已完成的 Arrow chunks 保留用于诊断。
 
-### bind/load 的发布窗口
-
-`bind()` + 显式 `produce()` + `load()` 是新的快照式模式：生产与消费用不可变发布窗口
-解耦，每个 `produce()` 原子发布至多下一个缺失窗口，`load()` 拼接调用时可见的最长
-连续前缀。适合"离线预处理生成 decisions + 训练进程每 epoch 固定读前缀"的工作流。
+`FilterRun` 的 live 增长视图只在“后台任务 + 同一进程尽早消费”这一 legacy 场景使用；需要
+固定前缀快照时改用 `bind()/load()`。
 
 ### RejectReplaceDataset 在线替换
 

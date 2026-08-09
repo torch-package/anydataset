@@ -68,8 +68,12 @@ filtered = rule.apply(
 
 `FilterRule.apply()` blocks until the canonical Parquet generation is ready and
 returns the historical `FilteredDataset` surface, including metrics and apply
-reports. New dynamic pipelines should use `open()`, because `FilterRun` makes the
-complete-universe operation and the returned selection separate objects.
+reports. `FilterRule.open()`/`FilterRun` remains a compatibility entrance for
+background same-process scans whose live prefix grows during the run.
+Snapshot-backed pipelines should use `bind()` with explicit `produce()` calls and
+fixed-prefix `load()` readers instead — that contract is identical to
+`ViewMaterializer.open()`/`produce()` and is described in the
+[filtering module](features/03_filtering.md#一边生成一边读取).
 
 ## Full-universe and selection semantics
 
