@@ -224,8 +224,8 @@ partition index 文件按 `max_shard_samples`（默认 1,000,000）分片，避�
 
 | 读取视图 | 语义 | 过滤侧 | 物化侧对应 | 适用 |
 | --- | --- | --- | --- | --- |
-| **快照视图** | 打开时刻固定前缀，长度不变；重开/重载见新提交 | `DecisionView.open()`（由 `load()` 对齐，保留 `load()` 兼容别名） | `ViewMaterializer.open()` | 标准训练（epoch 边界刷新）、需要稳定长度 |
-| **增长视图** | 打开后持续观察提交，长度只增不减；读取端始终看到所有已提交前缀 | `DecisionView.open_live()`（新增；`FilterRule.open_run()`/`FilterRun` 是它的兼容前身） | `ViewMaterializer.open_live()` | 持续消费：增量训练、在线评估、监控 |
+| **快照视图** | 打开时刻固定前缀，长度不变；重开/重载见新提交 | `DecisionView.open()`（`load()` 保留为 deprecated 别名） | `ViewMaterializer.open()` | 标准训练（epoch 边界刷新）、需要稳定长度 |
+| **增长视图** | 打开后持续观察提交，长度只增不减；读取端始终看到所有已提交前缀 | `DecisionView.open_live()`（`FilterRule.open_run()`/`FilterRun` 是它的兼容前身） | `ViewMaterializer.open_live()` | 持续消费：增量训练、在线评估、监控 |
 
 ```text
                 过滤 DecisionView             物化 ViewMaterializer

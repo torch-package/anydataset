@@ -89,6 +89,7 @@ from .resume import (
 from .snapshots import (
     SnapshotDataset,
     SnapshotCommitter,
+    open_live_snapshot_dataset,
     open_snapshot_dataset,
     producer_lock_path,
 )
@@ -290,6 +291,76 @@ class ViewMaterializer:
                 source_view = None
                 return result
             result = _ready_materialization_result(dataset, selection_factory)
+            dataset = None
+            return result
+        except BaseException:
+            _close_resources_quietly(source_view, dataset)
+            raise
+
+    def open_live(
+        self,
+        *,
+        dataset_factory: DatasetFactory | None = None,
+        timeout: float | None = None,
+        poll_interval: float = 0.1,
+    ) -> MapStyleABC:
+        """Open the growing materialized prefix visible at this call.
+
+        This consumer path is read-only: it never constructs a provider or
+        acquires a producer lease. ``len()`` returns the current committed
+        length and grows as the producer commits new segments; indexing past
+        the committed watermark emits a ``RuntimeWarning`` and blocks until the
+        producer commits that position (``timeout`` raises on expiry). A legacy
+        ready store is returned as-is (already sealed). Selection projection is
+        not supported on the growing view; use :meth:`open` when the input is a
+        ``SelectionView``.
+        """
+
+        self._validate_online_contract()
+        from ..paths import dataset_ready_path
+
+        source_view: SelectionView | None = None
+        dataset: MapStyleABC | None = None
+        try:
+            if self.input_id is None:
+                if dataset_factory is None:
+                    raise ValueError(
+                        "dataset_factory is required to resolve the materialization "
+                        "input_id."
+                    )
+                source_view = self._resolve_ready_input_id(
+                    dataset_factory=dataset_factory,
+                )
+            root = Path(self.output_dir).expanduser()
+            if dataset_ready_path(root).is_file():
+                ready = self._ready_dataset()
+                if ready is None:
+                    raise RuntimeError(
+                        "ready materialization store could not be opened."
+                    )
+                dataset = ready
+            else:
+                if self.input_id is None:
+                    raise RuntimeError(
+                        "materialization input_id was not resolved."
+                    )
+                schema = self.schema
+                if schema is None:
+                    raise RuntimeError("materialization schema was not resolved.")
+                dataset = open_live_snapshot_dataset(
+                    root,
+                    dataset_id=self._dataset_id,
+                    split=self.split,
+                    provenance=self._provenance,
+                    schema=schema,
+                    timeout=timeout,
+                    poll_interval=poll_interval,
+                )
+            if source_view is not None:
+                result = source_view.project(DatasetUniverse(dataset))
+                dataset = None
+                return result
+            result = dataset
             dataset = None
             return result
         except BaseException:

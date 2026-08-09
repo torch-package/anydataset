@@ -5,9 +5,13 @@ from __future__ import annotations
 import hashlib
 import json
 import operator
+import time
+import warnings
 from bisect import bisect_left
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
+from threading import Lock
+from types import TracebackType
 from typing import Any, cast
 
 from typing_extensions import Unpack
@@ -182,8 +186,14 @@ class DecisionView:
         finally:
             _close(source)
 
-    def load(self) -> SelectionView:
-        """Open the fixed decision prefix and apply the configured labels."""
+    def open(self) -> SelectionView:
+        """Open the fixed decision prefix and apply the configured labels.
+
+        This is the snapshot view: the returned ``SelectionView`` pins the
+        longest contiguous published decision prefix visible at this call. It
+        never grows; reopen (or call ``open_live()``) to observe newer
+        publications.
+        """
 
         source, universe = _source(self.dataset_factory())
         segments = _segments(
@@ -233,6 +243,47 @@ class DecisionView:
                 lease.close()
             _close(source)
             raise
+
+    def open_live(
+        self,
+        *,
+        timeout: float | None = None,
+        poll_interval: float = 0.1,
+    ) -> LiveDecisionView:
+        """Open a growing decision prefix and apply the configured labels.
+
+        This is the live view: the returned ``LiveDecisionView`` re-checks
+        published decision snapshots before each access and grows as the
+        producer publishes new windows. ``len()`` returns the current published
+        selection count without blocking; indexing past it emits a
+        ``RuntimeWarning`` and blocks until the producer publishes that position
+        (``timeout`` raises on expiry).
+        """
+
+        return LiveDecisionView(
+            dataset_factory=self.dataset_factory,
+            rule=self.rule,
+            labels=self.labels,
+            input_id=self.input_id,
+            metrics=self.metrics,
+            max_new_samples=self.max_new_samples,
+            timeout=timeout,
+            poll_interval=poll_interval,
+        )
+
+    def load(self) -> SelectionView:
+        """Deprecated alias for :meth:`open`.
+
+        Kept for compatibility; new code should call ``open`` so that ``open``
+        everywhere means the fixed-prefix snapshot view.
+        """
+
+        warnings.warn(
+            "DecisionView.load() is deprecated; use DecisionView.open().",
+            FutureWarning,
+            stacklevel=2,
+        )
+        return self.open()
 
 
 @dataclass(frozen=True)
@@ -347,6 +398,244 @@ class _DecisionSelection:
     def close(self) -> None:
         for lease in self.leases:
             lease.close()
+
+
+class LiveDecisionView(MapStyleABC):
+    """A growing decision view over one complete universe.
+
+    Re-checks published decision snapshots before each access and appends newly
+    published selections (append-only, never replays old ones). ``len()``
+    returns the current published selection count without blocking. Indexing
+    past the published watermark emits a ``RuntimeWarning`` and blocks until
+    the producer publishes that position; a still-missing position after the
+    universe is fully covered raises ``IndexError``.
+    """
+
+    def __init__(
+        self,
+        *,
+        dataset_factory: Any,
+        rule: FilterRule,
+        labels: tuple[str, ...],
+        input_id: str | None,
+        metrics: bool,
+        max_new_samples: int,
+        timeout: float | None = None,
+        poll_interval: float = 0.1,
+    ) -> None:
+        self._dataset_factory = dataset_factory
+        self._rule = rule
+        self._labels = labels
+        self._input_id = input_id
+        self._metrics = metrics
+        self._max_new_samples = max_new_samples
+        self._timeout = timeout
+        self._poll_interval = poll_interval
+        self._source, decision_input = _source(self._dataset_factory())
+        self._universe = (
+            self._source.universe
+            if isinstance(self._source, SelectionView)
+            else DatasetUniverse(decision_input)
+        )
+        self._segments = _segments(
+            decision_input,
+            input_id=input_id,
+            max_new_samples=max_new_samples,
+        )
+        self._loaded = 0
+        self._indices: list[int] = []
+        self._covered = 0
+        self._leases: list[GenerationLease] = []
+        self._sealed = False
+        self._closed = False
+        self._lock = Lock()
+        self._refresh()
+
+    def _refresh(self) -> None:
+        if self._sealed or self._closed:
+            return
+        with self._lock:
+            if self._sealed or self._closed:
+                return
+            for segment in self._segments[self._loaded :]:
+                if segment.start != self._covered:
+                    raise ValueError(
+                        "Decision snapshot prefix changed between live reads."
+                    )
+                ready = _ready(
+                    segment,
+                    self._rule,
+                    input_id=self._input_id,
+                    metrics=self._metrics,
+                )
+                if ready is None:
+                    break
+                partitions = read_partitions(ready.path)
+                local_indexes = selected_index(partitions, self._labels)
+                self._indices.extend(
+                    segment.start + index for index in local_indexes
+                )
+                self._covered += segment.sample_count
+                self._leases.append(ready)
+                self._loaded += 1
+            self._sealed = self._covered == len(self._universe)
+
+    def _wait_for(self, target: int) -> None:
+        if self.__len__() >= target:
+            return
+        warnings.warn(
+            "Live decision position is not published yet; waiting for the "
+            f"producer to reach selection {target}.",
+            RuntimeWarning,
+            stacklevel=3,
+        )
+        deadline = None if self._timeout is None else time.monotonic() + self._timeout
+        while True:
+            time.sleep(self._poll_interval)
+            self._refresh()
+            if self.__len__() >= target:
+                return
+            if self._sealed:
+                return
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError(
+                    f"Live decision view did not publish selection {target} within "
+                    "timeout."
+                )
+
+    def wait_until(
+        self,
+        count: int,
+        *,
+        timeout: float | None = None,
+    ) -> None:
+        """Wait until at least ``count`` samples are published."""
+
+        self._ensure_open()
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while True:
+            self._refresh()
+            if self.__len__() >= count:
+                return
+            if self._sealed:
+                raise IndexError(
+                    f"Live decision view is sealed at {self.__len__()} selected "
+                    f"samples; cannot reach {count}."
+                )
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError(
+                    f"Live decision view did not publish {count} samples within "
+                    "timeout."
+                )
+            time.sleep(self._poll_interval)
+
+    def _decision_contains(self, universe_position: int) -> bool:
+        if universe_position >= self._covered:
+            return False
+        offset = bisect_left(self._indices, universe_position)
+        return offset < len(self._indices) and self._indices[offset] == universe_position
+
+    def _contains(self, universe_position: int) -> bool:
+        self._refresh()
+        return self._decision_contains(universe_position)
+
+    def _position_of(self, selected_position: int) -> int:
+        """Map a returned logical position to the universe index."""
+
+        self._refresh()
+        seen = 0
+        for universe_index in range(len(self._universe)):
+            if self._decision_contains(universe_index):
+                if seen == selected_position:
+                    return universe_index
+                seen += 1
+        raise IndexError("live decision index out of range")
+
+    def __len__(self) -> int:
+        self._ensure_open()
+        self._refresh()
+        return sum(
+            1 for index in range(len(self._universe)) if self._decision_contains(index)
+        )
+
+    def __getitem__(self, index: int) -> Sample:
+        self._ensure_open()
+        normalized = operator.index(index)
+        if normalized < 0:
+            normalized += self.__len__()
+        if normalized < 0:
+            raise IndexError("live decision index out of range")
+        if normalized >= self.__len__():
+            self._wait_for(normalized + 1)
+        if normalized >= self.__len__():
+            raise IndexError(
+                f"Live decision index {normalized} is beyond the sealed published "
+                f"selection of length {self.__len__()}."
+            )
+        return self._universe[self._position_of(normalized)]
+
+    def __getitems__(self, indexes: Sequence[int]) -> list[Sample]:
+        self._ensure_open()
+        normalized = tuple(operator.index(index) for index in indexes)
+        if normalized:
+            self._wait_for(max(normalized) + 1)
+        universe_indexes = tuple(self._position_of(position) for position in normalized)
+        return self._universe.__getitems__(universe_indexes)
+
+    def sample_id(self, index: int) -> str:
+        return self._universe.sample_id(self._position_of(index))
+
+    def global_index(self, index: int) -> int:
+        return self._universe.global_index(self._position_of(index))
+
+    def cost_row(self, index: int) -> Any:
+        return self._universe.cost_row(self._position_of(index))
+
+    def universe_id(self) -> str | None:
+        self._ensure_open()
+        return self._universe.universe_id()
+
+    @property
+    def sealed(self) -> bool:
+        self._ensure_open()
+        self._refresh()
+        return self._sealed
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        error: BaseException | None = None
+        close_source = getattr(self._source, "close", None)
+        if callable(close_source):
+            try:
+                close_source()
+            except BaseException as exc:
+                error = exc
+        for lease in reversed(self._leases):
+            try:
+                lease.close()
+            except BaseException as exc:
+                if error is None:
+                    error = exc
+        if error is not None:
+            raise error
+
+    def __enter__(self) -> LiveDecisionView:
+        self._ensure_open()
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        self.close()
+
+    def _ensure_open(self) -> None:
+        if self._closed:
+            raise RuntimeError("LiveDecisionView is closed.")
 
 
 def _source(dataset: object) -> tuple[MapStyleABC, MapStyleABC]:

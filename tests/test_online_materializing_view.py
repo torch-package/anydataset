@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
@@ -521,3 +522,106 @@ def test_status_reads_only_committed_catalog(tmp_path: Path) -> None:
     materializer.produce(dataset_factory=source, provider_factory=provider)
     ready = materializer.status(dataset_factory=source)
     assert (ready.expected_samples, ready.completed_samples, ready.sealed) == (2, 2, True)
+
+
+def test_open_live_grows_with_producer_commits(tmp_path: Path) -> None:
+    source_state = _SourceState(3, sealed=False)
+    provider_state = _ProviderState()
+    source = _SourceFactory(source_state)
+    provider = _ProviderFactory(provider_state)
+    materializer = _materializer(tmp_path / "output", tmp_path / "staging")
+
+    live = materializer.open_live(dataset_factory=_fail_factory, poll_interval=0.005)
+    try:
+        assert len(live) == 0
+        materializer.produce(
+            dataset_factory=source,
+            provider_factory=provider,
+            max_new_samples=2,
+        )
+        assert len(live) == 2
+        assert [_codes(live[index]) for index in range(2)] == [10, 11]
+
+        source_state.count = 5
+        source_state.sealed = True
+        materializer.produce(
+            dataset_factory=source,
+            provider_factory=provider,
+            max_new_samples=2,
+        )
+        materializer.produce(
+            dataset_factory=source,
+            provider_factory=provider,
+            max_new_samples=2,
+        )
+        assert len(live) == 5
+        assert [live.sample_id(index) for index in range(5)] == [
+            f"source-{index}" for index in range(5)
+        ]
+        assert live.sealed
+    finally:
+        live.close()
+
+
+def test_open_live_warns_and_times_out_on_uncommitted_position(
+    tmp_path: Path,
+) -> None:
+    source_state = _SourceState(3, sealed=False)
+    materializer = _materializer(tmp_path / "output", tmp_path / "staging")
+    materializer.produce(
+        dataset_factory=_SourceFactory(source_state),
+        provider_factory=_ProviderFactory(_ProviderState()),
+        max_new_samples=1,
+    )
+
+    live = materializer.open_live(
+        dataset_factory=_fail_factory,
+        timeout=0.2,
+        poll_interval=0.01,
+    )
+    try:
+        assert len(live) == 1
+        with pytest.warns(RuntimeWarning, match="not committed yet"):
+            with pytest.raises(TimeoutError):
+                live[2]
+    finally:
+        live.close()
+
+
+def test_open_live_warns_and_waits_until_commit(tmp_path: Path) -> None:
+    blocking = _BlockingProviderState(
+        second_started=threading.Event(),
+        release=threading.Event(),
+    )
+    materializer = _materializer(tmp_path / "output", tmp_path / "staging")
+    source = _SourceFactory(_SourceState(3, sealed=False))
+    provider = _BlockingProviderFactory(blocking)
+
+    live = materializer.open_live(dataset_factory=_fail_factory, poll_interval=0.005)
+
+    def commit() -> None:
+        materializer.produce(
+            dataset_factory=source,
+            provider_factory=provider,
+            max_new_samples=3,
+        )
+
+    thread = threading.Thread(target=commit)
+    thread.start()
+    try:
+        assert blocking.second_started.wait(timeout=5)
+
+        def delayed_release() -> None:
+            time.sleep(0.1)
+            blocking.release.set()
+
+        release_thread = threading.Thread(target=delayed_release)
+        release_thread.start()
+        with pytest.warns(RuntimeWarning, match="not committed yet"):
+            sample = live[2]
+        assert _codes(sample) == 12
+        release_thread.join()
+    finally:
+        blocking.release.set()
+        thread.join()
+        live.close()

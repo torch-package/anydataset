@@ -5,8 +5,7 @@ A filter materializes one decision for every sample in a complete
 shrink the input of a later transform. Selected labels become a `SelectionView`
 only at the returned dataset boundary.
 
-The dynamic entrance is `FilterRule.open()` (design direction: renamed to
-`FilterRule.open_run()` with `open()` kept as a deprecated compatibility alias;
+The dynamic entrance is `FilterRule.open_run()` (deprecated alias `FilterRule.open()`;
 new code should use `FilterRule.bind()` + `DecisionView.open()` / `open_live()`).
 It returns a `FilterRun` whose
 `dataset` is usable while the full-universe predicate scan continues in the
@@ -28,7 +27,7 @@ rule = FilterRule(
     quality_factory,
     version="parse-v3",
 )
-run = rule.open(  # open_run() after the rename; open() stays as deprecated alias
+run = rule.open_run(  # FilterRule.open() is the deprecated alias
     dataset_factory=dataset_factory,
     labels="accept",
     device="cpu",
@@ -71,9 +70,9 @@ filtered = rule.apply(
 
 `FilterRule.apply()` blocks until the canonical Parquet generation is ready and
 returns the historical `FilteredDataset` surface, including metrics and apply
-reports. `FilterRule.open()`/`FilterRun` remains a compatibility entrance for
-background same-process scans whose live prefix grows during the run (design
-renames it to `open_run()` with `open()` as a deprecated alias).
+reports. `FilterRule.open_run()`/`FilterRun` is the compatibility entrance for
+background same-process scans whose live prefix grows during the run
+(`FilterRule.open()` is the deprecated alias).
 Snapshot-backed pipelines should use `bind()` with explicit `produce()` calls,
 then read through `DecisionView.open()` (fixed-prefix snapshot) or
 `DecisionView.open_live()` (growing prefix). That two-view contract is identical
@@ -168,7 +167,7 @@ filter cache through universe provenance, while a different selection does not.
 For a mutable or application-owned input, pass a non-empty `input_id`:
 
 ```python
-run = rule.open(  # open_run() after the rename; open() stays as deprecated alias
+run = rule.open_run(  # FilterRule.open() is the deprecated alias
     dataset_factory=dataset_factory,
     input_id="base-plus-local-annotations-v3",
 )
@@ -283,7 +282,7 @@ def dataset_factory():
     return build_dataset()
 
 
-run = rule.open(  # open_run() after the rename; open() stays as deprecated alias
+run = rule.open_run(  # FilterRule.open() is the deprecated alias
     dataset_factory=dataset_factory,
     device=("cuda:0", "cuda:1"),
 )

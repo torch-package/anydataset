@@ -90,27 +90,37 @@ Derived operations distinguish complete execution from returned selection:
 
 `FilterRule.bind(max_new_samples=...)` returns a `DecisionView` over one input
 prefix and sets its maximum committed window size. Each `produce()` call
-atomically publishes at most the next missing sample window, while `load()` pins
-and joins the longest contiguous published decision prefix. A reader never sees
-the private writer tail, and an already loaded view never grows; a later
-`load()` sees a newer committed watermark. Every published window preserves
+atomically publishes at most the next missing sample window. `DecisionView.open()`
+pins and joins the longest contiguous published decision prefix (snapshot view);
+`DecisionView.open_live()` returns a growing prefix that re-checks publications
+before each access, warns and blocks when indexing past the published watermark
+(optional timeout), and supports `wait_until(count, timeout=None)`. A reader never
+sees the private writer tail, and an already opened snapshot view never grows; a
+later `open()` sees a newer committed watermark. Every published window preserves
 input count, order, and `sample_id`; selection is terminal and may return fewer
 samples. `select()` changes labels without rerunning predicates, and the default
-label is `accept`.
+label is `accept`. `DecisionView.load()` remains a deprecated compatibility alias
+for `open()`.
 
-`FilterRule.open()` and `FilterRule.apply()` remain compatibility surfaces for
-the older background and blocking cache workflows (design renames `open()` to
-`open_run()` with `open()` kept as a deprecated alias). New snapshot-backed
+`FilterRule.open_run()` starts a `FilterRun` whose live selection grows while
+decisions materialize in background (same-process compatibility mode);
+`FilterRule.open()` remains a deprecated alias for `open_run()`, and
+`FilterRule.apply()` is the blocking compatibility surface. New snapshot-backed
 resources should use `bind()` and explicit producer calls, then read through
 `DecisionView.open()` (snapshot) or `DecisionView.open_live()` (growing prefix).
 
-`ViewMaterializer.open()` is a read-only consumer entrance. It opens a legacy
-ready store or a fixed committed prefix without
+`ViewMaterializer.open()` is a read-only snapshot consumer entrance. It opens a
+legacy ready store or a fixed committed prefix without
 constructing a provider, writer, or lease. Reopen at an epoch boundary to see
 later publications; an opened dataset has stable length. With `input_id_factory`,
 only the input identity object is constructed to validate provenance, and a
 selection is projected by stable `sample_id` onto the published subset.
-`ViewMaterializer.produce()` is the separate producer entrance: it owns the
+`ViewMaterializer.open_live()` is the growing consumer entrance: `len()` returns
+the current committed length and grows as the producer commits new segments;
+indexing past the committed watermark emits a `RuntimeWarning` and blocks until
+the producer commits that position (optional `timeout`), and `wait_until(count,
+timeout=None)` waits explicitly. `ViewMaterializer.produce()` is the separate
+producer entrance: it owns the
 provider/device for one bounded call and atomically appends a durable dense
 sample prefix. Repeated explicit calls advance coverage. An optional logical
 `dataset_id` decouples catalog and universe identity from the physical

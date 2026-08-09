@@ -53,7 +53,7 @@ def test_decision_windows_publish_and_pin_committed_prefix(
         commit_samples=1,
         write_workers=0,
     )
-    first = decisions.load()
+    first = decisions.open()
 
     assert first_status.expected_samples == 5
     assert first_status.completed_samples == 2
@@ -68,7 +68,7 @@ def test_decision_windows_publish_and_pin_committed_prefix(
         commit_samples=1,
         write_workers=0,
     )
-    second = decisions.load()
+    second = decisions.open()
 
     assert len(first) == 2
     assert second_status.completed_samples == 4
@@ -83,7 +83,7 @@ def test_decision_windows_publish_and_pin_committed_prefix(
         commit_samples=1,
         write_workers=0,
     )
-    final = decisions.load()
+    final = decisions.open()
 
     assert final_status.complete
     assert final_status.completed_samples == 5

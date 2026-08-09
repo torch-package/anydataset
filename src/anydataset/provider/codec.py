@@ -19,8 +19,22 @@ from ..types.item import (
 from .abc import AudioProvider
 
 if TYPE_CHECKING:
+    from typing import Any, Protocol
+
     from anytrain.audio.codec import AudioCodeSpec
-    from anytrain.audio.tokenizer import AudioTokenizer, PaddedAudioTokenizer
+    from anytrain.audio.tokenizer import AudioTokenizer
+
+    class _PaddedTokenizer(Protocol):
+        """Optional padded-batch capability of an AnyTrain audio tokenizer."""
+
+        code_spec: AudioCodeSpec
+
+        def tokenize_padded(
+            self,
+            audio: torch.Tensor,
+            sample_rate: int,
+            lengths: torch.Tensor,
+        ) -> Any: ...
 
 
 _TokenView = Union[torch.Tensor, SemanticAcousticView, SemanticGlobalView]
@@ -86,7 +100,7 @@ class AudioTokenizerProvider(nn.Module, AudioProvider):
 
     def _encode_padded_ref_batch(
         self,
-        tokenizer: PaddedAudioTokenizer,
+        tokenizer: _PaddedTokenizer,
         waveform: torch.Tensor,
         sample_rates: torch.Tensor,
         lengths: torch.Tensor,
@@ -212,10 +226,10 @@ def _rate_groups(
     )
 
 
-def _padded_tokenizer(tokenizer: AudioTokenizer) -> PaddedAudioTokenizer | None:
+def _padded_tokenizer(tokenizer: AudioTokenizer) -> _PaddedTokenizer | None:
     if not callable(getattr(tokenizer, "tokenize_padded", None)):
         return None
-    return cast("PaddedAudioTokenizer", tokenizer)
+    return cast("_PaddedTokenizer", tokenizer)
 
 def _streams(
     codes: object,

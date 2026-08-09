@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import warnings
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
@@ -153,14 +154,14 @@ class FilterRule:
             **apply_kwargs,
         )
 
-    def open(
+    def open_run(
         self,
         *,
         dataset_factory: DatasetFactory,
         labels: FilterLabel | Sequence[FilterLabel] | None = None,
         **apply_kwargs: Unpack[FilterApplyKwargs],
     ) -> FilterRun:
-        """Open a live selection while decisions materialize in background."""
+        """Start a live selection while decisions materialize in background."""
 
         from .live import open_filter
 
@@ -169,6 +170,30 @@ class FilterRule:
             dataset_factory=dataset_factory,
             labels=labels,
             options=apply_options(apply_kwargs),
+        )
+
+    def open(
+        self,
+        *,
+        dataset_factory: DatasetFactory,
+        labels: FilterLabel | Sequence[FilterLabel] | None = None,
+        **apply_kwargs: Unpack[FilterApplyKwargs],
+    ) -> FilterRun:
+        """Deprecated alias for :meth:`open_run`.
+
+        Kept for compatibility; new code should call ``open_run`` so that
+        ``open`` everywhere means the fixed-prefix snapshot view.
+        """
+
+        warnings.warn(
+            "FilterRule.open() is deprecated; use FilterRule.open_run().",
+            FutureWarning,
+            stacklevel=2,
+        )
+        return self.open_run(
+            dataset_factory=dataset_factory,
+            labels=labels,
+            **apply_kwargs,
         )
 
     def bind(

@@ -8,14 +8,24 @@ catalog once and therefore observes a fixed prefix for its whole lifetime.
 
 from __future__ import annotations
 
+import operator
+import time
+import warnings
+from bisect import bisect_right
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-import time
+from threading import Lock
+from types import TracebackType
 from typing import Any, cast
 
-from ...dataset._snapshot import SnapshotCatalogDataset, SnapshotSegment
-from ...types.item import Modality, Role, Schema, View
+from ...dataset._snapshot import (
+    SnapshotCatalogDataset,
+    SnapshotSegment,
+)
+from ...dataset.abc import MapStyleABC
+from ...dataset.universe import SampleIdentity
+from ...types.item import Modality, Role, Sample, Schema, View
 from .._identity import materialized_universe_id
 from ..jsonio import read_json, write_json
 from ..manifest.schema import normalize_provenance
@@ -88,6 +98,302 @@ class SnapshotDataset(SnapshotCatalogDataset):
             len(self),
             self._views,
         )
+
+class LiveSnapshotDataset(MapStyleABC):
+    """A growing map-style concatenation of committed materialization segments.
+
+    Re-reads the catalog before each access, appends newly committed segments
+    (append-only, never replays old ones), and freezes once the catalog is
+    sealed. ``len()`` returns the current committed length without blocking.
+    Indexing an already committed position returns immediately; indexing past
+    the committed watermark emits a ``RuntimeWarning`` and blocks until the
+    producer commits that position. A still-missing position after the catalog
+    is sealed raises ``IndexError``.
+    """
+
+    def __init__(
+        self,
+        *,
+        root: str | Path,
+        dataset_id: str,
+        split: str | None,
+        provenance: Mapping[str, str],
+        schema: Schema,
+        timeout: float | None = None,
+        poll_interval: float = 0.1,
+    ) -> None:
+        self._root = Path(root).expanduser()
+        self._dataset_id = dataset_id
+        self._split = split
+        self._provenance = normalize_provenance(provenance)
+        self._views = _schema_views(schema)
+        self._timeout = timeout
+        self._poll_interval = poll_interval
+        self._segments: list[SnapshotSegment] = []
+        self._stores: list[StoreDataset] = []
+        self._stops: list[int] = []
+        self._sample_count = 0
+        self._sealed = False
+        self._closed = False
+        self._lock = Lock()
+        self._refresh()
+
+    def _refresh(self) -> None:
+        if self._sealed or self._closed:
+            return
+        with self._lock:
+            if self._sealed or self._closed:
+                return
+            catalog = load_catalog(
+                self._root,
+                dataset_id=self._dataset_id,
+                split=self._split,
+                provenance=self._provenance,
+                missing_ok=True,
+            )
+            if catalog is None:
+                return
+            loaded = len(self._segments)
+            for entry in catalog.entries[loaded:]:
+                if entry.start != self._sample_count:
+                    raise ValueError(
+                        "Materialization catalog prefix changed between live reads."
+                    )
+                store = _validate_segment_store(
+                    _entry_path(self._root, entry),
+                    dataset_id=self._dataset_id,
+                    split=self._split,
+                    provenance=self._provenance,
+                    sample_count=entry.sample_count,
+                    views=self._views,
+                )
+                try:
+                    self._stores.append(store)
+                    self._segments.append(
+                        SnapshotSegment(
+                            snapshot_id=f"materialized-{entry.revision}",
+                            start=entry.start,
+                            sample_count=entry.sample_count,
+                            dataset=store,
+                        )
+                    )
+                    self._stops.append(entry.stop)
+                    self._sample_count = entry.stop
+                except BaseException:
+                    self._stores.pop()
+                    store.close()
+                    raise
+            self._sealed = catalog.sealed
+
+    def _wait_for(self, target: int) -> None:
+        if target <= self._sample_count:
+            return
+        warnings.warn(
+            "Live snapshot position is not committed yet; waiting for the "
+            f"producer to reach sample {target}.",
+            RuntimeWarning,
+            stacklevel=3,
+        )
+        deadline = None if self._timeout is None else time.monotonic() + self._timeout
+        while True:
+            time.sleep(self._poll_interval)
+            self._refresh()
+            if self._sample_count >= target:
+                return
+            if self._sealed:
+                return
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError(
+                    f"Live snapshot did not commit sample {target} within timeout."
+                )
+
+    def wait_until(
+        self,
+        count: int,
+        *,
+        timeout: float | None = None,
+    ) -> None:
+        """Wait until at least ``count`` samples are committed."""
+
+        self._ensure_open()
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while True:
+            self._refresh()
+            if self._sample_count >= count:
+                return
+            if self._sealed:
+                raise IndexError(
+                    f"Live snapshot is sealed at {self._sample_count}; cannot reach "
+                    f"{count} committed samples."
+                )
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError(
+                    f"Live snapshot did not commit {count} samples within timeout."
+                )
+            time.sleep(self._poll_interval)
+
+    def __len__(self) -> int:
+        self._ensure_open()
+        self._refresh()
+        return self._sample_count
+
+    def __getitem__(self, index: int) -> Sample:
+        self._ensure_open()
+        self._refresh()
+        length = self._sample_count
+        position = operator.index(index)
+        if position < 0:
+            position += length
+        if position < 0:
+            raise IndexError("live snapshot index out of range")
+        if position >= length:
+            self._wait_for(position + 1)
+            self._refresh()
+            length = self._sample_count
+        if position >= length:
+            raise IndexError(
+                f"Live snapshot index {position} is beyond the sealed committed "
+                f"prefix of length {length}."
+            )
+        segment, local_index = self._locate_position(position)
+        return segment.dataset[local_index]
+
+    def __getitems__(self, indexes: Sequence[int]) -> list[Sample]:
+        self._ensure_open()
+        self._refresh()
+        length = self._sample_count
+        positions = tuple(
+            self._normalize_position(index, length) for index in indexes
+        )
+        if positions:
+            self._wait_for(max(positions) + 1)
+            self._refresh()
+            length = self._sample_count
+        if any(position >= length for position in positions):
+            raise IndexError(
+                "Live snapshot index is beyond the sealed committed prefix."
+            )
+        if not positions:
+            return []
+        requests: dict[int, list[tuple[int, int]]] = {}
+        for output_index, position in enumerate(positions):
+            segment_index = bisect_right(self._stops, position)
+            segment = self._segments[segment_index]
+            requests.setdefault(segment_index, []).append(
+                (output_index, position - segment.start)
+            )
+        output: list[Sample | None] = [None] * len(positions)
+        for segment_index, selected in requests.items():
+            dataset = self._segments[segment_index].dataset
+            local_indexes = tuple(local for _output, local in selected)
+            getitems = getattr(dataset, "__getitems__", None)
+            if callable(getitems):
+                resolved = getitems(local_indexes)
+                if not isinstance(resolved, Sequence):
+                    raise TypeError("snapshot batch read must return a sequence.")
+                values = cast(Sequence[Sample], resolved)
+            else:
+                values = [dataset[index] for index in local_indexes]
+            if len(values) != len(local_indexes):
+                raise ValueError("snapshot batch read returned the wrong sample count.")
+            for (output_index, _local), value in zip(selected, values):
+                output[output_index] = value
+        return [cast(Sample, value) for value in output]
+
+    def sample_id(self, index: int) -> str:
+        self._ensure_open()
+        self._refresh()
+        length = self._sample_count
+        position = operator.index(index)
+        if position < 0:
+            position += length
+        if position < 0 or position >= length:
+            raise IndexError("live snapshot index out of range")
+        segment, local_index = self._locate_position(position)
+        identity = cast(SampleIdentity, segment.dataset)
+        value = identity.sample_id(local_index)
+        if not isinstance(value, str) or not value:
+            raise ValueError("live snapshot sample_id() must return a non-empty string.")
+        return value
+
+    def global_index(self, index: int) -> int:
+        self._ensure_open()
+        self._refresh()
+        return self._normalize_position(index, self._sample_count)
+
+    def cost_row(self, index: int) -> Any:
+        self._ensure_open()
+        self._refresh()
+        length = self._sample_count
+        position = operator.index(index)
+        if position < 0:
+            position += length
+        if position < 0 or position >= length:
+            raise IndexError("live snapshot index out of range")
+        segment, local_index = self._locate_position(position)
+        return segment.dataset.cost_row(local_index)
+
+    def universe_id(self) -> str | None:
+        self._ensure_open()
+        self._refresh()
+        return materialized_universe_id(
+            self._dataset_id,
+            self._split,
+            self._provenance,
+            self._sample_count,
+            self._views,
+        )
+
+    @property
+    def sealed(self) -> bool:
+        self._ensure_open()
+        self._refresh()
+        return self._sealed
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        error: BaseException | None = None
+        for store in reversed(self._stores):
+            try:
+                store.close()
+            except BaseException as exc:
+                if error is None:
+                    error = exc
+        if error is not None:
+            raise error
+
+    def __enter__(self) -> LiveSnapshotDataset:
+        self._ensure_open()
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        self.close()
+
+    def _normalize_position(self, index: int, length: int) -> int:
+        position = operator.index(index)
+        if position < 0:
+            position += length
+        if position < 0:
+            raise IndexError("live snapshot index out of range")
+        return position
+
+    def _locate_position(self, position: int) -> tuple[SnapshotSegment, int]:
+        self._ensure_open()
+        segment_index = bisect_right(self._stops, position)
+        segment = self._segments[segment_index]
+        return segment, position - segment.start
+
+    def _ensure_open(self) -> None:
+        if self._closed:
+            raise RuntimeError("LiveSnapshotDataset is closed.")
+
 
 class SnapshotCommitter:
     """Commit durable dense fragment prefixes while a producer lease is held."""
@@ -234,6 +540,29 @@ class SnapshotCommitter:
 
 def producer_lock_path(root: str | Path) -> Path:
     return Path(root).expanduser() / PRODUCER_LOCK_FILENAME
+
+
+def open_live_snapshot_dataset(
+    root: str | Path,
+    *,
+    dataset_id: str,
+    split: str | None,
+    provenance: Mapping[str, str],
+    schema: Schema,
+    timeout: float | None = None,
+    poll_interval: float = 0.1,
+) -> LiveSnapshotDataset:
+    """Open a growing materialized prefix backed by the append-only catalog."""
+
+    return LiveSnapshotDataset(
+        root=root,
+        dataset_id=dataset_id,
+        split=split,
+        provenance=provenance,
+        schema=schema,
+        timeout=timeout,
+        poll_interval=poll_interval,
+    )
 
 
 def open_snapshot_dataset(

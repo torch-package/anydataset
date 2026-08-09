@@ -104,7 +104,7 @@ def test_open_returns_live_selection_and_finishes_full_universe() -> None:
         _RecordingFactory(calls, Lock(), delay=0.01),
     )
 
-    run = rule.open(
+    run = rule.open_run(
         dataset_factory=lambda: dataset,
         labels=True,
         device="cpu",
@@ -130,7 +130,7 @@ def test_upstream_selection_only_intersects_return_boundary() -> None:
     calls: list[int] = []
     rule = FilterRule("full-scan", _RecordingFactory(calls, Lock()))
 
-    run = rule.open(
+    run = rule.open_run(
         dataset_factory=lambda: view,
         labels=True,
         device="cpu",
@@ -148,7 +148,7 @@ def test_len_negative_index_and_shuffle_wait_for_complete() -> None:
     run = FilterRule(
         "complete-ops",
         _RecordingFactory([], Lock(), delay=0.005),
-    ).open(
+    ).open_run(
         dataset_factory=lambda: dataset,
         labels=True,
         device="cpu",
@@ -178,7 +178,7 @@ def test_failure_is_sticky_and_keeps_arrow_decision_fragments() -> None:
     run = FilterRule(
         "failure",
         _RecordingFactory([], Lock(), fail_at=2),
-    ).open(
+    ).open_run(
         dataset_factory=lambda: dataset,
         labels=True,
         device="cpu",
@@ -200,7 +200,7 @@ def test_ready_cache_is_opened_without_predicate_calls() -> None:
     dataset = _dataset("online_filter_ready", list(range(4)))
     first_calls: list[int] = []
     rule = FilterRule("ready", _RecordingFactory(first_calls, Lock()))
-    first = rule.open(
+    first = rule.open_run(
         dataset_factory=lambda: dataset,
         labels=True,
         device="cpu",
@@ -212,7 +212,7 @@ def test_ready_cache_is_opened_without_predicate_calls() -> None:
 
     second_calls: list[int] = []
     ready_rule = FilterRule("ready", _RecordingFactory(second_calls, Lock()))
-    second = ready_rule.open(
+    second = ready_rule.open_run(
         dataset_factory=lambda: dataset,
         labels=True,
         device="cpu",
@@ -233,7 +233,7 @@ def test_logical_selection_requires_explicit_input_id() -> None:
     )
 
     with pytest.raises(ValueError, match="input_id is required"):
-        FilterRule("logical-id", _RecordingFactory([], Lock())).open(
+        FilterRule("logical-id", _RecordingFactory([], Lock())).open_run(
             dataset_factory=lambda: view,
             labels=True,
             device="cpu",
@@ -259,7 +259,7 @@ def test_logical_materialized_selection_filters_complete_universe() -> None:
     calls: list[int] = []
     rule = FilterRule("logical-even", _RecordingFactory(calls, Lock()))
 
-    first = rule.open(
+    first = rule.open_run(
         dataset_factory=lambda: first_view,
         labels=True,
         input_id="logical-materialization-v1",
@@ -281,7 +281,7 @@ def test_logical_materialized_selection_filters_complete_universe() -> None:
     second = FilterRule(
         "logical-even",
         _RecordingFactory(second_calls, Lock()),
-    ).open(
+    ).open_run(
         dataset_factory=lambda: second_view,
         labels=True,
         input_id="logical-materialization-v1",
@@ -300,7 +300,7 @@ def test_universe_id_reuses_filter_cache_across_runtime_dataset_types() -> None:
     first = FilterRule(
         "universe-id",
         _RecordingFactory(first_calls, Lock()),
-    ).open(
+    ).open_run(
         dataset_factory=lambda: first_dataset,
         labels=True,
         device="cpu",
@@ -318,7 +318,7 @@ def test_universe_id_reuses_filter_cache_across_runtime_dataset_types() -> None:
     second = FilterRule(
         "universe-id",
         _RecordingFactory(second_calls, Lock()),
-    ).open(
+    ).open_run(
         dataset_factory=lambda: second_dataset,
         labels=True,
         device="cpu",
@@ -349,3 +349,19 @@ def _sample(value: int):
 
 def _value(sample) -> int:
     return sample[Role.DEFAULT, Modality.AUDIO].views[AudioView.WAVEFORM]
+
+
+def test_open_alias_is_deprecated_and_matches_open_run() -> None:
+    dataset = _dataset("online_filter_alias", list(range(6)))
+    calls: list[int] = []
+    rule = FilterRule("alias", _RecordingFactory(calls, Lock()))
+
+    with pytest.warns(FutureWarning, match="open_run"):
+        run = rule.open(
+            dataset_factory=lambda: dataset,
+            labels=True,
+            device="cpu",
+        )
+
+    assert [_value(sample) for sample in run.wait()] == [0, 2, 4]
+    run.close()
