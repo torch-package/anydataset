@@ -201,24 +201,17 @@ class DecisionView:
             input_id=self.input_id,
             max_new_samples=self.max_new_samples,
         )
-        selected: list[int] = []
         leases: list[GenerationLease] = []
-        covered_samples = 0
         try:
-            for segment in segments:
-                ready = _ready(
-                    segment,
-                    self.rule,
-                    input_id=self.input_id,
-                    metrics=self.metrics,
-                )
-                if ready is None:
-                    break
-                partitions = read_partitions(ready.path)
-                local_indexes = selected_index(partitions, self.labels)
-                selected.extend(segment.start + index for index in local_indexes)
-                covered_samples += segment.sample_count
-                leases.append(ready)
+            selected, covered_samples, leases, _loaded = _published_selection(
+                segments,
+                rule=self.rule,
+                labels=self.labels,
+                input_id=self.input_id,
+                metrics=self.metrics,
+                start_loaded=0,
+                start_covered=0,
+            )
             if segments and covered_samples == 0:
                 raise FileNotFoundError(
                     f"No decision snapshot is published for filter {self.rule.name!r}."
@@ -443,27 +436,19 @@ class LiveDecisionView(MapStyleABC):
         with self._lock:
             if self._sealed or self._closed:
                 return
-            for segment in self._segments[self._loaded :]:
-                if segment.start != self._covered:
-                    raise ValueError(
-                        "Decision snapshot prefix changed between live reads."
-                    )
-                ready = _ready(
-                    segment,
-                    self._rule,
-                    input_id=self._input_id,
-                    metrics=self._metrics,
-                )
-                if ready is None:
-                    break
-                partitions = read_partitions(ready.path)
-                local_indexes = selected_index(partitions, self._labels)
-                self._indices.extend(
-                    segment.start + index for index in local_indexes
-                )
-                self._covered += segment.sample_count
-                self._leases.append(ready)
-                self._loaded += 1
+            selected, covered, new_leases, loaded = _published_selection(
+                self._segments,
+                rule=self._rule,
+                labels=self._labels,
+                input_id=self._input_id,
+                metrics=self._metrics,
+                start_loaded=self._loaded,
+                start_covered=self._covered,
+            )
+            self._indices.extend(selected)
+            self._covered = covered
+            self._leases.extend(new_leases)
+            self._loaded = loaded
             self._sealed = self._covered == len(self._universe)
 
     def _wait_for(self, target: int) -> None:
@@ -729,6 +714,48 @@ def _ready(
         metrics=metrics,
     )
     return None if generation is None else generation.lease
+
+
+def _published_selection(
+    segments: Sequence[SnapshotSegment],
+    *,
+    rule: FilterRule,
+    labels: tuple[str, ...],
+    input_id: str | None,
+    metrics: bool,
+    start_loaded: int,
+    start_covered: int,
+) -> tuple[list[int], int, list[GenerationLease], int]:
+    """Scan segments from ``start_loaded`` onward, appending published labels.
+
+    Shared by the snapshot view (from the first segment) and the live view
+    (incrementally from the loaded watermark). Returns
+    ``(indices, covered_samples, leases, loaded_count)`` and stops at the first
+    segment without a ready generation (the private writer tail).
+    """
+
+    selected: list[int] = []
+    covered = start_covered
+    leases: list[GenerationLease] = []
+    loaded = start_loaded
+    for segment in segments[start_loaded:]:
+        if segment.start != covered:
+            raise ValueError("Decision snapshot prefix changed between reads.")
+        ready = _ready(
+            segment,
+            rule,
+            input_id=input_id,
+            metrics=metrics,
+        )
+        if ready is None:
+            break
+        partitions = read_partitions(ready.path)
+        local_indexes = selected_index(partitions, labels)
+        selected.extend(segment.start + index for index in local_indexes)
+        covered += segment.sample_count
+        leases.append(ready)
+        loaded += 1
+    return selected, covered, leases, loaded
 
 
 def _position(index: int, length: int) -> int:

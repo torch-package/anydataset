@@ -242,6 +242,22 @@ fragments 的拼接）：
   wait 再进入稳定读取。
 - 读取期间若产生新的已发布窗口立即可见；写入端私有尾部永不暴露。
 
+### 生产方与读取方隔离
+
+与[物化](02_materialization.md#生产方与读取方隔离)相同，过滤侧生产方和读取方是两个
+独立角色，通过已发布 decision 前缀协调，互不了解对方：
+
+| | 生产方 | 读取方 |
+| --- | --- | --- |
+| 入口 | `DecisionView.produce()` | `DecisionView.open()` / `open_live()` |
+| 需要的参数 | `device`、`batch_size`、`num_workers`、`prefetch_factor`、`write_workers`、`commit_samples`、`max_shard_samples` 等 | **无**（只轮询已发布前缀，不持有 GPU、模型或批量配置） |
+| 典型运行环境 | 独立 producer job / 后台进程 | 训练进程 / 评估进程 |
+
+读取入口 `open()`/`open_live()` 不接受任何生产参数——它们只检查已发布 decision
+windows。生产参数在 `produce()` 调用显式传入，生产循环由生产方显式控制（可以每轮只
+发布一个窗口、按预算停止）；库不提供把生产与读取耦合的自动编排，也不在读取侧暴露
+GPU、模型或批量配置。
+
 ### RejectReplaceDataset 在线替换
 
 `RejectReplaceDataset` 是 map-style wrapper，在读取时跳过被 reject 的主样本并返回附近

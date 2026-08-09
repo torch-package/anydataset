@@ -114,32 +114,7 @@ class SnapshotCatalogDataset(MapStyleABC):
     def __getitems__(self, indexes: Sequence[int]) -> list[Sample]:
         self._ensure_open()
         normalized = tuple(_position(index, len(self)) for index in indexes)
-        if not normalized:
-            return []
-        requests: dict[int, list[tuple[int, int]]] = {}
-        for output_index, index in enumerate(normalized):
-            segment_index = bisect_right(self._stops, index)
-            segment = self._segments[segment_index]
-            requests.setdefault(segment_index, []).append(
-                (output_index, index - segment.start)
-            )
-        output: list[Sample | None] = [None] * len(normalized)
-        for segment_index, selected in requests.items():
-            dataset = self._segments[segment_index].dataset
-            local_indexes = tuple(local for _output, local in selected)
-            getitems = getattr(dataset, "__getitems__", None)
-            if callable(getitems):
-                resolved = getitems(local_indexes)
-                if not isinstance(resolved, Sequence):
-                    raise TypeError("snapshot batch read must return a sequence.")
-                values = cast(Sequence[Sample], resolved)
-            else:
-                values = [dataset[index] for index in local_indexes]
-            if len(values) != len(local_indexes):
-                raise ValueError("snapshot batch read returned the wrong sample count.")
-            for (output_index, _local), value in zip(selected, values):
-                output[output_index] = value
-        return [cast(Sample, value) for value in output]
+        return _batch_segment_read(self._segments, self._stops, normalized)
 
     def sample_id(self, index: int) -> str:
         segment, local_index = self._locate(index)
@@ -220,6 +195,45 @@ def snapshot_segments(
     if len(dataset) == 0:
         return ()
     return (SnapshotSegment(fallback_snapshot_id, 0, len(dataset), dataset),)
+
+
+def _batch_segment_read(
+    segments: Sequence[SnapshotSegment],
+    stops: Sequence[int],
+    positions: Sequence[int],
+) -> list[Sample]:
+    """Batch-read normalized logical positions across one loaded segment prefix.
+
+    Shared by the fixed ``SnapshotCatalogDataset`` and the growing
+    ``LiveSnapshotDataset``. ``positions`` must be normalized (non-negative).
+    """
+
+    if not positions:
+        return []
+    requests: dict[int, list[tuple[int, int]]] = {}
+    for output_index, index in enumerate(positions):
+        segment_index = bisect_right(stops, index)
+        segment = segments[segment_index]
+        requests.setdefault(segment_index, []).append(
+            (output_index, index - segment.start)
+        )
+    output: list[Sample | None] = [None] * len(positions)
+    for segment_index, selected in requests.items():
+        dataset = segments[segment_index].dataset
+        local_indexes = tuple(local for _output, local in selected)
+        getitems = getattr(dataset, "__getitems__", None)
+        if callable(getitems):
+            resolved = getitems(local_indexes)
+            if not isinstance(resolved, Sequence):
+                raise TypeError("snapshot batch read must return a sequence.")
+            values = cast(Sequence[Sample], resolved)
+        else:
+            values = [dataset[index] for index in local_indexes]
+        if len(values) != len(local_indexes):
+            raise ValueError("snapshot batch read returned the wrong sample count.")
+        for (output_index, _local), value in zip(selected, values):
+            output[output_index] = value
+    return [cast(Sample, value) for value in output]
 
 
 def _validated_segments(

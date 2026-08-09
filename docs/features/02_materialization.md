@@ -402,12 +402,26 @@ segment（只增不减，不重放旧段），并在 catalog sealed 后冻结长
 与快照视图一样，`open_live()` 校验 catalog 的 `dataset_id`、`split`、provenance 和 schema
 identity，读取端永不看到未 commit 的私有 fragment。
 
-### 生产与消费分离
+### 生产方与读取方隔离
 
 `ViewMaterializer.produce()` 是唯一生产入口；`open()`/`open_live()` 是只读消费入口。
 物理输出 root 是两者的协调地址。配置相同 root 和兼容逻辑 identity 的入口观察到同一
 已提交对象；它们不通过 provider 实例、进程本地状态、设备策略或调用方可见的 update
 check 协调。
+
+**生产方与读取方是两个独立角色，通过已提交前缀协调，互不了解对方**：
+
+| | 生产方 | 读取方 |
+| --- | --- | --- |
+| 入口 | `produce()` | `open()` / `open_live()` |
+| 需要的参数 | `device`、`provider_factory`、`max_new_samples`；写入侧 `batch_size`、`num_workers`、`write_workers`、`commit_samples` 等 | **无**（只轮询已提交 catalog，不持有 GPU、模型或批量配置） |
+| 典型运行环境 | 独立 producer job / 后台进程 | 训练进程 / 评估进程 |
+
+读取入口 `open()`/`open_live()` 绝不构造 provider、绝不获得 producer lease，也不接受
+device 或批量参数——这正是隔离的意义：读取进程不持有模型和设备状态，生产配置变化
+不影响读取。生产参数在每次 `produce()` 调用显式传入（或由生产 job 脚本固定），生产
+循环由生产方显式控制（可以每轮只发布一个窗口、按预算停止）；库不提供把生产与读取
+耦合的自动编排。
 
 ```python
 materializer = ViewMaterializer(

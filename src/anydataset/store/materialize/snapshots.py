@@ -22,6 +22,7 @@ from typing import Any, cast
 from ...dataset._snapshot import (
     SnapshotCatalogDataset,
     SnapshotSegment,
+    _batch_segment_read,
 )
 from ...dataset.abc import MapStyleABC
 from ...dataset.universe import SampleIdentity
@@ -273,32 +274,7 @@ class LiveSnapshotDataset(MapStyleABC):
             raise IndexError(
                 "Live snapshot index is beyond the sealed committed prefix."
             )
-        if not positions:
-            return []
-        requests: dict[int, list[tuple[int, int]]] = {}
-        for output_index, position in enumerate(positions):
-            segment_index = bisect_right(self._stops, position)
-            segment = self._segments[segment_index]
-            requests.setdefault(segment_index, []).append(
-                (output_index, position - segment.start)
-            )
-        output: list[Sample | None] = [None] * len(positions)
-        for segment_index, selected in requests.items():
-            dataset = self._segments[segment_index].dataset
-            local_indexes = tuple(local for _output, local in selected)
-            getitems = getattr(dataset, "__getitems__", None)
-            if callable(getitems):
-                resolved = getitems(local_indexes)
-                if not isinstance(resolved, Sequence):
-                    raise TypeError("snapshot batch read must return a sequence.")
-                values = cast(Sequence[Sample], resolved)
-            else:
-                values = [dataset[index] for index in local_indexes]
-            if len(values) != len(local_indexes):
-                raise ValueError("snapshot batch read returned the wrong sample count.")
-            for (output_index, _local), value in zip(selected, values):
-                output[output_index] = value
-        return [cast(Sample, value) for value in output]
+        return _batch_segment_read(self._segments, self._stops, positions)
 
     def sample_id(self, index: int) -> str:
         self._ensure_open()
