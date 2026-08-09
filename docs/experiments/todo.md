@@ -1,5 +1,22 @@
 # Pending Validation
 
+## WMT19 bidirectional translation longrun
+
+- id: anydataset-wmt19-bidirectional-translation
+- priority: P1
+- rationale: Validate resumable independent language branches at full-corpus scale and publish the generated WMT19 text resource needed by downstream waveform production.
+- state: probe
+- entry: `scripts/produce_wmt19_machine_translation.py`
+- num_gpus: 2
+- gpu: 2xRTX-4090-24GB
+- min_vram_gb_per_gpu: 16
+- preferred_hosts: 145
+- estimated_hours: 72
+- monitor: per-branch logs, process status, materialization status, and `nvidia-smi`
+- ready_gate: batch 1024 short-text benchmark passed without OOM splitting; complete a real WMT19 16-row two-direction smoke with prompt-token cost batching before launch
+- output_root: `$QWEN_TTS_DATASETS_HOME/wmt19/machine_translation/qwen3-0.6b/train`
+- task: Smoke both directions, then run independent zh-en and en-zh producers to complete the pinned WMT19 train universe.
+
 ## Versioned physical Parquet shards for distributed reads
 
 - **Status:** design and benchmark pending.
