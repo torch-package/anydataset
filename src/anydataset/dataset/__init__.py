@@ -1,3 +1,4 @@
+from ._snapshot import SnapshotCatalogDataset, SnapshotSegment
 from .abc import (
     AppendOnlyMapStyleABC,
     AnyDataset,
@@ -50,6 +51,8 @@ __all__ = [
     "SampleIdentity",
     "Selection",
     "SelectionView",
+    "SnapshotCatalogDataset",
+    "SnapshotSegment",
     "SpeechBatch",
     "SpeechGridBatch",
     "SpeechGridView",
