@@ -109,6 +109,21 @@ def test_locality_window_bounds_cost_planner_reordering() -> None:
     assert list(dataloader.batch_sampler) == [[0, 1], [2, 3]]
 
 
+def test_cost_planner_does_not_starve_oldest_pending_record() -> None:
+    plans = list(
+        _plans(
+            (_Record(index, cost) for index, cost in enumerate([100, 1, 1, 1])),
+            max_batch_memory=101,
+            planning_window=4,
+            max_batch_samples=2,
+            max_padding_ratio=0.0,
+        )
+    )
+
+    assert [record.index for record in plans[0].records] == [0]
+    assert [record.index for record in plans[1].records] == [1, 2]
+
+
 def test_requires_positive_locality_window() -> None:
     with pytest.raises(ValueError, match="locality_window"):
         _dataset([1]).dataloader(
@@ -1508,6 +1523,18 @@ def _reference_plans(
                     max_count=1,
                 ),
                 key=lambda candidate: (candidate[1], -candidate[3]),
+            )
+        oldest_arrival = min(arrival for arrival, _record in pending)
+        selected_arrivals = {arrival for arrival, _record in selected[0]}
+        if oldest_arrival not in selected_arrivals:
+            oldest_record = next(
+                record for arrival, record in pending if arrival == oldest_arrival
+            )
+            selected = (
+                ((oldest_arrival, oldest_record),),
+                oldest_record.cost,
+                0.0,
+                oldest_arrival,
             )
         selected_arrivals = {arrival for arrival, _record in selected[0]}
         pending = [item for item in pending if item[0] not in selected_arrivals]

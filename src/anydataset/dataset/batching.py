@@ -421,6 +421,16 @@ def _plans(
             max_batch_samples=max_batch_samples,
             max_padding_ratio=max_padding_ratio,
         )
+        if oldest not in candidate.records:
+            # Keep append-only materializers moving their dense prefix. Cost
+            # optimization may otherwise defer one early outlier indefinitely
+            # while repeatedly selecting cheaper rows from the same window.
+            candidate = _Candidate(
+                records=(oldest,),
+                cost=oldest.record.cost,
+                padding_ratio=0.0,
+                arrival=oldest.arrival,
+            )
         selected_arrivals = {item.arrival for item in candidate.records}
         pending = [item for item in pending if item.arrival not in selected_arrivals]
         selected = tuple(
