@@ -27,6 +27,24 @@ class FakeSpeechEvaluator:
         return dict(self.metrics[index])
 
 
+class FakeBatchSpeechEvaluator(FakeSpeechEvaluator):
+    def __init__(self, metrics):
+        super().__init__(metrics)
+        self.batch_calls = []
+
+    def call_batch(
+        self,
+        audios,
+        sample_rates,
+        reference_texts,
+        **decode_options,
+    ):
+        self.batch_calls.append(
+            (audios, sample_rates, reference_texts, decode_options)
+        )
+        return tuple(dict(metrics) for metrics in self.metrics)
+
+
 class FakeFrameCodec:
     sample_rate = 24000
 
@@ -131,6 +149,64 @@ class SpeechQualityTest(unittest.TestCase):
                 ),
             ],
         )
+
+    def test_waveform_batch_flattens_roles_into_one_evaluator_call(self):
+        source_wave = torch.full((1, 16000), 0.1)
+        target_wave = torch.full((1, 8000), 0.2)
+        default_wave = torch.full((1, 4000), 0.3)
+        evaluator = FakeBatchSpeechEvaluator(
+            [
+                {"utmos": 4.0, "wer": 0.1, "chrf": 80.0, "bleu": 70.0},
+                {"utmos": 2.0, "wer": 0.1, "chrf": 80.0, "bleu": 70.0},
+                {"utmos": 4.0, "wer": 0.1, "chrf": 80.0, "bleu": 70.0},
+            ]
+        )
+        predicate = SpeechQuality(
+            evaluator=evaluator,
+            decode_options={"temperature": 0.0},
+        )
+        bilingual = {
+            (Role.SOURCE, Modality.AUDIO): AudioItem(
+                views={AudioView.WAVEFORM: (source_wave, 16000)},
+            ),
+            (Role.SOURCE, Modality.TEXT): TextItem(
+                views={TextView.TEXT: "source text"},
+            ),
+            (Role.TARGET, Modality.AUDIO): AudioItem(
+                views={AudioView.WAVEFORM: (target_wave, 8000)},
+            ),
+            (Role.TARGET, Modality.TEXT): TextItem(
+                views={TextView.TEXT: "target text"},
+            ),
+        }
+
+        decisions = predicate.call_batch(
+            (
+                bilingual,
+                _sample(default_wave, 4000, "default text"),
+            )
+        )
+
+        self.assertEqual(
+            [decision.label for decision in decisions],
+            [QualityLabel.REJECT, QualityLabel.ACCEPT],
+        )
+        self.assertEqual(decisions[0].metrics["flags"], ["target_utmos_low"])
+        self.assertEqual(evaluator.calls, [])
+        self.assertEqual(len(evaluator.batch_calls), 1)
+        audios, sample_rates, reference_texts, options = evaluator.batch_calls[0]
+        self.assertEqual(sample_rates, (16000, 8000, 4000))
+        self.assertEqual(
+            reference_texts,
+            ("source text", "target text", "default text"),
+        )
+        self.assertEqual(options, {"temperature": 0.0})
+        for actual, expected in zip(
+            audios,
+            (source_wave, target_wave, default_wave),
+            strict=True,
+        ):
+            self.assertTrue(torch.equal(actual, expected))
 
     def test_rejects_when_any_checked_audio_fails_thresholds(self):
         predicate = SpeechQuality(
