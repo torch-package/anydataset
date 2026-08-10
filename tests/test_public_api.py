@@ -345,9 +345,11 @@ def test_provider_public_api_boundary() -> None:
         [
             "AudioTokenizerProvider",
             "BiCodecProvider",
+            "CosyVoiceTTSProvider",
             "GLM4Provider",
             "LongCatProvider",
             "MossTTSProvider",
+            "PairedCosyVoiceTTSProvider",
             "QwenTTSProvider",
             "SourceReferenceTTSBackend",
             "SourceReferenceTTSProvider",

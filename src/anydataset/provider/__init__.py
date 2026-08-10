@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from .bicodec import BiCodecProvider
     from .codec import AudioTokenizerProvider
+    from .cosyvoice_tts import CosyVoiceTTSProvider, PairedCosyVoiceTTSProvider
     from .glm4 import GLM4Provider
     from .longcat import LongCatProvider
     from .moss_tts import MossTTSProvider
@@ -26,9 +27,11 @@ if TYPE_CHECKING:
 __all__ = [
     "AudioTokenizerProvider",
     "BiCodecProvider",
+    "CosyVoiceTTSProvider",
     "GLM4Provider",
     "LongCatProvider",
     "MossTTSProvider",
+    "PairedCosyVoiceTTSProvider",
     "QwenTTSProvider",
     "SourceReferenceTTSBackend",
     "SourceReferenceTTSProvider",
@@ -43,9 +46,11 @@ __all__ = [
 _PROVIDER_MODULES = {
     "AudioTokenizerProvider": ".codec",
     "BiCodecProvider": ".bicodec",
+    "CosyVoiceTTSProvider": ".cosyvoice_tts",
     "GLM4Provider": ".glm4",
     "LongCatProvider": ".longcat",
     "MossTTSProvider": ".moss_tts",
+    "PairedCosyVoiceTTSProvider": ".cosyvoice_tts",
     "QwenTTSProvider": ".qwen_tts",
     "SourceReferenceTTSBackend": ".source_reference_tts",
     "SourceReferenceTTSProvider": ".source_reference_tts",

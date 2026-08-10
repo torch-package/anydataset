@@ -49,7 +49,10 @@ Use these paths for application code:
 - `anydataset.runtime`: process/device runtime configuration.
 - `anydataset.provider`: built-in model/provider classes, including canonical
   translation request/provider helpers, the device-aware
-  `TranslationProviderFactory`, and named audio-tokenizer providers.
+  `TranslationProviderFactory`, named audio-tokenizer providers, and the
+  `CosyVoiceTTSProvider` / `PairedCosyVoiceTTSProvider` waveform providers,
+  plus the model-neutral `SourceReferenceTTSBackend` /
+  `SourceReferenceTTSProvider` complete-sample composition contract.
 - `anydataset.provider_service`: provider process server and remote provider /
   filter client factories.
 - `anydataset.quality`: quality rule-building utilities for text,

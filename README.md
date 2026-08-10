@@ -38,6 +38,11 @@ matching extra before using them: `anytrain[longcat]` for `LongCatProvider`,
 `anytrain[speech]` for `WhisperASRProvider` and the default speech-quality
 evaluator, `anydataset[text]` for `TextAcceptability` and `ChineseGEC`, or
 `anytrain[moss-tts]` plus `anydataset[audio]` for `MossTTSProvider`.
+`CosyVoiceTTSProvider` and `PairedCosyVoiceTTSProvider` require AnyTrain plus an
+importable official CosyVoice checkout with its Matcha-TTS submodule.
+`SourceReferenceTTSProvider` is the model-neutral complete-sample wrapper for
+source-first synthesis: its backend hooks own model-specific source generation
+and source-conditioned target generation.
 
 ## Quick start
 
