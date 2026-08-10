@@ -563,6 +563,53 @@ def test_selection_projects_onto_committed_prefix(tmp_path: Path) -> None:
         dataset.close()
 
 
+def test_open_live_projects_selection_onto_growing_commits(tmp_path: Path) -> None:
+    source_state = _SourceState(5, sealed=True)
+    provider_state = _ProviderState()
+    source = _SourceFactory(source_state)
+    provider = _ProviderFactory(provider_state)
+    materializer = _materializer(tmp_path / "output", tmp_path / "staging")
+    materializer.produce(
+        dataset_factory=source,
+        provider_factory=provider,
+        max_new_samples=2,
+    )
+
+    def selection_factory() -> SelectionView:
+        universe = DatasetUniverse(_Source(5, sealed=True))
+        selected = DecisionSet(
+            universe,
+            (True, False, True, False, True),
+        ).select(True)
+        return SelectionView(universe, (selected,))
+
+    live = materializer.open_live(
+        dataset_factory=_fail_factory,
+        selection_factory=selection_factory,
+        poll_interval=0.005,
+    )
+    try:
+        assert [_codes(sample) for sample in live] == [10]
+        assert not live.sealed
+
+        materializer.produce(
+            dataset_factory=source,
+            provider_factory=provider,
+            max_new_samples=2,
+        )
+        materializer.produce(
+            dataset_factory=source,
+            provider_factory=provider,
+            max_new_samples=2,
+        )
+
+        assert [_codes(sample) for sample in live] == [10, 12, 14]
+        assert live.sealed
+        assert provider_state.samples == [0, 1, 2, 3, 4]
+    finally:
+        live.close()
+
+
 def test_shared_root_rejects_identity_mismatch(tmp_path: Path) -> None:
     output = tmp_path / "output"
     source = _SourceFactory(_SourceState(1))
@@ -671,12 +718,15 @@ def test_open_live_grows_with_producer_commits(tmp_path: Path) -> None:
     live = materializer.open_live(dataset_factory=_fail_factory, poll_interval=0.005)
     try:
         assert len(live) == 0
+        assert live.segments == ()
         materializer.produce(
             dataset_factory=source,
             provider_factory=provider,
             max_new_samples=2,
         )
         assert len(live) == 2
+        first_segment_ids = tuple(segment.segment_id for segment in live.segments)
+        assert sum(segment.sample_count for segment in live.segments) == 2
         assert [_codes(live[index]) for index in range(2)] == [10, 11]
 
         source_state.count = 5
@@ -692,6 +742,11 @@ def test_open_live_grows_with_producer_commits(tmp_path: Path) -> None:
             max_new_samples=2,
         )
         assert len(live) == 5
+        assert tuple(
+            segment.segment_id
+            for segment in live.segments[: len(first_segment_ids)]
+        ) == first_segment_ids
+        assert sum(segment.sample_count for segment in live.segments) == 5
         assert [live.sample_id(index) for index in range(5)] == [
             f"source-{index}" for index in range(5)
         ]

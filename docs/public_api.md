@@ -30,7 +30,7 @@ Use these paths for application code:
 - `anydataset.presets`: built-in dataset preset classes.
 - `anydataset.dataset`: dataset base classes including `AppendOnlyMapStyleABC`
   and `DatasetGrowth`, the `LoadingPlan` builder, index selection, generic
-  collate helpers, and morphology
+  collate helpers, fixed `SelectionView`, append-only `LiveSelectionView`, and morphology
   collate/view contracts, plus `SegmentedDataset` / `DatasetSegment` for
   composing immutable dense segment prefixes. Focused universe and selection
   extension contracts are listed below.
@@ -102,7 +102,19 @@ sees the private writer tail, and an already opened fixed view never grows; a
 later `open()` sees a newer committed watermark. Every published window preserves
 input count, order, and `sample_id`; selection is terminal and may return fewer
 samples. `select()` changes labels without rerunning predicates, and the default
-label is `accept`.
+label is `accept`. Source visibility is inherited from `dataset_factory`:
+returning a materializer `open()` result fixes the source segment prefix, while
+returning `open_live()` lets the live decision reader follow newly committed
+source segments as well as decision publications. It seals only when that live
+source is sealed and all committed segments have decisions.
+
+`LiveSelectionView` composes multiple live selections without blocking `len()`.
+It publishes only their common resolved universe prefix, so returned indexes are
+append-only. `ViewMaterializer.open_live(selection_factory=...)` projects an
+upstream fixed or live selection onto a growing one-to-one materialized universe
+with incremental `sample_id` validation. A downstream `DecisionView` unwraps
+that view for full-universe decision production and reapplies the upstream
+selection only when opening the final reader.
 
 `FilterRule.bind()` returns a `DecisionView`; `FilterRule.apply()` is the
 blocking compatibility surface. Incremental resources should use `bind()` and

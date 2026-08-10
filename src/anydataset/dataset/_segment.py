@@ -54,6 +54,17 @@ class SegmentPartitioned(Protocol):
     def segments(self) -> Sequence[DatasetSegment]: ...
 
 
+@runtime_checkable
+class GrowingSegmentPartitioned(SegmentPartitioned, Protocol):
+    """Expose an append-only segment sequence that may grow after opening."""
+
+    @property
+    def follows_segment_growth(self) -> bool: ...
+
+    @property
+    def sealed(self) -> bool: ...
+
+
 class SegmentedDataset(MapStyleABC):
     """A map-style concatenation of all increments in one loaded catalog.
 

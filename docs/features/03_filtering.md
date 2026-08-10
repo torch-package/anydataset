@@ -115,6 +115,11 @@ with decisions.open_live() as live:  # 增长视图：持续观察新发布窗�
 decisions，默认 label 是 `accept`。每个发布 window 保持输入 count、order 和 `sample_id`；
 selection 是 terminal 的，可能返回更少样本。
 
+过滤不单独配置来源是否增长，而是继承 `dataset_factory` 返回对象的读取语义：factory 使用
+上游 `open()` 时，过滤只面对该固定 segment 前缀；factory 使用上游 `open_live()` 时，
+`DecisionView.open_live()` 同时跟随新增上游 segments 和新增 decision fragments。端到端动态
+读取因此要求来源和过滤 reader 都使用 `open_live()`；任一侧使用 `open()` 都会固定该侧边界。
+
 ## 缓存与 identity
 
 filter cache 写在 `$ANYDATASET_HOME/cache/filters/<dataset_id>/<rule_id>`。
@@ -231,8 +236,9 @@ fragments 的拼接）：
 
 ### 增长视图：open_live()
 
-`open_live()` 在每次读取前重新检查已发布 watermark，发现新窗口就追加（只增不减），并在
-完整覆盖后冻结长度。
+`open_live()` 在每次读取前先刷新来源 segment 前缀，再检查已发布 decision watermark；发现
+新增来源 segments 或新 decisions 时只追加、不重放。只有来源已经 sealed 且 decisions 覆盖
+全部已提交来源 segments 后，过滤 reader 才 sealed。
 
 - `__len__`：返回**当前已提交长度**，不阻塞；长度随 `produce()` 发布增长。
 - `__getitem__(index)`：index 在当前已提交前缀内时直接返回；超出已提交前缀时，发出
@@ -240,7 +246,42 @@ fragments 的拼接）：
   index 再返回；可传 `timeout` 时超时抛错。
 - `wait_until(count, timeout=None)`：显式等待至少 `count` 个样本已提交，供调用方先
   wait 再进入稳定读取。
-- 读取期间若产生新的已发布窗口立即可见；写入端私有尾部永不暴露。
+- 绑定动态来源时，读取期间新增的来源 segments 在对应 decisions 发布后立即可见；写入端
+  私有尾部永不暴露。已提交但尚无 decision 的后缀保持 unresolved，不按 reject 处理。
+
+### 跨物化阶段的动态链式过滤
+
+多套规则各自覆盖所在阶段的完整 universe；上游过滤不裁剪下游 provider 输入，只在最终
+读取边界求交。例如翻译质量和 TTS 质量四路独立生产：
+
+```python
+translation_quality = translation_rule.bind(
+    dataset_factory=translation.open_live,
+)
+
+# TTS producer 仍读取未过滤的完整翻译 universe。
+speech.produce(
+    dataset_factory=translation.open_live,
+    provider_factory=tts_provider,
+)
+
+# selection_factory 只影响 speech 的读取视图。
+speech_quality = speech_rule.bind(
+    dataset_factory=lambda: speech.open_live(
+        selection_factory=translation_quality.open_live,
+    ),
+)
+
+translation_quality.produce(device="cuda:0")
+speech_quality.produce(device="cuda:1")
+final = speech_quality.open_live()
+```
+
+`final` 以 speech/TTS 数据为 payload universe，把翻译 decision 按 `sample_id` 增量投影后，
+再与 TTS decision 求交。只有 TTS segment 已提交且两套规则都已决策的共同连续前缀可见；
+任一规则 reject 即排除，任一规则 unresolved 则停止公开后缀。共同前缀只追加，因此已有
+logical index 不会回填或重排。动态投影逐样本校验一对一 append-only `sample_id` 顺序；
+换序、缺失或 sealed 后数量不一致会显式报错。
 
 ### 生产方与读取方隔离
 

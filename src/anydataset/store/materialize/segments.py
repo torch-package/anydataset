@@ -1,9 +1,9 @@
 """Append-only segment catalogs for online materialization.
 
 The catalog root is the coordination address shared by one explicit producer
-and any number of read-only consumers.  Every catalog entry names an immutable
-canonical store containing one dense delta segment.  A consumer opens the
-catalog once and therefore observes a fixed prefix for its whole lifetime.
+and any number of read-only consumers. Every catalog entry names an immutable
+canonical store containing one dense delta segment. Fixed consumers capture one
+catalog prefix; live consumers re-read it and append newly committed segments.
 """
 
 from __future__ import annotations
@@ -138,6 +138,16 @@ class LiveSegmentDataset(MapStyleABC):
         self._closed = False
         self._lock = Lock()
         self._refresh()
+
+    @property
+    def follows_segment_growth(self) -> bool:
+        return True
+
+    @property
+    def segments(self) -> tuple[DatasetSegment, ...]:
+        self._ensure_open()
+        self._refresh()
+        return tuple(self._segments)
 
     def _refresh(self) -> None:
         if self._sealed or self._closed:

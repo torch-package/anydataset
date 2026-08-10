@@ -50,6 +50,23 @@ publishes that position (optional `timeout`), and `wait_until(count, timeout)`
 waits explicitly. Both views only see committed decisions; the private writer
 tail is never exposed. Unknown decisions are unresolved state, not reject.
 
+Upstream visibility comes from the dataset returned by `dataset_factory`.
+Binding it to `ViewMaterializer.open()` gives filtering a fixed source segment
+prefix; later upstream commits require reopening that source. Binding it to
+`ViewMaterializer.open_live()` lets `DecisionView.open_live()` follow both newly
+committed upstream segments and newly published decisions. The live filtered
+view seals only after the upstream source seals and decisions cover every
+committed source segment. `DecisionView.open()` remains a fixed filtered view in
+either case.
+
+Live filters compose at the read boundary. If `dataset_factory()` returns a
+`LiveSelectionView`, decision production unwraps and scans its complete payload
+universe, while `open_live()` retains that upstream selection and intersects it
+with the new rule. `ViewMaterializer.open_live(selection_factory=...)` projects
+an upstream live selection onto a one-to-one materialized target by validating
+the append-only `sample_id` order. The returned reader exposes only the common
+resolved prefix, so accepted indexes append without later insertion or reorder.
+
 The existing blocking API remains available for compatibility:
 
 ```python

@@ -9,6 +9,7 @@ from anydataset.dataset.abc import MapStyleABC
 from anydataset.dataset.universe import DatasetUniverse
 from anydataset.dataset.view import (
     DecisionSet,
+    LiveSelectionView,
     rebase_selection,
     Selection,
     SelectionView,
@@ -267,6 +268,15 @@ def test_one_to_one_rebase_uses_sample_lineage_not_dense_position() -> None:
     assert rebased.indices == (2, 3)
     assert [_value(sample) for sample in rebased] == [400, 200]
     assert rebased.global_index(0) == 52
+
+
+def test_live_projection_rejects_sample_lineage_reordering() -> None:
+    source = DatasetUniverse(_Dataset((10, 20), ("a", "b")))
+    target = DatasetUniverse(_Dataset((100, 200), ("a", "replacement")))
+    selected = DecisionSet(source, (True, True)).select(True)
+
+    with pytest.raises(ValueError, match="sample_id order changed"):
+        LiveSelectionView.projected(selected, target)
 
 
 def test_rebased_live_selection_waits_on_demand_and_for_complete_operations() -> None:

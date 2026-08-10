@@ -6,21 +6,24 @@ import hashlib
 import json
 import operator
 import time
-import warnings
 from bisect import bisect_left
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from threading import Lock
-from types import TracebackType
 from typing import Any, cast
 
 from typing_extensions import Unpack
 
-from ..dataset._segment import DatasetSegment
+from ..dataset._segment import DatasetSegment, GrowingSegmentPartitioned
 from ..dataset._segment import dataset_segments as owned_dataset_segments
 from ..dataset.abc import MapStyleABC
 from ..dataset.universe import DatasetUniverse, SampleIdentity
-from ..dataset.view import Selection, SelectionView, rebase_selection
+from ..dataset.view import (
+    LiveSelectionView,
+    Selection,
+    SelectionView,
+    rebase_selection,
+)
 from ..types.item import Sample
 from .api import FilterRule, normalized_labels, selected_index
 from .cache.generations import GenerationLease
@@ -196,6 +199,12 @@ class DecisionView:
         """
 
         source, universe = _source(self.dataset_factory())
+        if isinstance(source, LiveSelectionView):
+            source.close()
+            raise TypeError(
+                "DecisionView.open() requires a fixed source selection; use "
+                "open_live() with a live source."
+            )
         segments = _segments(
             universe,
             input_id=self.input_id,
@@ -245,12 +254,12 @@ class DecisionView:
     ) -> LiveDecisionView:
         """Open a growing decision prefix and apply the configured labels.
 
-        This is the live view: the returned ``LiveDecisionView`` re-checks
-        published decision segments before each access and grows as the
-        producer publishes new windows. ``len()`` returns the current published
-        selection count without blocking; indexing past it emits a
-        ``RuntimeWarning`` and blocks until the producer publishes that position
-        (``timeout`` raises on expiry).
+        This is the live view: the returned ``LiveDecisionView`` re-checks the
+        source segment prefix and published decisions before each access. A
+        growing source can append segments until it seals. ``len()`` returns the
+        current published selection count without blocking; indexing past it
+        emits a ``RuntimeWarning`` and blocks until the producer publishes that
+        position (``timeout`` raises on expiry).
         """
 
         return LiveDecisionView(
@@ -379,15 +388,156 @@ class _DecisionSelection:
             lease.close()
 
 
-class LiveDecisionView(MapStyleABC):
-    """A growing decision view over one complete universe.
+class _LiveDecisionSelection:
+    """Published decision membership over one complete growing universe."""
 
-    Re-checks published decision segments before each access and appends newly
-    published selections (append-only, never replays old ones). ``len()``
+    def __init__(
+        self,
+        *,
+        universe: DatasetUniverse,
+        decision_input: MapStyleABC,
+        rule: FilterRule,
+        labels: tuple[str, ...],
+        input_id: str | None,
+        metrics: bool,
+        max_new_samples: int,
+        timeout: float | None,
+        poll_interval: float,
+    ) -> None:
+        self._universe = universe
+        self._decision_input = decision_input
+        self._rule = rule
+        self._labels = labels
+        self._input_id = input_id
+        self._metrics = metrics
+        self._max_new_samples = max_new_samples
+        self._timeout = timeout
+        self._poll_interval = poll_interval
+        self._segments: tuple[DatasetSegment, ...] = ()
+        self._loaded = 0
+        self._indices: list[int] = []
+        self._covered = 0
+        self._leases: list[GenerationLease] = []
+        self._sealed = False
+        self._closed = False
+        self._lock = Lock()
+        self._refresh()
+
+    @property
+    def universe(self) -> DatasetUniverse:
+        return self._universe
+
+    def _refresh(self) -> None:
+        if self._sealed or self._closed:
+            return
+        with self._lock:
+            if self._sealed or self._closed:
+                return
+            segments = _segments(
+                self._decision_input,
+                input_id=self._input_id,
+                max_new_samples=self._max_new_samples,
+            )
+            _validate_segment_prefix(self._segments, segments)
+            self._segments = segments
+            selected, covered, new_leases, loaded = _published_selection(
+                self._segments,
+                rule=self._rule,
+                labels=self._labels,
+                input_id=self._input_id,
+                metrics=self._metrics,
+                start_loaded=self._loaded,
+                start_covered=self._covered,
+            )
+            self._indices.extend(selected)
+            self._covered = covered
+            self._leases.extend(new_leases)
+            self._loaded = loaded
+            self._sealed = (
+                _source_is_sealed(self._decision_input)
+                and self._covered == len(self._universe)
+            )
+
+    def contains(self, universe_index: int) -> bool | None:
+        self._ensure_open()
+        position = _position(universe_index, len(self.universe))
+        self._refresh()
+        if position >= self._covered:
+            return None
+        offset = bisect_left(self._indices, position)
+        return offset < len(self._indices) and self._indices[offset] == position
+
+    def wait_decision(self, universe_index: int) -> bool:
+        position = _position(universe_index, len(self.universe))
+        deadline = None if self._timeout is None else time.monotonic() + self._timeout
+        while True:
+            state = self.contains(position)
+            if state is not None:
+                return state
+            if self.sealed:
+                raise IndexError(
+                    f"Decision selection is sealed before universe index {position}."
+                )
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError(
+                    f"Decision selection did not resolve universe index {position} "
+                    "within timeout."
+                )
+            time.sleep(self._poll_interval)
+
+    def wait_complete(self) -> None:
+        deadline = None if self._timeout is None else time.monotonic() + self._timeout
+        while not self.sealed:
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError("Decision selection did not seal within timeout.")
+            time.sleep(self._poll_interval)
+
+    def selected_index(self, position: int) -> int:
+        logical = _position(position, len(self))
+        return self._indices[logical]
+
+    def __len__(self) -> int:
+        self._ensure_open()
+        self._refresh()
+        return len(self._indices)
+
+    def rebase(self, universe: DatasetUniverse) -> Selection:
+        return rebase_selection(self, universe)
+
+    @property
+    def sealed(self) -> bool:
+        self._ensure_open()
+        self._refresh()
+        return self._sealed
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        error: BaseException | None = None
+        for lease in reversed(self._leases):
+            try:
+                lease.close()
+            except BaseException as exc:
+                if error is None:
+                    error = exc
+        if error is not None:
+            raise error
+
+    def _ensure_open(self) -> None:
+        if self._closed:
+            raise RuntimeError("Live decision selection is closed.")
+
+
+class LiveDecisionView(LiveSelectionView):
+    """A growing decision view over an append-only source universe.
+
+    Re-checks source segments and published decisions before each access, then
+    appends newly published selections without replaying old ones. ``len()``
     returns the current published selection count without blocking. Indexing
     past the published watermark emits a ``RuntimeWarning`` and blocks until
     the producer publishes that position; a still-missing position after the
-    universe is fully covered raises ``IndexError``.
+    source seals and decisions fully cover it raises ``IndexError``.
     """
 
     def __init__(
@@ -402,215 +552,37 @@ class LiveDecisionView(MapStyleABC):
         timeout: float | None = None,
         poll_interval: float = 0.1,
     ) -> None:
-        self._dataset_factory = dataset_factory
-        self._rule = rule
-        self._labels = labels
-        self._input_id = input_id
-        self._metrics = metrics
-        self._max_new_samples = max_new_samples
-        self._timeout = timeout
-        self._poll_interval = poll_interval
-        self._source, decision_input = _source(self._dataset_factory())
-        self._universe = (
-            self._source.universe
-            if isinstance(self._source, SelectionView)
-            else DatasetUniverse(decision_input)
-        )
-        self._segments = _segments(
-            decision_input,
+        source, decision_input = _source(dataset_factory())
+        if isinstance(source, (SelectionView, LiveSelectionView)):
+            universe = source.universe
+            upstream: tuple[Selection, ...] = (source,)
+            source_resource: object = source
+        else:
+            universe = DatasetUniverse(decision_input)
+            upstream = ()
+            source_resource = universe
+        decision = _LiveDecisionSelection(
+            universe=universe,
+            decision_input=decision_input,
+            rule=rule,
+            labels=labels,
             input_id=input_id,
+            metrics=metrics,
             max_new_samples=max_new_samples,
+            timeout=timeout,
+            poll_interval=poll_interval,
         )
-        self._loaded = 0
-        self._indices: list[int] = []
-        self._covered = 0
-        self._leases: list[GenerationLease] = []
-        self._sealed = False
-        self._closed = False
-        self._lock = Lock()
-        self._refresh()
-
-    def _refresh(self) -> None:
-        if self._sealed or self._closed:
-            return
-        with self._lock:
-            if self._sealed or self._closed:
-                return
-            selected, covered, new_leases, loaded = _published_selection(
-                self._segments,
-                rule=self._rule,
-                labels=self._labels,
-                input_id=self._input_id,
-                metrics=self._metrics,
-                start_loaded=self._loaded,
-                start_covered=self._covered,
-            )
-            self._indices.extend(selected)
-            self._covered = covered
-            self._leases.extend(new_leases)
-            self._loaded = loaded
-            self._sealed = self._covered == len(self._universe)
-
-    def _wait_for(self, target: int) -> None:
-        if self.__len__() >= target:
-            return
-        warnings.warn(
-            "Live decision position is not published yet; waiting for the "
-            f"producer to reach selection {target}.",
-            RuntimeWarning,
-            stacklevel=3,
+        super().__init__(
+            universe,
+            upstream + (decision,),
+            resources=(source_resource, decision),
+            timeout=timeout,
+            poll_interval=poll_interval,
         )
-        deadline = None if self._timeout is None else time.monotonic() + self._timeout
-        while True:
-            time.sleep(self._poll_interval)
-            self._refresh()
-            if self.__len__() >= target:
-                return
-            if self._sealed:
-                return
-            if deadline is not None and time.monotonic() >= deadline:
-                raise TimeoutError(
-                    f"Live decision view did not publish selection {target} within "
-                    "timeout."
-                )
-
-    def wait_until(
-        self,
-        count: int,
-        *,
-        timeout: float | None = None,
-    ) -> None:
-        """Wait until at least ``count`` samples are published."""
-
-        self._ensure_open()
-        deadline = None if timeout is None else time.monotonic() + timeout
-        while True:
-            self._refresh()
-            if self.__len__() >= count:
-                return
-            if self._sealed:
-                raise IndexError(
-                    f"Live decision view is sealed at {self.__len__()} selected "
-                    f"samples; cannot reach {count}."
-                )
-            if deadline is not None and time.monotonic() >= deadline:
-                raise TimeoutError(
-                    f"Live decision view did not publish {count} samples within "
-                    "timeout."
-                )
-            time.sleep(self._poll_interval)
-
-    def _decision_contains(self, universe_position: int) -> bool:
-        if universe_position >= self._covered:
-            return False
-        offset = bisect_left(self._indices, universe_position)
-        return offset < len(self._indices) and self._indices[offset] == universe_position
-
-    def _contains(self, universe_position: int) -> bool:
-        self._refresh()
-        return self._decision_contains(universe_position)
-
-    def _position_of(self, selected_position: int) -> int:
-        """Map a returned logical position to the universe index."""
-
-        self._refresh()
-        seen = 0
-        for universe_index in range(len(self._universe)):
-            if self._decision_contains(universe_index):
-                if seen == selected_position:
-                    return universe_index
-                seen += 1
-        raise IndexError("live decision index out of range")
-
-    def __len__(self) -> int:
-        self._ensure_open()
-        self._refresh()
-        return sum(
-            1 for index in range(len(self._universe)) if self._decision_contains(index)
-        )
-
-    def __getitem__(self, index: int) -> Sample:
-        self._ensure_open()
-        normalized = operator.index(index)
-        if normalized < 0:
-            normalized += self.__len__()
-        if normalized < 0:
-            raise IndexError("live decision index out of range")
-        if normalized >= self.__len__():
-            self._wait_for(normalized + 1)
-        if normalized >= self.__len__():
-            raise IndexError(
-                f"Live decision index {normalized} is beyond the sealed published "
-                f"selection of length {self.__len__()}."
-            )
-        return self._universe[self._position_of(normalized)]
-
-    def __getitems__(self, indexes: Sequence[int]) -> list[Sample]:
-        self._ensure_open()
-        normalized = tuple(operator.index(index) for index in indexes)
-        if normalized:
-            self._wait_for(max(normalized) + 1)
-        universe_indexes = tuple(self._position_of(position) for position in normalized)
-        return self._universe.__getitems__(universe_indexes)
-
-    def sample_id(self, index: int) -> str:
-        return self._universe.sample_id(self._position_of(index))
-
-    def global_index(self, index: int) -> int:
-        return self._universe.global_index(self._position_of(index))
-
-    def cost_row(self, index: int) -> Any:
-        return self._universe.cost_row(self._position_of(index))
-
-    def universe_id(self) -> str | None:
-        self._ensure_open()
-        return self._universe.universe_id()
-
-    @property
-    def sealed(self) -> bool:
-        self._ensure_open()
-        self._refresh()
-        return self._sealed
-
-    def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        error: BaseException | None = None
-        close_source = getattr(self._source, "close", None)
-        if callable(close_source):
-            try:
-                close_source()
-            except BaseException as exc:
-                error = exc
-        for lease in reversed(self._leases):
-            try:
-                lease.close()
-            except BaseException as exc:
-                if error is None:
-                    error = exc
-        if error is not None:
-            raise error
-
-    def __enter__(self) -> LiveDecisionView:
-        self._ensure_open()
-        return self
-
-    def __exit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc: BaseException | None,
-        traceback: TracebackType | None,
-    ) -> None:
-        self.close()
-
-    def _ensure_open(self) -> None:
-        if self._closed:
-            raise RuntimeError("LiveDecisionView is closed.")
 
 
 def _source(dataset: object) -> tuple[MapStyleABC, MapStyleABC]:
-    if isinstance(dataset, SelectionView):
+    if isinstance(dataset, (SelectionView, LiveSelectionView)):
         return dataset, dataset.universe.dataset
     if not isinstance(dataset, MapStyleABC):
         raise TypeError("decision inputs require a map-style dataset.")
@@ -646,6 +618,35 @@ def _segments(
             )
             local_start += count
     return tuple(output)
+
+
+def _validate_segment_prefix(
+    previous: Sequence[DatasetSegment],
+    current: Sequence[DatasetSegment],
+) -> None:
+    if len(current) < len(previous):
+        raise ValueError("Decision source segment prefix changed between reads.")
+    for old, new in zip(previous, current):
+        if (
+            old.segment_id != new.segment_id
+            or old.start != new.start
+            or old.sample_count != new.sample_count
+        ):
+            raise ValueError("Decision source segment prefix changed between reads.")
+
+
+def _source_is_sealed(dataset: MapStyleABC) -> bool:
+    if not isinstance(dataset, GrowingSegmentPartitioned):
+        return True
+    follows_growth = dataset.follows_segment_growth
+    if type(follows_growth) is not bool:
+        raise TypeError("source follows_segment_growth must be a boolean.")
+    if not follows_growth:
+        return True
+    sealed = dataset.sealed
+    if type(sealed) is not bool:
+        raise TypeError("growing source sealed must be a boolean.")
+    return sealed
 
 
 def _window_segment_id(

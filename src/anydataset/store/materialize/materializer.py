@@ -54,7 +54,7 @@ from ...cache import FileLock
 from ...dataset.abc import MapStyleABC
 from ...dataset.coverage import CoverageCoordinator, CoverageLease
 from ...dataset.universe import DatasetUniverse
-from ...dataset.view import SelectionView
+from ...dataset.view import LiveSelectionView, SelectionView
 from ...runtime import Runtime
 from ...types._sample import combine as combine_samples
 from ...types._sample import select as select_sample
@@ -304,7 +304,7 @@ class ViewMaterializer:
         self._validate_online_contract()
         if selection_factory is not None and not callable(selection_factory):
             raise TypeError("selection_factory must be callable or None.")
-        source_view: SelectionView | None = None
+        source_view: SelectionView | LiveSelectionView | None = None
         dataset: MapStyleABC | None = None
         try:
             if self.input_id is None:
@@ -314,6 +314,11 @@ class ViewMaterializer:
                 )
             dataset = self._consumer_dataset()
             if source_view is not None:
+                if isinstance(source_view, LiveSelectionView):
+                    raise TypeError(
+                        "ViewMaterializer.open() requires a fixed selection; use "
+                        "open_live() with a live selection_factory."
+                    )
                 result = source_view.project(DatasetUniverse(dataset))
                 dataset = None
                 source_view = None
@@ -329,6 +334,7 @@ class ViewMaterializer:
         self,
         *,
         dataset_factory: DatasetFactory | None = None,
+        selection_factory: DatasetFactory | None = None,
         timeout: float | None = None,
         poll_interval: float = 0.1,
     ) -> MapStyleABC:
@@ -339,38 +345,63 @@ class ViewMaterializer:
         length and grows as the producer commits new segments; indexing past
         the committed watermark emits a ``RuntimeWarning`` and blocks until the
         producer commits that position (``timeout`` raises on expiry). A legacy
-        ready store is returned as-is (already sealed). Selection projection is
-        not supported on the growing view; use :meth:`open` when the input is a
-        ``SelectionView``.
+        ready store is returned as-is (already sealed). ``selection_factory``
+        may return a fixed or live selection over the one-to-one source
+        universe; it is projected incrementally by stable ``sample_id`` and
+        affects only this returned reader, never provider production.
         """
 
         self._validate_online_contract()
+        if selection_factory is not None and not callable(selection_factory):
+            raise TypeError("selection_factory must be callable or None.")
         from ..paths import dataset_ready_path
 
+        source_view: SelectionView | LiveSelectionView | None = None
         if self.input_id is None:
-            if dataset_factory is None:
+            identity_factory = (
+                selection_factory
+                if selection_factory is not None
+                else dataset_factory
+            )
+            if identity_factory is None:
                 raise ValueError(
-                    "dataset_factory is required to resolve the materialization "
-                    "input_id."
+                    "dataset_factory or selection_factory is required to resolve "
+                    "the materialization input_id."
                 )
-            self._resolve_ready_input_id(dataset_factory=dataset_factory)
+            source_view = self._resolve_ready_input_id(
+                dataset_factory=identity_factory,
+                selection_factory=selection_factory,
+            )
         root = Path(self.output_dir).expanduser()
         if dataset_ready_path(root).is_file():
             ready = self._ready_dataset()
             if ready is None:
                 raise RuntimeError("ready materialization store could not be opened.")
-            return ready
+            return _live_materialization_result(
+                ready,
+                selection_factory=selection_factory,
+                source_view=source_view,
+                timeout=timeout,
+                poll_interval=poll_interval,
+            )
         if self.input_id is None:
             raise RuntimeError("materialization input_id was not resolved.")
         schema = self.schema
         if schema is None:
             raise RuntimeError("materialization schema was not resolved.")
-        return open_live_segmented_dataset(
+        dataset = open_live_segmented_dataset(
             root,
             dataset_id=self._dataset_id,
             split=self.split,
             provenance=self._provenance,
             schema=schema,
+            timeout=timeout,
+            poll_interval=poll_interval,
+        )
+        return _live_materialization_result(
+            dataset,
+            selection_factory=selection_factory,
+            source_view=source_view,
             timeout=timeout,
             poll_interval=poll_interval,
         )
@@ -387,7 +418,7 @@ class ViewMaterializer:
         self._validate_online_contract()
         expected: int | None = None
         source: Any | None = None
-        source_view: SelectionView | None = None
+        source_view: SelectionView | LiveSelectionView | None = None
         if dataset_factory is not None:
             try:
                 source, source_view = _materialization_input(dataset_factory())
@@ -427,7 +458,7 @@ class ViewMaterializer:
     ) -> MapStyleABC:
         if self.input_id is not None:
             return _ready_materialization_result(ready, selection_factory)
-        source_view: SelectionView | None = None
+        source_view: SelectionView | LiveSelectionView | None = None
         try:
             source_view = self._resolve_ready_input_id(
                 dataset_factory=dataset_factory,
@@ -436,6 +467,11 @@ class ViewMaterializer:
             self._validate_ready_input_id(ready)
             if source_view is None:
                 return ready
+            if isinstance(source_view, LiveSelectionView):
+                return LiveSelectionView.projected(
+                    source_view,
+                    DatasetUniverse(ready),
+                )
             return source_view.project(DatasetUniverse(ready))
         except BaseException:
             _close_resources_quietly(source_view, ready)
@@ -446,7 +482,7 @@ class ViewMaterializer:
         *,
         dataset_factory: DatasetFactory,
         selection_factory: DatasetFactory | None = None,
-    ) -> SelectionView | None:
+    ) -> SelectionView | LiveSelectionView | None:
         if self.input_id is not None:
             return None
         source_factory = (
@@ -618,7 +654,7 @@ class ViewMaterializer:
         worker_summary: Mapping[str, object] | None = None
         worker_fields: Mapping[str, object] | None = None
         dataset: Any | None = None
-        source_view: SelectionView | None = None
+        source_view: SelectionView | LiveSelectionView | None = None
         provider: MaterializerProvider | None = None
         try:
             if len(devices) > 1:
@@ -2597,10 +2633,10 @@ class MaterializerWorker:
 
 def _materialization_input(
     source: Any,
-) -> tuple[Any, SelectionView | None]:
+) -> tuple[Any, SelectionView | LiveSelectionView | None]:
     """Separate complete provider input from the caller-facing selection."""
 
-    if isinstance(source, SelectionView):
+    if isinstance(source, (SelectionView, LiveSelectionView)):
         return source.universe, source
     if isinstance(source, DatasetUniverse):
         return source, SelectionView(source)
@@ -2615,12 +2651,47 @@ def _materialization_identity_input(dataset: Any) -> Any:
 
 def _materialization_result(
     dataset: MaterializingViewDataset,
-    source_view: SelectionView | None,
+    source_view: SelectionView | LiveSelectionView | None,
 ) -> MapStyleABC:
     if source_view is None:
         return dataset
     output_universe = DatasetUniverse(dataset)
+    if isinstance(source_view, LiveSelectionView):
+        return LiveSelectionView.projected(source_view, output_universe)
     return source_view.rebase(output_universe)
+
+
+def _live_materialization_result(
+    dataset: MapStyleABC,
+    *,
+    selection_factory: DatasetFactory | None,
+    source_view: SelectionView | LiveSelectionView | None,
+    timeout: float | None,
+    poll_interval: float,
+) -> MapStyleABC:
+    if selection_factory is None:
+        return dataset
+    source: Any | None = source_view
+    try:
+        if source is None:
+            source = selection_factory()
+            _, source_view = _materialization_input(source)
+        if source_view is None:
+            raise TypeError(
+                "selection_factory must return a SelectionView, "
+                "LiveSelectionView, or DatasetUniverse."
+            )
+        result = LiveSelectionView.projected(
+            source_view,
+            DatasetUniverse(dataset),
+            timeout=timeout,
+            poll_interval=poll_interval,
+        )
+        source = None
+        return result
+    except BaseException:
+        _close_resources_quietly(source, dataset)
+        raise
 
 
 def _ready_materialization_result(
@@ -2635,7 +2706,13 @@ def _ready_materialization_result(
         _, source_view = _materialization_input(source)
         if source_view is None:
             raise TypeError(
-                "selection_factory must return a SelectionView or DatasetUniverse."
+                "selection_factory must return a SelectionView, "
+                "LiveSelectionView, or DatasetUniverse."
+            )
+        if isinstance(source_view, LiveSelectionView):
+            return LiveSelectionView.projected(
+                source_view,
+                DatasetUniverse(dataset),
             )
         return source_view.project(DatasetUniverse(dataset))
     except BaseException:

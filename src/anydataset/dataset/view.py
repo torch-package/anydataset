@@ -1,19 +1,24 @@
-"""Immutable selections over complete dataset universes.
+"""Static and append-only selections over complete dataset universes.
 
 Selections contain only membership decisions.  Payload transforms continue to
-consume the complete ``DatasetUniverse``; ``SelectionView`` applies the
-ordered intersection only when samples are returned to a caller.
+consume the complete ``DatasetUniverse``; fixed ``SelectionView`` and growing
+``LiveSelectionView`` apply ordered intersections only at the read boundary.
 """
 
 from __future__ import annotations
 
+import time
+import warnings
 import operator
+from bisect import bisect_left
 from collections.abc import Hashable, Iterator, Sequence
 from dataclasses import dataclass, field
+from threading import Lock
 from types import TracebackType
 from typing import Any, Protocol, runtime_checkable
 
 from ..types.item import Sample
+from ._segment import GrowingSegmentPartitioned, SegmentPartitioned
 from ._selection import selected_index_groups
 from .abc import MapStyleABC
 from .universe import DatasetUniverse
@@ -162,6 +167,10 @@ class _LineageSelection:
     def rebase(self, universe: DatasetUniverse) -> Selection:
         return rebase_selection(self, universe)
 
+    @property
+    def sealed(self) -> bool:
+        return _sealed(self.source, "source selection")
+
     def wait_decision(self, universe_index: int) -> bool:
         position = _position(universe_index, len(self.universe))
         source_index = self.source_indices[position]
@@ -205,6 +214,10 @@ class _BorrowedSelection:
 
     def rebase(self, universe: DatasetUniverse) -> Selection:
         return _BorrowedSelection(self.selection.rebase(universe))
+
+    @property
+    def sealed(self) -> bool:
+        return _sealed(self.selection, "borrowed selection")
 
     def wait_decision(self, universe_index: int) -> bool:
         wait = getattr(self.selection, "wait_decision", None)
@@ -431,6 +444,389 @@ class SelectionView(MapStyleABC):
         self.close()
 
 
+class LiveSelectionView(MapStyleABC):
+    """Non-blocking append-only intersection over a growing universe.
+
+    Only the longest universe prefix resolved by every selection contributes
+    returned indexes. Later refreshes can therefore append selected indexes but
+    can never insert before or mutate an already visible position.
+    """
+
+    def __init__(
+        self,
+        universe: DatasetUniverse,
+        selections: Sequence[Selection],
+        *,
+        resources: Sequence[Any],
+        timeout: float | None = None,
+        poll_interval: float = 0.1,
+    ) -> None:
+        if not isinstance(universe, DatasetUniverse):
+            raise TypeError("universe must be a DatasetUniverse.")
+        resolved = tuple(selections)
+        for selection in resolved:
+            if not isinstance(selection, Selection):
+                raise TypeError("selections must implement the Selection protocol.")
+            if selection.universe is not universe:
+                raise ValueError("every selection must belong to the view universe.")
+        if timeout is not None and timeout < 0:
+            raise ValueError("timeout must be non-negative or None.")
+        if poll_interval <= 0:
+            raise ValueError("poll_interval must be positive.")
+        self._universe = universe
+        self._selections = resolved
+        self._resources = tuple(resources)
+        self._timeout = timeout
+        self._poll_interval = poll_interval
+        self._covered = 0
+        self._indices: list[int] = []
+        self._sealed = False
+        self._closed = False
+        self._lock = Lock()
+        self._refresh()
+
+    @classmethod
+    def projected(
+        cls,
+        source: Selection,
+        universe: DatasetUniverse,
+        *,
+        timeout: float | None = None,
+        poll_interval: float = 0.1,
+    ) -> LiveSelectionView:
+        """Project one live selection onto an aligned one-to-one target."""
+
+        projected = _AppendOnlyProjectedSelection(
+            source,
+            universe,
+            poll_interval=poll_interval,
+        )
+        return cls(
+            universe,
+            (projected,),
+            resources=(universe, source),
+            timeout=timeout,
+            poll_interval=poll_interval,
+        )
+
+    @property
+    def universe(self) -> DatasetUniverse:
+        return self._universe
+
+    @property
+    def selections(self) -> tuple[Selection, ...]:
+        return self._selections
+
+    def _refresh(self) -> None:
+        if self._sealed or self._closed:
+            return
+        with self._lock:
+            if self._sealed or self._closed:
+                return
+            sample_count = len(self.universe)
+            while self._covered < sample_count:
+                position = self._covered
+                states = tuple(
+                    selection.contains(position) for selection in self.selections
+                )
+                if any(state is None for state in states):
+                    break
+                if all(states):
+                    self._indices.append(position)
+                self._covered += 1
+            self._sealed = (
+                _sealed(self.universe.dataset, "live selection universe")
+                and all(
+                    _sealed(selection, "live selection")
+                    for selection in self.selections
+                )
+                and self._covered == len(self.universe)
+            )
+
+    def contains(self, universe_index: int) -> bool | None:
+        self._ensure_open()
+        position = _position(universe_index, len(self.universe))
+        self._refresh()
+        if position >= self._covered:
+            return None
+        offset = bisect_left(self._indices, position)
+        return offset < len(self._indices) and self._indices[offset] == position
+
+    def _wait_for(self, count: int) -> None:
+        if self.__len__() >= count:
+            return
+        warnings.warn(
+            "Live selection position is not published yet; waiting for all "
+            f"selections to reach returned sample {count}.",
+            RuntimeWarning,
+            stacklevel=3,
+        )
+        deadline = None if self._timeout is None else time.monotonic() + self._timeout
+        while True:
+            time.sleep(self._poll_interval)
+            self._refresh()
+            if self.__len__() >= count or self._sealed:
+                return
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError(
+                    f"Live selection did not resolve {count} returned samples "
+                    "within timeout."
+                )
+
+    def wait_until(self, count: int, *, timeout: float | None = None) -> None:
+        """Wait until at least ``count`` samples pass every selection."""
+
+        if isinstance(count, bool) or not isinstance(count, int):
+            raise TypeError("count must be an integer.")
+        if count < 0:
+            raise ValueError("count must be non-negative.")
+        if timeout is not None and timeout < 0:
+            raise ValueError("timeout must be non-negative or None.")
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while True:
+            self._ensure_open()
+            self._refresh()
+            if self.__len__() >= count:
+                return
+            if self._sealed:
+                raise IndexError(
+                    f"Live selection is sealed at {self.__len__()} returned "
+                    f"samples; cannot reach {count}."
+                )
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError(
+                    f"Live selection did not resolve {count} returned samples "
+                    "within timeout."
+                )
+            time.sleep(self._poll_interval)
+
+    def wait_decision(self, universe_index: int) -> bool:
+        """Wait until every selection resolves one universe position."""
+
+        position = _position(universe_index, len(self.universe))
+        deadline = None if self._timeout is None else time.monotonic() + self._timeout
+        while True:
+            state = self.contains(position)
+            if state is not None:
+                return state
+            if self._sealed:
+                raise UnknownDecisionError(position)
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError(
+                    f"Live selection did not resolve universe index {position} "
+                    "within timeout."
+                )
+            time.sleep(self._poll_interval)
+
+    def wait_complete(self) -> None:
+        deadline = None if self._timeout is None else time.monotonic() + self._timeout
+        while not self.sealed:
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError("Live selection did not seal within timeout.")
+            time.sleep(self._poll_interval)
+
+    def selected_index(self, position: int) -> int:
+        logical = operator.index(position)
+        if logical < 0:
+            logical += self.__len__()
+        if logical < 0:
+            raise IndexError("live selection index out of range")
+        if logical >= self.__len__():
+            self._wait_for(logical + 1)
+        if logical >= self.__len__():
+            raise IndexError("live selection index out of range")
+        return self._indices[logical]
+
+    def universe_index(self, logical_index: int) -> int:
+        return self.selected_index(logical_index)
+
+    @property
+    def indices(self) -> tuple[int, ...]:
+        self._ensure_open()
+        self._refresh()
+        return tuple(self._indices)
+
+    def __len__(self) -> int:
+        self._ensure_open()
+        self._refresh()
+        return len(self._indices)
+
+    def __getitem__(self, index: int) -> Sample:
+        return self.universe[self.universe_index(index)]
+
+    def __getitems__(self, indexes: Sequence[int]) -> list[Sample]:
+        universe_indexes = tuple(self.universe_index(index) for index in indexes)
+        return self.universe.__getitems__(universe_indexes)
+
+    def sample_id(self, index: int) -> str:
+        return self.universe.sample_id(self.universe_index(index))
+
+    def universe_id(self) -> str | None:
+        return self.universe.universe_id()
+
+    def global_index(self, index: int) -> int:
+        return self.universe.global_index(self.universe_index(index))
+
+    def cost_row(self, index: int) -> Any:
+        return self.universe.cost_row(self.universe_index(index))
+
+    @property
+    def sealed(self) -> bool:
+        self._ensure_open()
+        self._refresh()
+        return self._sealed
+
+    def rebase(self, universe: DatasetUniverse) -> Selection:
+        if universe is self.universe:
+            return self
+        return _AppendOnlyProjectedSelection(
+            self,
+            universe,
+            poll_interval=self._poll_interval,
+        )
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        error: BaseException | None = None
+        closed: set[int] = set()
+        for resource in reversed(self._resources):
+            if id(resource) in closed:
+                continue
+            closed.add(id(resource))
+            close = getattr(resource, "close", None)
+            if not callable(close):
+                continue
+            try:
+                close()
+            except BaseException as exc:
+                if error is None:
+                    error = exc
+        if error is not None:
+            raise error
+
+    def __enter__(self) -> LiveSelectionView:
+        self._ensure_open()
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        self.close()
+
+    def _ensure_open(self) -> None:
+        if self._closed:
+            raise RuntimeError("LiveSelectionView is closed.")
+
+
+class _AppendOnlyProjectedSelection:
+    """Incrementally validate and project one aligned append-only lineage."""
+
+    def __init__(
+        self,
+        source: Selection,
+        universe: DatasetUniverse,
+        *,
+        poll_interval: float,
+    ) -> None:
+        if not isinstance(source, Selection):
+            raise TypeError("source must implement the Selection protocol.")
+        if not isinstance(universe, DatasetUniverse):
+            raise TypeError("universe must be a DatasetUniverse.")
+        self.source = source
+        self._universe = universe
+        self._poll_interval = poll_interval
+        self._validated = 0
+        self._lock = Lock()
+
+    @property
+    def universe(self) -> DatasetUniverse:
+        return self._universe
+
+    def _refresh(self) -> None:
+        with self._lock:
+            source_count = len(self.source.universe)
+            target_count = len(self.universe)
+            limit = min(source_count, target_count)
+            while self._validated < limit:
+                position = self._validated
+                source_id = self.source.universe.sample_id(position)
+                target_id = self.universe.sample_id(position)
+                if source_id != target_id:
+                    raise ValueError(
+                        "append-only projection sample_id order changed at "
+                        f"position {position}: {source_id!r} != {target_id!r}."
+                    )
+                self._validated += 1
+            source_sealed = _sealed(
+                self.source.universe.dataset,
+                "projection source universe",
+            )
+            target_sealed = _sealed(
+                self.universe.dataset,
+                "projection target universe",
+            )
+            if source_sealed and target_count > source_count:
+                raise ValueError(
+                    "append-only projection target contains sample_ids beyond the "
+                    "sealed source universe."
+                )
+            if source_sealed and target_sealed and source_count != target_count:
+                raise ValueError(
+                    "append-only projected universes must have one-to-one sample "
+                    "lineage when sealed."
+                )
+
+    def contains(self, universe_index: int) -> bool | None:
+        position = _position(universe_index, len(self.universe))
+        self._refresh()
+        if position >= self._validated:
+            return None
+        return self.source.contains(position)
+
+    @property
+    def sealed(self) -> bool:
+        self._refresh()
+        return (
+            _sealed(self.source, "projection source selection")
+            and _sealed(self.universe.dataset, "projection target universe")
+            and self._validated == len(self.universe)
+        )
+
+    def wait_decision(self, universe_index: int) -> bool:
+        position = _position(universe_index, len(self.universe))
+        while True:
+            state = self.contains(position)
+            if state is not None:
+                return state
+            if self.sealed:
+                raise UnknownDecisionError(position)
+            time.sleep(self._poll_interval)
+
+    def wait_complete(self) -> None:
+        while not self.sealed:
+            time.sleep(self._poll_interval)
+
+    def selected_index(self, position: int) -> int:
+        return _selected_index(self, position)
+
+    def __len__(self) -> int:
+        return _selected_length(self)
+
+    def rebase(self, universe: DatasetUniverse) -> Selection:
+        if universe is self.universe:
+            return self
+        return _AppendOnlyProjectedSelection(
+            self,
+            universe,
+            poll_interval=self._poll_interval,
+        )
+
+
 def _selected_index(selection: Selection, position: int) -> int:
     logical_position = operator.index(position)
     if logical_position < 0:
@@ -448,6 +844,16 @@ def _selected_index(selection: Selection, position: int) -> int:
 
 
 def _sealed(value: object, name: str) -> bool:
+    if isinstance(value, SegmentPartitioned):
+        if not isinstance(value, GrowingSegmentPartitioned):
+            return True
+        follows_growth = value.follows_segment_growth
+        if type(follows_growth) is not bool:
+            raise TypeError(
+                f"{name} follows_segment_growth must be a boolean when provided."
+            )
+        if not follows_growth:
+            return True
     sealed = getattr(value, "sealed", None)
     if sealed is None:
         return True
@@ -568,6 +974,7 @@ def _position(index: int, length: int) -> int:
 
 __all__ = [
     "DecisionSet",
+    "LiveSelectionView",
     "project_selection",
     "rebase_selection",
     "Selection",

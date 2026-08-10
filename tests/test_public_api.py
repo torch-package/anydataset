@@ -209,6 +209,7 @@ def test_dataset_public_api_boundary() -> None:
             "IndexSelection",
             "IndexIdentity",
             "LoadingPlan",
+            "LiveSelectionView",
             "MapStyleABC",
             "Morphology",
             "SampleIdentity",

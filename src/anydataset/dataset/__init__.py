@@ -28,6 +28,7 @@ from .selection import IndexSelection
 from .universe import DatasetUniverse, IndexIdentity, SampleIdentity, UniverseIdentity
 from .view import (
     DecisionSet,
+    LiveSelectionView,
     Selection,
     SelectionView,
     StaticSelection,
@@ -48,6 +49,7 @@ __all__ = [
     "IndexSelection",
     "IndexIdentity",
     "LoadingPlan",
+    "LiveSelectionView",
     "MapStyleABC",
     "Morphology",
     "SampleIdentity",
