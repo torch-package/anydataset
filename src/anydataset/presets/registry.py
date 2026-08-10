@@ -3,14 +3,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from importlib import import_module
 from types import ModuleType
-from typing import TYPE_CHECKING, Any, Callable, Protocol, cast
+from typing import Any, Callable, Protocol, cast
 
 from ..types._spec import Spec
 from ..types.item import Transforms
-
-if TYPE_CHECKING:
-    from ..dataset.abc import AnyDataset
-
 
 class _Preset(Protocol):
     @property
@@ -54,7 +50,7 @@ def _create_map_preset(
     split: str | None = None,
     transforms: Transforms | None = None,
     **load_options: Any,
-) -> AnyDataset:
+) -> Any:
     registration, module = _load(preset)
     dataset_type = cast(
         Callable[..., Any],
