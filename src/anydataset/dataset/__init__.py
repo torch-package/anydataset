@@ -6,6 +6,7 @@ from .abc import (
     IterableAnyDataset,
     MapStyleABC,
 )
+from .batching import CostBatching
 from .collate import Batch, FieldGroup, FieldRef, collate_fn, field_lengths
 from .loading import LoadingPlan
 from .morphology import (
@@ -40,6 +41,7 @@ __all__ = [
     "AnyDataset",
     "AudioBatch",
     "Batch",
+    "CostBatching",
     "DatasetUniverse",
     "DatasetGrowth",
     "DecisionSet",

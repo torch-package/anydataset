@@ -20,8 +20,35 @@ from .abc import MapStyleABC
 _CostFn = Callable[[Any], int]
 _Costs = Optional[Sequence[int]]
 _DistributedPlanSync = Literal["epoch", "window"]
-_CostAggregation = Literal["sum", "padded_max"]
+CostAggregation = Literal["sum", "padded_max"]
+OldestPolicy = Literal["singleton", "include", "defer"]
 _MAX_CALLABLE_COST_CACHE = 4096
+
+
+@dataclass(frozen=True)
+class CostBatching:
+    """Dataset-independent options for cost-aware batch planning."""
+
+    cost_aggregation: CostAggregation = "sum"
+    planning_window: int = 256
+    max_padding_ratio: float = 0.2
+    oldest_policy: OldestPolicy = "singleton"
+
+    def __post_init__(self) -> None:
+        _cost_aggregation(self.cost_aggregation)
+        _positive_int("planning_window", self.planning_window)
+        _non_negative_float("max_padding_ratio", self.max_padding_ratio)
+        _oldest_policy(self.oldest_policy)
+
+    def fields(self) -> dict[str, object]:
+        """Return JSON-compatible planner configuration fields."""
+
+        return {
+            "cost_aggregation": self.cost_aggregation,
+            "planning_window": self.planning_window,
+            "max_padding_ratio": self.max_padding_ratio,
+            "oldest_policy": self.oldest_policy,
+        }
 
 
 class _CallableCosts(Sequence[int]):
@@ -150,7 +177,7 @@ class _BatchSampler(Sampler[list[int]]):
         *,
         costs: None | Iterable[int] | _CostFn,
         max_batch_memory: int,
-        cost_aggregation: _CostAggregation = "sum",
+        cost_aggregation: CostAggregation = "sum",
         sampler: Sampler[int] | None,
         shuffle: bool,
         seed: int,
@@ -162,12 +189,15 @@ class _BatchSampler(Sampler[list[int]]):
         locality_window: int | None = None,
         max_batch_samples: int | None = None,
         max_padding_ratio: float = 0.2,
+        oldest_policy: OldestPolicy = "singleton",
         drop_distributed_tail: bool = True,
+        plan_observer: Callable[[Sequence[int], Sequence[int], int, int], None]
+        | None = None,
     ) -> None:
         if not isinstance(dataset, MapStyleABC):
             raise TypeError("dataset must be a MapStyleABC.")
         self.dataset = dataset
-        self.cost_aggregation: _CostAggregation = _cost_aggregation(cost_aggregation)
+        self.cost_aggregation: CostAggregation = _cost_aggregation(cost_aggregation)
         self.costs = _costs(costs, dataset=dataset, sample_count=len(dataset))
         self.max_batch_memory = _positive_int("max_batch_memory", max_batch_memory)
         if not isinstance(materialize_callable_costs, bool):
@@ -199,9 +229,13 @@ class _BatchSampler(Sampler[list[int]]):
         self.max_padding_ratio = _non_negative_float(
             "max_padding_ratio", max_padding_ratio
         )
+        self.oldest_policy: OldestPolicy = _oldest_policy(oldest_policy)
         if not isinstance(drop_distributed_tail, bool):
             raise TypeError("drop_distributed_tail must be a bool.")
+        if plan_observer is not None and not callable(plan_observer):
+            raise TypeError("plan_observer must be callable or None.")
         self.drop_distributed_tail = drop_distributed_tail
+        self.plan_observer = plan_observer
         self.sampler: Sampler[int] = (
             sampler if sampler is not None else _DatasetSampler(self)
         )
@@ -223,12 +257,22 @@ class _BatchSampler(Sampler[list[int]]):
             mode=self.distributed_plan_sync,
             plan_window=self.distributed_plan_window,
             balance_key=(
-                _padded_plan_cost
-                if self.cost_aggregation == "padded_max"
-                else None
+                _padded_plan_cost if self.cost_aggregation == "padded_max" else None
             ),
         ):
-            yield [record.index for record in plan.records]
+            indexes = tuple(record.index for record in plan.records)
+            if self.plan_observer is not None:
+                self.plan_observer(
+                    indexes,
+                    tuple(record.cost for record in plan.records),
+                    (
+                        plan.cost
+                        if self.cost_aggregation == "sum"
+                        else _padded_plan_cost(plan)
+                    ),
+                    self.max_batch_memory,
+                )
+            yield list(indexes)
 
     def _advance_costs(self, sample_count: int) -> None:
         if isinstance(self.costs, _CallableCosts):
@@ -257,6 +301,7 @@ class _BatchSampler(Sampler[list[int]]):
                     planning_window=self.planning_window,
                     max_batch_samples=self.max_batch_samples,
                     max_padding_ratio=self.max_padding_ratio,
+                    oldest_policy=self.oldest_policy,
                 )
 
     def __len__(self) -> int:
@@ -333,7 +378,7 @@ class _DataLoader(TorchDataLoader):
         costs: None | Iterable[int] | _CostFn,
         max_batch_memory: int,
         materialize_callable_costs: bool = False,
-        cost_aggregation: _CostAggregation = "sum",
+        cost_aggregation: CostAggregation = "sum",
         shuffle: bool = False,
         sampler: Sampler[int] | None = None,
         seed: int = 0,
@@ -344,7 +389,10 @@ class _DataLoader(TorchDataLoader):
         locality_window: int | None = None,
         max_batch_samples: int | None = None,
         max_padding_ratio: float = 0.2,
+        oldest_policy: OldestPolicy = "singleton",
         drop_distributed_tail: bool = True,
+        plan_observer: Callable[[Sequence[int], Sequence[int], int, int], None]
+        | None = None,
         **loader_kwargs: Any,
     ) -> None:
         conflicts = {"batch_sampler", "batch_size", "drop_last"} & loader_kwargs.keys()
@@ -369,7 +417,9 @@ class _DataLoader(TorchDataLoader):
             locality_window=locality_window,
             max_batch_samples=max_batch_samples,
             max_padding_ratio=max_padding_ratio,
+            oldest_policy=oldest_policy,
             drop_distributed_tail=drop_distributed_tail,
+            plan_observer=plan_observer,
         )
         self._batch_sampler = batch_sampler
         super().__init__(dataset, batch_sampler=batch_sampler, **loader_kwargs)
@@ -386,11 +436,13 @@ def _plans(
     records: Iterable[_Record],
     *,
     max_batch_memory: int,
-    cost_aggregation: _CostAggregation = "sum",
+    cost_aggregation: CostAggregation = "sum",
     planning_window: int,
     max_batch_samples: int | None,
     max_padding_ratio: float = 0.2,
+    oldest_policy: OldestPolicy = "singleton",
 ) -> Iterator[_Plan]:
+    policy = _oldest_policy(oldest_policy)
     source = iter(records)
     pending: list[_PendingRecord] = []
     next_arrival = 0
@@ -422,15 +474,20 @@ def _plans(
             max_padding_ratio=max_padding_ratio,
         )
         if oldest not in candidate.records:
-            # Keep append-only materializers moving their dense prefix. Cost
-            # optimization may otherwise defer one early outlier indefinitely
-            # while repeatedly selecting cheaper rows from the same window.
-            candidate = _Candidate(
-                records=(oldest,),
-                cost=oldest.record.cost,
-                padding_ratio=0.0,
-                arrival=oldest.arrival,
-            )
+            if policy == "singleton":
+                # Keep append-only materializers moving their dense prefix. Cost
+                # optimization may otherwise defer one early outlier indefinitely
+                # while repeatedly selecting cheaper rows from the same window.
+                candidate = _single_candidate(oldest)
+            elif policy == "include":
+                candidate = _select_candidate(
+                    pending,
+                    max_batch_memory=max_batch_memory,
+                    cost_aggregation=cost_aggregation,
+                    max_batch_samples=max_batch_samples,
+                    max_padding_ratio=max_padding_ratio,
+                    required=oldest,
+                )
         selected_arrivals = {item.arrival for item in candidate.records}
         pending = [item for item in pending if item.arrival not in selected_arrivals]
         selected = tuple(
@@ -444,9 +501,10 @@ def _select_candidate(
     pending: Sequence[_PendingRecord],
     *,
     max_batch_memory: int,
-    cost_aggregation: _CostAggregation,
+    cost_aggregation: CostAggregation,
     max_batch_samples: int | None,
     max_padding_ratio: float,
+    required: _PendingRecord | None = None,
 ) -> _Candidate:
     sorted_pending = sorted(
         pending,
@@ -455,6 +513,7 @@ def _select_candidate(
     prefix_costs = [0]
     for item in sorted_pending:
         prefix_costs.append(prefix_costs[-1] + item.record.cost)
+    required_offset = None if required is None else sorted_pending.index(required)
 
     tree_size = 1 << (len(sorted_pending) - 1).bit_length()
     arrival_sentinel = max(item.arrival for item in sorted_pending) + 1
@@ -541,6 +600,8 @@ def _select_candidate(
                 start = max(start, stop - max_batch_samples + 1)
             if start >= stop:
                 continue
+            if required_offset is not None and not start <= required_offset <= stop:
+                continue
 
             pair_start = stop - 1
             pair_cost = prefix_costs[stop + 1] - prefix_costs[pair_start]
@@ -552,14 +613,14 @@ def _select_candidate(
             feasible_ranges.append((start, stop, pair_padding))
             if pair_padding > max_padding_ratio:
                 continue
-            threshold = candidate_range(
-                first_start_with_padding_at_most(
-                    start,
-                    stop,
-                    max_padding_ratio,
-                ),
+            threshold_start = first_start_with_padding_at_most(
+                start,
                 stop,
+                max_padding_ratio,
             )
+            if required_offset is not None and threshold_start > required_offset:
+                continue
+            threshold = candidate_range(threshold_start, stop)
             if best_threshold is None or (
                 threshold.cost,
                 -threshold.padding_ratio,
@@ -579,8 +640,20 @@ def _select_candidate(
     if best_threshold is None:
         for start, stop, pair_padding in feasible_ranges:
             # Preserve the largest cost on a rounded minimum-padding plateau.
+            if required_offset is None:
+                fallback_padding = pair_padding
+            else:
+                anchor_start = stop - 1 if required_offset == stop else required_offset
+                fallback_padding = candidate_range(
+                    anchor_start,
+                    stop,
+                ).padding_ratio
             fallback = candidate_range(
-                first_start_with_padding_at_most(start, stop, pair_padding),
+                first_start_with_padding_at_most(
+                    start,
+                    stop,
+                    fallback_padding,
+                ),
                 stop,
             )
             if best_fallback is None or (
@@ -607,18 +680,17 @@ def _select_candidate(
             arrival=selected.arrival,
         )
 
-    single = max(
-        (item for item in sorted_pending if item.record.cost <= max_batch_memory),
-        key=lambda item: (item.record.cost, -item.arrival),
-        default=None,
+    single = (
+        required
+        if required is not None and required.record.cost <= max_batch_memory
+        else max(
+            (item for item in sorted_pending if item.record.cost <= max_batch_memory),
+            key=lambda item: (item.record.cost, -item.arrival),
+            default=None,
+        )
     )
     if single is not None:
-        return _Candidate(
-            records=(single,),
-            cost=single.record.cost,
-            padding_ratio=0.0,
-            arrival=single.arrival,
-        )
+        return _single_candidate(single)
     oldest = min(pending, key=lambda item: item.arrival)
     raise ValueError(
         "A sample exceeds max_batch_memory: "
@@ -653,12 +725,29 @@ def _padding_ratio(cost: int, max_cost: int, count: int) -> float:
     return 0.0 if padded == 0 else (padded - cost) / padded
 
 
-def _cost_aggregation(value: object) -> _CostAggregation:
+def _single_candidate(record: _PendingRecord) -> _Candidate:
+    return _Candidate(
+        records=(record,),
+        cost=record.record.cost,
+        padding_ratio=0.0,
+        arrival=record.arrival,
+    )
+
+
+def _cost_aggregation(value: object) -> CostAggregation:
     if not isinstance(value, str):
         raise TypeError("cost_aggregation must be a string.")
     if value == "sum" or value == "padded_max":
         return value
     raise ValueError("cost_aggregation must be 'sum' or 'padded_max'.")
+
+
+def _oldest_policy(value: object) -> OldestPolicy:
+    if not isinstance(value, str):
+        raise TypeError("oldest_policy must be a string.")
+    if value in ("singleton", "include", "defer"):
+        return value
+    raise ValueError("oldest_policy must be 'singleton', 'include', or 'defer'.")
 
 
 def _int(name: str, value: int) -> int:

@@ -200,6 +200,10 @@ dataloader = dataset.dataloader(
 对 store-backed dataset，callable cost 收到的是 manifest row 而不是物化后的 payload
 sample，因此可以在不加载音频 tensor 的情况下读取长度元数据。
 
+物化内部可给同一 planner 传入 `plan_observer`；它只在 plan 真正交给 DataLoader 时接收
+index、sample costs、按当前 aggregation 计算的 batch cost 和 budget。该 hook 用于通用
+worker telemetry，不把成本名称或领域含义硬编码到 dataloader。
+
 ### LoadingPlan 构建器
 
 可复用的训练配置用不可变 loading plan 构建。`sequential` 使用单位 cost，
@@ -236,6 +240,10 @@ metadata cost 一次，并保持默认 20% padding-ratio bound；可通过 `.bat
 - `planning_window`：planner 只维护有界 lookahead；提前结束 epoch 不读取 unseen tail
   的 cost。完整 epoch 必然读每个选中样本 cost 一次，所以昂贵 length 应持久化在 row
   metadata 中，而不是通过物化样本推导。
+- `oldest_policy`：控制当前 planning window 中最早到达的 sample 没被最优 packing 选中时
+  的发布策略。`singleton`（默认）单独发布它并保持历史行为；`include` 强制把它装入一个
+  可行的 filled batch；`defer` 保留吞吐优先的 unconstrained candidate，可能延迟 dense
+  prefix。物化等要求前缀持续推进的调用方应使用 `singleton` 或 `include`。
 - `locality_window`：可选地把 dataset-owned index group 切成更小的 source-order
   window，再在每个窗口内复用同一个 planner，限制 cost 重排造成的跨文件随机读取；它
   不预读 payload，也不改变 rank sample ownership 或 batch 内部顺序。
@@ -243,6 +251,10 @@ metadata cost 一次，并保持默认 20% padding-ratio bound；可通过 `.bat
   一次性顺序扫描全局 index `0..N-1`，保存整数 cost sequence，并在后续 iterator/epoch
   复用。训练 payload 顺序仍遵循 sampler/shuffle plan，只有 metadata cost lookup 是顺序
   的。代价是 `O(N)` cost 存储和更高的首个 batch 延迟。
+
+需要跨 dataset loader 和 materializer 复用 planner 参数时，使用公开的不可变
+`anydataset.dataset.CostBatching`；它只包含 `cost_aggregation`、`planning_window`、
+`max_padding_ratio` 和 `oldest_policy`，不开放 sampler、collate 或 tail-drop 所有权。
 
 ### DDP 分布式规划
 

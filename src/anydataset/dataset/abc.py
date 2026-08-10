@@ -249,7 +249,10 @@ class MapStyleABC(_DatasetOperations, Dataset, ABC):
         locality_window: int | None = None,
         max_batch_samples: int | None = None,
         max_padding_ratio: float = 0.2,
+        oldest_policy: Literal["singleton", "include", "defer"] = "singleton",
         drop_distributed_tail: bool = True,
+        plan_observer: Callable[[Sequence[int], Sequence[int], int, int], None]
+        | None = None,
         **loader_kwargs: Any,
     ) -> DataLoader[Any]:
         from .batching import _DataLoader
@@ -270,7 +273,9 @@ class MapStyleABC(_DatasetOperations, Dataset, ABC):
             locality_window=locality_window,
             max_batch_samples=max_batch_samples,
             max_padding_ratio=max_padding_ratio,
+            oldest_policy=oldest_policy,
             drop_distributed_tail=drop_distributed_tail,
+            plan_observer=plan_observer,
             **loader_kwargs,
         )
 

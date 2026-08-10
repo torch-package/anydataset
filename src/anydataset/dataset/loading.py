@@ -13,6 +13,8 @@ from dataclasses import dataclass, field, replace
 from math import isfinite
 from typing import TYPE_CHECKING, Any, Literal, cast
 
+from .batching import CostAggregation, CostBatching, OldestPolicy
+
 if TYPE_CHECKING:
     from torch.utils.data import DataLoader, Sampler
 
@@ -41,6 +43,7 @@ class LoadingPlan:
     cost_source: None | Iterable[int] | CostFn = None
     max_batch_memory: int | None = None
     materialize_callable_costs: bool = False
+    cost_aggregation: CostAggregation = "sum"
     shuffle: bool = False
     sampler: Sampler[int] | None = None
     seed: int = 0
@@ -51,6 +54,7 @@ class LoadingPlan:
     locality_window: int | None = None
     max_batch_samples: int | None = None
     max_padding_ratio: float = 0.2
+    oldest_policy: OldestPolicy = "singleton"
     drop_distributed_tail: bool = True
     loader_kwargs: Mapping[str, Any] = field(default_factory=dict)
 
@@ -110,6 +114,8 @@ class LoadingPlan:
         locality_window: int | None = None,
         max_batch_samples: int | None = None,
         max_padding_ratio: float | None = None,
+        cost_aggregation: CostAggregation | None = None,
+        oldest_policy: OldestPolicy | None = None,
         distributed_plan_window: int | None = None,
         distributed_plan_sync: DistributedPlanSync | None = None,
         drop_distributed_tail: bool | None = None,
@@ -129,14 +135,29 @@ class LoadingPlan:
             memory = _positive_int("batch_size", batch_size)
         if max_batch_memory is not None:
             memory = _positive_int("max_batch_memory", max_batch_memory)
-        return replace(
-            self,
-            max_batch_memory=memory,
+        batching = CostBatching(
+            cost_aggregation=(
+                self.cost_aggregation if cost_aggregation is None else cost_aggregation
+            ),
             planning_window=(
                 self.planning_window
                 if planning_window is None
                 else _positive_int("planning_window", planning_window)
             ),
+            max_padding_ratio=(
+                self.max_padding_ratio
+                if max_padding_ratio is None
+                else _non_negative_float("max_padding_ratio", max_padding_ratio)
+            ),
+            oldest_policy=(
+                self.oldest_policy if oldest_policy is None else oldest_policy
+            ),
+        )
+        return replace(
+            self,
+            max_batch_memory=memory,
+            cost_aggregation=batching.cost_aggregation,
+            planning_window=batching.planning_window,
             locality_window=(
                 self.locality_window
                 if locality_window is None
@@ -147,11 +168,8 @@ class LoadingPlan:
                 if max_batch_samples is None
                 else _positive_int("max_batch_samples", max_batch_samples)
             ),
-            max_padding_ratio=(
-                self.max_padding_ratio
-                if max_padding_ratio is None
-                else _non_negative_float("max_padding_ratio", max_padding_ratio)
-            ),
+            max_padding_ratio=batching.max_padding_ratio,
+            oldest_policy=batching.oldest_policy,
             distributed_plan_window=(
                 self.distributed_plan_window
                 if distributed_plan_window is None
@@ -180,6 +198,17 @@ class LoadingPlan:
         merged.update(loader_kwargs)
         return replace(self, loader_kwargs=merged)
 
+    @property
+    def cost_batching(self) -> CostBatching:
+        """Return the dataset-independent cost planner configuration."""
+
+        return CostBatching(
+            cost_aggregation=self.cost_aggregation,
+            planning_window=self.planning_window,
+            max_padding_ratio=self.max_padding_ratio,
+            oldest_policy=self.oldest_policy,
+        )
+
     def build(self) -> DataLoader[Any]:
         """Construct the concrete PyTorch DataLoader."""
 
@@ -193,6 +222,7 @@ class LoadingPlan:
             costs=self.cost_source,
             max_batch_memory=self.max_batch_memory,
             materialize_callable_costs=self.materialize_callable_costs,
+            cost_aggregation=self.cost_aggregation,
             shuffle=self.shuffle,
             sampler=self.sampler,
             seed=self.seed,
@@ -203,6 +233,7 @@ class LoadingPlan:
             locality_window=self.locality_window,
             max_batch_samples=self.max_batch_samples,
             max_padding_ratio=self.max_padding_ratio,
+            oldest_policy=self.oldest_policy,
             drop_distributed_tail=self.drop_distributed_tail,
             **self.loader_kwargs,
         )
@@ -222,6 +253,7 @@ class LoadingPlan:
             "cost_source": cost_source,
             "max_batch_memory": self.max_batch_memory,
             "materialize_callable_costs": self.materialize_callable_costs,
+            "cost_aggregation": self.cost_aggregation,
             "shuffle": self.shuffle,
             "sampler": None if self.sampler is None else type(self.sampler).__name__,
             "seed": self.seed,
@@ -232,6 +264,7 @@ class LoadingPlan:
             "locality_window": self.locality_window,
             "max_batch_samples": self.max_batch_samples,
             "max_padding_ratio": self.max_padding_ratio,
+            "oldest_policy": self.oldest_policy,
             "drop_distributed_tail": self.drop_distributed_tail,
             "loader_kwargs": {
                 key: _describe(value)
@@ -251,6 +284,7 @@ class LoadingPlan:
             ),
             f"max_batch_memory={self.max_batch_memory}",
             f"planning_window={self.planning_window}",
+            f"oldest_policy={self.oldest_policy}",
         ]
         if self.locality_window is not None:
             notes.append(f"locality_window={self.locality_window}")
@@ -265,7 +299,9 @@ def _preset(value: str) -> LoadingPreset:
     if value in _PRESETS:
         return cast(LoadingPreset, value)
     choices = ", ".join(_PRESETS)
-    raise ValueError(f"unsupported loading preset {value!r}; expected one of {choices}.")
+    raise ValueError(
+        f"unsupported loading preset {value!r}; expected one of {choices}."
+    )
 
 
 def _distributed_plan_sync(value: str) -> DistributedPlanSync:

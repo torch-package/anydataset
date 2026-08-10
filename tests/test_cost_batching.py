@@ -12,7 +12,12 @@ import pytest
 import torch
 
 from anydataset import AnyDataset, Source, Spec
-from anydataset.dataset import AppendOnlyMapStyleABC, LoadingPlan, MapStyleABC
+from anydataset.dataset import (
+    AppendOnlyMapStyleABC,
+    CostBatching,
+    LoadingPlan,
+    MapStyleABC,
+)
 from anydataset.dataset.batching import (
     _MAX_CALLABLE_COST_CACHE,
     _CallableCosts,
@@ -34,6 +39,7 @@ def _dataset(rows, *, parse_fn=lambda row: row):
 
 def test_loading_plan_is_public() -> None:
     assert anydataset.dataset.LoadingPlan is LoadingPlan
+    assert anydataset.dataset.CostBatching is CostBatching
     parameters = inspect.signature(LoadingPlan.batching).parameters
     assert parameters["locality_window"].default is None
     assert parameters["max_batch_samples"].default is None
@@ -64,6 +70,22 @@ def test_loading_cost_aware_plan_matches_dataloader() -> None:
     assert list(dataloader) == [[4, 3], [1, 2]]
 
 
+def test_cost_aware_plan_observer_reports_budget_cost() -> None:
+    observed: list[tuple[list[int], list[int], int, int]] = []
+    dataloader = _dataset([0, 1]).dataloader(
+        costs=[6, 4],
+        max_batch_memory=12,
+        cost_aggregation="padded_max",
+        max_padding_ratio=1.0,
+        plan_observer=lambda indexes, costs, cost, budget: observed.append(
+            (list(indexes), list(costs), cost, budget)
+        ),
+    )
+
+    assert list(dataloader.batch_sampler) == [[0, 1]]
+    assert observed == [([0, 1], [6, 4], 12, 12)]
+
+
 def test_remote_audio_requires_costs() -> None:
     config = _dataset([1]).loading("remote_audio").effective_config()
     assert config["planning_window"] == 2048
@@ -71,9 +93,7 @@ def test_remote_audio_requires_costs() -> None:
     assert config["materialize_callable_costs"] is True
 
     with pytest.raises(ValueError, match="requires explicit costs"):
-        _dataset([1]).loading("remote_audio").batching(
-            max_batch_memory=1
-        ).build()
+        _dataset([1]).loading("remote_audio").batching(max_batch_memory=1).build()
 
 
 def test_loading_effective_config_records_preset_and_overrides() -> None:
@@ -81,7 +101,13 @@ def test_loading_effective_config_records_preset_and_overrides() -> None:
         _dataset([1])
         .loading("remote_audio")
         .costs([1], max_batch_memory=4)
-        .batching(planning_window=512, locality_window=128)
+        .batching(
+            cost_aggregation="padded_max",
+            planning_window=512,
+            locality_window=128,
+            max_padding_ratio=0.1,
+            oldest_policy="include",
+        )
         .runtime(num_workers=2, collate_fn=list)
     )
 
@@ -90,10 +116,19 @@ def test_loading_effective_config_records_preset_and_overrides() -> None:
     assert config["preset"] == "remote_audio"
     assert config["planning_window"] == 512
     assert config["locality_window"] == 128
+    assert config["cost_aggregation"] == "padded_max"
+    assert config["max_padding_ratio"] == 0.1
+    assert config["oldest_policy"] == "include"
     assert config["loader_kwargs"] == {
         "collate_fn": "builtins.list",
         "num_workers": 2,
     }
+    assert plan.cost_batching == CostBatching(
+        cost_aggregation="padded_max",
+        planning_window=512,
+        max_padding_ratio=0.1,
+        oldest_policy="include",
+    )
     assert "locality_window=128" in plan.explain()
 
 
@@ -122,6 +157,50 @@ def test_cost_planner_does_not_starve_oldest_pending_record() -> None:
 
     assert [record.index for record in plans[0].records] == [0]
     assert [record.index for record in plans[1].records] == [1, 2]
+
+
+@pytest.mark.parametrize(
+    ("oldest_policy", "expected"),
+    [
+        ("singleton", [0]),
+        ("include", [0, 3]),
+        ("defer", [1, 2]),
+    ],
+)
+def test_cost_planner_oldest_policy(
+    oldest_policy: str,
+    expected: list[int],
+) -> None:
+    first = next(
+        _plans(
+            (_Record(index, cost) for index, cost in enumerate([100, 1, 1, 1])),
+            max_batch_memory=101,
+            planning_window=4,
+            max_batch_samples=2,
+            max_padding_ratio=0.0,
+            oldest_policy=oldest_policy,  # type: ignore[arg-type]
+        )
+    )
+
+    assert [record.index for record in first.records] == expected
+
+
+def test_cost_batching_validates_and_serializes_fields() -> None:
+    batching = CostBatching(
+        cost_aggregation="padded_max",
+        planning_window=32,
+        max_padding_ratio=0.05,
+        oldest_policy="defer",
+    )
+
+    assert batching.fields() == {
+        "cost_aggregation": "padded_max",
+        "planning_window": 32,
+        "max_padding_ratio": 0.05,
+        "oldest_policy": "defer",
+    }
+    with pytest.raises(ValueError, match="oldest_policy"):
+        CostBatching(oldest_policy="oldest")  # type: ignore[arg-type]
 
 
 def test_requires_positive_locality_window() -> None:
@@ -324,10 +403,7 @@ def test_padded_max_fallback_never_exceeds_budget() -> None:
 def test_padded_max_still_maximizes_effective_sample_cost() -> None:
     plans = list(
         _plans(
-            (
-                _Record(index, cost)
-                for index, cost in enumerate([18, 18, 18, 30])
-            ),
+            (_Record(index, cost) for index, cost in enumerate([18, 18, 18, 30])),
             max_batch_memory=60,
             cost_aggregation="padded_max",
             planning_window=4,
@@ -748,15 +824,11 @@ def test_distributed_planning_balance_matches_order_statistics() -> None:
 
     def synchronize(plans: list[_Plan]) -> list[_Plan]:
         with (
-            mock.patch(
-                "anydataset.dataset._ddp.dist.is_available", return_value=True
-            ),
+            mock.patch("anydataset.dataset._ddp.dist.is_available", return_value=True),
             mock.patch(
                 "anydataset.dataset._ddp.dist.is_initialized", return_value=True
             ),
-            mock.patch(
-                "anydataset.dataset._ddp.dist.get_world_size", return_value=2
-            ),
+            mock.patch("anydataset.dataset._ddp.dist.get_world_size", return_value=2),
             mock.patch(
                 "anydataset.dataset._ddp.plan_counts",
                 side_effect=lambda local, _world_size: (local, local),
@@ -876,9 +948,7 @@ def test_distributed_planning_does_not_balance_without_ddp() -> None:
     plans = [3, 1, 2]
     balance_key = mock.Mock(side_effect=lambda value: value)
 
-    with mock.patch(
-        "anydataset.dataset._ddp.dist.is_available", return_value=False
-    ):
+    with mock.patch("anydataset.dataset._ddp.dist.is_available", return_value=False):
         synchronized = list(
             synchronized_plans(
                 plans,
@@ -1374,9 +1444,10 @@ def test_streaming_planner_matches_randomized_reference(
 
         if cost_aggregation == "padded_max":
             for plan in plans:
-                assert len(plan.records) * max(
-                    record.cost for record in plan.records
-                ) <= budget
+                assert (
+                    len(plan.records) * max(record.cost for record in plan.records)
+                    <= budget
+                )
 
         assert actual == _reference_plans(
             costs,
@@ -1385,6 +1456,43 @@ def test_streaming_planner_matches_randomized_reference(
             window=window,
             max_samples=max_samples,
             max_padding_ratio=max_padding_ratio,
+        )
+
+
+@pytest.mark.parametrize("cost_aggregation", ["sum", "padded_max"])
+@pytest.mark.parametrize("oldest_policy", ["include", "defer"])
+def test_oldest_policy_matches_randomized_reference(
+    cost_aggregation: str,
+    oldest_policy: str,
+) -> None:
+    randomizer = random.Random(f"{cost_aggregation}:{oldest_policy}")
+    for _ in range(200):
+        costs = [randomizer.randint(1, 20) for _ in range(randomizer.randint(1, 30))]
+        budget = randomizer.randint(max(costs), max(costs) * 5)
+        window = randomizer.randint(1, min(len(costs), 12))
+        max_samples = randomizer.choice((None, 1, 2, 3, 5, 8))
+        max_padding_ratio = randomizer.choice((0.0, 0.05, 0.2, 0.5, 1.0))
+        actual = [
+            [record.index for record in plan.records]
+            for plan in _plans(
+                (_Record(index, cost) for index, cost in enumerate(costs)),
+                max_batch_memory=budget,
+                cost_aggregation=cost_aggregation,  # type: ignore[arg-type]
+                planning_window=window,
+                max_batch_samples=max_samples,
+                max_padding_ratio=max_padding_ratio,
+                oldest_policy=oldest_policy,  # type: ignore[arg-type]
+            )
+        ]
+
+        assert actual == _reference_plans(
+            costs,
+            budget=budget,
+            cost_aggregation=cost_aggregation,
+            window=window,
+            max_samples=max_samples,
+            max_padding_ratio=max_padding_ratio,
+            oldest_policy=oldest_policy,
         )
 
 
@@ -1463,6 +1571,7 @@ def _reference_plans(
     window: int,
     max_samples: int | None,
     max_padding_ratio: float = 0.2,
+    oldest_policy: str = "singleton",
 ) -> list[list[int]]:
     pending: list[tuple[int, _Record]] = []
     source = iter(enumerate(costs))
@@ -1489,29 +1598,7 @@ def _reference_plans(
             min_count=2,
         )
         if candidates:
-            threshold = [
-                candidate
-                for candidate in candidates
-                if candidate[2] <= max_padding_ratio
-            ]
-            if threshold:
-                selected = max(
-                    threshold,
-                    key=lambda candidate: (
-                        candidate[1],
-                        -candidate[2],
-                        -candidate[3],
-                    ),
-                )
-            else:
-                selected = max(
-                    candidates,
-                    key=lambda candidate: (
-                        -candidate[2],
-                        candidate[1],
-                        -candidate[3],
-                    ),
-                )
+            selected = _reference_select(candidates, max_padding_ratio)
         else:
             selected = max(
                 _reference_candidates(
@@ -1530,12 +1617,21 @@ def _reference_plans(
             oldest_record = next(
                 record for arrival, record in pending if arrival == oldest_arrival
             )
-            selected = (
-                ((oldest_arrival, oldest_record),),
-                oldest_record.cost,
-                0.0,
-                oldest_arrival,
-            )
+            if oldest_policy == "include":
+                containing_oldest = [
+                    candidate
+                    for candidate in candidates
+                    if oldest_arrival in {arrival for arrival, _record in candidate[0]}
+                ]
+                if containing_oldest:
+                    selected = _reference_select(
+                        containing_oldest,
+                        max_padding_ratio,
+                    )
+                else:
+                    selected = _reference_single(oldest_arrival, oldest_record)
+            elif oldest_policy == "singleton":
+                selected = _reference_single(oldest_arrival, oldest_record)
         selected_arrivals = {arrival for arrival, _record in selected[0]}
         pending = [item for item in pending if item[0] not in selected_arrivals]
         plans.append(
@@ -1545,6 +1641,39 @@ def _reference_plans(
             ]
         )
     return plans
+
+
+def _reference_select(
+    candidates: Sequence[tuple[tuple[tuple[int, _Record], ...], int, float, int]],
+    max_padding_ratio: float,
+) -> tuple[tuple[tuple[int, _Record], ...], int, float, int]:
+    threshold = [
+        candidate for candidate in candidates if candidate[2] <= max_padding_ratio
+    ]
+    if threshold:
+        return max(
+            threshold,
+            key=lambda candidate: (
+                candidate[1],
+                -candidate[2],
+                -candidate[3],
+            ),
+        )
+    return max(
+        candidates,
+        key=lambda candidate: (
+            -candidate[2],
+            candidate[1],
+            -candidate[3],
+        ),
+    )
+
+
+def _reference_single(
+    arrival: int,
+    record: _Record,
+) -> tuple[tuple[tuple[int, _Record], ...], int, float, int]:
+    return (((arrival, record),), record.cost, 0.0, arrival)
 
 
 def _reference_candidates(

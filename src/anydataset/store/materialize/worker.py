@@ -21,6 +21,7 @@ from ..._runtime.parallel import (
     set_worker_environment,
 )
 from ..._runtime.progress import Progress, ProgressWriter, put_progress
+from ...dataset.batching import CostBatching
 from ...runtime import Runtime
 from ...types.item import Role, Schema, View
 from .types import MaterializerProvider
@@ -45,6 +46,7 @@ class WorkerConfig:
     batch_size: int
     costs: Sequence[int] | Callable[[Any], int] | None
     max_batch_memory: int | None
+    cost_batching: CostBatching
     fragment_samples: int
     num_workers: int
     prefetch_factor: int | None
@@ -249,6 +251,7 @@ def worker_materializer(config: WorkerConfig) -> MaterializerWorker:
         "batch_size": config.batch_size,
         "costs": config.costs,
         "max_batch_memory": config.max_batch_memory,
+        "cost_batching": config.cost_batching,
         "fragment_samples": config.fragment_samples,
         "num_workers": config.num_workers,
         "prefetch_factor": config.prefetch_factor,

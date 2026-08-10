@@ -52,6 +52,7 @@ from ..._validation import (
 )
 from ...cache import FileLock
 from ...dataset.abc import MapStyleABC
+from ...dataset.batching import CostBatching
 from ...dataset.coverage import CoverageCoordinator, CoverageLease
 from ...dataset.universe import DatasetUniverse
 from ...dataset.view import LiveSelectionView, SelectionView
@@ -181,6 +182,7 @@ class ViewMaterializer:
     batch_size: int = 1
     costs: Sequence[int] | Callable[[Any], int] | None = None
     max_batch_memory: int | None = None
+    cost_batching: CostBatching = field(default_factory=CostBatching)
     fragment_samples: int | None = None
     num_workers: int = 0
     prefetch_factor: int | None = None
@@ -219,6 +221,8 @@ class ViewMaterializer:
         )
         if self.costs is not None and self.max_batch_memory is None:
             raise ValueError("max_batch_memory is required when costs are configured.")
+        if not isinstance(self.cost_batching, CostBatching):
+            raise TypeError("cost_batching must be CostBatching.")
         if self.fragment_samples is None:
             self.fragment_samples = max(self.batch_size, DEFAULT_FRAGMENT_SAMPLES)
         else:
@@ -359,9 +363,7 @@ class ViewMaterializer:
         source_view: SelectionView | LiveSelectionView | None = None
         if self.input_id is None:
             identity_factory = (
-                selection_factory
-                if selection_factory is not None
-                else dataset_factory
+                selection_factory if selection_factory is not None else dataset_factory
             )
             if identity_factory is None:
                 raise ValueError(
@@ -1674,6 +1676,7 @@ class ViewMaterializer:
                 costs=self.costs,
                 max_batch_memory=self.max_batch_memory,
                 max_batch_samples=self.batch_size,
+                cost_batching=self.cost_batching,
                 dataset=dataset,
                 sample_count=sample_count,
                 sample_indexes=sample_indexes,
@@ -1739,6 +1742,7 @@ class ViewMaterializer:
                         batch_size=self.batch_size,
                         costs=self.costs,
                         max_batch_memory=self.max_batch_memory,
+                        cost_batching=self.cost_batching,
                         fragment_samples=fragment_samples,
                         num_workers=self.num_workers,
                         prefetch_factor=self.prefetch_factor,

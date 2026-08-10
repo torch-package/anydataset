@@ -29,7 +29,8 @@ Use these paths for application code:
   mapping contracts.
 - `anydataset.presets`: built-in dataset preset classes.
 - `anydataset.dataset`: dataset base classes including `AppendOnlyMapStyleABC`
-  and `DatasetGrowth`, the `LoadingPlan` builder, index selection, generic
+  and `DatasetGrowth`, the `LoadingPlan` builder and immutable `CostBatching`
+  planner configuration, index selection, generic
   collate helpers, fixed `SelectionView`, append-only `LiveSelectionView`, and morphology
   collate/view contracts, plus `SegmentedDataset` / `DatasetSegment` for
   composing immutable dense segment prefixes. Focused universe and selection

@@ -454,9 +454,13 @@ check 协调。
 device 或批量参数——这正是隔离的意义：读取进程不持有模型和设备状态，生产配置变化
 不影响读取。生产参数在每次 `produce()` 调用显式传入（或由生产 job 脚本固定），生产
 循环由生产方显式控制（可以每轮只发布一个窗口、按预算停止）；库不提供把生产与读取
-耦合的自动编排。
+耦合的自动编排。启用 `costs` / `max_batch_memory` 时，可用 `CostBatching` 配置
+aggregation、planning window、padding bound 和最老样本策略；materializer 仍拥有
+sampler、collate、resume 和 distributed-tail 不变量。
 
 ```python
+from anydataset.dataset import CostBatching
+
 materializer = ViewMaterializer(
     store_root,
     dataset_id=logical_dataset_id,
@@ -466,6 +470,9 @@ materializer = ViewMaterializer(
     keep_schema=keep_schema,
     output=AudioView.LONGCAT,
     schema=output_schema,
+    costs=costs,
+    max_batch_memory=64_000,
+    cost_batching=CostBatching(oldest_policy="include"),
 )
 
 # 专职生产者 job：有界调用，最多计算 max_new_samples 行。

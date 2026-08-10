@@ -31,6 +31,7 @@ import torch
 from torch.utils.data import DataLoader, Dataset, IterableDataset, Sampler
 
 from ..dataset.abc import MapStyleABC
+from ..dataset.batching import CostBatching
 from .logging import run_logs_dir, set_run_logs_dir
 from .resume import ComplementIndexes
 from .sharding import (
@@ -348,17 +349,23 @@ def cost_aware_sample_index_loader(
     costs: None | Iterable[int] | Callable[[Any], int],
     max_batch_memory: int,
     max_batch_samples: int | None,
+    cost_batching: CostBatching | None = None,
     dataset: Any | None = None,
     sample_count: int | None = None,
     sample_indexes: Sequence[int] | None = None,
     num_workers: int,
     prefetch_factor: int | None = None,
     start_method: StartMethod = "spawn",
+    plan_observer: Callable[[Sequence[int], Sequence[int], int, int], None]
+    | None = None,
 ) -> DataLoader:
     """Load indexed materialization batches with the dataset cost planner."""
 
     if dataset is None:
         dataset = dataset_factory()
+    batching = CostBatching() if cost_batching is None else cost_batching
+    if not isinstance(batching, CostBatching):
+        raise TypeError("cost_batching must be CostBatching or None.")
     if not isinstance(dataset, MapStyleABC):
         raise TypeError("cost-aware materialization requires MapStyleABC.")
     if sample_count is not None and len(dataset) != sample_count:
@@ -386,9 +393,14 @@ def cost_aware_sample_index_loader(
     return indexed.dataloader(
         costs=costs,
         max_batch_memory=max_batch_memory,
+        cost_aggregation=batching.cost_aggregation,
         sampler=sampler,
+        planning_window=batching.planning_window,
         max_batch_samples=max_batch_samples,
+        max_padding_ratio=batching.max_padding_ratio,
+        oldest_policy=batching.oldest_policy,
         drop_distributed_tail=False,
+        plan_observer=plan_observer,
         **kwargs,
     )
 
