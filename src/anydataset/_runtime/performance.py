@@ -2,14 +2,18 @@
 
 The counters measure stage boundaries owned by AnyDataset. Local CUDA providers
 may also attach Torch allocator telemetry; provider internals, external device
-processes, and sample data remain outside this boundary.
+processes, and retained sample data remain outside this boundary. Optional
+caller-owned work metrics may inspect each output transiently and return scalar
+units for aggregation.
 """
 
 from __future__ import annotations
 
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from math import isfinite
+from typing import Any
 
 from .device_memory import TorchCudaMemoryTracker
 
@@ -67,6 +71,131 @@ class BatchStats:
 
 
 @dataclass
+class BatchCostStats:
+    """Accumulate opaque sample costs emitted by a cost-aware planner."""
+
+    name: str
+    budget: int
+    planned_batches: int = 0
+    planned_samples: int = 0
+    sample_cost_sum: int = 0
+    sample_cost_min: int | None = None
+    sample_cost_max: int | None = None
+    batch_cost_sum: int = 0
+    batch_cost_min: int | None = None
+    batch_cost_max: int | None = None
+
+    def record(
+        self,
+        sample_costs: Sequence[int],
+        batch_cost: int,
+    ) -> None:
+        """Record one planner-emitted batch without touching provider inputs."""
+
+        if not sample_costs:
+            raise ValueError("planned batch must contain at least one sample cost.")
+        if any(cost <= 0 for cost in sample_costs):
+            raise ValueError("planned sample costs must be positive.")
+        if batch_cost <= 0:
+            raise ValueError("planned batch cost must be positive.")
+        self.planned_batches += 1
+        self.planned_samples += len(sample_costs)
+        self.sample_cost_sum += sum(sample_costs)
+        self.batch_cost_sum += batch_cost
+        minimum = min(sample_costs)
+        maximum = max(sample_costs)
+        self.sample_cost_min = (
+            minimum
+            if self.sample_cost_min is None
+            else min(self.sample_cost_min, minimum)
+        )
+        self.sample_cost_max = (
+            maximum
+            if self.sample_cost_max is None
+            else max(self.sample_cost_max, maximum)
+        )
+        self.batch_cost_min = (
+            batch_cost
+            if self.batch_cost_min is None
+            else min(self.batch_cost_min, batch_cost)
+        )
+        self.batch_cost_max = (
+            batch_cost
+            if self.batch_cost_max is None
+            else max(self.batch_cost_max, batch_cost)
+        )
+
+    def fields(self) -> dict[str, object]:
+        """Return JSON-compatible planner counters."""
+
+        return {
+            "cost_name": self.name,
+            "max_batch_memory": self.budget,
+            "planned_batches": self.planned_batches,
+            "planned_samples": self.planned_samples,
+            "sample_cost_sum": self.sample_cost_sum,
+            "sample_cost_min": self.sample_cost_min,
+            "sample_cost_mean": mean(self.sample_cost_sum, self.planned_samples),
+            "sample_cost_max": self.sample_cost_max,
+            "batch_cost_sum": self.batch_cost_sum,
+            "batch_cost_min": self.batch_cost_min,
+            "batch_cost_mean": mean(self.batch_cost_sum, self.planned_batches),
+            "batch_cost_max": self.batch_cost_max,
+            "batch_budget_utilization_mean": rate(
+                self.batch_cost_sum,
+                self.budget * self.planned_batches,
+            ),
+            "batch_budget_utilization_max": rate(
+                self.batch_cost_max or 0,
+                self.budget,
+            ),
+        }
+
+
+@dataclass
+class WorkStats:
+    """Accumulate one caller-named unit over materialized output samples."""
+
+    count: int = 0
+    total: float = 0.0
+    minimum: float | None = None
+    maximum: float | None = None
+
+    def record(self, value: int | float) -> None:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise TypeError("materialization work metric must return an int or float.")
+        resolved = float(value)
+        if not isfinite(resolved) or resolved < 0.0:
+            raise ValueError(
+                "materialization work metric must return a finite non-negative value."
+            )
+        self.count += 1
+        self.total += resolved
+        self.minimum = (
+            resolved if self.minimum is None else min(self.minimum, resolved)
+        )
+        self.maximum = (
+            resolved if self.maximum is None else max(self.maximum, resolved)
+        )
+
+    def fields(
+        self,
+        *,
+        operation_seconds: float,
+        wall_seconds: float,
+    ) -> dict[str, object]:
+        return {
+            "count": self.count,
+            "sum": self.total,
+            "min": self.minimum,
+            "mean": mean(self.total, self.count),
+            "max": self.maximum,
+            "provider_units_per_second": rate(self.total, operation_seconds),
+            "wall_clock_units_per_second": rate(self.total, wall_seconds),
+        }
+
+
+@dataclass
 class PipelineWorkerStats:
     """Shared reader/operation/writer counters for one pipeline worker."""
 
@@ -89,11 +218,26 @@ class PipelineWorkerStats:
     writer_backpressure_seconds: float = 0.0
     oom_count: int = 0
     output_queue_blocked_seconds: float = 0.0
+    batch_cost: BatchCostStats | None = field(default=None, repr=False)
+    work_metrics: Mapping[str, Callable[[Any], int | float]] = field(
+        default_factory=dict,
+        repr=False,
+    )
+    work_units: dict[str, WorkStats] = field(default_factory=dict, init=False)
+    work_metric_seconds: float = field(default=0.0, init=False)
     device_memory: TorchCudaMemoryTracker | None = field(
         default=None,
         init=False,
         repr=False,
     )
+
+    def __post_init__(self) -> None:
+        for name, metric in self.work_metrics.items():
+            if not isinstance(name, str) or not name.strip():
+                raise ValueError("work metric names must be non-empty strings.")
+            if not callable(metric):
+                raise TypeError("work metrics must be callable.")
+            self.work_units[name] = WorkStats()
 
     def start_device_memory(self) -> None:
         """Start allocator telemetry before constructing a local provider."""
@@ -106,6 +250,34 @@ class PipelineWorkerStats:
 
     def record_loader(self, batch_size: int, elapsed: float) -> None:
         self.loader.record(batch_size, elapsed)
+
+    def record_outputs(self, outputs: Sequence[Any]) -> None:
+        """Measure optional caller-defined units on provider outputs."""
+
+        started = time.perf_counter()
+        try:
+            for output in outputs:
+                for name, metric in self.work_metrics.items():
+                    self.work_units[name].record(metric(output))
+        finally:
+            self.work_metric_seconds += time.perf_counter() - started
+
+    def record_plan(
+        self,
+        indexes: Sequence[int],
+        sample_costs: Sequence[int],
+        batch_cost: int,
+        budget: int,
+    ) -> None:
+        """Record one cost-aware plan emitted by the active DataLoader."""
+
+        if self.batch_cost is None:
+            return
+        if len(indexes) != len(sample_costs):
+            raise ValueError("planned indexes and sample costs must have equal length.")
+        if budget != self.batch_cost.budget:
+            raise ValueError("planned batch budget changed during one worker run.")
+        self.batch_cost.record(sample_costs, batch_cost)
 
     def record_operation(self, batch_size: int, elapsed: float) -> None:
         self.operation_calls.record(batch_size, elapsed)
@@ -204,6 +376,17 @@ class PipelineWorkerStats:
             fields["device"] = self.device
         if self.device_memory is not None:
             fields.update(self.device_memory.fields())
+        if self.batch_cost is not None:
+            fields.update(self.batch_cost.fields())
+        if self.work_units:
+            fields["work_metric_seconds"] = self.work_metric_seconds
+            fields["work_units"] = {
+                name: stats.fields(
+                    operation_seconds=self.operation_calls.elapsed_seconds,
+                    wall_seconds=elapsed,
+                )
+                for name, stats in self.work_units.items()
+            }
         if operation == "provider":
             fields["provider_load_seconds"] = self.setup_seconds
         if error_type is not None:
@@ -287,7 +470,117 @@ def aggregate_worker_summaries(
             summaries, "provider_load_seconds"
         )
     fields.update(_aggregate_torch_cuda_memory(summaries))
+    fields.update(_aggregate_batch_costs(summaries))
+    fields.update(
+        _aggregate_work_units(
+            summaries,
+            operation_seconds=operation_seconds,
+            wall_seconds=_summary_max_float(summaries, "worker_elapsed_seconds"),
+        )
+    )
+    if any("work_metric_seconds" in summary for summary in summaries):
+        fields["work_metric_seconds"] = _sum_float(
+            summaries,
+            "work_metric_seconds",
+        )
     return fields
+
+
+def _aggregate_batch_costs(
+    summaries: Sequence[Mapping[str, object]],
+) -> dict[str, object]:
+    tracked = tuple(summary for summary in summaries if "cost_name" in summary)
+    if not tracked:
+        return {}
+    names: set[str] = set()
+    budgets: set[int] = set()
+    for summary in tracked:
+        name = summary.get("cost_name")
+        budget = summary.get("max_batch_memory")
+        if not isinstance(name, str) or type(budget) is not int:
+            raise TypeError("worker cost summaries contain invalid configuration.")
+        names.add(name)
+        budgets.add(budget)
+    if len(names) != 1 or len(budgets) != 1:
+        raise ValueError("worker cost summaries must share one name and budget.")
+    name = next(iter(names))
+    budget = next(iter(budgets))
+    planned_batches = _sum_int(tracked, "planned_batches")
+    planned_samples = _sum_int(tracked, "planned_samples")
+    batch_cost_sum = _sum_int(tracked, "batch_cost_sum")
+    fields: dict[str, object] = {
+        "cost_name": name,
+        "max_batch_memory": budget,
+        "planned_batches": planned_batches,
+        "planned_samples": planned_samples,
+        "sample_cost_sum": _sum_int(tracked, "sample_cost_sum"),
+        "sample_cost_min": _summary_min(tracked, "sample_cost_min"),
+        "sample_cost_mean": mean(
+            _sum_int(tracked, "sample_cost_sum"),
+            planned_samples,
+        ),
+        "sample_cost_max": _summary_max(tracked, "sample_cost_max"),
+        "batch_cost_sum": batch_cost_sum,
+        "batch_cost_min": _summary_min(tracked, "batch_cost_min"),
+        "batch_cost_mean": mean(batch_cost_sum, planned_batches),
+        "batch_cost_max": _summary_max(tracked, "batch_cost_max"),
+        "batch_budget_utilization_mean": rate(
+            batch_cost_sum,
+            budget * planned_batches,
+        ),
+        "batch_budget_utilization_max": rate(
+            int(_summary_max(tracked, "batch_cost_max") or 0),
+            budget,
+        ),
+    }
+    return fields
+
+
+def _aggregate_work_units(
+    summaries: Sequence[Mapping[str, object]],
+    *,
+    operation_seconds: float,
+    wall_seconds: float,
+) -> dict[str, object]:
+    unit_names: set[str] = set()
+    for summary in summaries:
+        value = summary.get("work_units")
+        if isinstance(value, Mapping):
+            unit_names.update(
+                name for name in value if isinstance(name, str)
+            )
+    if not unit_names:
+        return {}
+
+    aggregated: dict[str, object] = {}
+    for name in sorted(unit_names):
+        records: list[Mapping[str, object]] = []
+        for summary in summaries:
+            value = summary.get("work_units")
+            if not isinstance(value, Mapping):
+                continue
+            record = value.get(name)
+            if isinstance(record, Mapping):
+                records.append(record)
+        total = sum(
+            float(value)
+            for record in records
+            if isinstance((value := record.get("sum")), (int, float))
+            and not isinstance(value, bool)
+        )
+        count = _sum_int(records, "count")
+        minimum = _summary_min_float(records, "min")
+        maximum = _summary_max_float(records, "max")
+        aggregated[name] = {
+            "count": count,
+            "sum": total,
+            "min": minimum,
+            "mean": mean(total, count),
+            "max": maximum,
+            "provider_units_per_second": rate(total, operation_seconds),
+            "wall_clock_units_per_second": rate(total, wall_seconds),
+        }
+    return {"work_units": aggregated}
 
 
 def _aggregate_torch_cuda_memory(
@@ -359,3 +652,16 @@ def _summary_max_float(summaries: Sequence[Mapping[str, object]], key: str) -> f
         and not isinstance(value, bool)
     )
     return max(values) if values else 0.0
+
+
+def _summary_min_float(
+    summaries: Sequence[Mapping[str, object]],
+    key: str,
+) -> float | None:
+    values = tuple(
+        float(value)
+        for summary in summaries
+        if isinstance((value := summary.get(key)), (int, float))
+        and not isinstance(value, bool)
+    )
+    return min(values) if values else None

@@ -25,6 +25,7 @@ ValueT = TypeVar("ValueT")
 _CURRENT_FILE = "current.json"
 _GENERATIONS_DIR = "generations"
 _LEASE_FILE = ".lease"
+_RETAIN_FILE = ".retained"
 _POINTER_SCHEMA_VERSION = 1
 _LOCK_TIMEOUT = 3600.0
 _LOCK_POLL = 0.2
@@ -150,6 +151,20 @@ def lease_filter_generation(path: Path) -> FilterGeneration:
     return FilterGeneration(path=generation, lease=lease)
 
 
+def retain_filter_generation(path: Path) -> None:
+    """Keep an immutable generation referenced by an append-only decision catalog."""
+
+    generation = Path(path)
+    if not generation.is_dir() or generation.is_symlink():
+        raise GenerationUnavailable(
+            f"Filter cache generation is no longer available: {generation}."
+        )
+    (generation / _RETAIN_FILE).write_text(
+        "retained by decision catalog\n",
+        encoding="utf-8",
+    )
+
+
 def cleanup_filter_generations(path: str | Path) -> tuple[Path, ...]:
     """Remove unleased non-current generations and return their paths."""
     root = filter_cache_root(Path(path))
@@ -192,6 +207,8 @@ def filter_generation_lock_path(path: Path) -> Path:
 def _remove_unleased_generation(path: Path, *, current: Path) -> bool:
     if path.is_symlink() or not path.is_dir():
         return False
+    if (path / _RETAIN_FILE).is_file():
+        return False
     lease_path = path / _LEASE_FILE
     try:
         file = lease_path.open("r", encoding="utf-8")
@@ -210,6 +227,8 @@ def _remove_unleased_generation(path: Path, *, current: Path) -> bool:
         if (opened.st_dev, opened.st_ino) != (stored.st_dev, stored.st_ino):
             return False
         if path == current:
+            return False
+        if (path / _RETAIN_FILE).is_file():
             return False
         shutil.rmtree(path)
         return True

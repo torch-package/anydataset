@@ -41,6 +41,11 @@ The rule factory is called inside the process that executes the predicate. The
 predicate receives the full canonical `Sample` produced by the current stage's
 complete universe.
 
+Repeated `produce()` calls on one `DecisionView` reuse one predicate instance
+per device in single-device execution, so expensive model setup survives across
+source segments. Multi-device execution still constructs one predicate inside
+each worker process.
+
 Fixed view `open()` pins the longest contiguous published decision prefix
 visible at the call: an already opened reader never grows, and reopening sees a
 newer watermark. Live view `open_live()` re-checks publications before each
@@ -60,7 +65,7 @@ committed source segment. `DecisionView.open()` remains a fixed filtered view in
 either case.
 
 Live filters compose at the read boundary. If `dataset_factory()` returns a
-`LiveSelectionView`, decision production unwraps and scans its complete payload
+live selection view, decision production unwraps and scans its complete payload
 universe, while `open_live()` retains that upstream selection and intersects it
 with the new rule. `ViewMaterializer.open_live(selection_factory=...)` projects
 an upstream live selection onto a one-to-one materialized target by validating
@@ -158,11 +163,22 @@ $ANYDATASET_HOME/
           filter/
             decisions/
               <chunk-digest>.arrow
+    decisions/
+      <operation_hash>/
+        catalog.json
     sources/
       <spec_id>/
         metadata.json
         .ready
 ```
+
+Incremental decisions publish a versioned append-only catalog containing the
+contiguous source-segment prefix, per-label counts, and exact immutable filter
+generation references. `status()` and `open()` read this catalog once instead
+of probing every historical generation. A missing catalog is not silently
+treated as the old layout: the next `produce()` explicitly backfills all
+contiguous ready generations into schema v1 before producing at most one truly
+missing window. Unsupported catalog schema versions are rejected.
 
 `dataset_hash` identifies the complete universe. For a physical dataset it is
 derived from the dataset class, physical `Spec`, sample count, and store
@@ -221,6 +237,12 @@ Process exit releases a lease in the kernel, so cleanup does not depend on a PID
 file, heartbeat, or timeout. Cleanup also runs after a successful publication;
 leased generations are retained and can be collected by a later publication or
 an explicit cleanup call.
+
+Generations referenced by a decision catalog carry a `.retained` marker and
+are excluded from ordinary generation cleanup. Decision readers use catalog
+counts for `len()` and load partition indexes only for the segment being
+accessed, with an eight-segment LRU. Each load holds a lease only briefly, so
+open file descriptors do not scale with the total published segment count.
 
 ```python
 from anydataset.filter import cleanup_filter_generations

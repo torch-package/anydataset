@@ -8,8 +8,9 @@ import pytest
 from anydataset.dataset.abc import MapStyleABC
 from anydataset.dataset.universe import DatasetUniverse
 from anydataset.dataset.view import (
+    _AppendOnlyProjectedSelection,
     DecisionSet,
-    LiveSelectionView,
+    _LiveSelectionView,
     rebase_selection,
     Selection,
     SelectionView,
@@ -151,6 +152,38 @@ class _ClosableSelection(_DeferredSelection):
             raise AssertionError("selection must be closed exactly once")
 
 
+class _CountingSelection:
+    def __init__(
+        self,
+        universe: DatasetUniverse,
+        decisions: Sequence[bool],
+    ) -> None:
+        self._universe = universe
+        self._decisions = tuple(decisions)
+        self.contains_calls = 0
+
+    @property
+    def universe(self) -> DatasetUniverse:
+        return self._universe
+
+    @property
+    def sealed(self) -> bool:
+        return True
+
+    def contains(self, universe_index: int) -> bool:
+        self.contains_calls += 1
+        return self._decisions[universe_index]
+
+    def selected_index(self, position: int) -> int:
+        return SelectionView(self.universe, (self,)).selected_index(position)
+
+    def __len__(self) -> int:
+        return sum(self._decisions)
+
+    def rebase(self, universe: DatasetUniverse) -> Selection:
+        return rebase_selection(self, universe)
+
+
 def _value(sample: Sample) -> int:
     return sample[Role.DEFAULT, Modality.AUDIO].views[AudioView.WAVEFORM]
 
@@ -276,7 +309,34 @@ def test_live_projection_rejects_sample_lineage_reordering() -> None:
     selected = DecisionSet(source, (True, True)).select(True)
 
     with pytest.raises(ValueError, match="sample_id order changed"):
-        LiveSelectionView.projected(selected, target)
+        _LiveSelectionView.projected(selected, target)
+
+
+def test_append_only_projection_reuses_incremental_selected_index_mapping() -> None:
+    count = 4096
+    ids = tuple(f"sample-{index}" for index in range(count))
+    source = DatasetUniverse(_Dataset(tuple(range(count)), ids))
+    target = DatasetUniverse(_Dataset(tuple(range(count)), ids))
+    selected = _CountingSelection(
+        source,
+        tuple(index % 2 == 0 for index in range(count)),
+    )
+    projected = _AppendOnlyProjectedSelection(
+        selected,
+        target,
+        poll_interval=0.001,
+    )
+
+    assert [projected.selected_index(index) for index in range(256)] == list(
+        range(0, 512, 2)
+    )
+    assert selected.contains_calls <= 1024
+
+    before = selected.contains_calls
+    assert projected.selected_index(128) == 256
+    assert selected.contains_calls == before
+    assert projected.selected_index(-1) == count - 2
+    assert selected.contains_calls == count
 
 
 def test_rebased_live_selection_waits_on_demand_and_for_complete_operations() -> None:

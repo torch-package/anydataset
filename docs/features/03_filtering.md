@@ -115,6 +115,11 @@ with decisions.open_live() as live:  # 增长视图：持续观察新发布窗�
 decisions，默认 label 是 `accept`。每个发布 window 保持输入 count、order 和 `sample_id`；
 selection 是 terminal 的，可能返回更少样本。
 
+同一个 `DecisionView` 连续调用 `produce()` 时，单设备执行会话按 device 复用同一个
+predicate 实例，因此昂贵模型只初始化一次并跨 source segments 使用；切换 device 会创建
+该 device 自己的实例。多设备模式仍在各 filter worker 内创建 predicate，避免把 GPU 模型
+跨进程共享。
+
 过滤不单独配置来源是否增长，而是继承 `dataset_factory` 返回对象的读取语义：factory 使用
 上游 `open()` 时，过滤只面对该固定 segment 前缀；factory 使用上游 `open_live()` 时，
 `DecisionView.open_live()` 同时跟随新增上游 segments 和新增 decision fragments。端到端动态
@@ -149,6 +154,9 @@ $ANYDATASET_HOME/
           filter/
             decisions/
               <chunk-digest>.arrow
+    decisions/
+      <operation_hash>/
+        catalog.json
     sources/
       <spec_id>/
         metadata.json
@@ -174,6 +182,13 @@ rule generation、selected labels、selection 顺序或返回长度。同一 uni
 selection 可复用同一份 decision cache；一对一 transform 后按稳定 `sample_id` rebase
 decision。
 
+增量 `DecisionView` 另外维护 schema v1 的 append-only decision catalog。catalog 只记录
+连续 source segment 前缀、每个 label 的 count 和对应的精确 immutable generation；
+`open()` / `status()` 一次读取 catalog 即得到 watermark，不再对每个历史 segment 重做
+generation readiness 检查。旧的 per-segment cache 不会被静默解释成新 catalog；下一次
+`produce()` 会显式扫描连续 ready generations、回填 v1 catalog，然后至多生成下一个真正
+缺失的 window。其他 catalog schema version 直接拒绝，需显式迁移。
+
 每个完成的 cache 作为不可变 generation 发布。writer 先原子 rename 完成的 generation
 到 `generations/`，再原子替换 `current.json`。reader 解析一次该指针并暴露解析后的
 generation 为 `FilteredDataset.cache_path`，即使另一个调用发布新 generation，metrics
@@ -181,6 +196,11 @@ generation 为 `FilteredDataset.cache_path`，即使另一个调用发布新 gen
 `dataset_factory` 在 generation 的 `.lease` 文件上持有共享 OS 文件锁。发布和
 `cleanup_filter_generations(...)` 取 rule writer lock，只删除能独占锁定的非 current
 generation；进程退出由内核释放 lease，不依赖 PID file、heartbeat 或 timeout。
+
+Decision reader 的 `len()` 只使用 catalog label counts；实际索引在访问对应 segment 时才
+读取，并由 8-segment LRU 限制内存和文件资源。catalog 引用的 generation 写入
+`.retained` 标记，因此普通 generation cleanup 不会删除固定 decision 前缀仍引用的数据；
+读取一个 segment 时只短暂持有 lease，不会让 FD 数量随历史 segment 总数增长。
 
 partition index 文件按 `max_shard_samples`（默认 1,000,000）分片，避免大 label 需要
 单个超大 parquet 文件。`commit_samples`（默认 100,000）限制每次写入 shard writer 前

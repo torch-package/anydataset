@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import os
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from time import perf_counter
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from ..._runtime.logging import run_logs_dir
 from ..._runtime.devices import Devices, resolve_devices
@@ -32,13 +34,90 @@ from ..cache.identity import (
     metadata,
 )
 from ..cache.storage import read_partitions
-from ..types import DatasetFactory, FilterApplyReport, FilterChunkObserver
+from ..types import (
+    DatasetFactory,
+    FilterApplyReport,
+    FilterChunkObserver,
+    FilterFactory,
+    FilterPredicate,
+)
 
 if TYPE_CHECKING:
     from ..api import FilterRule, _FilterCache
 
 _CACHE_LOCK_TIMEOUT = 3600.0
 _CACHE_LOCK_POLL = 0.2
+
+
+class FilterExecutionSession:
+    """Reuse one predicate per device across sequential decision segments."""
+
+    def __init__(self, rule: FilterRule) -> None:
+        from ..api import FilterRule
+
+        if not isinstance(rule, FilterRule):
+            raise TypeError("rule must be a FilterRule.")
+        self._factory: FilterFactory = rule.factory
+        self._name = rule.name
+        self._rule_id = rule.rule_id
+        self._version = rule.version
+        self._content_id = rule.content_id
+        self._pid = os.getpid()
+        self._lock = threading.Lock()
+        self._predicates: dict[str, FilterPredicate] = {}
+        self._rule = FilterRule(
+            rule.name,
+            self._predicate,
+            rule_id=rule.rule_id,
+            version=rule.version,
+            content_id=rule.content_id,
+        )
+
+    @property
+    def rule(self) -> FilterRule:
+        return self._rule
+
+    def _predicate(self) -> FilterPredicate:
+        self._reset_after_fork()
+        device = os.environ.get("ANYDATASET_FILTER_DEVICE", "cpu")
+        with self._lock:
+            predicate = self._predicates.get(device)
+            if predicate is None:
+                predicate = self._factory()
+                if not callable(predicate):
+                    raise TypeError("filter factory must return a callable predicate.")
+                self._predicates[device] = predicate
+            return predicate
+
+    def _reset_after_fork(self) -> None:
+        pid = os.getpid()
+        if pid == self._pid:
+            return
+        self._pid = pid
+        self._lock = threading.Lock()
+        self._predicates = {}
+
+    def __getstate__(self) -> dict[str, Any]:
+        return {
+            "factory": self._factory,
+            "name": self._name,
+            "rule_id": self._rule_id,
+            "version": self._version,
+            "content_id": self._content_id,
+        }
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        from ..api import FilterRule
+
+        self.__init__(
+            FilterRule(
+                state["name"],
+                state["factory"],
+                rule_id=state["rule_id"],
+                version=state["version"],
+                content_id=state["content_id"],
+            )
+        )
 
 
 @dataclass(frozen=True)

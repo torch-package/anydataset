@@ -430,8 +430,8 @@ catalog。
 与固定视图一样，`open_live()` 校验 catalog 的 `dataset_id`、`split`、provenance 和 schema
 identity，读取端永不看到未 commit 的私有 fragment。
 
-`open_live(selection_factory=...)` 可把固定或动态 `SelectionView` 投影到增长中的物化
-universe，返回非阻塞 `LiveSelectionView`。该参数只影响 reader，不裁剪 provider 的生产
+`open_live(selection_factory=...)` 可把固定或动态 selection 投影到增长中的物化
+universe，返回非阻塞动态读取视图。该参数只影响 reader，不裁剪 provider 的生产
 输入；一对一动态投影要求源与目标保持 append-only `sample_id` 顺序。多个过滤阶段可因此
 在最终读取边界链式求交，详见[跨物化阶段的动态链式过滤](03_filtering.md#跨物化阶段的动态链式过滤)。
 
@@ -454,9 +454,13 @@ check 协调。
 device 或批量参数——这正是隔离的意义：读取进程不持有模型和设备状态，生产配置变化
 不影响读取。生产参数在每次 `produce()` 调用显式传入（或由生产 job 脚本固定），生产
 循环由生产方显式控制（可以每轮只发布一个窗口、按预算停止）；库不提供把生产与读取
-耦合的自动编排。启用 `costs` / `max_batch_memory` 时，可用 `CostBatching` 配置
-aggregation、planning window、padding bound 和最老样本策略；materializer 仍拥有
-sampler、collate、resume 和 distributed-tail 不变量。
+耦合的自动编排。启用 `costs` / `max_batch_memory` 时，可用 `cost_name` 给这个不透明
+planner 单位命名，并通过 `CostBatching` 配置 aggregation、planning window、padding bound
+和最老样本策略；materializer 仍拥有 sampler、collate、distributed tail 和 index resume
+不变量。物化报告会记录实际 plan 的成本、配置和预算利用率，但不会把任务特有的
+tokenizer 或成本规则写进 AnyDataset。调用方还可以用 `work_metrics` 声明输出 sample 的
+命名工作量；AnyDataset 统一汇总单位总量及 provider/wall throughput，指标提取规则仍由
+provider 或 workspace 持有。
 
 ```python
 from anydataset.dataset import CostBatching

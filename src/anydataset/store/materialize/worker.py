@@ -13,7 +13,7 @@ from ..._runtime.logging import (
     write_info,
     write_warning,
 )
-from ..._runtime.performance import PipelineWorkerStats
+from ..._runtime.performance import BatchCostStats, PipelineWorkerStats
 from ..._runtime.parallel import (
     DeviceWorker,
     restore_environment,
@@ -45,8 +45,10 @@ class WorkerConfig:
     max_shard_bytes: int | None
     batch_size: int
     costs: Sequence[int] | Callable[[Any], int] | None
+    cost_name: str
     max_batch_memory: int | None
     cost_batching: CostBatching
+    work_metrics: Mapping[str, Callable[[Any], int | float]]
     fragment_samples: int
     num_workers: int
     prefetch_factor: int | None
@@ -127,6 +129,12 @@ def materialize_worker(
             num_workers=config.num_workers,
             prefetch_factor=config.prefetch_factor,
             device=config.device,
+            batch_cost=(
+                None
+                if config.max_batch_memory is None
+                else BatchCostStats(config.cost_name, config.max_batch_memory)
+            ),
+            work_metrics=config.work_metrics,
         )
         status = "complete"
         error_type: str | None = None
@@ -203,6 +211,14 @@ def materialize_worker(
                     "write_prefetch": config.write_prefetch,
                 }
             )
+            if config.max_batch_memory is not None:
+                fields.update(
+                    {
+                        "cost_name": config.cost_name,
+                        "max_batch_memory": config.max_batch_memory,
+                        **config.cost_batching.fields(),
+                    }
+                )
             elapsed = cast(float, fields["elapsed_seconds"])
             message = (
                 "materializer worker summary: "
@@ -250,8 +266,10 @@ def worker_materializer(config: WorkerConfig) -> MaterializerWorker:
         "max_shard_bytes": config.max_shard_bytes,
         "batch_size": config.batch_size,
         "costs": config.costs,
+        "cost_name": config.cost_name,
         "max_batch_memory": config.max_batch_memory,
         "cost_batching": config.cost_batching,
+        "work_metrics": config.work_metrics,
         "fragment_samples": config.fragment_samples,
         "num_workers": config.num_workers,
         "prefetch_factor": config.prefetch_factor,

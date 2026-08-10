@@ -1,20 +1,22 @@
 from __future__ import annotations
 
 import threading
+import json
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 
 import pytest
+import anydataset.filter.decision as decision_module
 
 from anydataset.dataset import (
     DatasetSegment,
     DatasetUniverse,
-    LiveSelectionView,
     MapStyleABC,
     SegmentedDataset,
 )
+from anydataset.dataset.view import _LiveSelectionView
 from anydataset.filter import FilterRule
 from anydataset.types import Modality, Role, Sample, TextItem, TextView
 
@@ -141,6 +143,121 @@ def test_decisions_publish_one_internal_segment_per_call(
         first_prefix.close()
     with view.select("review").open() as review:
         assert [_value(sample) for sample in review] == [1, 3]
+
+
+def test_decision_production_reuses_one_predicate_across_segments(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("ANYDATASET_HOME", str(tmp_path / "home"))
+    constructions = 0
+
+    def factory():
+        nonlocal constructions
+        constructions += 1
+        return lambda sample: _value(sample) % 2 == 0
+
+    view = FilterRule("session-parity", factory).bind(dataset_factory=_source)
+
+    assert view.produce(device="cpu", write_workers=0).completed_samples == 3
+    assert view.produce(device="cpu", write_workers=0).complete
+    assert constructions == 1
+
+
+def test_decision_open_uses_catalog_without_generation_readiness_scans(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("ANYDATASET_HOME", str(tmp_path / "home"))
+    view = FilterRule("catalog-parity", _rule_factory).bind(dataset_factory=_source)
+    view.produce(device="cpu", write_workers=0)
+    view.produce(device="cpu", write_workers=0)
+
+    def fail_readiness(*_args, **_kwargs):
+        raise AssertionError("catalog readers must not scan filter generations")
+
+    monkeypatch.setattr(decision_module, "ready_filter_generation", fail_readiness)
+
+    assert view.status().complete
+    with view.open() as accepted:
+        assert len(accepted) == 3
+        assert [_value(sample) for sample in accepted] == [0, 2, 4]
+
+
+def test_decision_catalog_loads_segment_indexes_only_on_access(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("ANYDATASET_HOME", str(tmp_path / "home"))
+    view = FilterRule("lazy-catalog-parity", _rule_factory).bind(
+        dataset_factory=_source
+    )
+    view.produce(device="cpu", write_workers=0)
+    view.produce(device="cpu", write_workers=0)
+    reads = 0
+    original = decision_module.read_partitions
+
+    def counted(path):
+        nonlocal reads
+        reads += 1
+        return original(path)
+
+    monkeypatch.setattr(decision_module, "read_partitions", counted)
+    accepted = view.open()
+    try:
+        assert len(accepted) == 3
+        assert reads == 0
+        assert _value(accepted[0]) == 0
+        assert reads == 1
+        assert _value(accepted[1]) == 2
+        assert reads == 1
+        assert _value(accepted[2]) == 4
+        assert reads == 2
+    finally:
+        accepted.close()
+
+
+def test_produce_explicitly_backfills_ready_generations_into_catalog(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    home = tmp_path / "home"
+    monkeypatch.setenv("ANYDATASET_HOME", str(home))
+    constructions = 0
+
+    def factory():
+        nonlocal constructions
+        constructions += 1
+        return lambda sample: _value(sample) % 2 == 0
+
+    view = FilterRule("catalog-backfill", factory).bind(dataset_factory=_source)
+    view.produce(device="cpu", write_workers=0)
+    view.produce(device="cpu", write_workers=0)
+    assert constructions == 1
+    catalog = next((home / "cache" / "decisions").glob("*/catalog.json"))
+    catalog.unlink()
+
+    assert view.status().completed_samples == 0
+    assert view.produce(device="cpu", write_workers=0).complete
+    assert constructions == 1
+    assert catalog.is_file()
+
+
+def test_decision_catalog_rejects_unsupported_schema_version(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    home = tmp_path / "home"
+    monkeypatch.setenv("ANYDATASET_HOME", str(home))
+    view = FilterRule("catalog-schema", _rule_factory).bind(dataset_factory=_source)
+    view.produce(device="cpu", write_workers=0)
+    catalog = next((home / "cache" / "decisions").glob("*/catalog.json"))
+    value = json.loads(catalog.read_text(encoding="utf-8"))
+    value["schema_version"] = 0
+    catalog.write_text(json.dumps(value), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="Unsupported decision catalog"):
+        view.status()
 
 
 def test_segment_id_separates_segments_with_the_same_universe_identity(
@@ -299,8 +416,8 @@ def test_open_live_chains_growing_cross_stage_filters(
         dataset_factory=lambda: _GrowingRows(translation_state)
     )
 
-    def selected_speech() -> LiveSelectionView:
-        return LiveSelectionView.projected(
+    def selected_speech() -> _LiveSelectionView:
+        return _LiveSelectionView.projected(
             translation.open_live(poll_interval=0.005),
             DatasetUniverse(_GrowingRows(speech_state)),
             poll_interval=0.005,
@@ -321,8 +438,6 @@ def test_open_live_chains_growing_cross_stage_filters(
 
         assert speech_first.completed_samples == 4
         assert [_value(sample) for sample in final] == [2]
-        assert final.contains(0) is False
-        assert final.contains(2) is True
         assert not final.sealed
 
         translation_state.segments.append(("translation-1", (4, 5)))
@@ -333,7 +448,6 @@ def test_open_live_chains_growing_cross_stage_filters(
         speech_state.sealed = True
 
         assert [_value(sample) for sample in final] == [2]
-        assert final.contains(4) is None
         assert not final.sealed
 
         speech_final = speech.produce(device="cpu", write_workers=0)

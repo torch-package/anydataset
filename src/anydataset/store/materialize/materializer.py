@@ -13,7 +13,7 @@ from typing import Any, Literal, Optional, cast
 from torch.utils.data import DataLoader
 
 from ..._runtime.devices import Devices, resolve_devices
-from ..._runtime.logging import run_logs_dir, write_info, write_warning
+from ..._runtime.logging import run_logs_dir, write_info, write_report, write_warning
 from ..._runtime.parallel import (
     ProcessHandle,
     can_select_indexes,
@@ -29,6 +29,7 @@ from ..._runtime.parallel import (
     validate_process_value,
 )
 from ..._runtime.performance import (
+    BatchCostStats,
     PipelineWorkerStats,
     aggregate_worker_summaries,
     rate,
@@ -55,7 +56,7 @@ from ...dataset.abc import MapStyleABC
 from ...dataset.batching import CostBatching
 from ...dataset.coverage import CoverageCoordinator, CoverageLease
 from ...dataset.universe import DatasetUniverse
-from ...dataset.view import LiveSelectionView, SelectionView
+from ...dataset.view import SelectionView, _LiveSelectionView, live_selection
 from ...runtime import Runtime
 from ...types._sample import combine as combine_samples
 from ...types._sample import select as select_sample
@@ -146,6 +147,22 @@ def _parallel_fragment_samples(fragment_samples: int, worker_count: int) -> int:
     return max(1, (fragment_samples + worker_count - 1) // worker_count)
 
 
+def _run_work_units(value: object, elapsed: float) -> dict[str, object]:
+    if not isinstance(value, Mapping):
+        return {}
+    result: dict[str, object] = {}
+    for name, raw in value.items():
+        if not isinstance(name, str) or not isinstance(raw, Mapping):
+            continue
+        total = raw.get("sum")
+        if not isinstance(total, (int, float)) or isinstance(total, bool):
+            continue
+        fields = dict(raw)
+        fields["wall_clock_units_per_second"] = rate(total, elapsed)
+        result[name] = fields
+    return result
+
+
 @dataclass(frozen=True)
 class _UniverseDatasetFactory:
     """Recreate only the complete payload universe for worker execution."""
@@ -181,8 +198,12 @@ class ViewMaterializer:
     max_shard_bytes: int | None = DEFAULT_MAX_SHARD_BYTES
     batch_size: int = 1
     costs: Sequence[int] | Callable[[Any], int] | None = None
+    cost_name: str = "cost"
     max_batch_memory: int | None = None
     cost_batching: CostBatching = field(default_factory=CostBatching)
+    work_metrics: Mapping[str, Callable[[Any], int | float]] = field(
+        default_factory=dict
+    )
     fragment_samples: int | None = None
     num_workers: int = 0
     prefetch_factor: int | None = None
@@ -208,6 +229,8 @@ class ViewMaterializer:
             self.max_shard_bytes,
         )
         self.batch_size = positive_int("batch_size", self.batch_size)
+        if not isinstance(self.cost_name, str) or not self.cost_name.strip():
+            raise ValueError("cost_name must be a non-empty string.")
         if self.costs is not None and not callable(self.costs):
             if isinstance(self.costs, (str, bytes, bytearray)) or not isinstance(
                 self.costs,
@@ -223,6 +246,14 @@ class ViewMaterializer:
             raise ValueError("max_batch_memory is required when costs are configured.")
         if not isinstance(self.cost_batching, CostBatching):
             raise TypeError("cost_batching must be CostBatching.")
+        if not isinstance(self.work_metrics, Mapping):
+            raise TypeError("work_metrics must be a mapping.")
+        for name, metric in self.work_metrics.items():
+            if not isinstance(name, str) or not name.strip():
+                raise ValueError("work metric names must be non-empty strings.")
+            if not callable(metric):
+                raise TypeError("work metrics must be callable.")
+        self.work_metrics = dict(self.work_metrics)
         if self.fragment_samples is None:
             self.fragment_samples = max(self.batch_size, DEFAULT_FRAGMENT_SAMPLES)
         else:
@@ -308,7 +339,7 @@ class ViewMaterializer:
         self._validate_online_contract()
         if selection_factory is not None and not callable(selection_factory):
             raise TypeError("selection_factory must be callable or None.")
-        source_view: SelectionView | LiveSelectionView | None = None
+        source_view: SelectionView | _LiveSelectionView | None = None
         dataset: MapStyleABC | None = None
         try:
             if self.input_id is None:
@@ -318,7 +349,7 @@ class ViewMaterializer:
                 )
             dataset = self._consumer_dataset()
             if source_view is not None:
-                if isinstance(source_view, LiveSelectionView):
+                if isinstance(source_view, _LiveSelectionView):
                     raise TypeError(
                         "ViewMaterializer.open() requires a fixed selection; use "
                         "open_live() with a live selection_factory."
@@ -360,53 +391,64 @@ class ViewMaterializer:
             raise TypeError("selection_factory must be callable or None.")
         from ..paths import dataset_ready_path
 
-        source_view: SelectionView | LiveSelectionView | None = None
-        if self.input_id is None:
-            identity_factory = (
-                selection_factory if selection_factory is not None else dataset_factory
-            )
-            if identity_factory is None:
-                raise ValueError(
-                    "dataset_factory or selection_factory is required to resolve "
-                    "the materialization input_id."
+        source_view: SelectionView | _LiveSelectionView | None = None
+        dataset: MapStyleABC | None = None
+        try:
+            if self.input_id is None:
+                identity_factory = (
+                    selection_factory
+                    if selection_factory is not None
+                    else dataset_factory
                 )
-            source_view = self._resolve_ready_input_id(
-                dataset_factory=identity_factory,
-                selection_factory=selection_factory,
-            )
-        root = Path(self.output_dir).expanduser()
-        if dataset_ready_path(root).is_file():
-            ready = self._ready_dataset()
-            if ready is None:
-                raise RuntimeError("ready materialization store could not be opened.")
+                if identity_factory is None:
+                    raise ValueError(
+                        "dataset_factory or selection_factory is required to resolve "
+                        "the materialization input_id."
+                    )
+                source_view = self._resolve_ready_input_id(
+                    dataset_factory=identity_factory,
+                    selection_factory=selection_factory,
+                )
+            root = Path(self.output_dir).expanduser()
+            if dataset_ready_path(root).is_file():
+                dataset = self._ready_dataset()
+                if dataset is None:
+                    raise RuntimeError(
+                        "ready materialization store could not be opened."
+                    )
+            else:
+                if self.input_id is None:
+                    raise RuntimeError("materialization input_id was not resolved.")
+                schema = self.schema
+                if schema is None:
+                    raise RuntimeError("materialization schema was not resolved.")
+                dataset = open_live_segmented_dataset(
+                    root,
+                    dataset_id=self._dataset_id,
+                    split=self.split,
+                    provenance=self._provenance,
+                    schema=schema,
+                    timeout=timeout,
+                    poll_interval=poll_interval,
+                )
+
+            # The result helper owns both objects after this call.  Clear the
+            # local references so a construction failure cannot close either
+            # object twice in the outer error path.
+            owned_dataset = dataset
+            owned_source_view = source_view
+            dataset = None
+            source_view = None
             return _live_materialization_result(
-                ready,
+                owned_dataset,
                 selection_factory=selection_factory,
-                source_view=source_view,
+                source_view=owned_source_view,
                 timeout=timeout,
                 poll_interval=poll_interval,
             )
-        if self.input_id is None:
-            raise RuntimeError("materialization input_id was not resolved.")
-        schema = self.schema
-        if schema is None:
-            raise RuntimeError("materialization schema was not resolved.")
-        dataset = open_live_segmented_dataset(
-            root,
-            dataset_id=self._dataset_id,
-            split=self.split,
-            provenance=self._provenance,
-            schema=schema,
-            timeout=timeout,
-            poll_interval=poll_interval,
-        )
-        return _live_materialization_result(
-            dataset,
-            selection_factory=selection_factory,
-            source_view=source_view,
-            timeout=timeout,
-            poll_interval=poll_interval,
-        )
+        except BaseException:
+            _close_resources_quietly(source_view, dataset)
+            raise
 
     def status(
         self,
@@ -420,7 +462,7 @@ class ViewMaterializer:
         self._validate_online_contract()
         expected: int | None = None
         source: Any | None = None
-        source_view: SelectionView | LiveSelectionView | None = None
+        source_view: SelectionView | _LiveSelectionView | None = None
         if dataset_factory is not None:
             try:
                 source, source_view = _materialization_input(dataset_factory())
@@ -460,7 +502,7 @@ class ViewMaterializer:
     ) -> MapStyleABC:
         if self.input_id is not None:
             return _ready_materialization_result(ready, selection_factory)
-        source_view: SelectionView | LiveSelectionView | None = None
+        source_view: SelectionView | _LiveSelectionView | None = None
         try:
             source_view = self._resolve_ready_input_id(
                 dataset_factory=dataset_factory,
@@ -469,8 +511,8 @@ class ViewMaterializer:
             self._validate_ready_input_id(ready)
             if source_view is None:
                 return ready
-            if isinstance(source_view, LiveSelectionView):
-                return LiveSelectionView.projected(
+            if isinstance(source_view, _LiveSelectionView):
+                return _LiveSelectionView.projected(
                     source_view,
                     DatasetUniverse(ready),
                 )
@@ -484,7 +526,7 @@ class ViewMaterializer:
         *,
         dataset_factory: DatasetFactory,
         selection_factory: DatasetFactory | None = None,
-    ) -> SelectionView | LiveSelectionView | None:
+    ) -> SelectionView | _LiveSelectionView | None:
         if self.input_id is not None:
             return None
         source_factory = (
@@ -656,7 +698,7 @@ class ViewMaterializer:
         worker_summary: Mapping[str, object] | None = None
         worker_fields: Mapping[str, object] | None = None
         dataset: Any | None = None
-        source_view: SelectionView | LiveSelectionView | None = None
+        source_view: SelectionView | _LiveSelectionView | None = None
         provider: MaterializerProvider | None = None
         try:
             if len(devices) > 1:
@@ -758,6 +800,8 @@ class ViewMaterializer:
                         num_workers=self.num_workers,
                         prefetch_factor=self.prefetch_factor,
                         device=device,
+                        batch_cost=self._batch_cost_stats(),
+                        work_metrics=self.work_metrics,
                     )
                     if self.runtime.uses_local_device:
                         performance.start_device_memory()
@@ -1250,6 +1294,8 @@ class ViewMaterializer:
             num_workers=self.num_workers,
             prefetch_factor=self.prefetch_factor,
             device=device,
+            batch_cost=self._batch_cost_stats(),
+            work_metrics=self.work_metrics,
         )
         if self.runtime.uses_local_device:
             performance.start_device_memory()
@@ -1436,6 +1482,16 @@ class ViewMaterializer:
                 "pending": status.pending_samples,
                 "finalized": status.sealed,
                 "batch_size": self.batch_size,
+                **(
+                    {}
+                    if self.max_batch_memory is None
+                    else {
+                        "cost_name": self.cost_name,
+                        "max_batch_memory": self.max_batch_memory,
+                        **self._cost_batching_fields(),
+                    }
+                ),
+                "work_metric_names": sorted(self.work_metrics),
                 "fragment_samples": self.fragment_samples,
                 "max_shard_bytes": self.max_shard_bytes,
                 "num_workers": self.num_workers,
@@ -1459,41 +1515,62 @@ class ViewMaterializer:
         worker_count = (
             0 if worker_fields is None else cast(int, worker_fields["worker_count"])
         )
+        fields: dict[str, object] = {
+            "status": "complete",
+            "operation": operation,
+            "materializer": type(self).__name__,
+            "output_dir": Path(self.output_dir).expanduser(),
+            "split": self.split,
+            "dataset_id": self._dataset_id,
+            "expected_samples": expected,
+            "resumed_samples": resumed,
+            "target_samples": run_samples,
+            "completed_samples": resumed + run_samples,
+            "devices": list(devices),
+            "worker_count": worker_count,
+            "batch_size": self.batch_size,
+            **(
+                {}
+                if self.max_batch_memory is None
+                else {
+                    "cost_name": self.cost_name,
+                    "max_batch_memory": self.max_batch_memory,
+                    **self._cost_batching_fields(),
+                }
+            ),
+            "fragment_samples": self.fragment_samples,
+            "num_workers": self.num_workers,
+            "prefetch_factor": self.prefetch_factor,
+            "write_workers": self.write_workers,
+            "write_prefetch": self.write_prefetch,
+            "work_metric_names": sorted(self.work_metrics),
+            "finalize": finalize,
+            "elapsed_seconds": elapsed,
+            **({} if commit_seconds is None else {"commit_seconds": commit_seconds}),
+            "wall_clock_samples_per_second": (
+                run_samples / elapsed if elapsed > 0 else 0.0
+            ),
+            **({} if worker_fields is None else worker_fields),
+        }
+        fields["work_units"] = _run_work_units(
+            fields.get("work_units"),
+            elapsed,
+        )
+        if not fields["work_units"]:
+            del fields["work_units"]
+        report_path = write_report(
+            "materializer",
+            "run-summary",
+            fields,
+        )
+        fields["report_path"] = report_path
         write_info(
             "materializer",
             "materializer run summary: "
             f"status='complete' run={run_samples} workers={worker_count} "
             f"elapsed={elapsed:.3f}s",
             event="materializer_run_summary",
-            fields={
-                "status": "complete",
-                "operation": operation,
-                "materializer": type(self).__name__,
-                "output_dir": Path(self.output_dir).expanduser(),
-                "split": self.split,
-                "dataset_id": self._dataset_id,
-                "expected_samples": expected,
-                "resumed_samples": resumed,
-                "target_samples": run_samples,
-                "completed_samples": resumed + run_samples,
-                "devices": list(devices),
-                "worker_count": worker_count,
-                "batch_size": self.batch_size,
-                "fragment_samples": self.fragment_samples,
-                "num_workers": self.num_workers,
-                "prefetch_factor": self.prefetch_factor,
-                "write_workers": self.write_workers,
-                "write_prefetch": self.write_prefetch,
-                "finalize": finalize,
-                "elapsed_seconds": elapsed,
-                **(
-                    {} if commit_seconds is None else {"commit_seconds": commit_seconds}
-                ),
-                "wall_clock_samples_per_second": (
-                    run_samples / elapsed if elapsed > 0 else 0.0
-                ),
-                **({} if worker_fields is None else worker_fields),
-            },
+            fields=fields,
         )
 
     def _log_worker_summary(
@@ -1513,6 +1590,7 @@ class ViewMaterializer:
                 "fragment_samples": self.fragment_samples,
                 "write_workers": self.write_workers,
                 "write_prefetch": self.write_prefetch,
+                **self._cost_batching_fields(),
             }
         )
         elapsed = cast(float, fields["elapsed_seconds"])
@@ -1649,6 +1727,7 @@ class ViewMaterializer:
                 sample_count=sample_count,
                 use_map_style_loader=use_map_style_loader,
                 sample_indexes=sample_indexes,
+                performance=performance,
             ),
             provider,
             fragments_dir=fragments_dir,
@@ -1669,6 +1748,7 @@ class ViewMaterializer:
         sample_count: int | None = None,
         use_map_style_loader: bool | None = None,
         sample_indexes: Sequence[int] | None = None,
+        performance: PipelineWorkerStats | None = None,
     ) -> DataLoader:
         if self.max_batch_memory is not None:
             return cost_aware_sample_index_loader(
@@ -1683,6 +1763,9 @@ class ViewMaterializer:
                 num_workers=self.num_workers,
                 prefetch_factor=self.prefetch_factor,
                 start_method=self.runtime.reader_worker_start_method,
+                plan_observer=(
+                    None if performance is None else performance.record_plan
+                ),
             )
         return sample_index_loader(
             dataset_factory,
@@ -1695,6 +1778,16 @@ class ViewMaterializer:
             prefetch_factor=self.prefetch_factor,
             start_method=self.runtime.reader_worker_start_method,
         )
+
+    def _batch_cost_stats(self) -> BatchCostStats | None:
+        if self.max_batch_memory is None:
+            return None
+        return BatchCostStats(self.cost_name, self.max_batch_memory)
+
+    def _cost_batching_fields(self) -> dict[str, object]:
+        if self.max_batch_memory is None:
+            return {}
+        return self.cost_batching.fields()
 
     def _run_parallel_parts(
         self,
@@ -1741,8 +1834,10 @@ class ViewMaterializer:
                         max_shard_bytes=self.max_shard_bytes,
                         batch_size=self.batch_size,
                         costs=self.costs,
+                        cost_name=self.cost_name,
                         max_batch_memory=self.max_batch_memory,
                         cost_batching=self.cost_batching,
+                        work_metrics=self.work_metrics,
                         fragment_samples=fragment_samples,
                         num_workers=self.num_workers,
                         prefetch_factor=self.prefetch_factor,
@@ -2637,11 +2732,16 @@ class MaterializerWorker:
 
 def _materialization_input(
     source: Any,
-) -> tuple[Any, SelectionView | LiveSelectionView | None]:
+) -> tuple[Any, SelectionView | _LiveSelectionView | None]:
     """Separate complete provider input from the caller-facing selection."""
 
-    if isinstance(source, (SelectionView, LiveSelectionView)):
+    if isinstance(source, SelectionView):
         return source.universe, source
+    selected = live_selection(source)
+    if selected is not None:
+        if not isinstance(selected, _LiveSelectionView):
+            raise TypeError("live selection reader returned an invalid view.")
+        return selected.universe, selected
     if isinstance(source, DatasetUniverse):
         return source, SelectionView(source)
     return source, None
@@ -2655,13 +2755,13 @@ def _materialization_identity_input(dataset: Any) -> Any:
 
 def _materialization_result(
     dataset: MaterializingViewDataset,
-    source_view: SelectionView | LiveSelectionView | None,
+    source_view: SelectionView | _LiveSelectionView | None,
 ) -> MapStyleABC:
     if source_view is None:
         return dataset
     output_universe = DatasetUniverse(dataset)
-    if isinstance(source_view, LiveSelectionView):
-        return LiveSelectionView.projected(source_view, output_universe)
+    if isinstance(source_view, _LiveSelectionView):
+        return _LiveSelectionView.projected(source_view, output_universe)
     return source_view.rebase(output_universe)
 
 
@@ -2669,7 +2769,7 @@ def _live_materialization_result(
     dataset: MapStyleABC,
     *,
     selection_factory: DatasetFactory | None,
-    source_view: SelectionView | LiveSelectionView | None,
+    source_view: SelectionView | _LiveSelectionView | None,
     timeout: float | None,
     poll_interval: float,
 ) -> MapStyleABC:
@@ -2683,9 +2783,9 @@ def _live_materialization_result(
         if source_view is None:
             raise TypeError(
                 "selection_factory must return a SelectionView, "
-                "LiveSelectionView, or DatasetUniverse."
+                "a live selection view, or DatasetUniverse."
             )
-        result = LiveSelectionView.projected(
+        result = _LiveSelectionView.projected(
             source_view,
             DatasetUniverse(dataset),
             timeout=timeout,
@@ -2711,10 +2811,10 @@ def _ready_materialization_result(
         if source_view is None:
             raise TypeError(
                 "selection_factory must return a SelectionView, "
-                "LiveSelectionView, or DatasetUniverse."
+                "a live selection view, or DatasetUniverse."
             )
-        if isinstance(source_view, LiveSelectionView):
-            return LiveSelectionView.projected(
+        if isinstance(source_view, _LiveSelectionView):
+            return _LiveSelectionView.projected(
                 source_view,
                 DatasetUniverse(dataset),
             )

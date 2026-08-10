@@ -30,7 +30,7 @@ from ...dataset._segment import (
 from ...dataset.abc import MapStyleABC
 from ...dataset.universe import SampleIdentity
 from ...types.item import Modality, Role, Sample, Schema, View
-from .._identity import materialized_universe_id
+from .._identity import materialized_catalog_id, materialized_universe_id
 from ..jsonio import read_json, write_json
 from ..manifest.schema import normalize_provenance
 from ..part.commit import commit_store_fragments
@@ -275,6 +275,15 @@ class FixedSegmentDataset(SegmentedDataset):
             self._views,
         )
 
+    def segment_catalog_id(self) -> str | None:
+        self._ensure_open()
+        return materialized_catalog_id(
+            self.catalog.dataset_id,
+            self.catalog.split,
+            self.catalog.provenance,
+            self._views,
+        )
+
     def close(self) -> None:
         if self._closed:
             return
@@ -508,6 +517,15 @@ class LiveSegmentDataset(MapStyleABC):
             self._split,
             self._provenance,
             self._sample_count,
+            self._views,
+        )
+
+    def segment_catalog_id(self) -> str | None:
+        self._ensure_open()
+        return materialized_catalog_id(
+            self._dataset_id,
+            self._split,
+            self._provenance,
             self._views,
         )
 

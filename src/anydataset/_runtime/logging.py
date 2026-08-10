@@ -18,6 +18,7 @@ from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterator
+from uuid import uuid4
 
 from .._version import __version__
 from ..cache import anydataset_home
@@ -84,6 +85,35 @@ def write_event(
         "fields": _json_value(fields or {}),
     }
     _append_json_line(path / "events.jsonl", entry)
+
+
+def write_report(
+    source: str,
+    report: str,
+    fields: Mapping[str, object],
+) -> Path:
+    """Write one immutable structured report sidecar under the active run."""
+
+    run_dir = run_logs_dir()
+    reports_dir = run_dir / "reports"
+    reports_dir.mkdir(parents=True, exist_ok=True)
+    path = reports_dir / f"{source}-{report}-{uuid4().hex}.json"
+    entry = {
+        "schema_version": 1,
+        "source": source,
+        "report": report,
+        "run_id": run_dir.name,
+        "pid": os.getpid(),
+        "report_path": path,
+        "fields": fields,
+    }
+    temporary = path.with_name(f".{path.name}.tmp")
+    temporary.write_text(
+        json.dumps(_json_value(entry), sort_keys=True, allow_nan=False) + "\n",
+        encoding="utf-8",
+    )
+    os.replace(temporary, path)
+    return path
 
 
 def worker_logger(source: str, logs_dir: Path, worker_id: int) -> logging.Logger:

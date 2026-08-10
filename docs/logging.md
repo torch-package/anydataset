@@ -10,6 +10,10 @@
 - `events.jsonl` mirrors those operational messages as structured JSON lines
   with `source`, `event`, `level`, `run_id`, `pid`, and event-specific
   `fields`.
+- Materializer run summaries also write immutable JSON sidecars to
+  `reports/materializer-run-summary-*.json`. They use `schema_version: 1` and
+  preserve the same summary fields without requiring consumers to replay a
+  mixed event stream.
 
 The runtime logging helpers do not configure Python's root logger and do not
 store sample-level audit metrics. Per-sample filter decisions and metrics remain
@@ -98,6 +102,22 @@ wall-clock elapsed time, and `wall_clock_samples_per_second`. Segment producers
 use the same event with `operation="produce"` and include accumulated segment
 commit time. Final store commits also add `commit_seconds` to
 `materializer_committed`.
+
+When `max_batch_memory` enables cost-aware planning, worker and run summaries
+also record the opaque `cost_name`, budget, planned batch/sample counts,
+sample-cost and aggregation-cost min/mean/max/sum, plus mean and maximum budget
+utilization. AnyDataset owns this planner accounting but does not assign domain
+meaning to the unit; a Qwen caller may call it prompt tokens, while an audio
+tokenizer may use frames.
+
+Materializers may also receive optional named `work_metrics`. Each callable
+maps one materialized output sample to a finite non-negative number. Worker and
+run summaries aggregate count/sum/min/mean/max and report provider-service and
+wall-clock units/s under `work_units.<name>`. The hook supplies generic
+accounting only: metric extraction and names such as `audio_seconds` or
+`codec_token_equivalent` remain owned by the caller. `work_metric_seconds`
+reports extractor overhead. Multi-device materializers require these callables
+to be spawn-picklable, like their dataset and provider factories.
 
 CUDA-backed run summaries add `torch_cuda_memory_worker_count` and `*_max` /
 `*_sum` aggregates for each current and peak allocator byte counter. The

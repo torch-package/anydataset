@@ -11,6 +11,7 @@ import pytest
 import torch
 
 from anydataset.cache import FileLock, FileLockError
+from anydataset.dataset import CostBatching
 from anydataset.dataset.abc import MapStyleABC
 from anydataset.dataset.universe import DatasetUniverse
 from anydataset.dataset.view import DecisionSet, SelectionView
@@ -39,10 +40,10 @@ _REF = (Role.DEFAULT, Modality.AUDIO)
 _SCHEMA = cast(
     Schema,
     {
-    _REF: AudioReq(
-        views=frozenset({AudioView.LONGCAT}),
-        meta=frozenset(),
-    )
+        _REF: AudioReq(
+            views=frozenset({AudioView.LONGCAT}),
+            meta=frozenset(),
+        )
     },
 )
 
@@ -59,20 +60,31 @@ class _Source(MapStyleABC):
         return cast(
             Sample,
             {
-            _REF: AudioItem(
-                views={
-                    AudioView.WAVEFORM: (
-                        torch.tensor([[float(index)]], dtype=torch.float32),
-                        16_000,
-                    )
-                },
-                meta={AudioMeta.DURATION: 1.0},
-            )
+                _REF: AudioItem(
+                    views={
+                        AudioView.WAVEFORM: (
+                            torch.tensor([[float(index)]], dtype=torch.float32),
+                            16_000,
+                        )
+                    },
+                    meta={AudioMeta.DURATION: 1.0},
+                )
             },
         )
 
     def sample_id(self, index: int) -> str:
         return f"source-{index}"
+
+
+class _ClosableSource(_Source):
+    def __init__(self, count: int, *, sealed: bool = True) -> None:
+        super().__init__(count, sealed=sealed)
+        self.close_calls = 0
+
+    def close(self) -> None:
+        self.close_calls += 1
+        if self.close_calls > 1:
+            raise AssertionError("source must be closed exactly once")
 
 
 @dataclass
@@ -189,9 +201,7 @@ def _materialized_sample(index: int) -> Sample:
         {
             _REF: AudioItem(
                 views={
-                    AudioView.LONGCAT: {
-                        "semantic_codes": torch.tensor([[index + 10]])
-                    }
+                    AudioView.LONGCAT: {"semantic_codes": torch.tensor([[index + 10]])}
                 },
                 meta={},
             )
@@ -328,6 +338,7 @@ def test_producer_logs_shared_worker_and_run_performance(
     assert worker["provider_load_seconds"] >= 0.0
     assert worker["provider_samples"] == 2
     assert worker["writer_samples"] == 2
+    assert "oldest_policy" not in worker
 
     run = [
         entry["fields"]
@@ -338,6 +349,75 @@ def test_producer_logs_shared_worker_and_run_performance(
     assert run["target_samples"] == 2
     assert run["provider_samples"] == 2
     assert run["commit_seconds"] >= 0.0
+    assert "oldest_policy" not in run
+    report_path = Path(run["report_path"])
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert report["schema_version"] == 1
+    assert report["report"] == "run-summary"
+    assert report["fields"]["operation"] == "produce"
+    assert report["fields"]["target_samples"] == 2
+
+
+def test_producer_logs_cost_aware_plan_performance(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home = tmp_path / "home"
+    monkeypatch.setenv("ANYDATASET_HOME", str(home))
+    source = _SourceFactory(_SourceState(3, sealed=False))
+    materializer = _materializer(
+        tmp_path / "output",
+        tmp_path / "staging",
+        costs=(2, 3, 1),
+        cost_name="input_tokens",
+        max_batch_memory=4,
+        cost_batching=CostBatching(
+            cost_aggregation="padded_max",
+            planning_window=8,
+            max_padding_ratio=0.5,
+            oldest_policy="include",
+        ),
+        work_metrics={"output_units": lambda _sample: 2.5},
+    )
+
+    materializer.produce(
+        dataset_factory=source,
+        provider_factory=_ProviderFactory(_ProviderState()),
+        max_new_samples=2,
+    )
+    events = [
+        json.loads(line)
+        for path in sorted((home / "logs").glob("*/events.jsonl"))
+        for line in path.read_text(encoding="utf-8").splitlines()
+    ]
+    worker = [
+        entry["fields"]
+        for entry in events
+        if entry["event"] == "materializer_worker_summary"
+    ][-1]
+    run = [
+        entry["fields"]
+        for entry in events
+        if entry["event"] == "materializer_run_summary"
+    ][-1]
+
+    for fields in (worker, run):
+        assert fields["cost_name"] == "input_tokens"
+        assert fields["max_batch_memory"] == 4
+        assert fields["cost_aggregation"] == "padded_max"
+        assert fields["planning_window"] == 8
+        assert fields["max_padding_ratio"] == 0.5
+        assert fields["oldest_policy"] == "include"
+        assert fields["planned_batches"] == 2
+        assert fields["planned_samples"] == 2
+        assert fields["sample_cost_sum"] == 5
+        assert fields["batch_cost_mean"] == 2.5
+        assert fields["batch_budget_utilization_mean"] == 0.625
+        assert fields["batch_budget_utilization_max"] == 0.75
+        assert fields["work_units"]["output_units"]["count"] == 2
+        assert fields["work_units"]["output_units"]["sum"] == 5.0
+        assert fields["work_units"]["output_units"]["provider_units_per_second"] > 0.0
+        assert fields["work_units"]["output_units"]["wall_clock_units_per_second"] > 0.0
 
 
 def test_multi_device_producer_publishes_dense_segment_prefixes(
@@ -610,6 +690,47 @@ def test_open_live_projects_selection_onto_growing_commits(tmp_path: Path) -> No
         live.close()
 
 
+def test_open_live_closes_selection_when_target_open_fails(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    source = _ClosableSource(1)
+    materializer = ViewMaterializer(
+        tmp_path / "output",
+        staging_dir=tmp_path / "staging",
+        split="train",
+        dataset_id="train",
+        input_id_factory=lambda dataset: "source-v1",
+        provider_id="provider-v1",
+        output=AudioView.LONGCAT,
+        schema=_SCHEMA,
+        fragment_samples=1,
+        write_workers=0,
+    )
+
+    def selection_factory() -> SelectionView:
+        universe = DatasetUniverse(source)
+        selected = DecisionSet(universe, (True,)).select(True)
+        return SelectionView(universe, (selected,))
+
+    def fail_open(*args: Any, **kwargs: Any) -> MapStyleABC:
+        del args, kwargs
+        raise RuntimeError("target open failed")
+
+    monkeypatch.setattr(
+        "anydataset.store.materialize.materializer.open_live_segmented_dataset",
+        fail_open,
+    )
+
+    with pytest.raises(RuntimeError, match="target open failed"):
+        materializer.open_live(
+            dataset_factory=_fail_factory,
+            selection_factory=selection_factory,
+        )
+
+    assert source.close_calls == 1
+
+
 def test_shared_root_rejects_identity_mismatch(tmp_path: Path) -> None:
     output = tmp_path / "output"
     source = _SourceFactory(_SourceState(1))
@@ -696,16 +817,28 @@ def test_legacy_ready_store_remains_readable_without_factories(tmp_path: Path) -
 def test_status_reads_only_committed_catalog(tmp_path: Path) -> None:
     materializer = _materializer(tmp_path / "output", tmp_path / "staging")
     empty = materializer.status()
-    assert (empty.expected_samples, empty.completed_samples, empty.sealed) == (None, 0, False)
+    assert (empty.expected_samples, empty.completed_samples, empty.sealed) == (
+        None,
+        0,
+        False,
+    )
 
     source = _SourceFactory(_SourceState(2))
     provider = _ProviderFactory(_ProviderState())
     materializer.produce(dataset_factory=source, provider_factory=provider)
     partial = materializer.status(dataset_factory=source)
-    assert (partial.expected_samples, partial.completed_samples, partial.sealed) == (2, 1, False)
+    assert (partial.expected_samples, partial.completed_samples, partial.sealed) == (
+        2,
+        1,
+        False,
+    )
     materializer.produce(dataset_factory=source, provider_factory=provider)
     ready = materializer.status(dataset_factory=source)
-    assert (ready.expected_samples, ready.completed_samples, ready.sealed) == (2, 2, True)
+    assert (ready.expected_samples, ready.completed_samples, ready.sealed) == (
+        2,
+        2,
+        True,
+    )
 
 
 def test_open_live_grows_with_producer_commits(tmp_path: Path) -> None:
@@ -742,10 +875,13 @@ def test_open_live_grows_with_producer_commits(tmp_path: Path) -> None:
             max_new_samples=2,
         )
         assert len(live) == 5
-        assert tuple(
-            segment.segment_id
-            for segment in live.segments[: len(first_segment_ids)]
-        ) == first_segment_ids
+        assert (
+            tuple(
+                segment.segment_id
+                for segment in live.segments[: len(first_segment_ids)]
+            )
+            == first_segment_ids
+        )
         assert sum(segment.sample_count for segment in live.segments) == 5
         assert [live.sample_id(index) for index in range(5)] == [
             f"source-{index}" for index in range(5)

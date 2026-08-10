@@ -1,8 +1,8 @@
 """Static and append-only selections over complete dataset universes.
 
 Selections contain only membership decisions.  Payload transforms continue to
-consume the complete ``DatasetUniverse``; fixed ``SelectionView`` and growing
-``LiveSelectionView`` apply ordered intersections only at the read boundary.
+consume the complete ``DatasetUniverse``; fixed and growing selection views
+apply ordered intersections only at the read boundary.
 """
 
 from __future__ import annotations
@@ -48,6 +48,16 @@ class Selection(Protocol):
     def __len__(self) -> int: ...
 
     def rebase(self, universe: DatasetUniverse) -> Selection: ...
+
+
+class _SelectionIndexState:
+    __slots__ = ("complete_waited", "covered", "indices", "lock")
+
+    def __init__(self) -> None:
+        self.covered = 0
+        self.indices: list[int] = []
+        self.complete_waited = False
+        self.lock = Lock()
 
 
 @dataclass(frozen=True)
@@ -107,6 +117,12 @@ class StaticSelection:
 
     decision_set: DecisionSet
     labels: frozenset[Hashable]
+    _index_state: _SelectionIndexState = field(
+        default_factory=_SelectionIndexState,
+        init=False,
+        repr=False,
+        compare=False,
+    )
 
     def __post_init__(self) -> None:
         if not isinstance(self.decision_set, DecisionSet):
@@ -125,14 +141,15 @@ class StaticSelection:
         return decision in self.labels
 
     def selected_index(self, position: int) -> int:
-        return _selected_index(self, position)
+        return _cached_selected_index(self, self._index_state, position)
 
     @property
     def indices(self) -> tuple[int, ...]:
-        return _selected_indices(self)
+        _cached_selected_length(self, self._index_state)
+        return tuple(self._index_state.indices)
 
     def __len__(self) -> int:
-        return _selected_length(self)
+        return _cached_selected_length(self, self._index_state)
 
     def rebase(self, universe: DatasetUniverse) -> StaticSelection:
         return StaticSelection(self.decision_set.rebase(universe), self.labels)
@@ -145,6 +162,12 @@ class _LineageSelection:
     source: Selection
     universe: DatasetUniverse
     source_indices: tuple[int, ...]
+    _index_state: _SelectionIndexState = field(
+        default_factory=_SelectionIndexState,
+        init=False,
+        repr=False,
+        compare=False,
+    )
 
     def __post_init__(self) -> None:
         if not isinstance(self.source, Selection):
@@ -159,10 +182,10 @@ class _LineageSelection:
         return self.source.contains(self.source_indices[position])
 
     def selected_index(self, position: int) -> int:
-        return _selected_index(self, position)
+        return _cached_selected_index(self, self._index_state, position)
 
     def __len__(self) -> int:
-        return _selected_length(self)
+        return _cached_selected_length(self, self._index_state)
 
     def rebase(self, universe: DatasetUniverse) -> Selection:
         return rebase_selection(self, universe)
@@ -260,6 +283,12 @@ class SelectionView(MapStyleABC):
         repr=False,
         compare=False,
     )
+    _index_state: _SelectionIndexState = field(
+        default_factory=_SelectionIndexState,
+        init=False,
+        repr=False,
+        compare=False,
+    )
 
     def __post_init__(self) -> None:
         if not isinstance(self.universe, DatasetUniverse):
@@ -319,7 +348,17 @@ class SelectionView(MapStyleABC):
                 wait()
 
     def selected_index(self, position: int) -> int:
-        return _selected_index(self, position)
+        if len(self.selections) == 1:
+            return self.selections[0].selected_index(position)
+        logical = operator.index(position)
+        if logical < 0:
+            logical += len(self)
+        if logical < 0:
+            raise IndexError("selection index out of range")
+        self._fill_index(logical + 1)
+        if logical >= len(self._index_state.indices):
+            raise IndexError("selection index out of range")
+        return self._index_state.indices[logical]
 
     def universe_index(self, logical_index: int) -> int:
         """Map a returned logical position to the complete universe."""
@@ -328,10 +367,21 @@ class SelectionView(MapStyleABC):
 
     @property
     def indices(self) -> tuple[int, ...]:
-        return _selected_indices(self)
+        if len(self.selections) == 1:
+            selection = self.selections[0]
+            return tuple(
+                selection.selected_index(position) for position in range(len(selection))
+            )
+        self._wait_complete_index()
+        self._fill_index(None)
+        return tuple(self._index_state.indices)
 
     def __len__(self) -> int:
-        return _selected_length(self)
+        if len(self.selections) == 1:
+            return len(self.selections[0])
+        self._wait_complete_index()
+        self._fill_index(None)
+        return len(self._index_state.indices)
 
     def __getitem__(self, index: int) -> Sample:
         return self.universe[self.universe_index(index)]
@@ -379,6 +429,26 @@ class SelectionView(MapStyleABC):
             self.selections + (selection,),
             self.resources,
         )
+
+    def _fill_index(self, selected_count: int | None) -> None:
+        state = self._index_state
+        with state.lock:
+            sample_count = len(self.universe)
+            while state.covered < sample_count and (
+                selected_count is None or len(state.indices) < selected_count
+            ):
+                position = state.covered
+                if _blocking_contains(self, position):
+                    state.indices.append(position)
+                state.covered += 1
+
+    def _wait_complete_index(self) -> None:
+        state = self._index_state
+        with state.lock:
+            if state.complete_waited:
+                return
+            self.wait_complete()
+            state.complete_waited = True
 
     def rebase(self, universe: DatasetUniverse) -> SelectionView:
         return SelectionView(
@@ -444,7 +514,7 @@ class SelectionView(MapStyleABC):
         self.close()
 
 
-class LiveSelectionView(MapStyleABC):
+class _LiveSelectionView(MapStyleABC):
     """Non-blocking append-only intersection over a growing universe.
 
     Only the longest universe prefix resolved by every selection contributes
@@ -488,16 +558,23 @@ class LiveSelectionView(MapStyleABC):
     @classmethod
     def projected(
         cls,
-        source: Selection,
+        source: object,
         universe: DatasetUniverse,
         *,
         timeout: float | None = None,
         poll_interval: float = 0.1,
-    ) -> LiveSelectionView:
+    ) -> _LiveSelectionView:
         """Project one live selection onto an aligned one-to-one target."""
 
+        selected = live_selection(source)
+        if selected is None:
+            if not isinstance(source, Selection):
+                raise TypeError("source must carry a fixed or live selection.")
+            selected = source
+        elif not isinstance(selected, _LiveSelectionView):
+            raise TypeError("live selection reader returned an invalid view.")
         projected = _AppendOnlyProjectedSelection(
-            source,
+            selected,
             universe,
             poll_interval=poll_interval,
         )
@@ -706,7 +783,7 @@ class LiveSelectionView(MapStyleABC):
         if error is not None:
             raise error
 
-    def __enter__(self) -> LiveSelectionView:
+    def __enter__(self) -> _LiveSelectionView:
         self._ensure_open()
         return self
 
@@ -720,7 +797,21 @@ class LiveSelectionView(MapStyleABC):
 
     def _ensure_open(self) -> None:
         if self._closed:
-            raise RuntimeError("LiveSelectionView is closed.")
+            raise RuntimeError("live selection view is closed.")
+
+
+def live_selection(value: object) -> object | None:
+    """Return the internal composable live selection carried by a reader."""
+
+    if isinstance(value, _LiveSelectionView):
+        return value
+    accessor = getattr(value, "_live_selection_view", None)
+    if not callable(accessor):
+        return None
+    resolved = accessor()
+    if not isinstance(resolved, _LiveSelectionView):
+        raise TypeError("live selection accessor returned an invalid view.")
+    return resolved
 
 
 class _AppendOnlyProjectedSelection:
@@ -741,6 +832,8 @@ class _AppendOnlyProjectedSelection:
         self._universe = universe
         self._poll_interval = poll_interval
         self._validated = 0
+        self._resolved = 0
+        self._indices: list[int] = []
         self._lock = Lock()
 
     @property
@@ -763,6 +856,14 @@ class _AppendOnlyProjectedSelection:
                         f"position {position}: {source_id!r} != {target_id!r}."
                     )
                 self._validated += 1
+            while self._resolved < self._validated:
+                position = self._resolved
+                selected = self.source.contains(position)
+                if selected is None:
+                    break
+                if selected:
+                    self._indices.append(position)
+                self._resolved += 1
             if limit is not None:
                 return
             source_sealed = _sealed(
@@ -816,12 +917,35 @@ class _AppendOnlyProjectedSelection:
     def wait_complete(self) -> None:
         while not self.sealed:
             time.sleep(self._poll_interval)
+        if self._resolved < len(self.universe):
+            raise UnknownDecisionError(self._resolved)
 
     def selected_index(self, position: int) -> int:
-        return _selected_index(self, position)
+        logical = operator.index(position)
+        if logical < 0:
+            logical += len(self)
+        if logical < 0:
+            raise IndexError("selection index out of range")
+        while True:
+            if logical < len(self._indices):
+                return self._indices[logical]
+            self._refresh(
+                limit=min(
+                    len(self.universe),
+                    max(self._validated + 1024, self._resolved + 1),
+                )
+            )
+            if logical < len(self._indices):
+                return self._indices[logical]
+            if self.sealed:
+                if self._resolved < len(self.universe):
+                    raise UnknownDecisionError(self._resolved)
+                raise IndexError("selection index out of range")
+            time.sleep(self._poll_interval)
 
     def __len__(self) -> int:
-        return _selected_length(self)
+        self.wait_complete()
+        return len(self._indices)
 
     def rebase(self, universe: DatasetUniverse) -> Selection:
         if universe is self.universe:
@@ -831,6 +955,50 @@ class _AppendOnlyProjectedSelection:
             universe,
             poll_interval=self._poll_interval,
         )
+
+
+def _cached_selected_index(
+    selection: Selection,
+    state: _SelectionIndexState,
+    position: int,
+) -> int:
+    logical = operator.index(position)
+    if logical < 0:
+        logical += _cached_selected_length(selection, state)
+    if logical < 0:
+        raise IndexError("selection index out of range")
+    _fill_cached_selection(selection, state, logical + 1)
+    if logical >= len(state.indices):
+        raise IndexError("selection index out of range")
+    return state.indices[logical]
+
+
+def _cached_selected_length(
+    selection: Selection,
+    state: _SelectionIndexState,
+) -> int:
+    with state.lock:
+        if not state.complete_waited:
+            _wait_complete(selection)
+            state.complete_waited = True
+    _fill_cached_selection(selection, state, None)
+    return len(state.indices)
+
+
+def _fill_cached_selection(
+    selection: Selection,
+    state: _SelectionIndexState,
+    selected_count: int | None,
+) -> None:
+    with state.lock:
+        sample_count = len(selection.universe)
+        while state.covered < sample_count and (
+            selected_count is None or len(state.indices) < selected_count
+        ):
+            position = state.covered
+            if _blocking_contains(selection, position):
+                state.indices.append(position)
+            state.covered += 1
 
 
 def _selected_index(selection: Selection, position: int) -> int:
@@ -980,7 +1148,6 @@ def _position(index: int, length: int) -> int:
 
 __all__ = [
     "DecisionSet",
-    "LiveSelectionView",
     "project_selection",
     "rebase_selection",
     "Selection",

@@ -5,6 +5,7 @@ from unittest import mock
 
 from anydataset._runtime.device_memory import TorchCudaMemoryTracker
 from anydataset._runtime.performance import (
+    BatchCostStats,
     PipelineWorkerStats,
     aggregate_worker_summaries,
 )
@@ -124,6 +125,137 @@ class PipelineWorkerStatsMemoryTest(unittest.TestCase):
         self.assertEqual(fields["torch_cuda_peak_allocated_bytes_max"], 31)
         self.assertEqual(fields["torch_cuda_peak_reserved_bytes_sum"], 81)
         self.assertEqual(fields["torch_cuda_peak_reserved_bytes_max"], 41)
+
+
+class PipelineWorkerStatsCostTest(unittest.TestCase):
+    def test_worker_fields_include_cost_aware_plan_statistics(self):
+        stats = PipelineWorkerStats(
+            worker=0,
+            operation="provider",
+            operation_name="Provider",
+            requested_batch_size=4,
+            num_workers=0,
+            prefetch_factor=None,
+            batch_cost=BatchCostStats("input_tokens", 10),
+        )
+
+        stats.record_plan((0, 1), (4, 5), 9, 10)
+        stats.record_plan((2,), (3,), 3, 10)
+        fields = stats.fields(status="complete")
+
+        self.assertEqual(fields["cost_name"], "input_tokens")
+        self.assertEqual(fields["planned_batches"], 2)
+        self.assertEqual(fields["planned_samples"], 3)
+        self.assertEqual(fields["sample_cost_sum"], 12)
+        self.assertEqual(fields["sample_cost_mean"], 4.0)
+        self.assertEqual(fields["batch_cost_mean"], 6.0)
+        self.assertEqual(fields["batch_budget_utilization_mean"], 0.6)
+        self.assertEqual(fields["batch_budget_utilization_max"], 0.9)
+
+    def test_run_summary_aggregates_cost_aware_plan_statistics(self):
+        summaries = (
+            {
+                "cost_name": "input_tokens",
+                "max_batch_memory": 10,
+                "planned_batches": 2,
+                "planned_samples": 3,
+                "sample_cost_sum": 12,
+                "sample_cost_min": 3,
+                "sample_cost_max": 5,
+                "batch_cost_sum": 12,
+                "batch_cost_min": 3,
+                "batch_cost_max": 9,
+            },
+            {
+                "cost_name": "input_tokens",
+                "max_batch_memory": 10,
+                "planned_batches": 1,
+                "planned_samples": 2,
+                "sample_cost_sum": 10,
+                "sample_cost_min": 4,
+                "sample_cost_max": 6,
+                "batch_cost_sum": 10,
+                "batch_cost_min": 10,
+                "batch_cost_max": 10,
+            },
+        )
+
+        fields = aggregate_worker_summaries(summaries, operation="provider")
+
+        self.assertEqual(fields["planned_batches"], 3)
+        self.assertEqual(fields["planned_samples"], 5)
+        self.assertEqual(fields["sample_cost_sum"], 22)
+        self.assertEqual(fields["sample_cost_min"], 3)
+        self.assertEqual(fields["sample_cost_mean"], 4.4)
+        self.assertEqual(fields["sample_cost_max"], 6)
+        self.assertEqual(fields["batch_cost_mean"], 22 / 3)
+        self.assertEqual(fields["batch_budget_utilization_mean"], 22 / 30)
+        self.assertEqual(fields["batch_budget_utilization_max"], 1.0)
+
+
+class PipelineWorkerStatsWorkTest(unittest.TestCase):
+    def test_worker_fields_include_named_work_units(self):
+        stats = PipelineWorkerStats(
+            worker=0,
+            operation="provider",
+            operation_name="Provider",
+            requested_batch_size=2,
+            num_workers=0,
+            prefetch_factor=None,
+            work_metrics={"audio_seconds": lambda output: output["seconds"]},
+        )
+        stats.record_operation(2, 2.0)
+
+        stats.record_outputs(({"seconds": 3.0}, {"seconds": 5.0}))
+        fields = stats.fields(status="complete")
+
+        work = fields["work_units"]["audio_seconds"]
+        self.assertEqual(work["count"], 2)
+        self.assertEqual(work["sum"], 8.0)
+        self.assertEqual(work["min"], 3.0)
+        self.assertEqual(work["mean"], 4.0)
+        self.assertEqual(work["max"], 5.0)
+        self.assertEqual(work["provider_units_per_second"], 4.0)
+        self.assertGreater(work["wall_clock_units_per_second"], 0.0)
+
+    def test_run_summary_aggregates_named_work_units(self):
+        summaries = (
+            {
+                "provider_seconds": 2.0,
+                "worker_elapsed_seconds": 4.0,
+                "work_units": {
+                    "audio_seconds": {
+                        "count": 2,
+                        "sum": 8.0,
+                        "min": 3.0,
+                        "max": 5.0,
+                    }
+                },
+            },
+            {
+                "provider_seconds": 1.0,
+                "worker_elapsed_seconds": 3.0,
+                "work_units": {
+                    "audio_seconds": {
+                        "count": 1,
+                        "sum": 4.0,
+                        "min": 4.0,
+                        "max": 4.0,
+                    }
+                },
+            },
+        )
+
+        fields = aggregate_worker_summaries(summaries, operation="provider")
+
+        work = fields["work_units"]["audio_seconds"]
+        self.assertEqual(work["count"], 3)
+        self.assertEqual(work["sum"], 12.0)
+        self.assertEqual(work["min"], 3.0)
+        self.assertEqual(work["mean"], 4.0)
+        self.assertEqual(work["max"], 5.0)
+        self.assertEqual(work["provider_units_per_second"], 4.0)
+        self.assertEqual(work["wall_clock_units_per_second"], 3.0)
 
 
 if __name__ == "__main__":

@@ -299,6 +299,9 @@ class FragmentBatchWriter:
         if self.performance is not None:
             self.performance.processed_samples += len(outputs)
             self.performance.selected_samples += len(outputs)
+            self.performance.record_outputs(
+                tuple(sample for _index, sample in outputs)
+            )
         put_stage_progress(
             self.progress,
             worker_id=self.worker_id,
