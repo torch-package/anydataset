@@ -10,6 +10,11 @@ if TYPE_CHECKING:
     from .longcat import LongCatProvider
     from .moss_tts import MossTTSProvider
     from .qwen_tts import QwenTTSProvider
+    from .source_reference_tts import (
+        SourceReferenceTTSBackend,
+        SourceReferenceTTSProvider,
+    )
+    from .spark_tts import SparkTTSProvider
     from .translation import (
         TranslationBackend,
         TranslationProvider,
@@ -25,6 +30,9 @@ __all__ = [
     "LongCatProvider",
     "MossTTSProvider",
     "QwenTTSProvider",
+    "SourceReferenceTTSBackend",
+    "SourceReferenceTTSProvider",
+    "SparkTTSProvider",
     "TranslationBackend",
     "TranslationProvider",
     "TranslationProviderFactory",
@@ -39,6 +47,9 @@ _PROVIDER_MODULES = {
     "LongCatProvider": ".longcat",
     "MossTTSProvider": ".moss_tts",
     "QwenTTSProvider": ".qwen_tts",
+    "SourceReferenceTTSBackend": ".source_reference_tts",
+    "SourceReferenceTTSProvider": ".source_reference_tts",
+    "SparkTTSProvider": ".spark_tts",
     "TranslationBackend": ".translation",
     "TranslationProvider": ".translation",
     "TranslationProviderFactory": ".translation",
