@@ -63,7 +63,7 @@ def _create_map_preset(
     return dataset_type(split=split, transforms=transforms, **load_options)
 
 
-def _load(preset: Preset) -> tuple[_PresetRegistration, ModuleType]:
+def _load(preset: _Preset) -> tuple[_PresetRegistration, ModuleType]:
     registration = _PRESETS.get(preset.value)
     if registration is None:
         raise ValueError(f"Unsupported preset: {preset!r}.")
