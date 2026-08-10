@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -21,7 +22,7 @@ from ..types import (
 )
 from .abc import MapStyleABC
 
-SpeakerMode = Literal["aligned", "cycle"]
+SpeakerMode = Literal["aligned", "cycle", "random"]
 TextRef = tuple[Role, Modality]
 _FRAME_CODEC_VIEWS = frozenset(
     {
@@ -47,12 +48,15 @@ class SpeakerAssignment:
         self,
         speaker_ids: Sequence[str],
         mode: SpeakerMode = "aligned",
+        *,
+        seed: int = 0,
     ) -> None:
         self._mode: SpeakerMode = _speaker_mode(mode)
         self._speaker_ids: tuple[str, ...] = _speaker_ids(
             speaker_ids,
             allow_empty=self._mode == "aligned",
         )
+        self._seed = _integer(seed, "seed")
 
     @property
     def speaker_ids(self) -> tuple[str, ...]:
@@ -61,6 +65,10 @@ class SpeakerAssignment:
     @property
     def mode(self) -> SpeakerMode:
         return self._mode
+
+    @property
+    def seed(self) -> int:
+        return self._seed
 
 
 class SpeakerIdDataset(MapStyleABC):
@@ -145,6 +153,7 @@ class SpeakerIdDataset(MapStyleABC):
                 index,
                 assignment.speaker_ids,
                 assignment.mode,
+                assignment.seed,
             )
             item = sample.get(text_ref)
             if not isinstance(item, TextItem):
@@ -248,7 +257,9 @@ class GroupedSpeakerAudioDataset:
         self._text_ref: TextRef = _text_ref(text_ref)
         self._audio_ref: tuple[Role, Modality] = _audio_ref(audio_ref)
         if len(dataset) % len(self.speaker_ids) != 0:
-            raise ValueError("flat speaker dataset length must be divisible by speaker count.")
+            raise ValueError(
+                "flat speaker dataset length must be divisible by speaker count."
+            )
         self._row_specs: tuple[SpeakerAudioRow, ...] = _speaker_audio_rows(
             row_specs,
             row_count=len(dataset) // len(self.speaker_ids),
@@ -390,7 +401,9 @@ class SpeakerAudioBlock:
         if not isinstance(self.audio, AudioItem):
             raise TypeError("audio must be an AudioItem.")
         if self.audio_view not in self.audio.views:
-            raise ValueError(f"audio does not contain selected view {self.audio_view!r}.")
+            raise ValueError(
+                f"audio does not contain selected view {self.audio_view!r}."
+            )
         if self.audio.views.get(AudioView.SPEAKERS) != self.speaker_ids:
             raise ValueError("audio speaker axis does not match speaker_ids.")
         shape = (len(self.texts), len(self.speaker_ids))
@@ -668,9 +681,7 @@ class SpeakerAudioSelection:
 
     @property
     def speaker_ids(self) -> tuple[str, ...]:
-        return tuple(
-            self.grid.speaker_ids[index] for index in self._speaker_indices
-        )
+        return tuple(self.grid.speaker_ids[index] for index in self._speaker_indices)
 
     @property
     def source_indices(self) -> tuple[int, ...]:
@@ -696,12 +707,15 @@ def speaker_for_index(
     index: object,
     speaker_ids: Sequence[str],
     mode: SpeakerMode,
+    *,
+    seed: int = 0,
 ) -> str:
     resolved_mode = _speaker_mode(mode)
     return _speaker_for_index(
         index,
         _speaker_ids(speaker_ids, allow_empty=resolved_mode == "aligned"),
         resolved_mode,
+        _integer(seed, "seed"),
     )
 
 
@@ -709,13 +723,18 @@ def _speaker_for_index(
     index: object,
     speaker_ids: tuple[str, ...],
     mode: SpeakerMode,
+    seed: int,
 ) -> str:
     resolved_index = _integer(index, "index")
     if mode == "aligned":
         if resolved_index >= len(speaker_ids):
             raise IndexError("speaker index exceeds aligned speaker list.")
         return speaker_ids[resolved_index]
-    return speaker_ids[resolved_index % len(speaker_ids)]
+    if mode == "cycle":
+        return speaker_ids[resolved_index % len(speaker_ids)]
+    payload = f"anydataset-speaker-v1:{seed}:{resolved_index}".encode("ascii")
+    digest = hashlib.blake2b(payload, digest_size=8).digest()
+    return speaker_ids[int.from_bytes(digest, "big") % len(speaker_ids)]
 
 
 def speaker_cartesian_indexes(index: object, speaker_count: object) -> tuple[int, int]:
@@ -739,7 +758,10 @@ def _assignments(
         text_ref = _text_ref(ref)
         if not isinstance(assignment, SpeakerAssignment):
             raise TypeError("assignment values must be SpeakerAssignment instances.")
-        if assignment.mode == "aligned" and len(assignment.speaker_ids) != dataset_length:
+        if (
+            assignment.mode == "aligned"
+            and len(assignment.speaker_ids) != dataset_length
+        ):
             raise ValueError(
                 f"aligned speaker ids for {text_ref!r} must match dataset length."
             )
@@ -787,7 +809,7 @@ def _speaker_audio_rows(
 
 
 def _speaker_audio_axes(
-    rows: tuple[SpeakerAudioRow, ...]
+    rows: tuple[SpeakerAudioRow, ...],
 ) -> tuple[tuple[int, ...], tuple[Role, ...], dict[tuple[int, Role], int]]:
     if not rows:
         return (), (), {}
@@ -840,7 +862,9 @@ def _speaker_mode(value: object) -> SpeakerMode:
         return "aligned"
     if value == "cycle":
         return "cycle"
-    raise ValueError("mode must be 'aligned' or 'cycle'.")
+    if value == "random":
+        return "random"
+    raise ValueError("mode must be 'aligned', 'cycle', or 'random'.")
 
 
 def _text_ref(value: object) -> TextRef:
@@ -880,11 +904,15 @@ def _selected_audio_view(
     if requested is not None:
         view = _audio_view(requested)
         if any(view not in item.views for item in items):
-            raise ValueError(f"selected audio view {view!r} is missing from one or more cells.")
+            raise ValueError(
+                f"selected audio view {view!r} is missing from one or more cells."
+            )
         return view
 
     available = [
-        set(item.views).intersection(_FRAME_CODEC_VIEWS | {AudioView.WAVEFORM, AudioView.BICODEC})
+        set(item.views).intersection(
+            _FRAME_CODEC_VIEWS | {AudioView.WAVEFORM, AudioView.BICODEC}
+        )
         for item in items
     ]
     common = set.intersection(*available)
@@ -1033,7 +1061,12 @@ def _collate_audio_view(
         lengths = _speaker_lengths(tuple(int(value.shape[-1]) for value in waveforms))
         return _stack_waveforms(waveforms), lengths, sample_rate
     if view in _FRAME_CODEC_VIEWS:
-        return (*_stack_unit_sequences(tuple(_codec(item.views.get(view), view) for item in items)), None)
+        return (
+            *_stack_unit_sequences(
+                tuple(_codec(item.views.get(view), view) for item in items)
+            ),
+            None,
+        )
     if view is AudioView.BICODEC:
         values = tuple(_semantic_global(item.views.get(view)) for item in items)
         semantics, lengths = _stack_unit_sequences(
@@ -1042,11 +1075,17 @@ def _collate_audio_view(
         globals_ = tuple(global_codes for _, global_codes in values)
         first_shape = tuple(globals_[0].shape)
         if any(tuple(value.shape) != first_shape for value in globals_[1:]):
-            raise ValueError("AudioView.BICODEC global units must share one fixed shape.")
-        return {
-            "semantic": semantics,
-            "global": torch.stack(globals_),
-        }, lengths, None
+            raise ValueError(
+                "AudioView.BICODEC global units must share one fixed shape."
+            )
+        return (
+            {
+                "semantic": semantics,
+                "global": torch.stack(globals_),
+            },
+            lengths,
+            None,
+        )
     raise ValueError(f"unsupported speaker grid audio view: {view!r}.")
 
 
@@ -1114,7 +1153,9 @@ def _semantic_global_block(
         )
     semantic = fields["semantic"]
     global_codes = fields["global"]
-    if not isinstance(semantic, torch.Tensor) or not isinstance(global_codes, torch.Tensor):
+    if not isinstance(semantic, torch.Tensor) or not isinstance(
+        global_codes, torch.Tensor
+    ):
         raise TypeError("AudioView.BICODEC block values must be Tensors.")
     if semantic.ndim != 4 or global_codes.ndim != 4:
         raise ValueError(

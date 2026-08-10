@@ -302,6 +302,9 @@ output = ModalityMaterializer(
 
 `SpeakerIdDataset` 通过 `(Role, Modality.TEXT) -> SpeakerAssignment` mapping 为任意
 map-style canonical dataset 的一个或多个 text item 增加 speaker view，且不改变样本数量。
+assignment 支持与 dataset 等长的 `aligned`、循环复用 speaker list 的 `cycle`，以及按
+sample index 和显式 seed 做确定性伪随机选择的 `random`。`random` 不使用进程内 RNG 状态，
+因此 DataLoader 顺序、多 worker、resume 和跨机器读取不会改变同一 index 的 speaker。
 `SpeakerCartesianDataset` 只对一个显式 text reference 做 text × speakers 展开。
 `GroupedSpeakerAudioDataset` 把 flat speaker grid 按原 text index 聚合回 speaker 轴，
 用 `AudioView.SPEAKERS` 和 `AudioView.SPEAKER_LENGTHS` 描述轴顺序和未 padding 长度。
@@ -424,6 +427,11 @@ segment（只增不减，不重放旧段），并在 catalog sealed 后冻结长
 
 与固定视图一样，`open_live()` 校验 catalog 的 `dataset_id`、`split`、provenance 和 schema
 identity，读取端永不看到未 commit 的私有 fragment。
+
+`open_live(selection_factory=...)` 可把固定或动态 `SelectionView` 投影到增长中的物化
+universe，返回非阻塞 `LiveSelectionView`。该参数只影响 reader，不裁剪 provider 的生产
+输入；一对一动态投影要求源与目标保持 append-only `sample_id` 顺序。多个过滤阶段可因此
+在最终读取边界链式求交，详见[跨物化阶段的动态链式过滤](03_filtering.md#跨物化阶段的动态链式过滤)。
 
 ### 生产方与读取方隔离
 

@@ -125,6 +125,49 @@ class SpeakerIdDatasetTest(unittest.TestCase):
         self.assertEqual(speaker_for_index(1, ("Vivian", "Ryan"), "cycle"), "Ryan")
         self.assertEqual(speaker_for_index(2, ("Vivian", "Ryan"), "cycle"), "Vivian")
 
+    def test_random_mode_is_deterministic_by_index_and_seed(self):
+        speakers = ("Vivian", "Ryan", "Aiden")
+        first = tuple(
+            speaker_for_index(index, speakers, "random", seed=7) for index in range(20)
+        )
+        repeated = tuple(
+            speaker_for_index(index, speakers, "random", seed=7) for index in range(20)
+        )
+        changed = tuple(
+            speaker_for_index(index, speakers, "random", seed=8) for index in range(20)
+        )
+
+        self.assertEqual(first, repeated)
+        self.assertNotEqual(first, changed)
+        self.assertTrue(set(first) <= set(speakers))
+        self.assertNotEqual(first, tuple(speakers[index % 3] for index in range(20)))
+
+    def test_random_assignment_reuses_selection_for_duplicate_indexes(self):
+        text_ref = (Role.DEFAULT, Modality.TEXT)
+        source = _GrowingTextDataset(text_ref)
+        wrapped = SpeakerIdDataset(
+            source,
+            {
+                text_ref: SpeakerAssignment(
+                    ("Vivian", "Ryan", "Aiden"),
+                    mode="random",
+                    seed=19,
+                )
+            },
+        )
+
+        values = wrapped.__getitems__((1, 0, 1))
+        speakers = [value[text_ref].views[TextView.SPEAKERS] for value in values]
+
+        self.assertEqual(speakers[0], speakers[2])
+        self.assertEqual(source.batch_reads, [(1, 0, 1)])
+
+    def test_random_seed_must_be_non_negative_integer(self):
+        with self.assertRaisesRegex(TypeError, "seed must be an integer"):
+            SpeakerAssignment(("Vivian",), mode="random", seed=True)
+        with self.assertRaisesRegex(ValueError, "seed must be non-negative"):
+            SpeakerAssignment(("Vivian",), mode="random", seed=-1)
+
     def test_speaker_for_index_validates_mode_before_empty_speakers(self):
         with self.assertRaisesRegex(ValueError, "mode must be"):
             speaker_for_index(0, (), "invalid")
@@ -380,9 +423,7 @@ class SpeakerIdDatasetTest(unittest.TestCase):
             _ = grouped[0]
 
     def test_grouped_audio_rejects_non_2d_waveform(self):
-        dataset = [
-            _flat_sample("hello", "Vivian", 0, torch.tensor([1.0, 2.0]))
-        ]
+        dataset = [_flat_sample("hello", "Vivian", 0, torch.tensor([1.0, 2.0]))]
         grouped = GroupedSpeakerAudioDataset(dataset, ("Vivian",))
 
         with self.assertRaisesRegex(ValueError, r"shape \[channel, time\]"):
@@ -468,9 +509,7 @@ class SpeakerAudioGridTest(unittest.TestCase):
         block = grid.select().load()
 
         self.assertEqual(block.shape, (2, 2))
-        self.assertTrue(
-            torch.equal(block.lengths, torch.tensor([[2, 1], [1, 2]]))
-        )
+        self.assertTrue(torch.equal(block.lengths, torch.tensor([[2, 1], [1, 2]])))
         self.assertTrue(
             torch.equal(
                 block.waveforms,
@@ -520,7 +559,9 @@ class SpeakerAudioGridTest(unittest.TestCase):
         )
 
         block = grid.select(speaker="Vivian").load(view=AudioView.LONGCAT)
-        first_row = grid.rows.load(0, view=AudioView.LONGCAT)[Role.DEFAULT, Modality.AUDIO]
+        first_row = grid.rows.load(0, view=AudioView.LONGCAT)[
+            Role.DEFAULT, Modality.AUDIO
+        ]
 
         assert isinstance(first_row, AudioItem)
         self.assertEqual(block.text_indices, (0, 1))
