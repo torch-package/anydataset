@@ -43,7 +43,7 @@ def preset_spec(
     **load_options: Any,
 ) -> Spec:
     _, module = _load(preset)
-    create_spec = cast(Callable[..., Spec], getattr(module, "create_spec"))
+    create_spec = cast("Callable[..., Spec]", getattr(module, "create_spec"))
     return create_spec(split=split, **load_options)
 
 
