@@ -13,7 +13,7 @@ from dataclasses import dataclass, field, replace
 from math import isfinite
 from typing import TYPE_CHECKING, Any, Literal, cast
 
-from .batching import CostAggregation, CostBatching, OldestPolicy
+from .batching import CostAggregation, CostBatching, OldestPendingPolicy
 
 if TYPE_CHECKING:
     from torch.utils.data import DataLoader, Sampler
@@ -54,7 +54,7 @@ class LoadingPlan:
     locality_window: int | None = None
     max_batch_samples: int | None = None
     max_padding_ratio: float = 0.2
-    oldest_policy: OldestPolicy = "singleton"
+    oldest_pending_policy: OldestPendingPolicy = "singleton"
     drop_distributed_tail: bool = True
     loader_kwargs: Mapping[str, Any] = field(default_factory=dict)
 
@@ -115,7 +115,7 @@ class LoadingPlan:
         max_batch_samples: int | None = None,
         max_padding_ratio: float | None = None,
         cost_aggregation: CostAggregation | None = None,
-        oldest_policy: OldestPolicy | None = None,
+        oldest_pending_policy: OldestPendingPolicy | None = None,
         distributed_plan_window: int | None = None,
         distributed_plan_sync: DistributedPlanSync | None = None,
         drop_distributed_tail: bool | None = None,
@@ -149,8 +149,10 @@ class LoadingPlan:
                 if max_padding_ratio is None
                 else _non_negative_float("max_padding_ratio", max_padding_ratio)
             ),
-            oldest_policy=(
-                self.oldest_policy if oldest_policy is None else oldest_policy
+            oldest_pending_policy=(
+                self.oldest_pending_policy
+                if oldest_pending_policy is None
+                else oldest_pending_policy
             ),
         )
         return replace(
@@ -169,7 +171,7 @@ class LoadingPlan:
                 else _positive_int("max_batch_samples", max_batch_samples)
             ),
             max_padding_ratio=batching.max_padding_ratio,
-            oldest_policy=batching.oldest_policy,
+            oldest_pending_policy=batching.oldest_pending_policy,
             distributed_plan_window=(
                 self.distributed_plan_window
                 if distributed_plan_window is None
@@ -206,7 +208,7 @@ class LoadingPlan:
             cost_aggregation=self.cost_aggregation,
             planning_window=self.planning_window,
             max_padding_ratio=self.max_padding_ratio,
-            oldest_policy=self.oldest_policy,
+            oldest_pending_policy=self.oldest_pending_policy,
         )
 
     def build(self) -> DataLoader[Any]:
@@ -233,7 +235,7 @@ class LoadingPlan:
             locality_window=self.locality_window,
             max_batch_samples=self.max_batch_samples,
             max_padding_ratio=self.max_padding_ratio,
-            oldest_policy=self.oldest_policy,
+            oldest_pending_policy=self.oldest_pending_policy,
             drop_distributed_tail=self.drop_distributed_tail,
             **self.loader_kwargs,
         )
@@ -264,7 +266,7 @@ class LoadingPlan:
             "locality_window": self.locality_window,
             "max_batch_samples": self.max_batch_samples,
             "max_padding_ratio": self.max_padding_ratio,
-            "oldest_policy": self.oldest_policy,
+            "oldest_pending_policy": self.oldest_pending_policy,
             "drop_distributed_tail": self.drop_distributed_tail,
             "loader_kwargs": {
                 key: _describe(value)
@@ -284,7 +286,7 @@ class LoadingPlan:
             ),
             f"max_batch_memory={self.max_batch_memory}",
             f"planning_window={self.planning_window}",
-            f"oldest_policy={self.oldest_policy}",
+            f"oldest_pending_policy={self.oldest_pending_policy}",
         ]
         if self.locality_window is not None:
             notes.append(f"locality_window={self.locality_window}")

@@ -21,7 +21,7 @@ _CostFn = Callable[[Any], int]
 _Costs = Optional[Sequence[int]]
 _DistributedPlanSync = Literal["epoch", "window"]
 CostAggregation = Literal["sum", "padded_max"]
-OldestPolicy = Literal["singleton", "include", "defer"]
+OldestPendingPolicy = Literal["singleton", "include", "defer"]
 _MAX_CALLABLE_COST_CACHE = 4096
 
 
@@ -32,13 +32,13 @@ class CostBatching:
     cost_aggregation: CostAggregation = "sum"
     planning_window: int = 256
     max_padding_ratio: float = 0.2
-    oldest_policy: OldestPolicy = "singleton"
+    oldest_pending_policy: OldestPendingPolicy = "singleton"
 
     def __post_init__(self) -> None:
         _cost_aggregation(self.cost_aggregation)
         _positive_int("planning_window", self.planning_window)
         _non_negative_float("max_padding_ratio", self.max_padding_ratio)
-        _oldest_policy(self.oldest_policy)
+        _oldest_pending_policy(self.oldest_pending_policy)
 
     def fields(self) -> dict[str, object]:
         """Return JSON-compatible planner configuration fields."""
@@ -47,7 +47,7 @@ class CostBatching:
             "cost_aggregation": self.cost_aggregation,
             "planning_window": self.planning_window,
             "max_padding_ratio": self.max_padding_ratio,
-            "oldest_policy": self.oldest_policy,
+            "oldest_pending_policy": self.oldest_pending_policy,
         }
 
 
@@ -189,7 +189,7 @@ class _BatchSampler(Sampler[list[int]]):
         locality_window: int | None = None,
         max_batch_samples: int | None = None,
         max_padding_ratio: float = 0.2,
-        oldest_policy: OldestPolicy = "singleton",
+        oldest_pending_policy: OldestPendingPolicy = "singleton",
         drop_distributed_tail: bool = True,
         plan_observer: Callable[[Sequence[int], Sequence[int], int, int], None]
         | None = None,
@@ -229,7 +229,9 @@ class _BatchSampler(Sampler[list[int]]):
         self.max_padding_ratio = _non_negative_float(
             "max_padding_ratio", max_padding_ratio
         )
-        self.oldest_policy: OldestPolicy = _oldest_policy(oldest_policy)
+        self.oldest_pending_policy: OldestPendingPolicy = _oldest_pending_policy(
+            oldest_pending_policy
+        )
         if not isinstance(drop_distributed_tail, bool):
             raise TypeError("drop_distributed_tail must be a bool.")
         if plan_observer is not None and not callable(plan_observer):
@@ -301,7 +303,7 @@ class _BatchSampler(Sampler[list[int]]):
                     planning_window=self.planning_window,
                     max_batch_samples=self.max_batch_samples,
                     max_padding_ratio=self.max_padding_ratio,
-                    oldest_policy=self.oldest_policy,
+                    oldest_pending_policy=self.oldest_pending_policy,
                 )
 
     def __len__(self) -> int:
@@ -389,7 +391,7 @@ class _DataLoader(TorchDataLoader):
         locality_window: int | None = None,
         max_batch_samples: int | None = None,
         max_padding_ratio: float = 0.2,
-        oldest_policy: OldestPolicy = "singleton",
+        oldest_pending_policy: OldestPendingPolicy = "singleton",
         drop_distributed_tail: bool = True,
         plan_observer: Callable[[Sequence[int], Sequence[int], int, int], None]
         | None = None,
@@ -417,7 +419,7 @@ class _DataLoader(TorchDataLoader):
             locality_window=locality_window,
             max_batch_samples=max_batch_samples,
             max_padding_ratio=max_padding_ratio,
-            oldest_policy=oldest_policy,
+            oldest_pending_policy=oldest_pending_policy,
             drop_distributed_tail=drop_distributed_tail,
             plan_observer=plan_observer,
         )
@@ -440,9 +442,9 @@ def _plans(
     planning_window: int,
     max_batch_samples: int | None,
     max_padding_ratio: float = 0.2,
-    oldest_policy: OldestPolicy = "singleton",
+    oldest_pending_policy: OldestPendingPolicy = "singleton",
 ) -> Iterator[_Plan]:
-    policy = _oldest_policy(oldest_policy)
+    policy = _oldest_pending_policy(oldest_pending_policy)
     source = iter(records)
     pending: list[_PendingRecord] = []
     next_arrival = 0
@@ -742,12 +744,14 @@ def _cost_aggregation(value: object) -> CostAggregation:
     raise ValueError("cost_aggregation must be 'sum' or 'padded_max'.")
 
 
-def _oldest_policy(value: object) -> OldestPolicy:
+def _oldest_pending_policy(value: object) -> OldestPendingPolicy:
     if not isinstance(value, str):
-        raise TypeError("oldest_policy must be a string.")
+        raise TypeError("oldest_pending_policy must be a string.")
     if value in ("singleton", "include", "defer"):
         return value
-    raise ValueError("oldest_policy must be 'singleton', 'include', or 'defer'.")
+    raise ValueError(
+        "oldest_pending_policy must be 'singleton', 'include', or 'defer'."
+    )
 
 
 def _int(name: str, value: int) -> int:

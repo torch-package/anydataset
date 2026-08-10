@@ -398,7 +398,7 @@ def cost_aware_sample_index_loader(
         planning_window=batching.planning_window,
         max_batch_samples=max_batch_samples,
         max_padding_ratio=batching.max_padding_ratio,
-        oldest_policy=batching.oldest_policy,
+        oldest_pending_policy=batching.oldest_pending_policy,
         drop_distributed_tail=False,
         plan_observer=plan_observer,
         **kwargs,

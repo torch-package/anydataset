@@ -476,7 +476,7 @@ materializer = ViewMaterializer(
     schema=output_schema,
     costs=costs,
     max_batch_memory=64_000,
-    cost_batching=CostBatching(oldest_policy="include"),
+    cost_batching=CostBatching(oldest_pending_policy="include"),
 )
 
 # 专职生产者 job：有界调用，最多计算 max_new_samples 行。

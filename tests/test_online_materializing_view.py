@@ -338,7 +338,7 @@ def test_producer_logs_shared_worker_and_run_performance(
     assert worker["provider_load_seconds"] >= 0.0
     assert worker["provider_samples"] == 2
     assert worker["writer_samples"] == 2
-    assert "oldest_policy" not in worker
+    assert "oldest_pending_policy" not in worker
 
     run = [
         entry["fields"]
@@ -349,7 +349,7 @@ def test_producer_logs_shared_worker_and_run_performance(
     assert run["target_samples"] == 2
     assert run["provider_samples"] == 2
     assert run["commit_seconds"] >= 0.0
-    assert "oldest_policy" not in run
+    assert "oldest_pending_policy" not in run
     report_path = Path(run["report_path"])
     report = json.loads(report_path.read_text(encoding="utf-8"))
     assert report["schema_version"] == 1
@@ -375,7 +375,7 @@ def test_producer_logs_cost_aware_plan_performance(
             cost_aggregation="padded_max",
             planning_window=8,
             max_padding_ratio=0.5,
-            oldest_policy="include",
+            oldest_pending_policy="include",
         ),
         work_metrics={"output_units": lambda _sample: 2.5},
     )
@@ -407,7 +407,7 @@ def test_producer_logs_cost_aware_plan_performance(
         assert fields["cost_aggregation"] == "padded_max"
         assert fields["planning_window"] == 8
         assert fields["max_padding_ratio"] == 0.5
-        assert fields["oldest_policy"] == "include"
+        assert fields["oldest_pending_policy"] == "include"
         assert fields["planned_batches"] == 2
         assert fields["planned_samples"] == 2
         assert fields["sample_cost_sum"] == 5

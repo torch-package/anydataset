@@ -106,7 +106,7 @@ def test_loading_effective_config_records_preset_and_overrides() -> None:
             planning_window=512,
             locality_window=128,
             max_padding_ratio=0.1,
-            oldest_policy="include",
+            oldest_pending_policy="include",
         )
         .runtime(num_workers=2, collate_fn=list)
     )
@@ -118,7 +118,7 @@ def test_loading_effective_config_records_preset_and_overrides() -> None:
     assert config["locality_window"] == 128
     assert config["cost_aggregation"] == "padded_max"
     assert config["max_padding_ratio"] == 0.1
-    assert config["oldest_policy"] == "include"
+    assert config["oldest_pending_policy"] == "include"
     assert config["loader_kwargs"] == {
         "collate_fn": "builtins.list",
         "num_workers": 2,
@@ -127,7 +127,7 @@ def test_loading_effective_config_records_preset_and_overrides() -> None:
         cost_aggregation="padded_max",
         planning_window=512,
         max_padding_ratio=0.1,
-        oldest_policy="include",
+        oldest_pending_policy="include",
     )
     assert "locality_window=128" in plan.explain()
 
@@ -160,15 +160,15 @@ def test_cost_planner_does_not_starve_oldest_pending_record() -> None:
 
 
 @pytest.mark.parametrize(
-    ("oldest_policy", "expected"),
+    ("oldest_pending_policy", "expected"),
     [
         ("singleton", [0]),
         ("include", [0, 3]),
         ("defer", [1, 2]),
     ],
 )
-def test_cost_planner_oldest_policy(
-    oldest_policy: str,
+def test_cost_planner_oldest_pending_policy(
+    oldest_pending_policy: str,
     expected: list[int],
 ) -> None:
     first = next(
@@ -178,7 +178,7 @@ def test_cost_planner_oldest_policy(
             planning_window=4,
             max_batch_samples=2,
             max_padding_ratio=0.0,
-            oldest_policy=oldest_policy,  # type: ignore[arg-type]
+            oldest_pending_policy=oldest_pending_policy,  # type: ignore[arg-type]
         )
     )
 
@@ -190,17 +190,17 @@ def test_cost_batching_validates_and_serializes_fields() -> None:
         cost_aggregation="padded_max",
         planning_window=32,
         max_padding_ratio=0.05,
-        oldest_policy="defer",
+        oldest_pending_policy="defer",
     )
 
     assert batching.fields() == {
         "cost_aggregation": "padded_max",
         "planning_window": 32,
         "max_padding_ratio": 0.05,
-        "oldest_policy": "defer",
+        "oldest_pending_policy": "defer",
     }
-    with pytest.raises(ValueError, match="oldest_policy"):
-        CostBatching(oldest_policy="oldest")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="oldest_pending_policy"):
+        CostBatching(oldest_pending_policy="oldest")  # type: ignore[arg-type]
 
 
 def test_requires_positive_locality_window() -> None:
@@ -1460,12 +1460,12 @@ def test_streaming_planner_matches_randomized_reference(
 
 
 @pytest.mark.parametrize("cost_aggregation", ["sum", "padded_max"])
-@pytest.mark.parametrize("oldest_policy", ["include", "defer"])
-def test_oldest_policy_matches_randomized_reference(
+@pytest.mark.parametrize("oldest_pending_policy", ["include", "defer"])
+def test_oldest_pending_policy_matches_randomized_reference(
     cost_aggregation: str,
-    oldest_policy: str,
+    oldest_pending_policy: str,
 ) -> None:
-    randomizer = random.Random(f"{cost_aggregation}:{oldest_policy}")
+    randomizer = random.Random(f"{cost_aggregation}:{oldest_pending_policy}")
     for _ in range(200):
         costs = [randomizer.randint(1, 20) for _ in range(randomizer.randint(1, 30))]
         budget = randomizer.randint(max(costs), max(costs) * 5)
@@ -1481,7 +1481,7 @@ def test_oldest_policy_matches_randomized_reference(
                 planning_window=window,
                 max_batch_samples=max_samples,
                 max_padding_ratio=max_padding_ratio,
-                oldest_policy=oldest_policy,  # type: ignore[arg-type]
+                oldest_pending_policy=oldest_pending_policy,  # type: ignore[arg-type]
             )
         ]
 
@@ -1492,7 +1492,7 @@ def test_oldest_policy_matches_randomized_reference(
             window=window,
             max_samples=max_samples,
             max_padding_ratio=max_padding_ratio,
-            oldest_policy=oldest_policy,
+            oldest_pending_policy=oldest_pending_policy,
         )
 
 
@@ -1571,7 +1571,7 @@ def _reference_plans(
     window: int,
     max_samples: int | None,
     max_padding_ratio: float = 0.2,
-    oldest_policy: str = "singleton",
+    oldest_pending_policy: str = "singleton",
 ) -> list[list[int]]:
     pending: list[tuple[int, _Record]] = []
     source = iter(enumerate(costs))
@@ -1617,7 +1617,7 @@ def _reference_plans(
             oldest_record = next(
                 record for arrival, record in pending if arrival == oldest_arrival
             )
-            if oldest_policy == "include":
+            if oldest_pending_policy == "include":
                 containing_oldest = [
                     candidate
                     for candidate in candidates
@@ -1630,7 +1630,7 @@ def _reference_plans(
                     )
                 else:
                     selected = _reference_single(oldest_arrival, oldest_record)
-            elif oldest_policy == "singleton":
+            elif oldest_pending_policy == "singleton":
                 selected = _reference_single(oldest_arrival, oldest_record)
         selected_arrivals = {arrival for arrival, _record in selected[0]}
         pending = [item for item in pending if item[0] not in selected_arrivals]
