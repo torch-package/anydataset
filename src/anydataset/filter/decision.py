@@ -460,7 +460,11 @@ class _LiveDecisionSelection:
 
     def contains(self, universe_index: int) -> bool | None:
         self._ensure_open()
-        position = _position(universe_index, len(self.universe))
+        position = operator.index(universe_index)
+        if 0 <= position < self._covered:
+            offset = bisect_left(self._indices, position)
+            return offset < len(self._indices) and self._indices[offset] == position
+        position = _position(position, len(self.universe))
         self._refresh()
         if position >= self._covered:
             return None

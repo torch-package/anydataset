@@ -412,8 +412,10 @@ lease。**方法名语义全局统一**：`open()` 表示固定视图、`open_li
 
 ### 增长视图语义
 
-`open_live()` 返回的 dataset 在每次读取前重新检查 catalog，发现新 revision 就追加新
-segment（只增不减，不重放旧段），并在 catalog sealed 后冻结长度。
+`open_live()` 返回的 dataset 在查询长度、等待新位置或观察 segment 元数据时重新检查
+catalog，发现新 revision 就追加新 segment（只增不减，不重放旧段），并在 catalog sealed
+后冻结长度。已经落在 committed prefix 内的正向 index 直接读取，不为每条样本重复读取
+catalog。
 
 - `__len__`：返回**当前已提交长度**，不阻塞；长度随 producer 提交增长。
 - `__getitem__(index)`：index 在当前已提交前缀内时直接返回；超出已提交前缀时，发出
@@ -423,7 +425,7 @@ segment（只增不减，不重放旧段），并在 catalog sealed 后冻结长
   wait 再进入稳定读取。
 - 等待期间轮询 `catalog.json` 的 revision；producer 失败或退出后等待语义由调用方的
   `timeout` 控制，避免无限挂起。
-- `close()` 释放已打开 segment readers；不等待 producer。
+- `close()` 释放有界 segment store pool 中已打开的 readers；不等待 producer。
 
 与固定视图一样，`open_live()` 校验 catalog 的 `dataset_id`、`split`、provenance 和 schema
 identity，读取端永不看到未 commit 的私有 fragment。
@@ -487,6 +489,13 @@ canonical store 并记录其全局 `[start, stop)` 范围。每个 segment 只�
 `0..latest`。root 或 catalog 缺失是合法的空前缀，打开它不创建目录、catalog、provider、
 writer 或 lock。
 
+固定和增长 reader 都只根据 catalog 建立 lazy segment 路由；打开 catalog 不等于打开每个
+delta store。实际访问某个 segment 时才校验并打开其 canonical store，reader 通过内部 LRU
+同时保留至多 8 个 store，淘汰时关闭 manifest、payload 和 retained-file lease。因此文件
+句柄和已提交 segment 总数无关；一个包含数万个 segment 的 catalog 不会在线性占用 FD。
+catalog identity 在打开时校验，具体 delta store 的 manifest、provenance、sample count 和
+views 在该 segment 首次访问时显式校验。
+
 segment layout 使用 catalog schema version 2；version 1 catalog 显式拒绝并要求重新生成，
 不通过路径别名或类型别名静默读取。
 
@@ -521,8 +530,9 @@ consumer opened after revision 2 -> fixed logical dataset [0, 127381)
   普通 map-style source 在完整 commit 后同样按 fixed+sealed 处理；只有显式
   `sealed=False` 的 source 才保持可追加。
 - 固定视图 `open()` 固定选中的 catalog revision，之后追加的 revision 对已打开 dataset
-  不可见，也不需要同步；增长视图 `open_live()` 在每次读取前观察新 revision。两个入口
-  都从不接受 provider 或 device；`status()` 只检查已提交前缀，从不构造 provider。
+  不可见，也不需要同步；增长视图 `open_live()` 在长度查询、等待或越过当前 watermark 时
+  观察新 revision。两个入口都从不接受 provider 或 device；`status()` 只检查已提交前缀，
+  从不构造 provider。
 
 ### Identity
 

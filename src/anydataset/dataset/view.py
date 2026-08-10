@@ -747,12 +747,13 @@ class _AppendOnlyProjectedSelection:
     def universe(self) -> DatasetUniverse:
         return self._universe
 
-    def _refresh(self) -> None:
+    def _refresh(self, *, limit: int | None = None) -> None:
         with self._lock:
             source_count = len(self.source.universe)
             target_count = len(self.universe)
-            limit = min(source_count, target_count)
-            while self._validated < limit:
+            available = min(source_count, target_count)
+            validation_stop = available if limit is None else min(available, limit)
+            while self._validated < validation_stop:
                 position = self._validated
                 source_id = self.source.universe.sample_id(position)
                 target_id = self.universe.sample_id(position)
@@ -762,6 +763,8 @@ class _AppendOnlyProjectedSelection:
                         f"position {position}: {source_id!r} != {target_id!r}."
                     )
                 self._validated += 1
+            if limit is not None:
+                return
             source_sealed = _sealed(
                 self.source.universe.dataset,
                 "projection source universe",
@@ -782,8 +785,11 @@ class _AppendOnlyProjectedSelection:
                 )
 
     def contains(self, universe_index: int) -> bool | None:
-        position = _position(universe_index, len(self.universe))
-        self._refresh()
+        position = operator.index(universe_index)
+        if 0 <= position < self._validated:
+            return self.source.contains(position)
+        position = _position(position, len(self.universe))
+        self._refresh(limit=position + 1)
         if position >= self._validated:
             return None
         return self.source.contains(position)

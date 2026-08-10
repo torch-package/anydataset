@@ -1,0 +1,162 @@
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any, cast
+
+from anydataset.dataset.abc import MapStyleABC
+from anydataset.store.materialize import segments as segment_module
+from anydataset.store.materialize.segments import (
+    FixedSegmentDataset,
+    LiveSegmentDataset,
+    SegmentCatalog,
+    SegmentEntry,
+    open_live_segmented_dataset,
+    open_segmented_dataset,
+    write_catalog,
+)
+from anydataset.types import AudioReq, AudioView, Modality, Role, Sample, Schema
+
+
+_SCHEMA = cast(
+    Schema,
+    {
+        (Role.DEFAULT, Modality.AUDIO): AudioReq(
+            views=frozenset({AudioView.LONGCAT}),
+            meta=frozenset(),
+        )
+    },
+)
+_PROVENANCE = {"input_id": "source-v1"}
+
+
+class _ClosableSegmentStore(MapStyleABC):
+    def __init__(self, sample_id: str) -> None:
+        self._sample_id = sample_id
+        self.close_calls = 0
+
+    def __len__(self) -> int:
+        return 1
+
+    def __getitem__(self, index: int) -> Sample:
+        if index not in (0, -1):
+            raise IndexError(index)
+        return cast(Sample, {})
+
+    def sample_id(self, index: int) -> str:
+        if index not in (0, -1):
+            raise IndexError(index)
+        return self._sample_id
+
+    def cost_row(self, index: int) -> str:
+        return self.sample_id(index)
+
+    def close(self) -> None:
+        self.close_calls += 1
+        if self.close_calls > 1:
+            raise AssertionError("segment store must be closed exactly once")
+
+
+def test_segmented_readers_do_not_eagerly_open_large_catalogs(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    root = tmp_path / "output"
+    _write_catalog(root, 1200)
+
+    def fail_open(*args: Any, **kwargs: Any) -> Any:
+        del args, kwargs
+        raise AssertionError("catalog open must not open a physical segment store")
+
+    monkeypatch.setattr(segment_module, "_validate_segment_store", fail_open)
+    fixed = open_segmented_dataset(
+        root,
+        dataset_id="train",
+        split="train",
+        provenance=_PROVENANCE,
+        schema=_SCHEMA,
+    )
+    live = open_live_segmented_dataset(
+        root,
+        dataset_id="train",
+        split="train",
+        provenance=_PROVENANCE,
+        schema=_SCHEMA,
+    )
+    try:
+        assert isinstance(fixed, FixedSegmentDataset)
+        assert isinstance(live, LiveSegmentDataset)
+        assert len(fixed) == 1200
+        assert len(live) == 1200
+        assert len(live.segments) == 1200
+    finally:
+        fixed.close()
+        live.close()
+
+
+def test_segment_store_pool_bounds_resources_and_reuses_committed_prefix(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    root = tmp_path / "output"
+    _write_catalog(root, 12)
+    opened: list[_ClosableSegmentStore] = []
+
+    def open_store(path: Path, **kwargs: Any) -> Any:
+        del kwargs
+        store = _ClosableSegmentStore(path.name)
+        opened.append(store)
+        return store
+
+    catalog_reads = 0
+    original_load_catalog = segment_module.load_catalog
+
+    def counted_catalog(*args: Any, **kwargs: Any) -> Any:
+        nonlocal catalog_reads
+        catalog_reads += 1
+        return original_load_catalog(*args, **kwargs)
+
+    monkeypatch.setattr(segment_module, "_validate_segment_store", open_store)
+    monkeypatch.setattr(segment_module, "load_catalog", counted_catalog)
+    live = open_live_segmented_dataset(
+        root,
+        dataset_id="train",
+        split="train",
+        provenance=_PROVENANCE,
+        schema=_SCHEMA,
+    )
+    try:
+        assert catalog_reads == 1
+        for index in range(12):
+            assert live.sample_id(index)
+        assert len(opened) == 12
+        assert sum(store.close_calls == 0 for store in opened) == 8
+
+        catalog_reads = 0
+        assert live[0] == {}
+        assert live.cost_row(1)
+        assert catalog_reads == 0
+    finally:
+        live.close()
+
+    assert all(store.close_calls == 1 for store in opened)
+
+
+def _write_catalog(root: Path, count: int) -> None:
+    entries = tuple(
+        SegmentEntry(
+            revision=index,
+            start=index,
+            sample_count=1,
+            store_path=f"segments/{index:08d}-{index:012d}-{index + 1:012d}",
+        )
+        for index in range(count)
+    )
+    write_catalog(
+        root,
+        SegmentCatalog(
+            dataset_id="train",
+            split="train",
+            provenance=_PROVENANCE,
+            entries=entries,
+        ),
+    )

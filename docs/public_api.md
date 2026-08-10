@@ -138,6 +138,12 @@ sample prefix. Repeated explicit calls advance coverage. An optional logical
 `dataset_id` decouples catalog and universe identity from the physical
 `output_dir` basename.
 
+Both fixed and live committed-prefix readers route catalog entries through lazy
+segment datasets. Physical stores open only when a sample, lineage ID, or cost
+row in that segment is accessed, and an internal bounded LRU closes older store
+resources. Open file descriptors therefore scale with active readers rather
+than with the number of committed segments.
+
 `provider_id` is global operation provenance for the AnyTrain backend plus the
 AnyDataset adapter and semantic model recipe. It is unrelated to a sample,
 filter, or selection and is never sample metadata.

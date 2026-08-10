@@ -8,14 +8,17 @@ catalog prefix; live consumers re-read it and append newly committed segments.
 
 from __future__ import annotations
 
+import os
 import operator
 import time
 import warnings
 from bisect import bisect_right
-from collections.abc import Collection, Mapping, Sequence
+from collections import OrderedDict
+from collections.abc import Collection, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from threading import Lock
+from threading import Lock, RLock
 from types import TracebackType
 from typing import Any, cast
 
@@ -38,6 +41,7 @@ CATALOG_SCHEMA_VERSION = 2
 CATALOG_FILENAME = "catalog.json"
 SEGMENTS_DIRNAME = "segments"
 PRODUCER_LOCK_FILENAME = ".producer.lock"
+_MAX_OPEN_SEGMENT_STORES = 8
 
 
 @dataclass(frozen=True)
@@ -65,6 +69,177 @@ class SegmentCatalog:
         return 0 if not self.entries else self.entries[-1].stop
 
 
+@dataclass
+class _PooledStore:
+    dataset: StoreDataset
+    sample_count: int
+    borrowers: int = 0
+
+
+class _SegmentStorePool:
+    """Bound actual store resources independently of catalog segment count."""
+
+    def __init__(
+        self,
+        *,
+        dataset_id: str,
+        split: str | None,
+        provenance: Mapping[str, str],
+        views: tuple[tuple[Role, Modality, View], ...],
+        max_open_stores: int = _MAX_OPEN_SEGMENT_STORES,
+    ) -> None:
+        self.dataset_id = dataset_id
+        self.split = split
+        self.provenance = normalize_provenance(provenance)
+        self.views = views
+        self.max_open_stores = max_open_stores
+        self._pid = os.getpid()
+        self._stores: OrderedDict[Path, _PooledStore] = OrderedDict()
+        self._closed = False
+        self._lock = RLock()
+
+    @contextmanager
+    def borrow(self, path: Path, sample_count: int) -> Iterator[StoreDataset]:
+        self._reset_after_fork()
+        with self._lock:
+            self._ensure_open()
+            pooled = self._stores.get(path)
+            if pooled is None:
+                pooled = _PooledStore(
+                    dataset=_validate_segment_store(
+                        path,
+                        dataset_id=self.dataset_id,
+                        split=self.split,
+                        provenance=self.provenance,
+                        sample_count=sample_count,
+                        views=self.views,
+                    ),
+                    sample_count=sample_count,
+                )
+                self._stores[path] = pooled
+            elif pooled.sample_count != sample_count:
+                raise ValueError("Segment store sample_count changed between reads.")
+            pooled.borrowers += 1
+            self._stores.move_to_end(path)
+            self._evict()
+        try:
+            yield pooled.dataset
+        finally:
+            with self._lock:
+                pooled.borrowers -= 1
+                self._evict()
+
+    def universe_id(self, sample_count: int) -> str | None:
+        self._ensure_open()
+        return materialized_universe_id(
+            self.dataset_id,
+            self.split,
+            self.provenance,
+            sample_count,
+            self.views,
+        )
+
+    def close(self) -> None:
+        self._reset_after_fork()
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            stores = tuple(value.dataset for value in self._stores.values())
+            self._stores.clear()
+        _close_stores(stores)
+
+    def __getstate__(self) -> dict[str, Any]:
+        self._ensure_open()
+        return {
+            "dataset_id": self.dataset_id,
+            "split": self.split,
+            "provenance": self.provenance,
+            "views": self.views,
+            "max_open_stores": self.max_open_stores,
+        }
+
+    def __setstate__(self, state: Mapping[str, Any]) -> None:
+        self.__init__(
+            dataset_id=state["dataset_id"],
+            split=state["split"],
+            provenance=state["provenance"],
+            views=state["views"],
+            max_open_stores=state["max_open_stores"],
+        )
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    def _evict(self) -> None:
+        while len(self._stores) > self.max_open_stores:
+            evicted: _PooledStore | None = None
+            for path, candidate in self._stores.items():
+                if candidate.borrowers == 0:
+                    evicted = self._stores.pop(path)
+                    break
+            if evicted is None:
+                return
+            evicted.dataset.close()
+
+    def _reset_after_fork(self) -> None:
+        pid = os.getpid()
+        if pid == self._pid:
+            return
+        inherited = tuple(value.dataset for value in self._stores.values())
+        self._stores = OrderedDict()
+        self._lock = RLock()
+        self._pid = pid
+        _close_stores(inherited)
+
+    def _ensure_open(self) -> None:
+        if self._closed:
+            raise RuntimeError("Segment store pool is closed.")
+
+
+class _LazySegmentStore(MapStyleABC):
+    """A catalog-backed segment that opens its physical store on demand."""
+
+    def __init__(
+        self,
+        pool: _SegmentStorePool,
+        path: Path,
+        sample_count: int,
+    ) -> None:
+        self._pool = pool
+        self._path = path
+        self._sample_count = sample_count
+
+    def __len__(self) -> int:
+        return self._sample_count
+
+    def __getitem__(self, index: int) -> Sample:
+        with self._pool.borrow(self._path, self._sample_count) as dataset:
+            return dataset[index]
+
+    def __getitems__(self, indexes: Sequence[int]) -> list[Sample]:
+        with self._pool.borrow(self._path, self._sample_count) as dataset:
+            return dataset.__getitems__(indexes)
+
+    def sample_id(self, index: int) -> str:
+        with self._pool.borrow(self._path, self._sample_count) as dataset:
+            return dataset.sample_id(index)
+
+    def cost_row(self, index: int) -> Any:
+        with self._pool.borrow(self._path, self._sample_count) as dataset:
+            return dataset.cost_row(index)
+
+    def universe_id(self) -> str | None:
+        return self._pool.universe_id(self._sample_count)
+
+    def close(self) -> None:
+        # The owning segmented dataset closes the shared pool once.
+        return None
+
+
 class FixedSegmentDataset(SegmentedDataset):
     """A fixed map-style concatenation of immutable materialization segments."""
 
@@ -73,22 +248,22 @@ class FixedSegmentDataset(SegmentedDataset):
         *,
         root: Path,
         catalog: SegmentCatalog,
-        stores: tuple[StoreDataset, ...],
         views: tuple[tuple[Role, Modality, View], ...],
     ) -> None:
+        pool = _SegmentStorePool(
+            dataset_id=catalog.dataset_id,
+            split=catalog.split,
+            provenance=catalog.provenance,
+            views=views,
+        )
         segments = tuple(
-            DatasetSegment(
-                segment_id=f"materialized-{entry.revision}",
-                start=entry.start,
-                sample_count=entry.sample_count,
-                dataset=store,
-            )
-            for entry, store in zip(catalog.entries, stores)
+            _dataset_segment(root, entry, pool) for entry in catalog.entries
         )
         super().__init__(segments, sealed=catalog.sealed)
         self.root = root
         self.catalog = catalog
         self._views = views
+        self._pool = pool
 
     def universe_id(self) -> str | None:
         self._ensure_open()
@@ -99,6 +274,13 @@ class FixedSegmentDataset(SegmentedDataset):
             len(self),
             self._views,
         )
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        super().close()
+        self._pool.close()
+
 
 class LiveSegmentDataset(MapStyleABC):
     """A growing map-style concatenation of committed materialization segments.
@@ -131,12 +313,17 @@ class LiveSegmentDataset(MapStyleABC):
         self._timeout = timeout
         self._poll_interval = poll_interval
         self._segments: list[DatasetSegment] = []
-        self._stores: list[StoreDataset] = []
         self._stops: list[int] = []
         self._sample_count = 0
         self._sealed = False
         self._closed = False
         self._lock = Lock()
+        self._pool = _SegmentStorePool(
+            dataset_id=dataset_id,
+            split=split,
+            provenance=self._provenance,
+            views=self._views,
+        )
         self._refresh()
 
     @property
@@ -170,30 +357,9 @@ class LiveSegmentDataset(MapStyleABC):
                     raise ValueError(
                         "Materialization catalog prefix changed between live reads."
                     )
-                store = _validate_segment_store(
-                    _entry_path(self._root, entry),
-                    dataset_id=self._dataset_id,
-                    split=self._split,
-                    provenance=self._provenance,
-                    sample_count=entry.sample_count,
-                    views=self._views,
-                )
-                try:
-                    self._stores.append(store)
-                    self._segments.append(
-                        DatasetSegment(
-                            segment_id=f"materialized-{entry.revision}",
-                            start=entry.start,
-                            sample_count=entry.sample_count,
-                            dataset=store,
-                        )
-                    )
-                    self._stops.append(entry.stop)
-                    self._sample_count = entry.stop
-                except BaseException:
-                    self._stores.pop()
-                    store.close()
-                    raise
+                self._segments.append(_dataset_segment(self._root, entry, self._pool))
+                self._stops.append(entry.stop)
+                self._sample_count = entry.stop
             self._sealed = catalog.sealed
 
     def _wait_for(self, target: int) -> None:
@@ -250,11 +416,16 @@ class LiveSegmentDataset(MapStyleABC):
 
     def __getitem__(self, index: int) -> Sample:
         self._ensure_open()
-        self._refresh()
-        length = self._sample_count
         position = operator.index(index)
         if position < 0:
+            self._refresh()
+            length = self._sample_count
             position += length
+        elif position >= self._sample_count:
+            self._refresh()
+            length = self._sample_count
+        else:
+            length = self._sample_count
         if position < 0:
             raise IndexError("live segment index out of range")
         if position >= length:
@@ -271,11 +442,11 @@ class LiveSegmentDataset(MapStyleABC):
 
     def __getitems__(self, indexes: Sequence[int]) -> list[Sample]:
         self._ensure_open()
-        self._refresh()
+        raw = tuple(operator.index(index) for index in indexes)
+        if any(position < 0 or position >= self._sample_count for position in raw):
+            self._refresh()
         length = self._sample_count
-        positions = tuple(
-            self._normalize_position(index, length) for index in indexes
-        )
+        positions = tuple(self._normalize_position(index, length) for index in raw)
         if positions:
             self._wait_for(max(positions) + 1)
             self._refresh()
@@ -288,11 +459,16 @@ class LiveSegmentDataset(MapStyleABC):
 
     def sample_id(self, index: int) -> str:
         self._ensure_open()
-        self._refresh()
-        length = self._sample_count
         position = operator.index(index)
         if position < 0:
+            self._refresh()
+            length = self._sample_count
             position += length
+        elif position >= self._sample_count:
+            self._refresh()
+            length = self._sample_count
+        else:
+            length = self._sample_count
         if position < 0 or position >= length:
             raise IndexError("live segment index out of range")
         segment, local_index = self._locate_position(position)
@@ -309,11 +485,16 @@ class LiveSegmentDataset(MapStyleABC):
 
     def cost_row(self, index: int) -> Any:
         self._ensure_open()
-        self._refresh()
-        length = self._sample_count
         position = operator.index(index)
         if position < 0:
+            self._refresh()
+            length = self._sample_count
             position += length
+        elif position >= self._sample_count:
+            self._refresh()
+            length = self._sample_count
+        else:
+            length = self._sample_count
         if position < 0 or position >= length:
             raise IndexError("live segment index out of range")
         segment, local_index = self._locate_position(position)
@@ -340,15 +521,7 @@ class LiveSegmentDataset(MapStyleABC):
         if self._closed:
             return
         self._closed = True
-        error: BaseException | None = None
-        for store in reversed(self._stores):
-            try:
-                store.close()
-            except BaseException as exc:
-                if error is None:
-                    error = exc
-        if error is not None:
-            raise error
+        self._pool.close()
 
     def __enter__(self) -> LiveSegmentDataset:
         self._ensure_open()
@@ -578,26 +751,9 @@ def open_segmented_dataset(
             split=split,
             provenance=normalize_provenance(provenance),
         )
-    stores: list[StoreDataset] = []
-    try:
-        for entry in catalog.entries:
-            store = _validate_segment_store(
-                _entry_path(path, entry),
-                dataset_id=dataset_id,
-                split=split,
-                provenance=provenance,
-                sample_count=entry.sample_count,
-                views=views,
-            )
-            stores.append(store)
-    except BaseException:
-        for store in stores:
-            store.close()
-        raise
     return FixedSegmentDataset(
         root=path,
         catalog=catalog,
-        stores=tuple(stores),
         views=views,
     )
 
@@ -728,6 +884,35 @@ def _validate_segment_store(
     except BaseException:
         dataset.close()
         raise
+
+
+def _dataset_segment(
+    root: Path,
+    entry: SegmentEntry,
+    pool: _SegmentStorePool,
+) -> DatasetSegment:
+    return DatasetSegment(
+        segment_id=f"materialized-{entry.revision}",
+        start=entry.start,
+        sample_count=entry.sample_count,
+        dataset=_LazySegmentStore(
+            pool,
+            _entry_path(root, entry),
+            entry.sample_count,
+        ),
+    )
+
+
+def _close_stores(stores: Sequence[StoreDataset]) -> None:
+    error: BaseException | None = None
+    for store in reversed(stores):
+        try:
+            store.close()
+        except BaseException as exc:
+            if error is None:
+                error = exc
+    if error is not None:
+        raise error
 
 
 def _entry_path(root: Path, entry: SegmentEntry) -> Path:
