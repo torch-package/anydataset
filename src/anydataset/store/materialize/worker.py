@@ -5,7 +5,7 @@ import traceback
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import Any, Protocol, cast
 
 from ..._runtime.logging import (
     use_run_logs_dir,
@@ -23,28 +23,42 @@ from ..._runtime.parallel import (
 from ..._runtime.progress import Progress, ProgressWriter, put_progress
 from ...dataset.batching import CostBatching
 from ...runtime import Runtime
-from ...types.item import Role, Schema, View
 from .types import MaterializerProvider
 from ..part.commit import commit_fragment_part, store_fragments
 
-if TYPE_CHECKING:
-    from .materializer import MaterializerWorker
-
 DatasetFactory = Callable[[], Any]
 ProviderFactory = Callable[[str], MaterializerProvider]
-MaterializerMode = Literal["view", "modality", "sample"]
+
+
+class WorkerMaterializer(Protocol):
+    @property
+    def dataset_id(self) -> str: ...
+
+    def write_batches(
+        self,
+        provider: MaterializerProvider,
+        *,
+        dataset_factory: DatasetFactory,
+        sample_count: int,
+        use_map_style_loader: bool,
+        completed_indexes: Sequence[int] | None,
+        sample_indexes: Sequence[int],
+        fragments_dir: Path,
+        expected: int,
+        progress: ProgressWriter[object],
+        worker_id: int,
+        performance: PipelineWorkerStats | None = None,
+        on_fragment_complete: Callable[[tuple[int, ...]], None] | None = None,
+    ) -> None: ...
 
 
 @dataclass(frozen=True)
 class WorkerConfig:
-    output_dir: Path
-    dataset_id: str
     split: str | None
     provenance: Mapping[str, str]
     max_shard_samples: int
     max_shard_bytes: int | None
     batch_size: int
-    costs: Sequence[int] | Callable[[Any], int] | None
     cost_name: str
     max_batch_memory: int | None
     cost_batching: CostBatching
@@ -54,11 +68,6 @@ class WorkerConfig:
     prefetch_factor: int | None
     write_workers: int
     write_prefetch: int | None
-    keep_schema: Schema | None
-    output: View | None
-    schema: Schema | None
-    roles: frozenset[Role] | None
-    mode: MaterializerMode
     runtime: Runtime
     use_map_style_loader: bool
     completed_indexes: Sequence[int] | None
@@ -94,6 +103,7 @@ class _FragmentReporter:
 
 def materialize_worker(
     config: WorkerConfig,
+    materializer: WorkerMaterializer,
     dataset_factory: DatasetFactory,
     provider_factory: ProviderFactory,
     progress: ProgressWriter[object],
@@ -151,7 +161,6 @@ def materialize_worker(
                 performance.setup_seconds = time.perf_counter() - setup_started
             performance.operation_name = type(provider).__name__
             logger.info("loaded provider on %s", config.device)
-            materializer = worker_materializer(config)
             logger.info("starting materialization on %s", config.device)
             materializer.write_batches(
                 provider,
@@ -246,52 +255,6 @@ def materialize_worker(
             )
             restore_environment(env)
         logger.info("finished shard %s", config.shard_id)
-
-
-def worker_materializer(config: WorkerConfig) -> MaterializerWorker:
-    from .materializer import (
-        MaterializerWorker,
-        ModalityMaterializer,
-        SampleMaterializer,
-        ViewMaterializer,
-    )
-
-    options: dict[str, Any] = {
-        "output_dir": config.output_dir,
-        "dataset_id": config.dataset_id,
-        "split": config.split,
-        "input_id": config.provenance.get("input_id"),
-        "provider_id": config.provenance.get("provider_id"),
-        "max_shard_samples": config.max_shard_samples,
-        "max_shard_bytes": config.max_shard_bytes,
-        "batch_size": config.batch_size,
-        "costs": config.costs,
-        "cost_name": config.cost_name,
-        "max_batch_memory": config.max_batch_memory,
-        "cost_batching": config.cost_batching,
-        "work_metrics": config.work_metrics,
-        "fragment_samples": config.fragment_samples,
-        "num_workers": config.num_workers,
-        "prefetch_factor": config.prefetch_factor,
-        "write_workers": config.write_workers,
-        "write_prefetch": config.write_prefetch,
-        "keep_schema": config.keep_schema,
-        "output": config.output,
-        "schema": config.schema,
-        "runtime": config.runtime,
-    }
-    if config.mode == "modality":
-        materializer = ModalityMaterializer(
-            **options,
-            roles=config.roles,
-        )
-    elif config.mode == "sample":
-        materializer = SampleMaterializer(**options)
-    elif config.mode == "view":
-        materializer = ViewMaterializer(**options)
-    else:
-        raise ValueError(f"Unsupported materializer mode: {config.mode!r}.")
-    return MaterializerWorker(materializer)
 
 
 def shard_missing_count(indexes: Sequence[int], num_shards: int, shard_id: int) -> int:

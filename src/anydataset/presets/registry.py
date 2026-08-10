@@ -3,13 +3,18 @@ from __future__ import annotations
 from dataclasses import dataclass
 from importlib import import_module
 from types import ModuleType
-from typing import TYPE_CHECKING, Any, Callable, cast
+from typing import TYPE_CHECKING, Any, Callable, Protocol, cast
 
-from ..types import Preset, Spec
+from ..types._spec import Spec
+from ..types.item import Transforms
 
 if TYPE_CHECKING:
     from ..dataset.abc import AnyDataset
-    from ..types.item import Transforms
+
+
+class _Preset(Protocol):
+    @property
+    def value(self) -> str: ...
 
 
 @dataclass(frozen=True)
@@ -18,27 +23,24 @@ class _PresetRegistration:
     dataset_type: str
 
 
-_PRESETS = {
-    Preset.MNIST: _PresetRegistration("mnist", "MNIST"),
-    Preset.CIFAR10: _PresetRegistration("cifar10", "CIFAR10"),
-    Preset.FLEURS: _PresetRegistration("fleurs", "Fleurs"),
-    Preset.LIBRISPEECH_ASR: _PresetRegistration(
+_PRESETS: dict[str, _PresetRegistration] = {
+    "mnist": _PresetRegistration("mnist", "MNIST"),
+    "cifar10": _PresetRegistration("cifar10", "CIFAR10"),
+    "fleurs": _PresetRegistration("fleurs", "Fleurs"),
+    "librispeech_asr": _PresetRegistration(
         "librispeech_asr",
         "LibriSpeechASR",
     ),
-    Preset.COMMON_VOICE: _PresetRegistration("common_voice", "CommonVoice"),
-    Preset.ESC50: _PresetRegistration("esc50", "ESC50"),
-    Preset.NSYNTH: _PresetRegistration("nsynth", "NSynth"),
-    Preset.FSD50K: _PresetRegistration("fsd50k", "FSD50K"),
-    Preset.WMT19: _PresetRegistration("wmt19", "WMT19"),
+    "common_voice": _PresetRegistration("common_voice", "CommonVoice"),
+    "esc50": _PresetRegistration("esc50", "ESC50"),
+    "nsynth": _PresetRegistration("nsynth", "NSynth"),
+    "fsd50k": _PresetRegistration("fsd50k", "FSD50K"),
+    "wmt19": _PresetRegistration("wmt19", "WMT19"),
 }
 
-if set(_PRESETS) != set(Preset):
-    raise RuntimeError("Preset registry must contain every Preset member.")
 
-
-def preset_spec(
-    preset: Preset,
+def _preset_spec(
+    preset: _Preset,
     split: str | None = None,
     **load_options: Any,
 ) -> Spec:
@@ -47,8 +49,8 @@ def preset_spec(
     return create_spec(split=split, **load_options)
 
 
-def create_map_preset(
-    preset: Preset,
+def _create_map_preset(
+    preset: _Preset,
     split: str | None = None,
     transforms: Transforms | None = None,
     **load_options: Any,
@@ -62,15 +64,19 @@ def create_map_preset(
 
 
 def _load(preset: Preset) -> tuple[_PresetRegistration, ModuleType]:
-    registration = _PRESETS.get(preset)
+    registration = _PRESETS.get(preset.value)
     if registration is None:
         raise ValueError(f"Unsupported preset: {preset!r}.")
     return registration, import_module(f".{registration.module}", __package__)
 
 
-def load_export(name: str) -> Any:
+def _load_export(name: str) -> Any:
     for registration in _PRESETS.values():
         if registration.dataset_type == name:
             module = import_module(f".{registration.module}", __package__)
             return getattr(module, name)
     raise AttributeError(f"module 'anydataset.presets' has no attribute {name!r}")
+
+
+def _preset_values() -> frozenset[str]:
+    return frozenset(_PRESETS)

@@ -2,10 +2,9 @@ from __future__ import annotations
 
 from enum import StrEnum, auto
 
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
-if TYPE_CHECKING:
-    from . import Spec
+from ._spec import Spec
 
 
 class Preset(StrEnum):
@@ -20,6 +19,16 @@ class Preset(StrEnum):
     WMT19 = auto()
 
     def spec(self, split: str | None = None, **load_options: Any) -> Spec:
-        from ..presets.registry import preset_spec
+        from ..presets.registry import _preset_spec
 
-        return preset_spec(self, split=split, **load_options)
+        return _preset_spec(self, split=split, **load_options)
+
+
+def _validate_preset_registry() -> None:
+    from ..presets.registry import _preset_values
+
+    if _preset_values() != frozenset(preset.value for preset in Preset):
+        raise RuntimeError("Preset registry must contain every Preset member.")
+
+
+_validate_preset_registry()

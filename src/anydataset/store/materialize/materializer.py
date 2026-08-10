@@ -3,7 +3,7 @@ from __future__ import annotations
 import os
 import time
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from itertools import islice
 from pathlib import Path
 from threading import Lock, Thread
@@ -1821,19 +1821,29 @@ class ViewMaterializer:
         master_addr = os.environ.get("MASTER_ADDR", "127.0.0.1")
         master_port = os.environ.get("MASTER_PORT", free_port())
         worker_completed_indexes = () if use_map_style_loader else completed_indexes
+        worker_materializer = MaterializerWorker(
+            replace(
+                self,
+                fragment_samples=fragment_samples,
+                input_id_factory=None,
+            )
+        )
+        validate_process_value(
+            "materializer",
+            worker_materializer,
+            context="multi-device materialization",
+            start_method=self.runtime.process_start_method,
+        )
         workers = [
             context.Process(
                 target=materialize_worker,
                 args=(
                     WorkerConfig(
-                        output_dir=Path(self.output_dir),
-                        dataset_id=self._dataset_id,
                         split=self.split,
                         provenance=self._provenance,
                         max_shard_samples=self.max_shard_samples,
                         max_shard_bytes=self.max_shard_bytes,
                         batch_size=self.batch_size,
-                        costs=self.costs,
                         cost_name=self.cost_name,
                         max_batch_memory=self.max_batch_memory,
                         cost_batching=self.cost_batching,
@@ -1843,11 +1853,6 @@ class ViewMaterializer:
                         prefetch_factor=self.prefetch_factor,
                         write_workers=self.write_workers,
                         write_prefetch=self.write_prefetch,
-                        keep_schema=self.keep_schema,
-                        output=self.output,
-                        schema=self.schema,
-                        roles=self._materializer_roles,
-                        mode=self._materializer_mode,
                         runtime=self.runtime,
                         use_map_style_loader=use_map_style_loader,
                         completed_indexes=worker_completed_indexes,
@@ -1865,6 +1870,7 @@ class ViewMaterializer:
                         finalize=finalize,
                         report_fragments=on_fragment_complete is not None,
                     ),
+                    worker_materializer,
                     dataset_factory,
                     provider_factory,
                     progress,

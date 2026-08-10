@@ -5,11 +5,11 @@ from pathlib import Path
 from typing import Any
 
 from ..._runtime.sharding import iter_map_style_shard
-from ... import types
+from ...types import Spec
 
 
 class HuggingFaceSource:
-    def prepare(self, spec: types.Spec, cache_path: Path) -> Any:
+    def prepare(self, spec: Spec, cache_path: Path) -> Any:
         return _prepare_hf(spec, cache_path)
 
     def iter_shard(
@@ -23,7 +23,7 @@ class HuggingFaceSource:
 
 
 class HuggingFaceDiskSource:
-    def prepare(self, spec: types.Spec, cache_path: Path) -> Any:
+    def prepare(self, spec: Spec, cache_path: Path) -> Any:
         return _prepare_hf_disk(spec)
 
     def iter_shard(
@@ -36,7 +36,7 @@ class HuggingFaceDiskSource:
         yield from iter_map_style_shard(dataset, num_shards, shard_id)
 
 
-def _prepare_hf(spec: types.Spec, cache_path: Path) -> Any:
+def _prepare_hf(spec: Spec, cache_path: Path) -> Any:
     try:
         from datasets import load_dataset
     except ImportError as exc:
@@ -66,7 +66,7 @@ def _prepare_hf(spec: types.Spec, cache_path: Path) -> Any:
     )
 
 
-def _prepare_hf_disk(spec: types.Spec) -> Any:
+def _prepare_hf_disk(spec: Spec) -> Any:
     try:
         from datasets import DatasetDict, load_from_disk
     except ImportError as exc:

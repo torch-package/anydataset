@@ -9,9 +9,9 @@ from typing import Literal
 from ..._validation import validate_path_segment
 from ...types.item import Modality, Role, View
 from .._refs import validate_entry_ref, view_path
+from .._discovery import read_store_views
 from ..manifest.io import read_view_manifest
 from ..paths import view_shard_path
-from ..reader import read_store_views
 
 IntegrityLevel = Literal["fast", "normal", "full"]
 _EXPECTED_KEYS_MEMORY_LIMIT = 65_536

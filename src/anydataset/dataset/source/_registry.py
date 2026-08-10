@@ -1,13 +1,26 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Collection
-from typing import ClassVar
+from dataclasses import dataclass
+from importlib import import_module
+from typing import ClassVar, cast
 
 from ..._source_identity import register_source_identity
 from ...types import Source, SourceKey, source_key
 from .protocol import DatasetSource
 
 DatasetSourceFactory = Callable[[], DatasetSource]
+
+
+@dataclass(frozen=True)
+class _LazySourceFactory:
+    module: str
+    name: str
+
+    def __call__(self) -> DatasetSource:
+        module = import_module(self.module, __package__)
+        source_type = getattr(module, self.name)
+        return cast(DatasetSource, source_type())
 
 
 class SourceFactory:
@@ -69,24 +82,30 @@ def source_exists(source: SourceKey) -> bool:
 
 
 def _register_builtin_sources() -> None:
-    from .hf_files import HuggingFaceFilesSource
-    from .huggingface import HuggingFaceDiskSource, HuggingFaceSource
-    from .sharded_csv import ShardedCsvSource
-    from .store import StoreSource
-    from .tsv import TsvSource
-
-    SourceFactory.register(Source.HF, HuggingFaceSource)
-    SourceFactory.register(Source.HF_DISK, HuggingFaceDiskSource)
-    SourceFactory.register(Source.HF_FILES, HuggingFaceFilesSource)
+    SourceFactory.register(
+        Source.HF,
+        _LazySourceFactory(".huggingface", "HuggingFaceSource"),
+    )
+    SourceFactory.register(
+        Source.HF_DISK,
+        _LazySourceFactory(".huggingface", "HuggingFaceDiskSource"),
+    )
+    SourceFactory.register(
+        Source.HF_FILES,
+        _LazySourceFactory(".hf_files", "HuggingFaceFilesSource"),
+    )
     SourceFactory.register(
         Source.STORE,
-        StoreSource,
+        _LazySourceFactory(".store", "StoreSource"),
         operational_load_options=("file_mode",),
     )
-    SourceFactory.register("sharded_csv", ShardedCsvSource)
+    SourceFactory.register(
+        "sharded_csv",
+        _LazySourceFactory(".sharded_csv", "ShardedCsvSource"),
+    )
     SourceFactory.register(
         "tsv",
-        TsvSource,
+        _LazySourceFactory(".tsv", "TsvSource"),
         operational_load_options=("root_field",),
     )
 

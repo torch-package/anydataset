@@ -22,8 +22,6 @@ from anydataset.provider.longcat import LongCatProvider
 from anydataset.provider_service import (
     ProviderServer,
     RemoteProvider,
-    _ProviderCommand,
-    _request,
 )
 from anydataset.types import (
     AudioItem,
@@ -35,14 +33,8 @@ from anydataset.types import (
 
 @dataclass(frozen=True)
 class LongCatFactory:
-    cache_dir: Path
-
     def __call__(self, device: str) -> LongCatProvider:
-        return LongCatProvider(
-            cache_dir=self.cache_dir,
-            device=device,
-            local_files_only=True,
-        )
+        return LongCatProvider(device=device)
 
 
 def main() -> None:
@@ -56,7 +48,7 @@ def main() -> None:
         )
     }
     batch = audio_batch(*views[AudioView.WAVEFORM], size=args.batch_size)
-    factory = LongCatFactory(args.cache_dir)
+    factory = LongCatFactory()
 
     direct_load_start = time.perf_counter()
     provider = factory(args.device)
@@ -93,29 +85,16 @@ def main() -> None:
                 warmup=args.warmup,
                 repeats=args.repeats,
             )
-            connection_baseline = measure(
-                partial(
-                    _request,
-                    address,
-                    server.authkey,
-                    _ProviderCommand.PING,
-                    None,
-                ),
-                warmup=args.warmup,
-                repeats=args.repeats,
-            )
         finally:
             server.stop()
 
     remote_output = remote_result.pop("output")
-    connection_baseline.pop("output")
     if not outputs_equal(direct_output, remote_output):
         raise RuntimeError("Direct and remote LongCat outputs differ.")
     remote_overhead_ms = remote_result["median_ms"] - direct["median_ms"]
     report = {
         "audio": str(args.audio),
         "audio_seconds": views[AudioView.WAVEFORM][0].shape[-1] / sample_rate,
-        "cache_dir": str(args.cache_dir),
         "device": args.device,
         "batch_size": args.batch_size,
         "start_method": args.start_method,
@@ -127,7 +106,6 @@ def main() -> None:
         "remote": remote_result,
         "remote_overhead_ms": remote_overhead_ms,
         "remote_overhead_ratio": remote_overhead_ms / direct["median_ms"],
-        "connection_baseline": connection_baseline,
         "output_shapes": output_shapes(direct_output),
     }
     print(json.dumps(report, indent=2, sort_keys=True))
@@ -138,7 +116,6 @@ def parse_args() -> argparse.Namespace:
         description="Benchmark real LongCat calls through ProviderServer.",
     )
     parser.add_argument("--audio", type=Path, required=True)
-    parser.add_argument("--cache-dir", type=Path, required=True)
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--seconds", type=positive_float, default=2.0)
     parser.add_argument("--batch-size", type=positive_int, default=1)
@@ -149,8 +126,6 @@ def parse_args() -> argparse.Namespace:
     args = parser.parse_args()
     if not args.audio.is_file():
         parser.error(f"audio file does not exist: {args.audio}")
-    if not args.cache_dir.is_dir():
-        parser.error(f"cache directory does not exist: {args.cache_dir}")
     return args
 
 

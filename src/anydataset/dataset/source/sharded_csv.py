@@ -10,7 +10,13 @@ from ..._runtime.logging import write_warning
 from ..._runtime.sharding import validate_range, validate_shard
 from ..._validation import validate_path_segment
 from ...types import Spec
-from . import _tabular_parquet as tabular
+from ._tabular_parquet import (
+    ParquetPart,
+    ParquetPartsReader,
+    ensure_parts,
+    iter_part_shard,
+    validate_prepare_workers,
+)
 from .protocol import _validate_load_options
 
 
@@ -26,7 +32,7 @@ class _CsvShard:
     path: Path
 
 
-_CsvFile = tabular.ParquetPart
+_CsvFile = ParquetPart
 
 
 class ShardedCsvSource:
@@ -34,7 +40,7 @@ class ShardedCsvSource:
         _validate_load_options(spec, ("prepare_workers",), source="sharded_csv")
         prepare_workers = spec.load_options.get("prepare_workers")
         if prepare_workers is not None:
-            tabular.validate_prepare_workers(prepare_workers)
+            validate_prepare_workers(prepare_workers)
         dataset = _ShardedCsvDataset(
             Path(spec.path),
             split=spec.split,
@@ -64,20 +70,20 @@ class _ShardedCsvDataset:
         prepare_workers: int | None = None,
     ) -> None:
         if prepare_workers is not None:
-            tabular.validate_prepare_workers(prepare_workers)
+            validate_prepare_workers(prepare_workers)
         self.root = root
         self.split = split
         self.cache_path = cache_path
         self.prepare_workers = prepare_workers
         self._shards_cache: tuple[_CsvShard, ...] | None = None
-        self._reader: tabular.ParquetPartsReader | None = None
+        self._reader: ParquetPartsReader | None = None
         self._ignored_csv_warning_paths: set[Path] = set()
 
     def __getstate__(self) -> dict[str, Any]:
         state = dict(self.__dict__)
         reader = self._reader
         if reader is not None:
-            state["_reader"] = tabular.ParquetPartsReader(reader.parts)
+            state["_reader"] = ParquetPartsReader(reader.parts)
         return state
 
     def __setstate__(self, state: dict[str, Any]) -> None:
@@ -148,7 +154,7 @@ class _ShardedCsvDataset:
         shard_id: int,
     ) -> Iterator[tuple[int, CsvRow]]:
         # Prefer ``_read_parquet_group`` so callers can observe/wrap row-group IO.
-        yield from tabular.iter_part_shard(
+        yield from iter_part_shard(
             self._files(),
             num_shards=num_shards,
             shard_id=shard_id,
@@ -221,12 +227,12 @@ class _ShardedCsvDataset:
             )
         return paths
 
-    def _parts_reader(self) -> tabular.ParquetPartsReader:
+    def _parts_reader(self) -> ParquetPartsReader:
         if self._reader is not None:
             return self._reader
         if self.cache_path is None:
             raise ValueError("sharded_csv requires a source cache path.")
-        parts = tabular.ensure_parts(
+        parts = ensure_parts(
             self._csv_paths(),
             cache_path=self.cache_path,
             manifest_name=_CACHE_MANIFEST,
@@ -237,7 +243,7 @@ class _ShardedCsvDataset:
             progress_label="prepare sharded CSV",
             source_label="sharded CSV",
         )
-        self._reader = tabular.ParquetPartsReader(parts)
+        self._reader = ParquetPartsReader(parts)
         return self._reader
 
     def _read_parquet_group(

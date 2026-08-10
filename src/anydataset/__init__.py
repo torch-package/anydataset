@@ -1,7 +1,7 @@
 from ._version import __version__
 from .cache import anydataset_home
 from .dataset.abc import AnyDataset, IterableAnyDataset
-from .dataset.source import register_source
+from .dataset.source.registry import register_source
 from .filter import FilterRule
 from .types import Lang, Preset, Source, Spec, remap_lang
 from .resolver import resolve_dataset

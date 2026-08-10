@@ -15,8 +15,6 @@ from queue import Empty
 from types import TracebackType
 from typing import Any, Protocol, TypeVar, cast
 
-from .parallel import ProcessHandle
-
 _PROGRESS_INTERVAL = 1.0
 _NON_INTERACTIVE_PROGRESS_INTERVAL = 10.0
 ItemT = TypeVar("ItemT")
@@ -35,6 +33,11 @@ class _ProgressBar(Protocol):
 
 class ProgressWriter(Protocol[MessageT]):
     def put(self, message: MessageT, /) -> Any: ...
+
+
+class _ProcessHandle(Protocol):
+    @property
+    def exitcode(self) -> int | None: ...
 
 
 @dataclass(frozen=True)
@@ -94,7 +97,7 @@ def iter_with_progress(
 
 
 def watch_workers(
-    workers: Sequence[ProcessHandle],
+    workers: Sequence[_ProcessHandle],
     progress: multiprocessing.Queue,
     *,
     desc: str,
@@ -271,7 +274,7 @@ class ProgressDashboard:
         return max(0, self.total - self.initial)
 
 
-def _dead_worker(workers: Sequence[ProcessHandle]) -> bool:
+def _dead_worker(workers: Sequence[_ProcessHandle]) -> bool:
     return any(worker.exitcode not in (None, 0) for worker in workers)
 
 

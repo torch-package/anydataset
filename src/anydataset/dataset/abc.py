@@ -24,12 +24,12 @@ from ..types.item import Modality, Role, View
 from ..resolver import resolve_dataset, split_name_and_split
 from ._ddp import minimum_rank_length
 from ._shuffle import index_groups, shuffle_index_groups
+from .loading import LoadingPlan
 
 if TYPE_CHECKING:
     from ..cache import CacheManager
     from ..types.item import Sample, Schema, Transforms
-    from .loading import LoadingPlan
-    from .source import DatasetSource
+    from .source.protocol import DatasetSource
     from torch.utils.data import DataLoader, Sampler
 
 
@@ -53,6 +53,11 @@ class _IndexedRange(Protocol):
 
 class _RuntimeSharded(Protocol):
     def iter_runtime_shard(self, shard: Shard) -> Iterator[Sample]: ...
+
+
+@runtime_checkable
+class _StoreViewsSource(Protocol):
+    views: tuple[tuple[Role, Modality, View], ...] | None
 
 
 class _DatasetOperations:
@@ -282,8 +287,6 @@ class MapStyleABC(_DatasetOperations, Dataset, ABC):
     def loading(self, preset: str = "sequential") -> LoadingPlan:
         """Return a configurable loading plan builder for this dataset."""
 
-        from .loading import LoadingPlan
-
         return LoadingPlan.create(self, preset=preset)
 
     def cost_row(self, index: int) -> Any:
@@ -413,11 +416,9 @@ class AnyDataset(_Base, MapStyleABC):
     ) -> tuple[tuple[Role, Modality, View], ...] | None:
         if self.spec.source != Source.STORE:
             return None
-        from .source.store import StoreSource
-
         source = self.source
-        if not isinstance(source, StoreSource):
-            raise TypeError("store datasets require StoreSource.")
+        if not isinstance(source, _StoreViewsSource):
+            raise TypeError("store datasets require a source with selected views.")
         return source.views
 
     @classmethod
@@ -442,7 +443,7 @@ class AnyDataset(_Base, MapStyleABC):
             raise TypeError("file_mode must be a string.")
         if file_mode not in {"path", "bytes"}:
             raise ValueError("file_mode must be 'path' or 'bytes'.")
-        from .source.store import StoreSource
+        from .source._registry import create_source
 
         load_options: dict[str, object] = {}
         if legacy_policy != "reject":
@@ -460,7 +461,11 @@ class AnyDataset(_Base, MapStyleABC):
             ),
             transforms=transforms,
         )
-        dataset._source = StoreSource(views)
+        source = create_source(Source.STORE)
+        if not isinstance(source, _StoreViewsSource):
+            raise TypeError("store datasets require a source with selected views.")
+        source.views = views
+        dataset._source = source
         return dataset
 
     @classmethod
@@ -472,9 +477,9 @@ class AnyDataset(_Base, MapStyleABC):
         transforms: Transforms | None = None,
         **load_options: Any,
     ) -> AnyDataset:
-        from ..presets.registry import create_map_preset
+        from ..presets.registry import _create_map_preset
 
-        return create_map_preset(
+        return _create_map_preset(
             Preset(preset),
             split=split,
             transforms=transforms,

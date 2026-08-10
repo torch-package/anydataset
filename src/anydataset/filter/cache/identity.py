@@ -4,7 +4,7 @@ import hashlib
 import json
 from collections.abc import Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from typing_extensions import TypeGuard
 
@@ -18,13 +18,9 @@ from .generations import (
     filter_generation_lock_path,
 )
 from ..rules import rule_cache_key, rule_identity
+from ..types import _FilteredDatasetView, _Rule
 
-if TYPE_CHECKING:
-    from ..api import FilteredDataset, FilterRule
-
-    FilterBase = MapStyleABC
-else:
-    FilterBase = MapStyleABC
+FilterBase = MapStyleABC
 
 _FILTER_VIEW_SCHEMA_VERSION = 3
 
@@ -35,9 +31,9 @@ def filter_base(
     input_id: str | None = None,
     allow_logical: bool = False,
 ) -> FilterBase:
-    from ..api import FilteredDataset
-
-    if isinstance(dataset, (AnyDataset, StoreDataset, FilteredDataset)):
+    if isinstance(dataset, (AnyDataset, StoreDataset)):
+        return dataset
+    if isinstance(dataset, _FilteredDatasetView) and isinstance(dataset, MapStyleABC):
         return dataset
     if allow_logical and isinstance(dataset, MapStyleABC):
         if input_id is None and dataset_universe_id(dataset) is None:
@@ -175,7 +171,7 @@ def _store_selection(dataset: FilterBase) -> list[list[str]] | None:
 def metadata(
     identity: Mapping[str, Any],
     base_count: int,
-    rule: FilterRule,
+    rule: _Rule,
 ) -> dict[str, Any]:
     output = {
         "schema_version": 5,
@@ -199,7 +195,7 @@ def metadata(
 
 
 def filter_path(
-    rule: FilterRule,
+    rule: _Rule,
     identity: Mapping[str, Any],
 ) -> Path:
     return (
@@ -217,7 +213,7 @@ def filter_path(
 
 
 def filter_lock_path(
-    rule: FilterRule,
+    rule: _Rule,
     identity: Mapping[str, Any],
 ) -> Path:
     return filter_generation_lock_path(filter_path(rule, identity))
@@ -239,7 +235,5 @@ def _with_input_id(
     return identity
 
 
-def _is_filtered_dataset(dataset: object) -> TypeGuard[FilteredDataset]:
-    from ..api import FilteredDataset
-
-    return isinstance(dataset, FilteredDataset)
+def _is_filtered_dataset(dataset: object) -> TypeGuard[_FilteredDatasetView]:
+    return isinstance(dataset, _FilteredDatasetView)

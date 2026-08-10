@@ -6,7 +6,11 @@ from typing import Any
 
 from ..._validation import validate_path_segment
 from ...types import Spec
-from . import _tabular_parquet as tabular
+from ._tabular_parquet import (
+    ParquetPartsReader,
+    ensure_parts,
+    validate_prepare_workers,
+)
 from .protocol import _validate_load_options
 
 
@@ -25,7 +29,7 @@ class TsvSource:
         )
         prepare_workers = spec.load_options.get("prepare_workers")
         if prepare_workers is not None:
-            tabular.validate_prepare_workers(prepare_workers)
+            validate_prepare_workers(prepare_workers)
         dataset = _TsvDataset(
             Path(spec.path),
             split=spec.split,
@@ -64,7 +68,7 @@ class _TsvDataset:
         prepare_workers: int | None = None,
     ) -> None:
         if prepare_workers is not None:
-            tabular.validate_prepare_workers(prepare_workers)
+            validate_prepare_workers(prepare_workers)
         self.root = root
         self.split = split
         self.cache_path = cache_path
@@ -73,13 +77,13 @@ class _TsvDataset:
         self.root_field = root_field
         self.prepare_workers = prepare_workers
         self._sources_cache: tuple[tuple[Path, Path], ...] | None = None
-        self._reader: tabular.ParquetPartsReader | None = None
+        self._reader: ParquetPartsReader | None = None
 
     def __getstate__(self) -> dict[str, Any]:
         state = dict(self.__dict__)
         reader = self._reader
         if reader is not None:
-            state["_reader"] = tabular.ParquetPartsReader(reader.parts)
+            state["_reader"] = ParquetPartsReader(reader.parts)
         return state
 
     def __setstate__(self, state: dict[str, Any]) -> None:
@@ -179,13 +183,13 @@ class _TsvDataset:
         validate_path_segment("TSV split", self.split)
         return root / f"{self.split}.tsv"
 
-    def _parts_reader(self) -> tabular.ParquetPartsReader:
+    def _parts_reader(self) -> ParquetPartsReader:
         if self._reader is not None:
             return self._reader
         if self.cache_path is None:
             raise ValueError("tsv requires a source cache path.")
         paths = tuple(path for _root, path in self._sources())
-        parts = tabular.ensure_parts(
+        parts = ensure_parts(
             paths,
             cache_path=self.cache_path,
             manifest_name=_CACHE_MANIFEST,
@@ -196,7 +200,7 @@ class _TsvDataset:
             progress_label="prepare TSV",
             source_label="TSV",
         )
-        self._reader = tabular.ParquetPartsReader(parts)
+        self._reader = ParquetPartsReader(parts)
         return self._reader
 
 

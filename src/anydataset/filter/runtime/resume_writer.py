@@ -4,7 +4,7 @@ import time
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable, cast
+from typing import Callable, cast
 
 from ..._runtime.parallel import can_select_indexes, validate_process_value
 from ..._runtime.logging import write_event, write_info, write_warning
@@ -29,12 +29,10 @@ from ..cache.storage import MetricsWriter, PartitionWriter
 from ..types import (
     DatasetFactory,
     FilterChunkObserver,
+    _Rule,
     _FilterChunk,
     _FilterMetricsRow,
 )
-
-if TYPE_CHECKING:
-    from ..api import FilterRule
 
 
 _PROGRESS_STAGES = ("scan", "writer")
@@ -197,7 +195,7 @@ def _rate(total: int | float, elapsed: int | float) -> float:
 def write_partitions(
     path: Path,
     dataset: FilterBase,
-    rule: FilterRule,
+    rule: _Rule,
     *,
     cache_path: Path,
     metadata: Mapping[str, object],
@@ -302,7 +300,7 @@ def write_partitions(
 class _FilterResumeFragmentWriter:
     path: Path
     dataset: FilterBase
-    rule: FilterRule
+    rule: _Rule
     metrics: bool
     devices: tuple[str, ...]
     batch_size: int

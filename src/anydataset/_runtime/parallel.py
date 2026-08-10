@@ -30,8 +30,8 @@ from multiprocessing.context import (
 import torch
 from torch.utils.data import DataLoader, Dataset, IterableDataset, Sampler
 
-from ..dataset.abc import MapStyleABC
-from ..dataset.batching import CostBatching
+from ..dataset._map_style import _BatchDataset, _Growth
+from ..dataset.batching import CostBatching, _DataLoader
 from .logging import run_logs_dir, set_run_logs_dir
 from .resume import ComplementIndexes
 from .sharding import (
@@ -105,13 +105,13 @@ class MapStyleSampleIndexDataset(Dataset):
         return index, self.dataset[index]
 
 
-class CostAwareSampleIndexDataset(MapStyleABC):
+class CostAwareSampleIndexDataset(Dataset):
     """Expose indexed samples while delegating lightweight source costs."""
 
     def __init__(
         self,
         dataset_factory: DatasetFactory,
-        dataset: MapStyleABC | None = None,
+        dataset: _BatchDataset | None = None,
     ) -> None:
         self.dataset_factory = dataset_factory
         self._dataset = dataset
@@ -124,10 +124,10 @@ class CostAwareSampleIndexDataset(MapStyleABC):
         self._dataset = None
 
     @property
-    def dataset(self) -> MapStyleABC:
+    def dataset(self) -> _BatchDataset:
         if self._dataset is None:
             value = self.dataset_factory()
-            if not isinstance(value, MapStyleABC):
+            if not isinstance(value, _BatchDataset):
                 raise TypeError("cost-aware materialization requires MapStyleABC.")
             self._dataset = value
         return self._dataset
@@ -140,6 +140,26 @@ class CostAwareSampleIndexDataset(MapStyleABC):
 
     def cost_row(self, index: int) -> Any:
         return self.dataset.cost_row(index)
+
+    def refresh(self) -> _Growth | None:
+        return self.dataset.refresh()
+
+    def _shuffle(
+        self,
+        *,
+        shuffle: bool,
+        seed: int,
+        epoch: int,
+        num_replicas: int,
+        rank: int,
+    ) -> Iterator[Sequence[int]]:
+        yield from self.dataset._shuffle(
+            shuffle=shuffle,
+            seed=seed,
+            epoch=epoch,
+            num_replicas=num_replicas,
+            rank=rank,
+        )
 
 
 @dataclass(frozen=True)
@@ -366,7 +386,7 @@ def cost_aware_sample_index_loader(
     batching = CostBatching() if cost_batching is None else cost_batching
     if not isinstance(batching, CostBatching):
         raise TypeError("cost_batching must be CostBatching or None.")
-    if not isinstance(dataset, MapStyleABC):
+    if not isinstance(dataset, _BatchDataset):
         raise TypeError("cost-aware materialization requires MapStyleABC.")
     if sample_count is not None and len(dataset) != sample_count:
         raise ValueError("materialization sample_count changed before cost planning.")
@@ -390,7 +410,8 @@ def cost_aware_sample_index_loader(
         start_method=start_method,
     )
     del kwargs["batch_size"]
-    return indexed.dataloader(
+    return _DataLoader(
+        indexed,
         costs=costs,
         max_batch_memory=max_batch_memory,
         cost_aggregation=batching.cost_aggregation,

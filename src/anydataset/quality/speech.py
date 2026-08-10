@@ -7,7 +7,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from math import isfinite
 import unicodedata
-from typing import Any, Protocol
+from typing import Any, Protocol, cast
 
 import torch
 from torch import Tensor
@@ -31,6 +31,17 @@ class SpeechEvaluatorProtocol(Protocol):
         reference_text: str,
         **decode_options: Any,
     ) -> Mapping[str, object]:
+        raise NotImplementedError
+
+
+class _BatchSpeechEvaluatorProtocol(Protocol):
+    def call_batch(
+        self,
+        audios: Sequence[Any],
+        sample_rates: Sequence[int],
+        reference_texts: Sequence[str],
+        **decode_options: Any,
+    ) -> Sequence[Mapping[str, object]]:
         raise NotImplementedError
 
 
@@ -88,8 +99,38 @@ class SpeechQuality:
 
     def call_batch(self, samples: Sequence[Sample]) -> Sequence[FilterDecision]:
         if self.codec_provider is None:
-            return tuple(self._waveform_decision(sample) for sample in samples)
+            return self._waveform_decisions(samples)
         return self._codec_decisions(samples)
+
+    def _waveform_decisions(
+        self,
+        samples: Sequence[Sample],
+    ) -> tuple[FilterDecision, ...]:
+        states = [_SpeechState() for _sample in samples]
+        inputs: list[_EvaluationInput] = []
+
+        for sample_index, sample in enumerate(samples):
+            state = states[sample_index]
+            for role, item in _audio_items(sample):
+                state.audio_count += 1
+                audio, sample_rate, audio_warning = _waveform(item)
+                reference_text, text_warning = _reference_text(sample, role)
+                _record_audio_warning(state, role, audio_warning)
+                _record_text_warning(state, role, text_warning)
+                if audio_warning is not None or text_warning is not None:
+                    continue
+                inputs.append(
+                    _EvaluationInput(
+                        sample_index=sample_index,
+                        role=role,
+                        audio=audio,
+                        sample_rate=sample_rate,
+                        reference_text=reference_text,
+                    )
+                )
+
+        self._evaluate_batch(states, inputs)
+        return tuple(state.decision() for state in states)
 
     def _waveform_decision(self, sample: Sample) -> FilterDecision:
         state = _SpeechState()
@@ -137,20 +178,24 @@ class SpeechQuality:
                 )
 
         decoded = _decode(provider, inputs)
+        evaluations: list[_EvaluationInput] = []
         for input, audio in zip(inputs, decoded):
             state = states[input.sample_index]
             _audio, _rate, audio_warning = _waveform_value((audio, sample_rate))
             _record_audio_warning(state, input.role, audio_warning)
             if audio_warning is not None:
                 continue
-            self._evaluate(
-                state,
-                input.role,
-                _audio,
-                _rate,
-                input.reference_text,
+            evaluations.append(
+                _EvaluationInput(
+                    sample_index=input.sample_index,
+                    role=input.role,
+                    audio=_audio,
+                    sample_rate=_rate,
+                    reference_text=input.reference_text,
+                )
             )
 
+        self._evaluate_batch(states, evaluations)
         return tuple(state.decision() for state in states)
 
     def _evaluate(
@@ -167,6 +212,76 @@ class SpeechQuality:
             reference_text=reference_text,
             **self.decode_options,
         )
+        self._record_evaluation(
+            state,
+            role,
+            audio,
+            sample_rate,
+            reference_text,
+            metrics,
+        )
+
+    def _evaluate_batch(
+        self,
+        states: Sequence[_SpeechState],
+        inputs: Sequence[_EvaluationInput],
+    ) -> None:
+        if not inputs:
+            return
+
+        evaluator = self._evaluator()
+        call_batch = getattr(evaluator, "call_batch", None)
+        if callable(call_batch):
+            batch_evaluator = cast(_BatchSpeechEvaluatorProtocol, evaluator)
+            batch_metrics = batch_evaluator.call_batch(
+                tuple(input.audio for input in inputs),
+                tuple(input.sample_rate for input in inputs),
+                tuple(input.reference_text for input in inputs),
+                **self.decode_options,
+            )
+            if isinstance(batch_metrics, (bytes, bytearray, str)) or not isinstance(
+                batch_metrics,
+                Sequence,
+            ):
+                raise TypeError("speech evaluator call_batch() must return a sequence.")
+            metrics = tuple(batch_metrics)
+        else:
+            metrics = tuple(
+                evaluator(
+                    input.audio,
+                    input.sample_rate,
+                    reference_text=input.reference_text,
+                    **self.decode_options,
+                )
+                for input in inputs
+            )
+
+        if len(metrics) != len(inputs):
+            raise ValueError(
+                "speech evaluator call_batch() returned "
+                f"{len(metrics)} metrics for {len(inputs)} waveform inputs."
+            )
+        for input, item_metrics in zip(inputs, metrics):
+            if not isinstance(item_metrics, Mapping):
+                raise TypeError("speech evaluator batch metrics must be mappings.")
+            self._record_evaluation(
+                states[input.sample_index],
+                input.role,
+                input.audio,
+                input.sample_rate,
+                input.reference_text,
+                item_metrics,
+            )
+
+    def _record_evaluation(
+        self,
+        state: _SpeechState,
+        role: Role,
+        audio: Any,
+        sample_rate: int,
+        reference_text: str,
+        metrics: Mapping[str, object],
+    ) -> None:
         values = _metrics(metrics)
         values.update(_audio_metrics(audio, sample_rate, reference_text))
         item_flags = _flags(values, self.profile)
@@ -209,6 +324,15 @@ class _CodecInput:
     sample_index: int
     role: Role
     codes: Tensor
+    reference_text: str
+
+
+@dataclass(frozen=True)
+class _EvaluationInput:
+    sample_index: int
+    role: Role
+    audio: Any
+    sample_rate: int
     reference_text: str
 
 

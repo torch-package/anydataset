@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from enum import Enum
 
 from .types import FilterLabel
@@ -34,6 +34,16 @@ def unique_labels(labels: Iterable[str]) -> tuple[str, ...]:
             seen.add(value)
             output.append(value)
     return tuple(output)
+
+
+def normalized_labels(labels: FilterLabel | Sequence[FilterLabel]) -> tuple[str, ...]:
+    if isinstance(labels, (bool, str, Enum)):
+        values = (labels,)
+    else:
+        values = tuple(labels)
+    if not values:
+        raise ValueError("labels must not be empty.")
+    return unique_labels(label(value) for value in values)
 
 
 def rule_cache_key(

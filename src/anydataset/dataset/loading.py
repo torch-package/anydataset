@@ -14,11 +14,10 @@ from math import isfinite
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 from .batching import CostAggregation, CostBatching, OldestPendingPolicy
+from ._map_style import _LoadableDataset
 
 if TYPE_CHECKING:
     from torch.utils.data import DataLoader, Sampler
-
-    from .abc import MapStyleABC
 
 
 LoadingPreset = Literal["sequential", "cost_aware", "remote_audio"]
@@ -38,7 +37,7 @@ class LoadingPlan:
     overrides without mutating the original configuration.
     """
 
-    dataset: MapStyleABC
+    dataset: _LoadableDataset
     preset: LoadingPreset
     cost_source: None | Iterable[int] | CostFn = None
     max_batch_memory: int | None = None
@@ -59,7 +58,12 @@ class LoadingPlan:
     loader_kwargs: Mapping[str, Any] = field(default_factory=dict)
 
     @classmethod
-    def create(cls, dataset: MapStyleABC, *, preset: str = "sequential") -> LoadingPlan:
+    def create(
+        cls,
+        dataset: _LoadableDataset,
+        *,
+        preset: str = "sequential",
+    ) -> LoadingPlan:
         """Create a loading plan with named production defaults."""
 
         selected = _preset(preset)

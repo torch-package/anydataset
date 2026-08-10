@@ -91,6 +91,53 @@ FilterChunkObserver = Callable[["_FilterChunk"], None]
 
 
 @runtime_checkable
+class _Rule(Protocol):
+    @property
+    def name(self) -> str: ...
+
+    @property
+    def factory(self) -> FilterFactory: ...
+
+    @property
+    def rule_id(self) -> str: ...
+
+    @property
+    def version(self) -> str | None: ...
+
+    @property
+    def content_id(self) -> str | None: ...
+
+
+@dataclass(frozen=True)
+class _RuleValue:
+    name: str
+    factory: FilterFactory
+    rule_id: str
+    version: str | None = None
+    content_id: str | None = None
+
+
+@runtime_checkable
+class _FilteredDatasetView(Protocol):
+    @property
+    def base(self) -> MapStyleABC: ...
+
+    @property
+    def cache_path(self) -> Path: ...
+
+    @property
+    def input_id(self) -> str | None: ...
+
+    @property
+    def rule(self) -> _Rule: ...
+
+    @property
+    def labels(self) -> tuple[str, ...]: ...
+
+    def __len__(self) -> int: ...
+
+
+@runtime_checkable
 class BatchFilterPredicate(Protocol):
     def __call__(self, sample: Sample) -> FilterOutput: ...
 

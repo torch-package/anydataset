@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import os
 import threading
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from time import perf_counter
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from ..._runtime.logging import run_logs_dir
 from ..._runtime.devices import Devices, resolve_devices
@@ -40,10 +41,10 @@ from ..types import (
     FilterChunkObserver,
     FilterFactory,
     FilterPredicate,
+    _Index,
+    _Rule,
+    _RuleValue,
 )
-
-if TYPE_CHECKING:
-    from ..api import FilterRule, _FilterCache
 
 _CACHE_LOCK_TIMEOUT = 3600.0
 _CACHE_LOCK_POLL = 0.2
@@ -52,10 +53,8 @@ _CACHE_LOCK_POLL = 0.2
 class FilterExecutionSession:
     """Reuse one predicate per device across sequential decision segments."""
 
-    def __init__(self, rule: FilterRule) -> None:
-        from ..api import FilterRule
-
-        if not isinstance(rule, FilterRule):
+    def __init__(self, rule: _Rule) -> None:
+        if not isinstance(rule, _Rule):
             raise TypeError("rule must be a FilterRule.")
         self._factory: FilterFactory = rule.factory
         self._name = rule.name
@@ -65,16 +64,16 @@ class FilterExecutionSession:
         self._pid = os.getpid()
         self._lock = threading.Lock()
         self._predicates: dict[str, FilterPredicate] = {}
-        self._rule = FilterRule(
-            rule.name,
-            self._predicate,
+        self._rule = _RuleValue(
+            name=rule.name,
+            factory=self._predicate,
             rule_id=rule.rule_id,
             version=rule.version,
             content_id=rule.content_id,
         )
 
     @property
-    def rule(self) -> FilterRule:
+    def rule(self) -> _Rule:
         return self._rule
 
     def _predicate(self) -> FilterPredicate:
@@ -107,12 +106,10 @@ class FilterExecutionSession:
         }
 
     def __setstate__(self, state: dict[str, Any]) -> None:
-        from ..api import FilterRule
-
         self.__init__(
-            FilterRule(
-                state["name"],
-                state["factory"],
+            _RuleValue(
+                name=state["name"],
+                factory=state["factory"],
                 rule_id=state["rule_id"],
                 version=state["version"],
                 content_id=state["content_id"],
@@ -122,7 +119,10 @@ class FilterExecutionSession:
 
 @dataclass(frozen=True)
 class _AppliedFilter:
-    cache: _FilterCache
+    base: FilterBase
+    partitions: Mapping[str, _Index]
+    generation: FilterGeneration
+    metrics_path: Path | None
     report: FilterApplyReport | None
 
 
@@ -137,7 +137,7 @@ class _EnsuredFilter:
 
 
 def apply_filter(
-    rule: FilterRule,
+    rule: _Rule,
     *,
     input_id: str | None,
     metrics: bool,
@@ -157,8 +157,6 @@ def apply_filter(
     chunk_observer: FilterChunkObserver | None = None,
     allow_logical: bool = False,
 ) -> _AppliedFilter:
-    from ..api import _FilterCache
-
     started_at = perf_counter()
     dataset_started_at = perf_counter()
     dataset = filter_base(
@@ -191,17 +189,6 @@ def apply_filter(
         partition_started_at = perf_counter()
         partitions = read_partitions(ensured.generation.path)
         partition_read_seconds = perf_counter() - partition_started_at
-        cache = _FilterCache(
-            dataset,
-            partitions,
-            rule,
-            ensured.generation.path,
-            lease=ensured.generation.lease,
-            metrics_path=metrics_path(ensured.generation.path) if metrics else None,
-            dataset_factory=dataset_factory,
-            input_id=input_id,
-            allow_logical=allow_logical,
-        )
         report = None
         if with_report:
             report = FilterApplyReport(
@@ -215,7 +202,15 @@ def apply_filter(
                 cache_hit=ensured.cache_hit,
                 cache_path=ensured.generation.path,
             )
-        return _AppliedFilter(cache=cache, report=report)
+        return _AppliedFilter(
+            base=dataset,
+            partitions=partitions,
+            generation=ensured.generation,
+            metrics_path=(
+                metrics_path(ensured.generation.path) if metrics else None
+            ),
+            report=report,
+        )
     except Exception:
         ensured.generation.lease.close()
         raise
@@ -223,7 +218,7 @@ def apply_filter(
 
 def ensure_filter(
     dataset: FilterBase,
-    rule: FilterRule,
+    rule: _Rule,
     *,
     input_id: str | None,
     metrics: bool,
@@ -242,7 +237,6 @@ def ensure_filter(
     chunk_observer: FilterChunkObserver | None = None,
     allow_logical: bool = False,
 ) -> _EnsuredFilter:
-    from ..api import FilterRule
     from ..cache.resume import cleanup_filter_resume_dir
 
     dataset = filter_base(
@@ -250,7 +244,7 @@ def ensure_filter(
         input_id=input_id,
         allow_logical=allow_logical,
     )
-    if not isinstance(rule, FilterRule):
+    if not isinstance(rule, _Rule):
         raise TypeError("rule must be a FilterRule.")
     if not isinstance(metrics, bool):
         raise TypeError("metrics must be a bool.")

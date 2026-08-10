@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from .registry import load_export as _load_export
+from .registry import _load_export
 
 if TYPE_CHECKING:
     from .cifar10 import CIFAR10 as CIFAR10

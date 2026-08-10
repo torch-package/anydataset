@@ -9,8 +9,14 @@ from typing import Any
 from .._immutable import Immutable
 from ..filter import FilterDecision
 from ..types import Lang, Role, Sample
-from . import _text
-from ._text import TextQualityProfile
+from ._text import (
+    TextQualityProfile,
+    findings,
+    metrics as text_metrics,
+    nonspace_len,
+    normalize_space,
+    unit_ratio,
+)
 from .rules import QualityLabel
 
 _DEFAULT_ACCEPTABILITY_MODELS = {
@@ -44,10 +50,10 @@ class TextQuality(Immutable):
         self.seal()
 
     def __call__(self, sample: Sample) -> FilterDecision:
-        metrics = _text.metrics(sample, self.role, self.lang)
+        metrics = text_metrics(sample, self.role, self.lang)
         item_flags = [
             _flag(self.role, finding.flag)
-            for finding in _text.findings(metrics, self.profile)
+            for finding in findings(metrics, self.profile)
         ]
         label = QualityLabel.REJECT if item_flags else QualityLabel.ACCEPT
         return FilterDecision(
@@ -87,7 +93,7 @@ class TextAcceptability(Immutable):
         normalized_lang = _lang("text acceptability lang", lang)
         self.role = Role(role)
         self.lang = normalized_lang
-        self.min_score = _text.unit_ratio(
+        self.min_score = unit_ratio(
             "text acceptability min_score",
             min_score,
         )
@@ -96,7 +102,7 @@ class TextAcceptability(Immutable):
         self.seal()
 
     def __call__(self, sample: Sample) -> FilterDecision:
-        metrics = _text.metrics(sample, self.role, self.lang)
+        metrics = text_metrics(sample, self.role, self.lang)
         flags: list[str] = []
         score: float | None = None
         if metrics.lang != metrics.expected_lang:
@@ -105,7 +111,7 @@ class TextAcceptability(Immutable):
             flags.append(_flag(self.role, "invalid_text"))
 
         if not flags:
-            score = _text.unit_ratio(
+            score = unit_ratio(
                 "text acceptability model output",
                 _score(metrics.text, model=self.model, device=self.device),
             )
@@ -152,7 +158,7 @@ class ChineseGEC(Immutable):
         device: int | str | None = None,
     ) -> None:
         self.role = Role(role)
-        self.max_edit_ratio = _text.unit_ratio(
+        self.max_edit_ratio = unit_ratio(
             "ChineseGEC max_edit_ratio",
             max_edit_ratio,
         )
@@ -167,7 +173,7 @@ class ChineseGEC(Immutable):
         self.seal()
 
     def __call__(self, sample: Sample) -> FilterDecision:
-        metrics = _text.metrics(sample, self.role, Lang.ZH)
+        metrics = text_metrics(sample, self.role, Lang.ZH)
         flags: list[str] = []
         corrected: str | None = None
         edit_count: int | None = None
@@ -179,12 +185,12 @@ class ChineseGEC(Immutable):
             flags.append(_flag(self.role, "invalid_text"))
 
         if not flags:
-            corrected = _text.normalize_space(
+            corrected = normalize_space(
                 _correct(metrics.text, model=self.model, device=self.device)
             )
             source = metrics.normalized
             edit_count = _edit_distance(source, corrected)
-            edit_ratio = edit_count / max(_text.nonspace_len(source), 1)
+            edit_ratio = edit_count / max(nonspace_len(source), 1)
             if self.max_edits is not None and edit_count > self.max_edits:
                 flags.append(_flag(self.role, "gec_edit_count_high"))
             if edit_ratio > self.max_edit_ratio:
@@ -345,7 +351,7 @@ def _label_value(row: dict[str, Any]) -> str:
 
 
 def _score_value(row: dict[str, Any]) -> float:
-    return _text.unit_ratio("text acceptability label score", row.get("score"))
+    return unit_ratio("text acceptability label score", row.get("score"))
 
 
 def _generated_text(output: Any) -> str:

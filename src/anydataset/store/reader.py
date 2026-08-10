@@ -9,7 +9,6 @@ from pathlib import Path
 from types import TracebackType
 from typing import Any, Literal, cast
 
-from .._legacy import legacy
 from .._io.files import StatFingerprint as _StatFingerprint
 from .._io.files import atomic_write_bytes, stat_fingerprint
 from ..cache import FileLock, anydataset_home
@@ -27,32 +26,29 @@ from .manifest.index import (
     StoreViews,
     ViewEntryIndex as ViewEntryIndex,
 )
-from .jsonio import read_json
 from .manifest.schema import (
-    LEGACY_STORE_SCHEMA_VERSION,
     DatasetManifest,
     SampleManifestEntry,
     ViewManifestEntry,
-    dataset_manifest_from_dict,
-    view_from_dict,
 )
 from .manifest.io import (
     ManifestParquetCache,
     manifest_parquet_cache,
     read_sample_manifest_index,
     sample_manifest_layout,
-    samples_manifest_exists,
 )
 from .payload.groups import (
     PayloadGroupCache,
     ordered_payload_groups,
     payload_groups,
 )
-from .paths import (
-    dataset_json_path,
-    dataset_ready_path,
-    samples_parquet_path,
+from .paths import samples_parquet_path
+from ._discovery import (
+    discover_views as _discover_views,
+    read_store_manifest,
+    validate_dataset_root as _validate_dataset_root,
 )
+from ._discovery import read_store_views as read_store_views
 from .payload.archive import PayloadCache, payload_value, read_payload_bytes
 
 _SAMPLE_INDEX_VALIDATION_VERSION = 2
@@ -457,53 +453,6 @@ def read_store_dataset(
         raise
 
 
-def read_store_manifest(
-    root: str | Path,
-    *,
-    legacy_policy: str = "reject",
-) -> DatasetManifest:
-    root = Path(root).expanduser()
-    _validate_dataset_root(root)
-    manifest = dataset_manifest_from_dict(read_json(dataset_json_path(root)))
-    if manifest.schema_version == LEGACY_STORE_SCHEMA_VERSION:
-        legacy(
-            "store schema_version 2",
-            legacy_policy=legacy_policy,
-            warning=(
-                "Reading store schema_version 2 without provenance. "
-                "Compatibility is for legacy reads only; rematerialize "
-                "to schema_version 3 before publishing the store or using it as "
-                "the basis for cache-sensitive derived data."
-            ),
-            error=(
-                "Store schema_version 2 is legacy and lacks provenance. "
-                "Rematerialize the store to schema_version 3, or pass "
-                "legacy_policy='allow' for an intentional legacy read."
-            ),
-            stacklevel=2,
-        )
-    return manifest
-
-
-def read_store_views(
-    root: str | Path,
-) -> tuple[tuple[item.Role, item.Modality, item.View], ...]:
-    root = Path(root).expanduser()
-    _validate_dataset_root(root)
-    return _discover_views(root)
-
-
-def _validate_dataset_root(root: Path) -> None:
-    if not root.is_dir():
-        raise FileNotFoundError(root)
-    if not dataset_ready_path(root).is_file():
-        raise ValueError(f"Store dataset is not ready: {root}")
-    if not dataset_json_path(root).is_file():
-        raise FileNotFoundError(dataset_json_path(root))
-    if not samples_manifest_exists(root):
-        raise FileNotFoundError(root / "samples.parquet")
-
-
 def _select_views(
     available: tuple[tuple[item.Role, item.Modality, item.View], ...],
     requested: Iterable[tuple[item.Role, item.Modality, item.View]] | None,
@@ -521,61 +470,6 @@ def _select_views(
             raise KeyError(f"Store dataset does not contain view {view_path(view)}.")
         seen.add(view)
     return selected
-
-
-def _discover_views(
-    root: Path,
-) -> tuple[tuple[item.Role, item.Modality, item.View], ...]:
-    views = []
-    for path in _view_dirs(root):
-        view = _view_from_dir(root, path)
-        _validate_view_dir(path, view)
-        views.append(view)
-    return tuple(sorted(views, key=view_path))
-
-
-def _view_from_dir(
-    root: Path,
-    path: Path,
-) -> tuple[item.Role, item.Modality, item.View]:
-    parts = path.relative_to(root).parts
-    if len(parts) != 3:
-        raise ValueError(f"Store dataset view path must have three parts: {path}")
-    try:
-        role, modality, key = parts
-        return view_from_dict({"role": role, "modality": modality, "view": key})
-    except (TypeError, ValueError) as exc:
-        raise ValueError(f"Invalid store dataset view path: {path}") from exc
-
-
-def _view_dirs(root: Path) -> Iterator[Path]:
-    for path in root.glob("*/*/*"):
-        if not path.is_dir():
-            continue
-        if _runtime_path(root, path):
-            continue
-        if _has_view_marker(path):
-            yield path
-
-
-def _runtime_path(root: Path, path: Path) -> bool:
-    return any(part.startswith(".") for part in path.relative_to(root).parts)
-
-
-def _has_view_marker(path: Path) -> bool:
-    return any(
-        (path / name).exists() for name in ("manifest.parquet", ".ready", "shards")
-    )
-
-
-def _validate_view_dir(
-    path: Path,
-    view: tuple[item.Role, item.Modality, item.View],
-) -> None:
-    if not (path / ".ready").is_file():
-        raise ValueError(f"Store dataset view is not ready: {view_path(view)}.")
-    if not (path / "manifest.parquet").is_file():
-        raise FileNotFoundError(path / "manifest.parquet")
 
 
 def _validate_sample_manifest_index(

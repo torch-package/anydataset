@@ -13,7 +13,7 @@ import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from anydataset import FilterRule, Spec
 from anydataset.types import (
@@ -770,7 +770,7 @@ def run_process_writer(
     workers: int,
     prefetch: int | None,
     producer_delay_ms: float,
-    start_method: str,
+    start_method: Literal["fork", "spawn", "forkserver"],
 ) -> None:
     with BackgroundWriteSink(
         write_payload_job,
@@ -855,7 +855,9 @@ def make_sample_index_loader(
         )
 
 
-def sample_index_variant_start_method(variant: str) -> str:
+def sample_index_variant_start_method(
+    variant: str,
+) -> Literal["fork", "spawn"]:
     if variant == "map_default":
         return "spawn"
     if variant == "map_spawn":
@@ -915,7 +917,12 @@ class ModuloFilter:
     modulo: int
 
     def __call__(self, sample: Sample) -> str:
-        text = sample[Role.DEFAULT, Modality.TEXT].views[TextView.TEXT]
+        item = sample.get((Role.DEFAULT, Modality.TEXT))
+        if not isinstance(item, TextItem):
+            raise TypeError("Modulo filter sample must contain default text.")
+        text = item.views[TextView.TEXT]
+        if not isinstance(text, str):
+            raise TypeError("Modulo filter text view must be a string.")
         index = int(text.split("-", maxsplit=2)[1])
         return f"bucket_{index % self.modulo}"
 

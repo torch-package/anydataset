@@ -1,9 +1,10 @@
 """Materialize LongCat views and filter FLEURS speech samples.
 
-The workflow writes FLEURS rows to a map-style base store, writes a LongCat-only
-delta store, merges the two stores logically, and builds cached speech-quality
-partitions. It requires anytrain's LongCat and speech extras at execution time,
-but importing this module does not load data or models.
+The workflow writes FLEURS rows to a map-style base store, publishes standalone
+LongCat stores that retain the waveform and text inputs needed by filtering,
+and builds cached speech-quality partitions. It requires anytrain's LongCat and
+speech extras at execution time, but importing this module does not load data or
+models.
 """
 
 from __future__ import annotations
@@ -17,13 +18,13 @@ from typing import Any
 import torch
 
 from anydataset import AnyDataset
-from anydataset.dataset.abc import MergedDataset
 from anydataset.filter import FilterRule
 from anydataset.provider import LongCatProvider
 from anydataset.quality.speech import SpeechQuality, SpeechQualityProfile
 from anydataset.store import ViewMaterializer
 from anydataset.types import (
     AudioItem,
+    AudioReq,
     AudioView,
     Modality,
     Preset,
@@ -32,6 +33,8 @@ from anydataset.types import (
     Source,
     Spec,
     TextItem,
+    TextMeta,
+    TextReq,
     TextView,
 )
 
@@ -42,11 +45,8 @@ SPLIT = "train"
 CONFIG = "en_us"
 BASE_DATASET_ID = f"fleurs-{CONFIG}"
 
-LONGCAT_DECODER = "16k_4codebooks"
 LONGCAT_BATCH_SIZE = 8
 LONGCAT_DEVICES_ENV = "ANYDATASET_LONGCAT_DEVICES"
-LONGCAT_CACHE_ENV = "ANYDATASET_LONGCAT_CACHE_DIR"
-LONGCAT_LOCAL_ONLY_ENV = "ANYDATASET_LONGCAT_LOCAL_FILES_ONLY"
 COMPARE_LIMIT: int | None = None
 
 QUALITY_DEVICES_ENV = "ANYDATASET_SPEECH_QUALITY_DEVICES"
@@ -63,7 +63,7 @@ def base_store_path() -> Path:
     return output_root() / "fleurs-base"
 
 
-def delta_store_path(batch_size: int) -> Path:
+def longcat_store_path(batch_size: int) -> Path:
     return output_root() / f"fleurs-longcat-bs{batch_size}"
 
 
@@ -79,12 +79,8 @@ def base_dataset() -> AnyDataset:
     return store_dataset(base_store_path())
 
 
-def batched_delta_dataset() -> AnyDataset:
-    return store_dataset(delta_store_path(LONGCAT_BATCH_SIZE))
-
-
-def merged_dataset() -> MergedDataset:
-    return base_dataset().merge(batched_delta_dataset())
+def batched_longcat_dataset() -> AnyDataset:
+    return store_dataset(longcat_store_path(LONGCAT_BATCH_SIZE))
 
 
 def store_dataset(path: Path) -> AnyDataset:
@@ -98,12 +94,7 @@ def store_dataset(path: Path) -> AnyDataset:
 
 
 def longcat_provider(device: str) -> LongCatProvider:
-    return LongCatProvider(
-        cache_dir=os.environ.get(LONGCAT_CACHE_ENV),
-        decoder=LONGCAT_DECODER,
-        device=device,
-        local_files_only=env_flag(LONGCAT_LOCAL_ONLY_ENV, default=True),
-    )
+    return LongCatProvider(device=device)
 
 
 def quality_factory() -> SpeechQuality:
@@ -158,7 +149,7 @@ def materialize_base_store() -> dict[str, Any]:
     )
 
 
-def materialize_longcat_delta(path: Path, *, batch_size: int) -> dict[str, Any]:
+def materialize_longcat_store(path: Path, *, batch_size: int) -> dict[str, Any]:
     if path.exists():
         count = len(store_dataset(path))
         return store_result(path, count=count, materialized=False, seconds=None)
@@ -169,7 +160,16 @@ def materialize_longcat_delta(path: Path, *, batch_size: int) -> dict[str, Any]:
         split=SPLIT,
         batch_size=batch_size,
         input_id=f"{BASE_DATASET_ID}-{SPLIT}-v1",
-        provider_id=f"longcat-{LONGCAT_DECODER}-v1",
+        provider_id="longcat-v1",
+        keep_schema={
+            (Role.DEFAULT, Modality.AUDIO): AudioReq(
+                views=frozenset({AudioView.WAVEFORM}),
+            ),
+            (Role.DEFAULT, Modality.TEXT): TextReq(
+                views=frozenset({TextView.TEXT}),
+                meta=frozenset({TextMeta.LANG}),
+            ),
+        },
     ).write(
         dataset_factory=base_dataset,
         provider_factory=longcat_provider,
@@ -183,7 +183,7 @@ def materialize_longcat_delta(path: Path, *, batch_size: int) -> dict[str, Any]:
     )
 
 
-def compare_longcat_deltas(
+def compare_longcat_stores(
     baseline_path: Path,
     batched_path: Path,
     *,
@@ -193,7 +193,7 @@ def compare_longcat_deltas(
     batched = store_dataset(batched_path)
     if len(baseline) != len(batched):
         raise ValueError(
-            f"LongCat delta sample counts differ: {len(baseline)} != {len(batched)}."
+            f"LongCat store sample counts differ: {len(baseline)} != {len(batched)}."
         )
 
     checked = len(baseline) if limit is None else min(limit, len(baseline))
@@ -216,7 +216,7 @@ def compare_longcat_deltas(
 def longcat_codes(sample: Sample) -> torch.Tensor:
     item = sample.get((Role.DEFAULT, Modality.AUDIO))
     if not isinstance(item, AudioItem):
-        raise TypeError("LongCat delta sample must contain the default audio item.")
+        raise TypeError("LongCat sample must contain the default audio item.")
     codes = item.views.get(AudioView.LONGCAT)
     if not isinstance(codes, torch.Tensor):
         raise TypeError("LongCat view must be a Tensor.")
@@ -245,18 +245,18 @@ def assert_same_codes(
         raise ValueError(f"LongCat codes differ at sample {index}.")
 
 
-def merged_views(dataset: MergedDataset) -> list[str]:
+def audio_views(dataset: AnyDataset) -> list[str]:
     if len(dataset) == 0:
         raise ValueError("FLEURS base store is empty.")
     sample = dataset[0]
     audio = sample.get((Role.DEFAULT, Modality.AUDIO))
     text = sample.get((Role.DEFAULT, Modality.TEXT))
     if not isinstance(audio, AudioItem):
-        raise TypeError("Merged sample must contain the default audio item.")
+        raise TypeError("LongCat sample must contain the default audio item.")
     if not isinstance(text, TextItem) or TextView.TEXT not in text.views:
-        raise TypeError("Merged sample must contain the default text view.")
+        raise TypeError("LongCat sample must contain the default text view.")
     if AudioView.WAVEFORM not in audio.views or AudioView.LONGCAT not in audio.views:
-        raise ValueError("Merged audio must contain waveform and LongCat views.")
+        raise ValueError("LongCat audio must contain waveform and LongCat views.")
     longcat_codes(sample)
     return sorted(view.value for view in audio.views)
 
@@ -276,38 +276,26 @@ def store_result(
     }
 
 
-def env_flag(name: str, *, default: bool) -> bool:
-    value = os.environ.get(name)
-    if value is None:
-        return default
-    normalized = value.strip().lower()
-    if normalized in {"1", "true", "yes", "on"}:
-        return True
-    if normalized in {"0", "false", "no", "off"}:
-        return False
-    raise ValueError(f"{name} must be a boolean environment value.")
-
-
 def main() -> None:
     root = output_root().resolve()
     os.environ[OUTPUT_ROOT_ENV] = str(root)
     os.environ.setdefault("ANYDATASET_HOME", str(root / "home"))
 
     base = materialize_base_store()
-    baseline = materialize_longcat_delta(delta_store_path(1), batch_size=1)
-    batched = materialize_longcat_delta(
-        delta_store_path(LONGCAT_BATCH_SIZE),
+    baseline = materialize_longcat_store(longcat_store_path(1), batch_size=1)
+    batched = materialize_longcat_store(
+        longcat_store_path(LONGCAT_BATCH_SIZE),
         batch_size=LONGCAT_BATCH_SIZE,
     )
-    comparison = compare_longcat_deltas(
-        delta_store_path(1),
-        delta_store_path(LONGCAT_BATCH_SIZE),
+    comparison = compare_longcat_stores(
+        longcat_store_path(1),
+        longcat_store_path(LONGCAT_BATCH_SIZE),
         limit=COMPARE_LIMIT,
     )
 
-    views = merged_views(merged_dataset())
+    views = audio_views(batched_longcat_dataset())
     result = FilterRule(RULE_NAME, quality_factory).apply(
-        dataset_factory=merged_dataset,
+        dataset_factory=batched_longcat_dataset,
         metrics=True,
         device=os.environ.get(QUALITY_DEVICES_ENV, "auto"),
     )
@@ -319,7 +307,7 @@ def main() -> None:
         "longcat_baseline": baseline,
         "longcat_batched": batched,
         "longcat_comparison": comparison,
-        "merged_audio_views": views,
+        "longcat_audio_views": views,
         "filter_cache": str(result.cache_path),
         "metrics": None if result.metrics_path is None else str(result.metrics_path),
         "counts": dict(result.counts),

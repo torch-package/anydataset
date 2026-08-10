@@ -1,8 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass
-from enum import Enum
+from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
@@ -13,17 +12,16 @@ from ..dataset._selection import selected_index_groups
 from ..dataset.abc import MapStyleABC
 from ..types import Spec
 from ..types.item import Sample
+from ._selection import selected_index
 from .cache.identity import (
     filter_base,
     filter_spec,
     filter_universe,
 )
 from .cache.generations import GenerationLease, lease_filter_generation
-from .cache.storage import merged_index, read_metrics, read_partitions
-from .rules import label, unique_labels, validate_string
-from .runtime import serialization as _filter_serialization
-from .runtime.apply import apply_filter
-from .runtime.factory import make_filtered_dataset_factory
+from .cache.storage import read_metrics, read_partitions
+from .rules import normalized_labels, validate_string
+from .runtime.apply import _AppliedFilter, apply_filter
 from .runtime.options import options as apply_options
 from .types import (
     DatasetFactory,
@@ -39,10 +37,8 @@ from .types import (
 if TYPE_CHECKING:
     from .decision import DecisionView
 
-# Keep the historical pickle entry points importable from this module.
-_restore_filter_cache = _filter_serialization.restore_filter_cache
-_restore_filtered_dataset = _filter_serialization.restore_filtered_dataset
-_unavailable_filter_factory = _filter_serialization.unavailable_filter_factory
+def _unavailable_filter_factory() -> FilterPredicate:
+    raise RuntimeError("cached filtered dataset cannot rebuild its upstream rule.")
 
 
 class FilterRule:
@@ -348,14 +344,15 @@ class FilteredDataset(MapStyleABC):
     ) -> None:
         normalized = None if labels is None else normalized_labels(labels)
         options = apply_options(apply_kwargs)
+        rule = FilterRule(
+            name,
+            factory,
+            rule_id=rule_id,
+            version=version,
+            content_id=content_id,
+        )
         applied = apply_filter(
-            FilterRule(
-                name,
-                factory,
-                rule_id=rule_id,
-                version=version,
-                content_id=content_id,
-            ),
+            rule,
             input_id=options["input_id"],
             metrics=options["metrics"],
             device=options["device"],
@@ -372,7 +369,15 @@ class FilteredDataset(MapStyleABC):
             dataset_factory=dataset_factory,
             with_report=False,
         )
-        self._bind_cache(applied.cache, labels=normalized)
+        self._bind_cache(
+            _cache_from_applied(
+                applied,
+                rule,
+                dataset_factory,
+                input_id=options["input_id"],
+            ),
+            labels=normalized,
+        )
 
     @classmethod
     def _apply_with_report(
@@ -389,14 +394,15 @@ class FilteredDataset(MapStyleABC):
     ) -> FilterApplyResult:
         normalized = None if labels is None else normalized_labels(labels)
         options = apply_options(apply_kwargs)
+        rule = FilterRule(
+            name,
+            factory,
+            rule_id=rule_id,
+            version=version,
+            content_id=content_id,
+        )
         applied = apply_filter(
-            FilterRule(
-                name,
-                factory,
-                rule_id=rule_id,
-                version=version,
-                content_id=content_id,
-            ),
+            rule,
             input_id=options["input_id"],
             metrics=options["metrics"],
             device=options["device"],
@@ -413,7 +419,15 @@ class FilteredDataset(MapStyleABC):
             dataset_factory=dataset_factory,
             with_report=True,
         )
-        dataset = cls._from_cache(applied.cache, labels=normalized)
+        dataset = cls._from_cache(
+            _cache_from_applied(
+                applied,
+                rule,
+                dataset_factory,
+                input_id=options["input_id"],
+            ),
+            labels=normalized,
+        )
         report = applied.report
         if report is None:
             raise RuntimeError("filter apply report was not collected.")
@@ -429,7 +443,7 @@ class FilteredDataset(MapStyleABC):
         self._cache = cache
         self._indices = selected_index(cache._indexes, normalized)
         self._labels = normalized
-        self._dataset_factory = make_filtered_dataset_factory(
+        self._dataset_factory = _make_filtered_dataset_factory(
             cache.dataset_factory,
             cache.rule,
             normalized,
@@ -599,6 +613,187 @@ class FilterApplyResult:
     report: FilterApplyReport
 
 
+@dataclass(frozen=True)
+class FilteredDatasetFactory:
+    base: DatasetFactory
+    rule_name: str
+    labels: tuple[str, ...]
+    cache_path: Path
+    metrics_path: Path | None
+    input_id: str | None
+    rule_id: str
+    lease: GenerationLease = field(repr=False, compare=False)
+    version: str | None = None
+    content_id: str | None = None
+
+    def __call__(self) -> MapStyleABC:
+        return FilteredDataset._from_generation(
+            filter_base(self.base()),
+            FilterRule(
+                self.rule_name,
+                _unavailable_filter_factory,
+                rule_id=self.rule_id,
+                version=self.version,
+                content_id=self.content_id,
+            ),
+            self.cache_path,
+            self.labels,
+            dataset_factory=self.base,
+            metrics_path=self.metrics_path,
+            input_id=self.input_id,
+        )
+
+    def __reduce__(self):
+        return (
+            _restore_filtered_dataset_factory,
+            (
+                self.base,
+                self.rule_name,
+                self.labels,
+                self.cache_path,
+                self.metrics_path,
+                self.input_id,
+                self.rule_id,
+                self.version,
+                self.content_id,
+            ),
+        )
+
+
+def _cache_from_applied(
+    applied: _AppliedFilter,
+    rule: FilterRule,
+    dataset_factory: DatasetFactory,
+    *,
+    input_id: str | None,
+) -> _FilterCache:
+    try:
+        return _FilterCache(
+            applied.base,
+            applied.partitions,
+            rule,
+            applied.generation.path,
+            lease=applied.generation.lease,
+            dataset_factory=dataset_factory,
+            metrics_path=applied.metrics_path,
+            input_id=input_id,
+        )
+    except Exception:
+        applied.generation.lease.close()
+        raise
+
+
+def _restore_filter_cache(
+    dataset_factory: DatasetFactory,
+    rule_name: str,
+    cache_path: Path,
+    metrics_path: Path | None,
+    input_id: str | None,
+    rule_id: str | None = None,
+    version: str | None = None,
+    content_id: str | None = None,
+) -> _FilterCache:
+    generation = lease_filter_generation(cache_path)
+    try:
+        return _FilterCache(
+            filter_base(dataset_factory()),
+            read_partitions(generation.path),
+            FilterRule(
+                rule_name,
+                _unavailable_filter_factory,
+                rule_id=rule_id,
+                version=version,
+                content_id=content_id,
+            ),
+            generation.path,
+            lease=generation.lease,
+            dataset_factory=dataset_factory,
+            metrics_path=metrics_path,
+            input_id=input_id,
+        )
+    except Exception:
+        generation.lease.close()
+        raise
+
+
+def _restore_filtered_dataset(
+    cache: _FilterCache,
+    labels: tuple[str, ...],
+) -> FilteredDataset:
+    return FilteredDataset._from_cache(cache, labels=labels)
+
+
+def _make_filtered_dataset_factory(
+    base: DatasetFactory,
+    rule: FilterRule,
+    labels: tuple[str, ...],
+    cache_path: Path,
+    metrics_path: Path | None,
+    input_id: str | None,
+) -> FilteredDatasetFactory:
+    return _filtered_dataset_factory(
+        base,
+        rule.name,
+        labels,
+        cache_path,
+        metrics_path,
+        input_id,
+        rule.rule_id,
+        rule.version,
+        rule.content_id,
+    )
+
+
+def _restore_filtered_dataset_factory(
+    base: DatasetFactory,
+    rule_name: str,
+    labels: tuple[str, ...],
+    cache_path: Path,
+    metrics_path: Path | None,
+    input_id: str | None,
+    rule_id: str | None = None,
+    version: str | None = None,
+    content_id: str | None = None,
+) -> FilteredDatasetFactory:
+    return _filtered_dataset_factory(
+        base,
+        rule_name,
+        labels,
+        cache_path,
+        metrics_path,
+        input_id,
+        rule_name if rule_id is None else rule_id,
+        version,
+        content_id,
+    )
+
+
+def _filtered_dataset_factory(
+    base: DatasetFactory,
+    rule_name: str,
+    labels: tuple[str, ...],
+    cache_path: Path,
+    metrics_path: Path | None,
+    input_id: str | None,
+    rule_id: str,
+    version: str | None,
+    content_id: str | None,
+) -> FilteredDatasetFactory:
+    generation = lease_filter_generation(cache_path)
+    return FilteredDatasetFactory(
+        base=base,
+        rule_name=rule_name,
+        labels=labels,
+        cache_path=Path(cache_path),
+        metrics_path=None if metrics_path is None else Path(metrics_path),
+        input_id=input_id,
+        rule_id=rule_id,
+        version=version,
+        content_id=content_id,
+        lease=generation.lease,
+    )
+
+
 def selected_labels(
     labels: FilterLabel | Sequence[FilterLabel] | None,
     available: Sequence[str],
@@ -606,26 +801,6 @@ def selected_labels(
     if labels is None:
         return tuple(available)
     return normalized_labels(labels)
-
-
-def normalized_labels(labels: FilterLabel | Sequence[FilterLabel]) -> tuple[str, ...]:
-    if isinstance(labels, (bool, str, Enum)):
-        values = (labels,)
-    else:
-        values = tuple(labels)
-    if not values:
-        raise ValueError("labels must not be empty.")
-    return unique_labels(label(value) for value in values)
-
-
-def selected_index(
-    partitions: Mapping[str, _Index],
-    labels: Sequence[str],
-) -> _Index:
-    indexes = tuple(partitions[key] for key in labels if key in partitions)
-    if len(indexes) == 1:
-        return indexes[0]
-    return merged_index(indexes)
 
 
 __all__ = [

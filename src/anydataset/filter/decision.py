@@ -31,7 +31,7 @@ from ..dataset.view import (
 from ..cache import FileLock, anydataset_home
 from ..store.jsonio import read_json, write_json
 from ..types.item import Sample
-from .api import FilterRule, normalized_labels, selected_index
+from ._selection import selected_index
 from .cache.generations import (
     FilterGeneration,
     lease_filter_generation,
@@ -45,10 +45,10 @@ from .cache.identity import (
 )
 from .cache.ready import ready_filter_generation
 from .cache.storage import read_partitions
-from .rules import rule_cache_key, rule_identity
+from .rules import normalized_labels, rule_cache_key, rule_identity
 from .runtime.apply import FilterExecutionSession, apply_filter
 from .runtime.options import options as apply_options
-from .types import FilterApplyKwargs, FilterLabel
+from .types import FilterApplyKwargs, FilterLabel, _Rule
 
 
 @dataclass(frozen=True)
@@ -111,7 +111,7 @@ class DecisionView:
     longest committed prefix without observing the writer's private tail.
     """
 
-    rule: FilterRule
+    rule: _Rule
     dataset_factory: Any
     labels: tuple[str, ...] = ("accept",)
     input_id: str | None = None
@@ -120,7 +120,7 @@ class DecisionView:
     _session: FilterExecutionSession = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        if not isinstance(self.rule, FilterRule):
+        if not isinstance(self.rule, _Rule):
             raise TypeError("rule must be a FilterRule.")
         if not callable(self.dataset_factory):
             raise TypeError("dataset_factory must be callable.")
@@ -266,12 +266,15 @@ class DecisionView:
                 try:
                     entry = _catalog_entry(
                         target,
-                        applied.cache.cache_path,
-                        applied.cache.counts,
+                        applied.generation.path,
+                        {
+                            label: len(indexes)
+                            for label, indexes in applied.partitions.items()
+                        },
                     )
                     catalog = _publish_decision_entry(catalog, entry)
                 finally:
-                    applied.cache.close()
+                    applied.generation.lease.close()
             return DecisionStatus(
                 expected_samples=len(universe),
                 completed_samples=_covered_samples(catalog.entries),
@@ -559,7 +562,7 @@ class _LiveDecisionSelection:
         *,
         universe: DatasetUniverse,
         decision_input: MapStyleABC,
-        rule: FilterRule,
+        rule: _Rule,
         labels: tuple[str, ...],
         input_id: str | None,
         metrics: bool,
@@ -705,7 +708,7 @@ class LiveDecisionView(MapStyleABC):
         self,
         *,
         dataset_factory: Any,
-        rule: FilterRule,
+        rule: _Rule,
         labels: tuple[str, ...],
         input_id: str | None,
         metrics: bool,
@@ -930,7 +933,7 @@ def _segment_input_id(base: str | None, segment: DatasetSegment) -> str:
 
 def _ready_generation(
     segment: DatasetSegment,
-    rule: FilterRule,
+    rule: _Rule,
     *,
     input_id: str | None,
     metrics: bool,
@@ -948,7 +951,7 @@ def _ready_generation(
 
 def _decision_catalog(
     dataset: MapStyleABC,
-    rule: FilterRule,
+    rule: _Rule,
     *,
     input_id: str | None,
     metrics: bool,
@@ -975,7 +978,7 @@ def _decision_catalog(
 
 def _load_decision_catalog(
     dataset: MapStyleABC,
-    rule: FilterRule,
+    rule: _Rule,
     *,
     input_id: str | None,
     metrics: bool,
@@ -1081,7 +1084,7 @@ def _decision_catalog_entry(
 
 def _decision_contract(
     dataset: MapStyleABC,
-    rule: FilterRule,
+    rule: _Rule,
     *,
     input_id: str | None,
     metrics: bool,
@@ -1250,7 +1253,7 @@ def _validate_catalog_prefix(
     entries: Sequence[_DecisionCatalogEntry],
     segments: Sequence[DatasetSegment],
     *,
-    rule: FilterRule,
+    rule: _Rule,
     input_id: str | None,
 ) -> None:
     if len(entries) > len(segments):

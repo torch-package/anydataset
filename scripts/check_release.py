@@ -17,12 +17,12 @@ def main() -> None:
     args = parser.parse_args()
 
     root = Path(__file__).resolve().parents[1]
-    project = _read_project(root)
+    project_version = _project_version(root)
     source_version = _source_version(root)
-    if source_version != project["version"]:
+    if source_version != project_version:
         raise RuntimeError(
             f"version mismatch: anydataset={source_version!r}, "
-            f"pyproject={project['version']!r}"
+            f"pyproject={project_version!r}"
         )
 
     if not args.skip_tests:
@@ -65,7 +65,7 @@ def main() -> None:
         raise RuntimeError("build did not produce any dist artifacts.")
     _run([sys.executable, "-m", "twine", "check", *map(str, artifacts)], root)
     if not args.skip_smoke:
-        _smoke_install(root, project["version"])
+        _smoke_install(root, project_version)
 
 
 def _run(command: list[str], root: Path) -> None:
@@ -77,14 +77,17 @@ def _require_module(name: str) -> None:
         raise RuntimeError(f"{name} is not installed; install the dev extra first.")
 
 
-def _read_project(root: Path) -> dict[str, object]:
-    return _toml_loads((root / "pyproject.toml").read_text())["project"]
-
-
-def _toml_loads(text: str) -> dict[str, object]:
+def _project_version(root: Path) -> str:
     import tomllib
 
-    return tomllib.loads(text)
+    document = tomllib.loads((root / "pyproject.toml").read_text())
+    project = document.get("project")
+    if not isinstance(project, dict):
+        raise RuntimeError("pyproject.toml must contain a project table.")
+    version = project.get("version")
+    if not isinstance(version, str) or not version:
+        raise RuntimeError("pyproject.toml project.version must be a string.")
+    return version
 
 
 def _clean_build_outputs(root: Path) -> None:

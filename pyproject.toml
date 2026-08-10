@@ -34,7 +34,7 @@ dev = [
     "build>=1.0",
     "twine>=5.0",
     "ruff>=0.8.0",
-    "basedpyright>=1.28",
+    "basedpyright==1.39.9",
 ]
 
 [project.urls]
@@ -55,7 +55,7 @@ line-length = 88
 target-version = "py312"
 
 [tool.basedpyright]
-include = ["src"]
+include = ["src", "scripts", "examples"]
 pythonVersion = "3.12"
 typeCheckingMode = "standard"
-reportImportCycles = false
+reportImportCycles = "error"

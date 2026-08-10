@@ -8,13 +8,13 @@ from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from math import isfinite
-from typing import Any, Literal, Optional, overload
+from typing import Any, Literal, Optional, cast, overload
 
-from torch.utils.data import Sampler
+from torch.utils.data import Dataset, Sampler
 from torch.utils.data import DataLoader as TorchDataLoader
 
 from ._ddp import debug_plans_enabled, log_debug_plan, rank, synchronized_plans
-from .abc import MapStyleABC
+from ._map_style import _BatchDataset
 
 
 _CostFn = Callable[[Any], int]
@@ -52,7 +52,7 @@ class CostBatching:
 
 
 class _CallableCosts(Sequence[int]):
-    def __init__(self, dataset: MapStyleABC, cost_fn: _CostFn) -> None:
+    def __init__(self, dataset: _BatchDataset, cost_fn: _CostFn) -> None:
         self.dataset = dataset
         self.cost_fn = cost_fn
         self._sample_count = len(dataset)
@@ -173,7 +173,7 @@ class _BatchSampler(Sampler[list[int]]):
 
     def __init__(
         self,
-        dataset: MapStyleABC,
+        dataset: _BatchDataset,
         *,
         costs: None | Iterable[int] | _CostFn,
         max_batch_memory: int,
@@ -194,7 +194,7 @@ class _BatchSampler(Sampler[list[int]]):
         plan_observer: Callable[[Sequence[int], Sequence[int], int, int], None]
         | None = None,
     ) -> None:
-        if not isinstance(dataset, MapStyleABC):
+        if not isinstance(dataset, _BatchDataset):
             raise TypeError("dataset must be a MapStyleABC.")
         self.dataset = dataset
         self.cost_aggregation: CostAggregation = _cost_aggregation(cost_aggregation)
@@ -375,7 +375,7 @@ class _DataLoader(TorchDataLoader):
 
     def __init__(
         self,
-        dataset: MapStyleABC,
+        dataset: _BatchDataset,
         *,
         costs: None | Iterable[int] | _CostFn,
         max_batch_memory: int,
@@ -424,7 +424,11 @@ class _DataLoader(TorchDataLoader):
             plan_observer=plan_observer,
         )
         self._batch_sampler = batch_sampler
-        super().__init__(dataset, batch_sampler=batch_sampler, **loader_kwargs)
+        super().__init__(
+            dataset=cast(Dataset[Any], dataset),
+            batch_sampler=batch_sampler,
+            **loader_kwargs,
+        )
 
     def __len__(self) -> int:
         raise TypeError("dataloader batch count is unavailable before planning.")
@@ -796,7 +800,7 @@ def _distributed_plan_sync(value: object) -> _DistributedPlanSync:
 def _costs(
     costs: None | Iterable[int] | _CostFn,
     *,
-    dataset: MapStyleABC,
+    dataset: _BatchDataset,
     sample_count: int,
 ) -> _Costs:
     if isinstance(costs, bool) or isinstance(costs, int):

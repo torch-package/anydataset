@@ -24,6 +24,7 @@ from ...types.item import Modality, Role, View
 from .._refs import validate_entry_ref, view_path
 from ..config import DEFAULT_MAX_SHARD_SAMPLES
 from ..payload.integrity import validate_store_payloads
+from .._discovery import read_store_manifest, read_store_views
 from ..payload.groups import write_payload_groups
 from .writer import (
     DatasetPartWriter,
@@ -62,7 +63,6 @@ from ..payload.archive import (
     read_payload_bytes,
     write_payload_index,
 )
-from ..reader import read_store_manifest, read_store_views
 from .viewwriter import ViewWriter
 
 T = TypeVar("T")

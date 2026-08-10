@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from ..._runtime.logging import write_info
 from ...runtime import Runtime
@@ -18,10 +18,7 @@ from .generations import (
 from .identity import FilterBase, filter_identity_key
 from .resume import cleanup_filter_resume_dir
 from .storage import load_partition_manifest, metrics_ready
-from ..types import DatasetFactory, FilterChunkObserver
-
-if TYPE_CHECKING:
-    from ..api import FilterRule
+from ..types import DatasetFactory, FilterChunkObserver, _Rule
 
 
 def metrics_path(cache_path: Path) -> Path:
@@ -108,7 +105,7 @@ def metadata_mismatch(actual: Mapping[str, Any], expected: Mapping[str, Any]) ->
 
 def log_filter_cache_miss(
     path: Path,
-    rule: FilterRule,
+    rule: _Rule,
     identity: Mapping[str, Any],
     *,
     base_count: int,
@@ -140,7 +137,7 @@ def write_cache(
     path: Path,
     metadata: Mapping[str, Any],
     dataset: FilterBase,
-    rule: FilterRule,
+    rule: _Rule,
     *,
     metrics: bool,
     devices: tuple[str, ...],
@@ -214,7 +211,7 @@ def _write_cache_tmp(
     cache_path: Path,
     metadata: Mapping[str, Any],
     dataset: FilterBase,
-    rule: FilterRule,
+    rule: _Rule,
     *,
     metrics: bool,
     devices: tuple[str, ...],

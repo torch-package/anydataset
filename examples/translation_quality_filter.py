@@ -20,7 +20,6 @@ from typing import Any
 from anydataset import (
     AnyDataset,
     FilterRule,
-    has_source,
     remap_lang,
     register_source,
 )
@@ -35,7 +34,6 @@ from anydataset.types import (
     Modality,
     Role,
     Sample,
-    SourceKey,
     Spec,
     TextItem,
     TextMeta,
@@ -68,7 +66,6 @@ class DatasetFactory:
     parser: BitextParser
 
     def __call__(self) -> AnyDataset:
-        register_table_source(self.spec.source)
         return AnyDataset(self.spec, parse_fn=self.parser)
 
 
@@ -148,6 +145,9 @@ class BitextTableDataset:
                 rows.append(dict(row))
         self._rows = tuple(rows)
         return self._rows
+
+
+register_source(TABLE_SOURCE, BitextTableSource)
 
 
 def main() -> None:
@@ -255,11 +255,6 @@ def parse_bitext_row(
             meta={} if target_lang is None else {TextMeta.LANG: target_lang},
         ),
     }
-
-
-def register_table_source(source: SourceKey) -> None:
-    if not has_source(source):
-        register_source(source, BitextTableSource)
 
 
 def delimiter(value: str) -> str:

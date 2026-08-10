@@ -7,7 +7,6 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, cast
 
-from ...dataset.universe import SampleIdentity
 from ...types.item import (
     Item,
     Modality,
@@ -140,9 +139,10 @@ def sample_id(dataset: str, index: int) -> str:
 def inherited_sample_id(source: object, index: int) -> str | None:
     """Return a stable source identity when the input exposes that capability."""
 
-    if not isinstance(source, SampleIdentity):
+    identity = getattr(source, "sample_id", None)
+    if not callable(identity):
         return None
-    value = source.sample_id(index)
+    value = identity(index)
     if not isinstance(value, str) or not value:
         raise ValueError("sample_id() must return a non-empty string.")
     return value

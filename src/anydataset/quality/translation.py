@@ -21,7 +21,15 @@ from .._validation import positive_float, positive_int
 from ..filter import FilterDecision
 from ..filter.types import JsonValue
 from ..types import Lang, Preset, Role, Sample
-from . import _text as text
+from ._text import (
+    Metrics,
+    counts,
+    length_ratio,
+    metrics as text_metrics,
+    normalized_number,
+    overlap,
+    unit_ratio,
+)
 from .rules import QualityLabel
 
 Scorer = Callable[[str, str], float]
@@ -152,19 +160,19 @@ class TranslationQualityProfile(Immutable):
 
 @dataclass
 class _Metrics:
-    source: text.Metrics
-    target: text.Metrics
+    source: Metrics
+    target: Metrics
 
     @classmethod
     def from_sample(cls, sample: Sample, profile: TranslationQualityProfile) -> Self:
         return cls(
-            source=text.metrics(sample, Role.SOURCE, profile.source_lang),
-            target=text.metrics(sample, Role.TARGET, profile.target_lang),
+            source=text_metrics(sample, Role.SOURCE, profile.source_lang),
+            target=text_metrics(sample, Role.TARGET, profile.target_lang),
         )
 
     @cached_property
     def char_ratio(self) -> float:
-        return text.length_ratio(self.source.chars, self.target.chars)
+        return length_ratio(self.source.chars, self.target.chars)
 
     @cached_property
     def numbers(self) -> _NumberPair:
@@ -174,8 +182,8 @@ class _Metrics:
         } == {Lang.ZH, Lang.EN}:
             return _zh_en_numbers(self.source, self.target)
         return _NumberPair(
-            source=text.counts(self.source.number_values),
-            target=text.counts(self.target.number_values),
+            source=counts(self.source.number_values),
+            target=counts(self.target.number_values),
             unsupported_complex=(
                 self.source.complex_numbers or self.target.complex_numbers
             ),
@@ -183,7 +191,7 @@ class _Metrics:
 
     @cached_property
     def number_surface_overlap(self) -> float:
-        return text.overlap(self.source.numbers, self.target.numbers)
+        return overlap(self.source.numbers, self.target.numbers)
 
     @cached_property
     def has_numbers(self) -> bool:
@@ -204,7 +212,7 @@ class _Metrics:
         } == {Lang.ZH, Lang.EN}:
             source = tuple(value for value in source if not _dollar_number(value))
             target = tuple(value for value in target if not _dollar_number(value))
-        return text.counts(source), text.counts(target)
+        return counts(source), counts(target)
 
 
 @dataclass(frozen=True)
@@ -242,7 +250,7 @@ class Bicleaner(Immutable):
         self.scorer = scorer
         self.source_lang = _lang("source_lang", source_lang)
         self.target_lang = _lang("target_lang", target_lang)
-        self.min_score = text.unit_ratio("bicleaner min_score", min_score)
+        self.min_score = unit_ratio("bicleaner min_score", min_score)
         self.seal()
 
     @classmethod
@@ -277,7 +285,7 @@ class Bicleaner(Immutable):
                 target_lang=self.target_lang,
             ),
         )
-        score = text.unit_ratio(
+        score = unit_ratio(
             "bicleaner scorer output",
             self.scorer(metrics.source.text, metrics.target.text),
         )
@@ -401,7 +409,7 @@ def _html_tag_mismatch(
     profile: TranslationQualityProfile,
 ) -> _Decision:
     return _reject(
-        text.counts(metrics.source.html_tags) != text.counts(metrics.target.html_tags),
+        counts(metrics.source.html_tags) != counts(metrics.target.html_tags),
     )
 
 
@@ -435,7 +443,7 @@ def _number_surface_mismatch(
     )
 
 
-def _zh_en_numbers(source: text.Metrics, target: text.Metrics) -> _NumberPair:
+def _zh_en_numbers(source: Metrics, target: Metrics) -> _NumberPair:
     if source.expected_lang == Lang.ZH:
         chinese_metrics, english_metrics = source, target
         source_is_chinese = True
@@ -620,9 +628,9 @@ def _masked(value: str, spans: list[tuple[int, int]]) -> str:
     return "".join(masked)
 
 
-def _unsupported_number_tokens(metrics: text.Metrics) -> bool:
+def _unsupported_number_tokens(metrics: Metrics) -> bool:
     return any(
-        text.normalized_number(token) is None
+        normalized_number(token) is None
         and _ASCII_RANGE_RE.fullmatch(token) is None
         for token in metrics.numbers
     )
