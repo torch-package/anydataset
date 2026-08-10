@@ -35,6 +35,7 @@ language branches that can be assigned to different devices:
 
 ```python
 from anydataset import AnyDataset, Lang, machine_translation
+from anydataset.dataset import CostBatching
 from anydataset.provider import TranslationProviderFactory
 from anydataset.types import Role
 
@@ -52,6 +53,7 @@ translations = machine_translation(
     provider_factory=TranslationProviderFactory(backend_factory),
     provider_id="qwen-translation-v3",
     batch_size=32,
+    cost_batching=CostBatching(oldest_pending_policy="include"),
     fragment_samples=1024,
 )
 

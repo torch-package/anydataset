@@ -16,7 +16,13 @@ from ._runtime.parallel import (
     validate_process_value,
 )
 from .cache import FileLock
-from .dataset import DatasetSegment, DatasetUniverse, SegmentedDataset, SelectionView
+from .dataset import (
+    CostBatching,
+    DatasetSegment,
+    DatasetUniverse,
+    SegmentedDataset,
+    SelectionView,
+)
 from .dataset.abc import MapStyleABC
 from .dataset.universe import SampleIdentity
 from .provider import TranslationProviderFactory, translation_request
@@ -198,6 +204,7 @@ class _MaterializerOptions:
     max_shard_samples: int
     max_shard_bytes: int | None
     batch_size: int
+    cost_batching: CostBatching
     fragment_samples: int | None
     num_workers: int
     prefetch_factor: int | None
@@ -354,6 +361,7 @@ class TranslationBranch:
             costs=self._branch.costs,
             cost_name=self._branch.cost_name,
             max_batch_memory=self._branch.max_batch_memory,
+            cost_batching=options.cost_batching,
             work_metrics=self._branch.work_metrics,
             fragment_samples=options.fragment_samples,
             num_workers=options.num_workers,
@@ -808,6 +816,7 @@ def machine_translation(
     max_shard_samples: int = DEFAULT_MAX_SHARD_SAMPLES,
     max_shard_bytes: int | None = DEFAULT_MAX_SHARD_BYTES,
     batch_size: int = 1,
+    cost_batching: CostBatching | None = None,
     fragment_samples: int | None = None,
     num_workers: int = 0,
     prefetch_factor: int | None = None,
@@ -819,6 +828,8 @@ def machine_translation(
 
     if not isinstance(provider_factory, TranslationProviderFactory):
         raise TypeError("provider_factory must be a TranslationProviderFactory.")
+    if cost_batching is not None and not isinstance(cost_batching, CostBatching):
+        raise TypeError("cost_batching must be CostBatching or None.")
     output = Path(output_dir).expanduser()
     logical_id = output.name or "machine-translation"
     if dataset_id is not None:
@@ -834,6 +845,7 @@ def machine_translation(
             max_shard_samples=max_shard_samples,
             max_shard_bytes=max_shard_bytes,
             batch_size=batch_size,
+            cost_batching=CostBatching() if cost_batching is None else cost_batching,
             fragment_samples=fragment_samples,
             num_workers=num_workers,
             prefetch_factor=prefetch_factor,

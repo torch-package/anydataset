@@ -8,7 +8,13 @@ from typing import Any
 import pytest
 
 from anydataset import Lang, machine_translation
-from anydataset.dataset import DatasetUniverse, DecisionSet, MapStyleABC, SelectionView
+from anydataset.dataset import (
+    CostBatching,
+    DatasetUniverse,
+    DecisionSet,
+    MapStyleABC,
+    SelectionView,
+)
 from anydataset.provider import TranslationProviderFactory
 from anydataset.types import Modality, Role, Sample, TextItem, TextMeta, TextView
 
@@ -247,7 +253,8 @@ def test_source_uses_cost_aware_provider_batches(tmp_path: Path) -> None:
 def test_branch_passes_named_cost_and_work_metrics_to_materializer(
     tmp_path: Path,
 ) -> None:
-    translations = _translations(tmp_path)
+    batching = CostBatching(oldest_pending_policy="include")
+    translations = _translations(tmp_path, cost_batching=batching)
     source = translations.add_source(
         "mono",
         _UnsupervisedFactory(("你好",)),
@@ -263,6 +270,7 @@ def test_branch_passes_named_cost_and_work_metrics_to_materializer(
     materializer = source.branch(Lang.EN).materializer()
 
     assert materializer.cost_name == "prompt_tokens"
+    assert materializer.cost_batching is batching
     assert tuple(materializer.work_metrics) == ("target_text_units",)
 
 
@@ -348,6 +356,7 @@ def _translations(
     tmp_path: Path,
     *,
     batch_size: int = 1,
+    cost_batching: CostBatching | None = None,
     fragment_samples: int | None = None,
 ):
     return machine_translation(
@@ -356,6 +365,7 @@ def _translations(
         provider_factory=TranslationProviderFactory(_BackendFactory()),
         provider_id="translator-v1",
         batch_size=batch_size,
+        cost_batching=cost_batching,
         fragment_samples=fragment_samples,
         write_workers=0,
     )
