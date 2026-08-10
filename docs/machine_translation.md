@@ -62,7 +62,9 @@ wmt.lang(
     into=Role.TARGET,
     selection_factory=zh_selection_factory,
     costs=zh_token_cost,
+    cost_name="prompt_tokens",
     max_batch_memory=16_384,
+    work_metrics={"target_tokens": target_token_counter},
 )
 wmt.lang(
     Lang.ZH,
@@ -137,6 +139,10 @@ dataset-owned shuffle ordering. `costs` receives the lightweight
 collection's `batch_size` remains the maximum number of samples per provider
 call. Resume and fragment publication continue to use global source indexes even
 when cost planning changes batch composition.
+`cost_name` labels the planner unit in reports. `work_metrics` optionally maps
+caller-owned output counters (for example, tokenizer-backed target tokens) to
+names; the materializer aggregates those units and reports unit throughput
+without embedding a tokenizer in AnyDataset.
 
 ## Production ownership
 

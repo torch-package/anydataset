@@ -38,6 +38,7 @@ from .types import (
 
 DatasetFactory = Callable[[], Any]
 Costs = Sequence[int] | Callable[[Any], int] | None
+WorkMetric = Callable[[Any], int | float]
 
 _CATALOG_SCHEMA_VERSION = 1
 _CATALOG_FILENAME = "sources.json"
@@ -230,7 +231,9 @@ class _BranchConfig:
     target_language: Lang
     selection_factory: DatasetFactory | None = field(default=None, repr=False)
     costs: Costs = field(default=None, repr=False)
+    cost_name: str = "cost"
     max_batch_memory: int | None = None
+    work_metrics: Mapping[str, WorkMetric] = field(default_factory=dict, repr=False)
 
     @property
     def qualified_id(self) -> str:
@@ -349,7 +352,9 @@ class TranslationBranch:
             max_shard_bytes=options.max_shard_bytes,
             batch_size=options.batch_size,
             costs=self._branch.costs,
+            cost_name=self._branch.cost_name,
             max_batch_memory=self._branch.max_batch_memory,
+            work_metrics=self._branch.work_metrics,
             fragment_samples=options.fragment_samples,
             num_workers=options.num_workers,
             prefetch_factor=options.prefetch_factor,
@@ -423,7 +428,9 @@ class TranslationSource:
         branch_id: str | None = None,
         selection_factory: DatasetFactory | None = None,
         costs: Costs = None,
+        cost_name: str = "cost",
         max_batch_memory: int | None = None,
+        work_metrics: Mapping[str, WorkMetric] | None = None,
     ) -> TranslationSource:
         """Register one generated language branch on the current source."""
 
@@ -443,6 +450,16 @@ class TranslationSource:
             raise TypeError("costs must be a sequence, callable, or None.")
         if isinstance(costs, (str, bytes, bytearray)):
             raise TypeError("costs must not be a string-like sequence.")
+        if not isinstance(cost_name, str) or not cost_name.strip():
+            raise ValueError("cost_name must be a non-empty string.")
+        if work_metrics is not None and not isinstance(work_metrics, Mapping):
+            raise TypeError("work_metrics must be a mapping or None.")
+        metrics = {} if work_metrics is None else dict(work_metrics)
+        for metric_name, metric in metrics.items():
+            if not isinstance(metric_name, str) or not metric_name.strip():
+                raise ValueError("work metric names must be non-empty strings.")
+            if not callable(metric):
+                raise TypeError("work metrics must be callable.")
         if selection_factory is not None and not callable(selection_factory):
             raise TypeError("selection_factory must be callable or None.")
         if max_batch_memory is not None:
@@ -457,7 +474,9 @@ class TranslationSource:
                 target_language=target,
                 selection_factory=selection_factory,
                 costs=costs,
+                cost_name=cost_name,
                 max_batch_memory=max_batch_memory,
+                work_metrics=metrics,
             )
         )
         return self

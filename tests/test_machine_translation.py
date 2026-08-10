@@ -131,6 +131,12 @@ class _IntegerCost:
         return row
 
 
+@dataclass(frozen=True)
+class _TargetTextLength:
+    def __call__(self, sample: Sample) -> int:
+        return len(_text(sample, Role.TARGET))
+
+
 def test_source_projects_wmt_roles_and_runs_languages_concurrently(
     tmp_path: Path,
 ) -> None:
@@ -236,6 +242,28 @@ def test_source_uses_cost_aware_provider_batches(tmp_path: Path) -> None:
         assert sum(":n1:" in output for output in outputs) == 1
     finally:
         dataset.close()
+
+
+def test_branch_passes_named_cost_and_work_metrics_to_materializer(
+    tmp_path: Path,
+) -> None:
+    translations = _translations(tmp_path)
+    source = translations.add_source(
+        "mono",
+        _UnsupervisedFactory(("你好",)),
+    )
+    source.lang(
+        Lang.EN,
+        costs=_IntegerCost(),
+        cost_name="prompt_tokens",
+        max_batch_memory=8,
+        work_metrics={"target_text_units": _TargetTextLength()},
+    )
+
+    materializer = source.branch(Lang.EN).materializer()
+
+    assert materializer.cost_name == "prompt_tokens"
+    assert tuple(materializer.work_metrics) == ("target_text_units",)
 
 
 def test_sources_must_be_finished_before_append_and_remain_frozen(
