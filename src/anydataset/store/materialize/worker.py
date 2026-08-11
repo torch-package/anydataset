@@ -78,6 +78,7 @@ class WorkerConfig:
     logs_dir: Path
     worker_logs_dir: Path
     device: str
+    worker_device: str
     num_shards: int
     shard_id: int
     master_addr: str
@@ -123,7 +124,7 @@ def materialize_worker(
         )
         env = set_worker_environment(
             DeviceWorker(
-                device=config.device,
+                device=config.worker_device,
                 rank=config.shard_id,
                 world_size=config.num_shards,
                 master_addr=config.master_addr,
@@ -138,7 +139,7 @@ def materialize_worker(
             requested_batch_size=config.batch_size,
             num_workers=config.num_workers,
             prefetch_factor=config.prefetch_factor,
-            device=config.device,
+            device=config.worker_device,
             batch_cost=(
                 None
                 if config.max_batch_memory is None
@@ -151,12 +152,19 @@ def materialize_worker(
         error: str | None = None
         try:
             if config.runtime.uses_local_device:
-                set_torch_device(config.device)
+                set_torch_device(config.worker_device)
                 performance.start_device_memory()
-            logger.info("loading provider on %s", config.device)
+            if config.worker_device == config.device:
+                logger.info("loading provider on %s", config.device)
+            else:
+                logger.info(
+                    "loading provider for %s as %s",
+                    config.device,
+                    config.worker_device,
+                )
             setup_started = time.perf_counter()
             try:
-                provider = provider_factory(config.device)
+                provider = provider_factory(config.worker_device)
             finally:
                 performance.setup_seconds = time.perf_counter() - setup_started
             performance.operation_name = type(provider).__name__
@@ -207,6 +215,9 @@ def materialize_worker(
             raise
         finally:
             fields = performance.fields(status=status, error_type=error_type)
+            if config.worker_device != config.device:
+                fields["device"] = config.device
+                fields["worker_device"] = config.worker_device
             fields.update(
                 {
                     "expected_samples": config.expected,

@@ -476,11 +476,22 @@ class ViewMaterializerTest(unittest.TestCase):
         first = mock.Mock()
         first.is_alive.return_value = True
         second = mock.Mock()
-        second.start.side_effect = RuntimeError("start failed")
+        visibility: list[str | None] = []
+
+        def first_start() -> None:
+            visibility.append(os.environ.get("CUDA_VISIBLE_DEVICES"))
+
+        def second_start() -> None:
+            visibility.append(os.environ.get("CUDA_VISIBLE_DEVICES"))
+            raise RuntimeError("start failed")
+
+        first.start.side_effect = first_start
+        second.start.side_effect = second_start
         context.Process.side_effect = (first, second)
         materializer = ViewMaterializer("output")
 
         with (
+            mock.patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "6,7"}),
             mock.patch(
                 "anydataset.store.materialize.materializer.multiprocessing_context",
                 return_value=context,
@@ -494,7 +505,7 @@ class ViewMaterializerTest(unittest.TestCase):
                 materializer._run_parallel_parts(
                     dataset_factory=_DatasetFactory(()),
                     provider_factory=_ProviderFactory(),
-                    devices=("cpu:0", "cpu:1"),
+                    devices=("cuda:0", "cuda:1"),
                     logs_dir=Path("logs"),
                     worker_logs_dir=Path("worker-logs"),
                     fragments_dir=Path("fragments"),
@@ -503,14 +514,21 @@ class ViewMaterializerTest(unittest.TestCase):
                     completed_count=0,
                     missing_indexes=range(1),
                 )
+            self.assertEqual(os.environ["CUDA_VISIBLE_DEVICES"], "6,7")
 
         first.terminate.assert_called_once_with()
         first.join.assert_called_once_with()
         second.join.assert_not_called()
+        self.assertEqual(visibility, ["6", "7"])
         configs = [call.kwargs["args"][0] for call in context.Process.call_args_list]
         self.assertEqual(
             [config.completed_indexes for config in configs],
             [(), ()],
+        )
+        self.assertEqual([config.device for config in configs], ["cuda:0", "cuda:1"])
+        self.assertEqual(
+            [config.worker_device for config in configs],
+            ["cuda:0", "cuda:0"],
         )
 
     def test_materializer_rejects_daemonic_parent_for_nested_workers(self):

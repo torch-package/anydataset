@@ -18,7 +18,9 @@ from ..._runtime.parallel import (
     ProcessHandle,
     can_select_indexes,
     cost_aware_sample_index_loader,
+    cuda_worker_visibility,
     free_port,
+    isolated_worker_device,
     iter_shard,
     multiprocessing_context,
     restore_environment,
@@ -1834,6 +1836,12 @@ class ViewMaterializer:
             context="multi-device materialization",
             start_method=self.runtime.process_start_method,
         )
+        worker_devices = tuple(
+            isolated_worker_device(device, self.runtime.process_start_method)
+            if self.runtime.uses_local_device
+            else device
+            for device in devices
+        )
         workers = [
             context.Process(
                 target=materialize_worker,
@@ -1863,6 +1871,7 @@ class ViewMaterializer:
                         logs_dir=logs_dir,
                         worker_logs_dir=worker_logs_dir,
                         device=device,
+                        worker_device=worker_device,
                         num_shards=len(devices),
                         shard_id=shard_id,
                         master_addr=master_addr,
@@ -1879,13 +1888,19 @@ class ViewMaterializer:
                 name=f"anydataset-materialize-{shard_id}",
                 daemon=False,
             )
-            for shard_id, device in enumerate(devices)
+            for shard_id, (device, worker_device) in enumerate(
+                zip(devices, worker_devices, strict=True)
+            )
         ]
         started: list[ProcessHandle] = []
         completed = False
         try:
-            for worker in workers:
-                worker.start()
+            for worker, device in zip(workers, devices, strict=True):
+                if self.runtime.uses_local_device:
+                    with cuda_worker_visibility(device):
+                        worker.start()
+                else:
+                    worker.start()
                 started.append(worker)
 
             def handle_message(message: object) -> None:

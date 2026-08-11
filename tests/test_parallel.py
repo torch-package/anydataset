@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import pickle
+import multiprocessing
 import unittest
 from dataclasses import dataclass
 from unittest import mock
@@ -10,6 +11,8 @@ from anydataset._runtime.parallel import (
     GlobalIndexSampler,
     MapStyleSampleIndexDataset,
     SelectedIndexSampler,
+    cuda_worker_visibility,
+    isolated_worker_device,
     iter_shard,
     map_style_sample_index_loader,
     restore_environment,
@@ -156,6 +159,79 @@ class ParallelRuntimeTest(unittest.TestCase):
             finally:
                 restore_environment(previous)
 
+    def test_cuda_worker_visibility_maps_numeric_and_uuid_tokens(self):
+        visibility = "6, GPU-aaaaaaaa, MIG-bbbbbbbb"
+        with mock.patch.dict(
+            os.environ,
+            {"CUDA_VISIBLE_DEVICES": visibility},
+            clear=True,
+        ):
+            self.assertEqual(isolated_worker_device("cuda:1", "spawn"), "cuda:0")
+            with cuda_worker_visibility("cuda:1"):
+                self.assertEqual(os.environ["CUDA_VISIBLE_DEVICES"], "GPU-aaaaaaaa")
+            with cuda_worker_visibility("cuda:2"):
+                self.assertEqual(os.environ["CUDA_VISIBLE_DEVICES"], "MIG-bbbbbbbb")
+            self.assertEqual(os.environ["CUDA_VISIBLE_DEVICES"], visibility)
+
+    def test_cuda_worker_visibility_maps_unrestricted_ordinal(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(isolated_worker_device("cuda:3", "spawn"), "cuda:0")
+            with cuda_worker_visibility("cuda:3"):
+                self.assertEqual(os.environ["CUDA_VISIBLE_DEVICES"], "3")
+            self.assertNotIn("CUDA_VISIBLE_DEVICES", os.environ)
+
+    def test_spawned_worker_inherits_isolated_cuda_visibility(self):
+        context = multiprocessing.get_context("spawn")
+        output = context.Queue()
+        process = context.Process(target=_report_cuda_visibility, args=(output,))
+
+        with mock.patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "6,7"}):
+            with cuda_worker_visibility("cuda:1"):
+                process.start()
+            self.assertEqual(os.environ["CUDA_VISIBLE_DEVICES"], "6,7")
+
+        process.join(timeout=10.0)
+        if process.is_alive():
+            process.terminate()
+            process.join()
+        self.assertEqual(process.exitcode, 0)
+        self.assertEqual(output.get(timeout=1.0), "7")
+        output.close()
+
+    def test_cuda_worker_visibility_restores_environment_after_failure(self):
+        with mock.patch.dict(
+            os.environ,
+            {"CUDA_VISIBLE_DEVICES": "6,7"},
+            clear=True,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "start failed"):
+                with cuda_worker_visibility("cuda:1"):
+                    self.assertEqual(os.environ["CUDA_VISIBLE_DEVICES"], "7")
+                    raise RuntimeError("start failed")
+            self.assertEqual(os.environ["CUDA_VISIBLE_DEVICES"], "6,7")
+
+    def test_cuda_worker_isolation_rejects_invalid_visibility(self):
+        cases = (
+            ("6", "cuda:1", "not exposed"),
+            ("6,,7", "cuda:0", "empty device token"),
+        )
+        for visibility, device, message in cases:
+            with self.subTest(visibility=visibility, device=device):
+                with mock.patch.dict(
+                    os.environ,
+                    {"CUDA_VISIBLE_DEVICES": visibility},
+                    clear=True,
+                ):
+                    with self.assertRaisesRegex(ValueError, message):
+                        isolated_worker_device(device, "spawn")
+
+    def test_cuda_worker_isolation_requires_spawn(self):
+        for start_method in ("fork", "forkserver"):
+            with self.subTest(start_method=start_method):
+                with self.assertRaisesRegex(ValueError, "requires.*spawn"):
+                    isolated_worker_device("cuda:0", start_method)
+        self.assertEqual(isolated_worker_device("cpu", "fork"), "cpu")
+
     def test_process_parent_rejects_daemonic_process(self):
         process = mock.Mock()
         process.daemon = True
@@ -233,6 +309,10 @@ class _SizedShardedDataset(_ShardedDataset):
 
     def __getitem__(self, index: int):
         raise AssertionError(f"native shard unexpectedly loaded index {index}")
+
+
+def _report_cuda_visibility(output):
+    output.put(os.environ.get("CUDA_VISIBLE_DEVICES"))
 
 
 if __name__ == "__main__":

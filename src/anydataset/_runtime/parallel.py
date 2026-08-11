@@ -13,9 +13,11 @@ import os
 import pickle
 import socket
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from itertools import islice
 from pathlib import Path
+from threading import RLock
 from typing import Any, Literal, Union, cast
 
 from multiprocessing.context import (
@@ -50,6 +52,8 @@ ProcessContext = Union[
 ]
 ProcessHandle = Union[ForkProcess, SpawnProcess, ForkServerProcess]
 _START_METHODS = frozenset({"fork", "spawn", "forkserver"})
+_CUDA_VISIBLE_DEVICES = "CUDA_VISIBLE_DEVICES"
+_CUDA_WORKER_VISIBILITY_LOCK = RLock()
 
 _DEFAULT_LOADER_PREFETCH_FACTOR = 2
 
@@ -593,6 +597,43 @@ def restore_environment(previous: Mapping[str, str | None]) -> None:
             os.environ[name] = value
 
 
+def isolated_worker_device(device: str, start_method: StartMethod) -> str:
+    """Return the process-local device for an isolated CUDA worker."""
+
+    index = cuda_device(device)
+    if index is None:
+        return device
+    if start_method != "spawn":
+        raise ValueError(
+            "CUDA worker device isolation requires process_start_method='spawn'; "
+            f"got {start_method!r}."
+        )
+    with _CUDA_WORKER_VISIBILITY_LOCK:
+        _cuda_visibility_token(index)
+    return "cuda:0"
+
+
+@contextmanager
+def cuda_worker_visibility(device: str) -> Iterator[None]:
+    """Expose only one assigned CUDA device while a worker process starts."""
+
+    index = cuda_device(device)
+    if index is None:
+        yield
+        return
+    with _CUDA_WORKER_VISIBILITY_LOCK:
+        selected = _cuda_visibility_token(index)
+        previous = os.environ.get(_CUDA_VISIBLE_DEVICES)
+        os.environ[_CUDA_VISIBLE_DEVICES] = selected
+        try:
+            yield
+        finally:
+            if previous is None:
+                os.environ.pop(_CUDA_VISIBLE_DEVICES, None)
+            else:
+                os.environ[_CUDA_VISIBLE_DEVICES] = previous
+
+
 def set_torch_device(device: str) -> None:
     cuda = cuda_device(device)
     if cuda is None:
@@ -610,6 +651,23 @@ def cuda_device(device: str) -> int | None:
     if not index.isdecimal():
         raise ValueError(f"CUDA device must use cuda:<index>: {device}")
     return int(index)
+
+
+def _cuda_visibility_token(index: int) -> str:
+    visibility = os.environ.get(_CUDA_VISIBLE_DEVICES)
+    if visibility is None:
+        return str(index)
+    visible = tuple(token.strip() for token in visibility.split(","))
+    if any(not token for token in visible):
+        raise ValueError(
+            f"{_CUDA_VISIBLE_DEVICES}={visibility!r} contains an empty device token."
+        )
+    if index >= len(visible):
+        raise ValueError(
+            f"CUDA device cuda:{index} is not exposed by "
+            f"{_CUDA_VISIBLE_DEVICES}={visibility!r}."
+        )
+    return visible[index]
 
 
 def local_rank(device: str, fallback: int) -> str:
