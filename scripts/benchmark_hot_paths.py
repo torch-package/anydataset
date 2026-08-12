@@ -31,8 +31,12 @@ from anydataset._runtime.parallel import (
 )
 from anydataset._runtime.write_pipeline import BackgroundWriteSink
 from anydataset.dataset.source.sharded_csv import ShardedCsvSource
-from anydataset.store.part.commit import commit_store_parts
-from anydataset.store.part.writer import DatasetPartWriter
+from anydataset.store.part.commit import (
+    commit_store_fragments,
+    commit_store_parts,
+    compact_completed_fragment_indexes,
+)
+from anydataset.store.part.writer import DatasetFragmentWriter, DatasetPartWriter
 from anydataset.store.reader import read_store_dataset
 from anydataset.store.writer import DatasetWriter
 from torch.utils.data import DataLoader, Dataset
@@ -57,6 +61,12 @@ def main() -> None:
                 max_shard_samples=args.store_max_shard_samples,
             ),
             repeats=args.repeats,
+        ),
+        "reused_staging_commit": bench_reused_staging_commit(
+            samples=args.staging_samples,
+            fragment_samples=args.staging_fragment_samples,
+            payload_bytes=args.staging_payload_bytes,
+            reopens=args.staging_reopens,
         ),
         "sharded_csv": run_repeated(
             lambda root: bench_sharded_csv(
@@ -107,6 +117,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--store-audio-views", type=int, default=1)
     parser.add_argument("--store-max-shard-samples", type=int, default=512)
     parser.add_argument("--store-payload-bytes", type=int, default=4096)
+    parser.add_argument("--staging-samples", type=int, default=2_000)
+    parser.add_argument("--staging-fragment-samples", type=int, default=16)
+    parser.add_argument("--staging-payload-bytes", type=int, default=4096)
+    parser.add_argument("--staging-reopens", type=int, default=2)
     parser.add_argument("--csv-shards", type=int, default=4)
     parser.add_argument("--csv-files-per-shard", type=int, default=4)
     parser.add_argument("--csv-rows-per-file", type=int, default=2_000)
@@ -229,6 +243,167 @@ def bench_store_commit(
             "max_shard_samples": max_shard_samples,
         },
     )
+
+
+def bench_reused_staging_commit(
+    *,
+    samples: int,
+    fragment_samples: int,
+    payload_bytes: int,
+    reopens: int,
+) -> dict[str, Any]:
+    if samples <= 0:
+        raise ValueError("staging_samples must be positive.")
+    if fragment_samples <= 0:
+        raise ValueError("staging_fragment_samples must be positive.")
+    if payload_bytes <= 0:
+        raise ValueError("staging_payload_bytes must be positive.")
+    if reopens <= 0:
+        raise ValueError("staging_reopens must be positive.")
+
+    with tempfile.TemporaryDirectory(prefix="anydataset-staging-bench-") as tmpdir:
+        root = Path(tmpdir)
+        fragments = root / "staging" / "fragments"
+        for start in range(0, samples, fragment_samples):
+            stop = min(samples, start + fragment_samples)
+            indexes = tuple(range(start, stop))
+            fragment_id = (
+                f"batch-{start:012d}-{stop - 1:012d}-{start // fragment_samples:08d}"
+            )
+            DatasetFragmentWriter(
+                fragments / fragment_id,
+                dataset_id="bench-staging",
+                split="train",
+                fragment_id=fragment_id,
+                max_shard_samples=fragment_samples,
+            ).write(
+                tuple(
+                    (
+                        index,
+                        staging_sample(index, payload_bytes=payload_bytes),
+                    )
+                    for index in indexes
+                )
+            )
+
+        runs = [
+            _bench_staging_finalize(
+                root,
+                fragments,
+                samples=samples,
+                fragment_samples=fragment_samples,
+                run=run,
+            )
+            for run in range(reopens + 1)
+        ]
+        return {
+            "samples": samples,
+            "fragments": (samples + fragment_samples - 1) // fragment_samples,
+            "fragment_samples": fragment_samples,
+            "views": 2,
+            "payload_bytes_per_view": payload_bytes,
+            "staging_bytes": _tree_bytes(fragments),
+            "cold": runs[0],
+            "reused": runs[1:],
+        }
+
+
+def _bench_staging_finalize(
+    root: Path,
+    fragments: Path,
+    *,
+    samples: int,
+    fragment_samples: int,
+    run: int,
+) -> dict[str, Any]:
+    output = root / f"dataset-{run:03d}"
+    discovery_started = time.perf_counter()
+    completed = compact_completed_fragment_indexes(
+        fragments,
+        dataset_id="bench-staging",
+        split="train",
+        expected=samples,
+    )
+    discovery_seconds = time.perf_counter() - discovery_started
+    progress = _CommitProgress(started=time.perf_counter())
+    commit_store_fragments(
+        output,
+        fragments,
+        dataset_id="bench-staging",
+        split="train",
+        expected_sample_count=samples,
+        max_shard_samples=fragment_samples * 4,
+        progress=progress,
+    )
+    commit_seconds = time.perf_counter() - progress.started
+    return {
+        "completed_samples": len(completed),
+        "discovery_seconds": discovery_seconds,
+        "commit_seconds": commit_seconds,
+        "samples_per_second": samples / commit_seconds,
+        "output_bytes": _tree_bytes(output),
+        "max_rss_bytes": _max_rss_bytes(),
+        "open_fds": _open_fd_count(),
+        "progress": progress.detail(),
+    }
+
+
+@dataclass
+class _CommitProgress:
+    started: float
+
+    def __post_init__(self) -> None:
+        self.counts: dict[str, int] = {}
+        self.updates: dict[str, int] = {}
+        self.first_seconds: dict[str, float] = {}
+        self.last_seconds: dict[str, float] = {}
+        self.max_update_gap_seconds = 0.0
+        self._last_update: float | None = None
+
+    def __call__(self, stage: str, count: int) -> None:
+        now = time.perf_counter()
+        elapsed = now - self.started
+        self.counts[stage] = self.counts.get(stage, 0) + count
+        self.updates[stage] = self.updates.get(stage, 0) + 1
+        self.first_seconds.setdefault(stage, elapsed)
+        self.last_seconds[stage] = elapsed
+        if self._last_update is not None:
+            self.max_update_gap_seconds = max(
+                self.max_update_gap_seconds,
+                now - self._last_update,
+            )
+        self._last_update = now
+
+    def detail(self) -> dict[str, Any]:
+        first = min(self.first_seconds.values(), default=None)
+        return {
+            "counts": self.counts,
+            "updates": self.updates,
+            "first_update_seconds": first,
+            "first_stage_seconds": self.first_seconds,
+            "last_stage_seconds": self.last_seconds,
+            "max_update_gap_seconds": self.max_update_gap_seconds,
+        }
+
+
+def staging_sample(index: int, *, payload_bytes: int) -> Sample:
+    waveform_samples = max(1, payload_bytes // 4)
+    token_samples = max(1, payload_bytes // 8)
+    return {
+        (Role.DEFAULT, Modality.AUDIO): AudioItem(
+            views={
+                AudioView.WAVEFORM: (
+                    [[float(index % 17)] * waveform_samples],
+                    16_000,
+                ),
+                AudioView.STABLE: [[index % 1024] for _ in range(token_samples)],
+            }
+        )
+    }
+
+
+def _tree_bytes(root: Path) -> int:
+    return sum(path.stat().st_size for path in root.rglob("*") if path.is_file())
 
 
 def sample_index_samples(

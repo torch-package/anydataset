@@ -128,6 +128,7 @@ ProviderFactory = Callable[[str], MaterializerProvider]
 InputIdFactory = Callable[[Any], str]
 _MaterializerMode = Literal["view", "modality", "sample"]
 
+
 _PROGRESS_STAGES = ("reader", "provider", "writer")
 _COMMIT_PROGRESS_STAGES = (
     "scan",
@@ -135,7 +136,7 @@ _COMMIT_PROGRESS_STAGES = (
     "merge-runs",
     "merge-samples",
     "merge-views",
-    "link-shards",
+    "publish-payloads",
 )
 DEFAULT_FRAGMENT_SAMPLES = 1024
 
@@ -1674,6 +1675,7 @@ class ViewMaterializer:
             total=expected,
             count_stage="merge-samples",
             stages=_COMMIT_PROGRESS_STAGES,
+            stage_totals=dict.fromkeys(_COMMIT_PROGRESS_STAGES),
         ) as progress:
             path = commit_store_fragments(
                 self.output_dir,
@@ -1698,6 +1700,7 @@ class ViewMaterializer:
             total=None,
             count_stage="merge-samples",
             stages=_COMMIT_PROGRESS_STAGES,
+            stage_totals=dict.fromkeys(_COMMIT_PROGRESS_STAGES),
         ) as progress:
             path = commit_store_parts(
                 self.output_dir,

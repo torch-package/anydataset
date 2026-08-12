@@ -167,12 +167,14 @@ class ProgressDashboard:
         count_stage: str | None = None,
         initial: int = 0,
         stages: tuple[str, ...] = (),
+        stage_totals: Mapping[str, int | None] | None = None,
     ) -> None:
         self.desc = desc
         self.total = total
         self.count_stage = count_stage
         self.initial = initial
         self.stages = stages
+        self.stage_totals = stage_totals
         self._stats: dict[str, _StageStats] = {}
         self._run_samples = 0
         self._bar: _ProgressBar | None = None
@@ -194,7 +196,7 @@ class ProgressDashboard:
         for position, stage in enumerate(self.stages, start=1):
             bar = _progress_bar(
                 desc=f"{stage:>8}",
-                total=self._stage_total(),
+                total=self._stage_total(stage),
                 position=position,
                 leave=False,
             )
@@ -268,7 +270,9 @@ class ProgressDashboard:
         if stats is not None:
             bar.set_postfix_str(_format_stage_stats(stats))
 
-    def _stage_total(self) -> int | None:
+    def _stage_total(self, stage: str) -> int | None:
+        if self.stage_totals is not None and stage in self.stage_totals:
+            return self.stage_totals[stage]
         if self.total is None:
             return None
         return max(0, self.total - self.initial)

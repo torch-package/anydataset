@@ -605,6 +605,171 @@ class DatasetWriterTest(unittest.TestCase):
                     expected=1,
                 )
 
+    def test_fragment_validation_cache_reuses_only_unchanged_full_validation(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            fragments = Path(tmpdir) / "fragments"
+            fragment = fragments / "batch-000000000000-000000000000-a"
+            DatasetFragmentWriter(
+                fragment,
+                dataset_id="toy-audio",
+                fragment_id=fragment.name,
+            ).write(
+                [
+                    (
+                        0,
+                        audio_sample(
+                            waveform=torch.tensor([[1.0]]),
+                            sample_rate=4,
+                        ),
+                    )
+                ]
+            )
+
+            with mock.patch.object(
+                store_parts,
+                "validate_store_payloads",
+                wraps=store_parts.validate_store_payloads,
+            ) as validate, mock.patch.object(
+                store_parts,
+                "_read_fragment_info",
+                wraps=store_parts._read_fragment_info,
+            ) as read_info:
+                for run in range(2):
+                    commit_store_fragments(
+                        Path(tmpdir) / f"output-{run}",
+                        fragments,
+                        dataset_id="toy-audio",
+                        expected_sample_count=1,
+                        max_shard_samples=2,
+                    )
+                self.assertEqual(validate.call_count, 1)
+                self.assertEqual(read_info.call_count, 1)
+
+                store_parts._fragment_validation_path(fragment).write_text(
+                    "not json",
+                    encoding="utf-8",
+                )
+                commit_store_fragments(
+                    Path(tmpdir) / "output-corrupt-cache",
+                    fragments,
+                    dataset_id="toy-audio",
+                    expected_sample_count=1,
+                    max_shard_samples=2,
+                )
+                self.assertEqual(validate.call_count, 2)
+
+                validation_id = store_parts._fragment_validation_id(fragment)
+                self.assertEqual(
+                    store_parts._fragment_validation_id(fragment),
+                    validation_id,
+                )
+
+                extra = fragment / "extra.bin"
+                extra.write_bytes(b"extra")
+                commit_store_fragments(
+                    Path(tmpdir) / "output-extra-file",
+                    fragments,
+                    dataset_id="toy-audio",
+                    expected_sample_count=1,
+                    max_shard_samples=2,
+                )
+                self.assertEqual(validate.call_count, 3)
+                extra.unlink()
+
+                view = (Role.DEFAULT, Modality.AUDIO, AudioView.WAVEFORM)
+                entry = next(read_view_manifest(fragment, view))
+                view_shard_path(fragment, view, entry.shard).write_bytes(b"corrupt")
+                with self.assertRaisesRegex(ValueError, "valid tar archive"):
+                    commit_store_fragments(
+                        Path(tmpdir) / "output-corrupt-payload",
+                        fragments,
+                        dataset_id="toy-audio",
+                        expected_sample_count=1,
+                        max_shard_samples=2,
+                    )
+                self.assertEqual(validate.call_count, 4)
+
+    def test_fragment_validation_cache_rejects_changed_metadata(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            fragments = Path(tmpdir) / "fragments"
+            fragment = fragments / "batch-000000000000-000000000000-a"
+            DatasetFragmentWriter(
+                fragment,
+                dataset_id="toy-audio",
+                fragment_id=fragment.name,
+            ).write(
+                [
+                    (
+                        0,
+                        audio_sample(
+                            waveform=torch.tensor([[1.0]]),
+                            sample_rate=4,
+                        ),
+                    )
+                ]
+            )
+            commit_store_fragments(
+                Path(tmpdir) / "output-valid",
+                fragments,
+                dataset_id="toy-audio",
+                expected_sample_count=1,
+                max_shard_samples=2,
+            )
+            self.assertTrue(store_parts._fragment_validation_path(fragment).is_file())
+
+            metadata_path = fragment / "fragment.json"
+            metadata = dict(read_json(metadata_path))
+            metadata["sample_indexes"] = [1]
+            write_json(metadata_path, metadata)
+
+            with self.assertRaisesRegex(
+                ValueError,
+                "sample indexes do not match its metadata",
+            ):
+                commit_store_fragments(
+                    Path(tmpdir) / "output-changed-metadata",
+                    fragments,
+                    dataset_id="toy-audio",
+                    expected_sample_count=1,
+                    max_shard_samples=2,
+                )
+
+    def test_fragment_validation_cache_survives_default_publication(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            fragments = root / "fragments"
+            fragment = fragments / "batch-000000000000-000000000000-a"
+            DatasetFragmentWriter(
+                fragment,
+                dataset_id="toy-audio",
+                fragment_id=fragment.name,
+            ).write(
+                [
+                    (
+                        0,
+                        audio_sample(
+                            waveform=torch.tensor([[1.0]]),
+                            sample_rate=4,
+                        ),
+                    )
+                ]
+            )
+
+            with mock.patch.object(
+                store_parts,
+                "validate_store_payloads",
+                wraps=store_parts.validate_store_payloads,
+            ) as validate:
+                for run in range(2):
+                    commit_store_fragments(
+                        root / f"output-{run}",
+                        fragments,
+                        dataset_id="toy-audio",
+                        expected_sample_count=1,
+                    )
+
+            self.assertEqual(validate.call_count, 1)
+
     def test_fragment_manifest_merge_reads_one_row_per_store_lazily(self):
         stores = (Path("fragment-a"), Path("fragment-b"))
         consumed = {store: 0 for store in stores}
@@ -796,6 +961,30 @@ class DatasetWriterTest(unittest.TestCase):
             self.assertTrue(dataset_ready_path(output).exists())
             warning.assert_called_once()
 
+    def test_fragment_commit_progress_counts_only_final_manifests(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            fragments, _ = _audio_fragments(root, ({},) * 5)
+            counts = {}
+
+            def progress(stage, count):
+                counts[stage] = counts.get(stage, 0) + count
+
+            with mock.patch.object(store_parts, "_MERGE_FAN_IN", 2):
+                commit_store_fragments(
+                    root / "dataset",
+                    fragments,
+                    dataset_id="toy-audio",
+                    expected_sample_count=5,
+                    progress=progress,
+                )
+
+            self.assertEqual(counts["merge-runs"], 10)
+            self.assertEqual(counts["merge-samples"], 5)
+            self.assertEqual(counts["merge-views"], 5)
+            self.assertEqual(counts["publish-payloads"], 5)
+            self.assertNotIn("link-shards", counts)
+
     def test_fragment_commit_bounds_merge_to_requested_sample_range(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
@@ -852,6 +1041,51 @@ class DatasetWriterTest(unittest.TestCase):
                     "000000000003-toy-audio",
                 ],
             )
+
+    def test_fragment_commit_repacks_a_partial_fragment_range(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            fragments = root / "fragments"
+            fragment = fragments / "batch-000000000000-000000000001-a"
+            DatasetFragmentWriter(
+                fragment,
+                dataset_id="toy-audio",
+                fragment_id=fragment.name,
+            ).write(
+                [
+                    (
+                        index,
+                        audio_sample(
+                            waveform=torch.tensor([[float(index)]]),
+                            sample_rate=4,
+                        ),
+                    )
+                    for index in range(2)
+                ]
+            )
+            output = root / "dataset"
+            counts = {}
+
+            def progress(stage, count):
+                counts[stage] = counts.get(stage, 0) + count
+
+            commit_store_fragments(
+                output,
+                fragments,
+                dataset_id="toy-audio",
+                sample_start=1,
+                expected_sample_count=1,
+                progress=progress,
+            )
+
+            store_parts.validate_store_payloads((output,))
+            self.assertEqual(
+                [entry.sample_index for entry in read_samples_manifest(output)],
+                [0],
+            )
+            self.assertEqual(counts["merge-samples"], 1)
+            self.assertEqual(counts["merge-views"], 1)
+            self.assertEqual(counts["publish-payloads"], 1)
 
     def test_commit_parts_derives_matching_input_provenance(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -1225,7 +1459,7 @@ class DatasetWriterTest(unittest.TestCase):
                     num_shards=1,
                 ).write([(1, samples[1]), (0, samples[0])])
 
-    def test_commit_fragments_links_view_shards(self):
+    def test_commit_fragments_copies_view_shards(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
             fragments = root / "fragments"
@@ -1256,7 +1490,11 @@ class DatasetWriterTest(unittest.TestCase):
             output_entry = next(read_view_manifest(output, view))
             output_shard = view_shard_path(output, view, output_entry.shard)
 
-            self.assertEqual(os.stat(fragment_shard).st_ino, os.stat(output_shard).st_ino)
+            self.assertNotEqual(
+                os.stat(fragment_shard).st_ino,
+                os.stat(output_shard).st_ino,
+            )
+            self.assertEqual(fragment_shard.read_bytes(), output_shard.read_bytes())
 
     def test_fragment_commit_repacks_to_target_shard_size(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -1698,6 +1936,38 @@ class DatasetWriterTest(unittest.TestCase):
                 store_parts._link_or_copy(source, target)
 
             self.assertEqual(target.read_bytes(), b"payload")
+
+    def test_copy_view_shards_scans_only_the_source_shards(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _parts, part, view, entry = _single_audio_part(root)
+            target = root / "target"
+            shards = {entry.shard: 7}
+            shards.update({f"absent-{index:06d}.tar": 1 for index in range(100)})
+            events = []
+
+            with mock.patch.object(
+                store_parts,
+                "view_shard_path",
+                wraps=store_parts.view_shard_path,
+            ) as shard_path:
+                store_parts._copy_view_shards(
+                    part,
+                    target,
+                    view,
+                    shards=shards,
+                    progress=lambda stage, count: events.append((stage, count)),
+                    copy_payloads=False,
+                )
+
+            source_lookups = [
+                call
+                for call in shard_path.call_args_list
+                if Path(call.args[0]) == part
+            ]
+            self.assertEqual(source_lookups, [])
+            self.assertTrue(view_shard_path(target, view, entry.shard).is_file())
+            self.assertEqual(events, [("publish-payloads", 7)])
 
     def test_commit_parts_rebuilds_payload_index_after_copy(self):
         with tempfile.TemporaryDirectory() as tmpdir:

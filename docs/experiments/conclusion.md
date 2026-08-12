@@ -24,3 +24,20 @@
   is the conservative variable-length starting point until token-cost batching
   bounds real corpus tails
   ([result, lines 107-128](results/002_parallel_machine_translation.md#L107-L128)).
+- On the tested local SSD workload with 64 eight-sample fragments, merge fan-in
+  64 plus copy publication reduced repeated commit time by 24.0%-24.1%. The
+  stricter complete-file fingerprint raised repeated discovery from about 20 ms
+  to 87 ms, so discovery plus commit improved by only 4.9%-5.0%; cold finalize
+  took 480 ms. This is a merge/publication result, not a general cold-open or
+  network-filesystem claim
+  ([result, lines 49-63](results/003_reused_staging_publication.md#L49-L63)).
+- Reused-staging progress now counts canonical work rather than merge passes:
+  512 sample rows, 1,024 view rows, and 1,024 payload publications for the tested
+  dataset, while intermediate merge runs retain an indeterminate total. A partial
+  fragment range is repacked and retains the same selected-row count semantics
+  ([result, lines 65-84](results/003_reused_staging_publication.md#L65-L84)).
+- Fragment publication must copy instead of hardlinking staging payloads because
+  hardlinks change source inode ctime and invalidate the validation fingerprint.
+  Earlier optimized captures using that behavior are superseded; correctness of
+  staging reuse and partial-range integrity takes priority over those numbers
+  ([result, lines 28-47](results/003_reused_staging_publication.md#L28-L47)).
