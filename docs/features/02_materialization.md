@@ -415,6 +415,15 @@ provider 和设备状态；materializer 进程只读 dataset、组 batch、通�
 lease。**方法名语义全局统一**：`open()` 表示固定视图、`open_live()` 表示增长视图，不因类
 而异（见[模块三](03_filtering.md#一边生成一边读取)）。
 
+复用这些入口时，`MaterializedViewBinding` 要求顶层显式声明
+`access=MaterializedViewAccess.READ` 或 `WRITE`。READ binding 不配置 provider，允许
+`open()` / `open_live()` / `status()`；WRITE binding 必须配置 provider，允许
+`produce()` / `status()`。访问权限与固定/增长可见性正交，错误角色在入口直接抛出。
+所有入口先取得权限 lease 再检查 catalog、resume 或构造资源；多个 READ lease 共享，
+WRITE lease 对其他 WRITE 排他，但 READ 与 WRITE 有意兼容，保证 `open_live()` 与 producer
+可以并行。实际 producer 唯一性仍由 `<root>/.producer.lock` 保证。读取 lease 由返回对象
+持有到 `close()`，并在 pickle/spawn 或 fork 子进程首次访问时重新取得独立所有权。
+
 ### 增长视图语义
 
 `open_live()` 返回的 dataset 在查询长度、等待新位置或观察 segment 元数据时重新检查

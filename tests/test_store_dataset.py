@@ -878,7 +878,7 @@ class StoreSourceTest(unittest.TestCase):
 
             state = dataset.__getstate__()
 
-            self.assertEqual(state["pickle_schema_version"], 2)
+            self.assertEqual(state["pickle_schema_version"], 3)
             self.assertEqual(
                 set(state),
                 {
@@ -894,6 +894,7 @@ class StoreSourceTest(unittest.TestCase):
                     "_payload_group_cache",
                     "_manifest_cache",
                     "_resource_state",
+                    "_resources",
                 },
             )
             dataset.close()
@@ -979,7 +980,7 @@ class StoreSourceTest(unittest.TestCase):
             state = dataset.__getstate__()
             restored = StoreDataset.__new__(StoreDataset)
 
-            for version in (0, 3):
+            for version in (0, 4):
                 with self.subTest(version=version):
                     state["pickle_schema_version"] = version
                     with self.assertRaisesRegex(

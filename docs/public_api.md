@@ -197,6 +197,17 @@ sample prefix. Repeated explicit calls advance coverage. An optional logical
 `dataset_id` decouples catalog and universe identity from the physical
 `output_dir` basename.
 
+For reusable application and workspace descriptors, prefer
+`MaterializedViewBinding` and declare its permission role explicitly with
+`MaterializedViewAccess.READ` or `MaterializedViewAccess.WRITE`. Read bindings
+have no provider factory and expose fixed/live readers; write bindings require
+one and expose production. Both may inspect `status()` under their own lease.
+The access role is independent of fixed versus growing visibility. Read leases
+are shared for the returned reader lifetime, write leases serialize write-role
+sessions, and the two permission channels remain compatible so
+`open_live()` can consume while a producer commits. `access_wait_timeout` and
+`access_poll_interval` make contention behavior explicit.
+
 Both fixed and live committed-prefix readers route catalog entries through lazy
 segment datasets. Physical stores open only when a sample, lineage ID, or cost
 row in that segment is accessed, and an internal bounded LRU closes older store

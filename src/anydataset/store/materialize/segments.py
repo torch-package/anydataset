@@ -31,6 +31,7 @@ from ...dataset.abc import MapStyleABC
 from ...dataset.universe import SampleIdentity
 from ...types.item import Modality, Role, Sample, Schema, View
 from .._identity import materialized_catalog_id, materialized_universe_id
+from .._lifecycle import ResourceStack
 from ..jsonio import read_json, write_json
 from ..manifest.schema import normalize_provenance
 from ..part.commit import commit_store_fragments
@@ -264,6 +265,7 @@ class FixedSegmentDataset(SegmentedDataset):
         self.catalog = catalog
         self._views = views
         self._pool = pool
+        self._resources = ResourceStack()
 
     def universe_id(self) -> str | None:
         self._ensure_open()
@@ -284,11 +286,30 @@ class FixedSegmentDataset(SegmentedDataset):
             self._views,
         )
 
+    def _ensure_open(self) -> None:
+        super()._ensure_open()
+        self._resources.ensure_active()
+
     def close(self) -> None:
         if self._closed:
             return
-        super().close()
-        self._pool.close()
+        error: BaseException | None = None
+        try:
+            super().close()
+        except BaseException as exc:
+            error = exc
+        try:
+            self._pool.close()
+        except BaseException as exc:
+            if error is None:
+                error = exc
+        try:
+            self._resources.close()
+        except BaseException as exc:
+            if error is None:
+                error = exc
+        if error is not None:
+            raise error
 
 
 class LiveSegmentDataset(MapStyleABC):
@@ -326,6 +347,8 @@ class LiveSegmentDataset(MapStyleABC):
         self._sample_count = 0
         self._sealed = False
         self._closed = False
+        self._resources = ResourceStack()
+        self._pid = os.getpid()
         self._lock = Lock()
         self._pool = _SegmentStorePool(
             dataset_id=dataset_id,
@@ -334,6 +357,68 @@ class LiveSegmentDataset(MapStyleABC):
             views=self._views,
         )
         self._refresh()
+
+    def __getstate__(self) -> dict[str, Any]:
+        self._reset_after_fork()
+        return {
+            "root": self._root,
+            "dataset_id": self._dataset_id,
+            "split": self._split,
+            "provenance": self._provenance,
+            "views": self._views,
+            "timeout": self._timeout,
+            "poll_interval": self._poll_interval,
+            "resources": self._resources,
+            "closed": self._closed,
+        }
+
+    def __setstate__(self, state: object) -> None:
+        expected = {
+            "root",
+            "dataset_id",
+            "split",
+            "provenance",
+            "views",
+            "timeout",
+            "poll_interval",
+            "resources",
+            "closed",
+        }
+        if not isinstance(state, dict) or set(state) != expected:
+            raise TypeError("Invalid LiveSegmentDataset pickle state.")
+        resources = state["resources"]
+        closed = state["closed"]
+        if not isinstance(resources, ResourceStack):
+            raise TypeError(
+                "LiveSegmentDataset pickle resources must be a ResourceStack."
+            )
+        if type(closed) is not bool:
+            raise TypeError("LiveSegmentDataset pickle closed state must be a boolean.")
+        self._root = state["root"]
+        self._dataset_id = state["dataset_id"]
+        self._split = state["split"]
+        self._provenance = state["provenance"]
+        self._views = state["views"]
+        self._timeout = state["timeout"]
+        self._poll_interval = state["poll_interval"]
+        self._segments = []
+        self._stops = []
+        self._sample_count = 0
+        self._sealed = False
+        self._closed = closed
+        self._resources = resources
+        self._pid = os.getpid()
+        self._lock = Lock()
+        self._pool = _SegmentStorePool(
+            dataset_id=self._dataset_id,
+            split=self._split,
+            provenance=self._provenance,
+            views=self._views,
+        )
+        if not self._closed:
+            self._refresh()
+        else:
+            self._pool.close()
 
     @property
     def follows_segment_growth(self) -> bool:
@@ -346,6 +431,7 @@ class LiveSegmentDataset(MapStyleABC):
         return tuple(self._segments)
 
     def _refresh(self) -> None:
+        self._reset_after_fork()
         if self._sealed or self._closed:
             return
         with self._lock:
@@ -539,7 +625,18 @@ class LiveSegmentDataset(MapStyleABC):
         if self._closed:
             return
         self._closed = True
-        self._pool.close()
+        error: BaseException | None = None
+        try:
+            self._pool.close()
+        except BaseException as exc:
+            error = exc
+        try:
+            self._resources.close()
+        except BaseException as exc:
+            if error is None:
+                error = exc
+        if error is not None:
+            raise error
 
     def __enter__(self) -> LiveSegmentDataset:
         self._ensure_open()
@@ -568,8 +665,17 @@ class LiveSegmentDataset(MapStyleABC):
         return segment, position - segment.start
 
     def _ensure_open(self) -> None:
+        self._reset_after_fork()
         if self._closed:
             raise RuntimeError("LiveSegmentDataset is closed.")
+        self._resources.ensure_active()
+
+    def _reset_after_fork(self) -> None:
+        pid = os.getpid()
+        if pid == self._pid:
+            return
+        self._pid = pid
+        self._lock = Lock()
 
 
 class SegmentPublisher:
@@ -926,6 +1032,21 @@ def _close_stores(stores: Sequence[StoreDataset]) -> None:
     for store in reversed(stores):
         try:
             store.close()
+        except BaseException as exc:
+            if error is None:
+                error = exc
+    if error is not None:
+        raise error
+
+
+def _close_resources(resources: Sequence[object]) -> None:
+    error: BaseException | None = None
+    for resource in reversed(resources):
+        close = getattr(resource, "close", None)
+        if not callable(close):
+            continue
+        try:
+            close()
         except BaseException as exc:
             if error is None:
                 error = exc

@@ -7,11 +7,12 @@ apply ordered intersections only at the read boundary.
 
 from __future__ import annotations
 
+import os
 import time
 import warnings
 import operator
 from bisect import bisect_left
-from collections.abc import Hashable, Iterable, Iterator, Sequence
+from collections.abc import Hashable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from threading import Lock
 from types import TracebackType
@@ -188,12 +189,51 @@ class Selection(Protocol):
 
 
 class _SelectionIndexState:
-    __slots__ = ("complete_waited", "covered", "indices", "lock")
+    __slots__ = ("complete_waited", "covered", "indices", "lock", "pid")
 
     def __init__(self) -> None:
         self.covered = 0
         self.indices: list[int] = []
         self.complete_waited = False
+        self.pid = os.getpid()
+        self.lock = Lock()
+
+    def __getstate__(self) -> dict[str, Any]:
+        return {
+            "covered": self.covered,
+            "indices": tuple(self.indices),
+            "complete_waited": self.complete_waited,
+        }
+
+    def __setstate__(self, state: object) -> None:
+        if not isinstance(state, dict) or set(state) != {
+            "covered",
+            "indices",
+            "complete_waited",
+        }:
+            raise TypeError("Invalid selection index pickle state.")
+        covered = state["covered"]
+        indices = state["indices"]
+        complete_waited = state["complete_waited"]
+        if type(covered) is not int or covered < 0:
+            raise TypeError("Selection index pickle coverage must be non-negative.")
+        if not isinstance(indices, tuple) or any(type(index) is not int for index in indices):
+            raise TypeError("Selection index pickle indices must be integer tuples.")
+        if type(complete_waited) is not bool:
+            raise TypeError(
+                "Selection index pickle complete state must be a boolean."
+            )
+        self.covered = covered
+        self.indices = list(indices)
+        self.complete_waited = complete_waited
+        self.pid = os.getpid()
+        self.lock = Lock()
+
+    def ensure_current_process(self) -> None:
+        pid = os.getpid()
+        if pid == self.pid:
+            return
+        self.pid = pid
         self.lock = Lock()
 
 
@@ -691,8 +731,76 @@ class _LiveSelectionView(LiveMapStyleABC):
         self._indices: list[int] = []
         self._sealed = False
         self._closed = False
+        self._pid = os.getpid()
         self._lock = Lock()
         self._refresh()
+
+    def __getstate__(self) -> dict[str, Any]:
+        self._reset_after_fork()
+        return {
+            "universe": self._universe,
+            "selections": self._selections,
+            "resources": self._resources,
+            "timeout": self._timeout,
+            "poll_interval": self._poll_interval,
+            "covered": self._covered,
+            "indices": tuple(self._indices),
+            "sealed": self._sealed,
+            "closed": self._closed,
+        }
+
+    def __setstate__(self, state: object) -> None:
+        expected = {
+            "universe",
+            "selections",
+            "resources",
+            "timeout",
+            "poll_interval",
+            "covered",
+            "indices",
+            "sealed",
+            "closed",
+        }
+        if not isinstance(state, Mapping) or set(state) != expected:
+            raise TypeError("Invalid live selection view pickle state.")
+        universe = state["universe"]
+        selections = state["selections"]
+        resources = state["resources"]
+        indices = state["indices"]
+        covered = state["covered"]
+        sealed = state["sealed"]
+        closed = state["closed"]
+        if not isinstance(universe, DatasetUniverse):
+            raise TypeError(
+                "Live selection view pickle universe must be a DatasetUniverse."
+            )
+        if not isinstance(selections, tuple) or not isinstance(resources, tuple):
+            raise TypeError(
+                "Live selection view pickle selections and resources must be tuples."
+            )
+        if not isinstance(indices, tuple) or any(type(index) is not int for index in indices):
+            raise TypeError(
+                "Live selection view pickle indices must be an integer tuple."
+            )
+        if type(covered) is not int or covered < 0:
+            raise TypeError(
+                "Live selection view pickle coverage must be non-negative."
+            )
+        if type(sealed) is not bool or type(closed) is not bool:
+            raise TypeError(
+                "Live selection view pickle lifecycle states must be boolean."
+            )
+        self._universe = universe
+        self._selections = selections
+        self._resources = resources
+        self._timeout = state["timeout"]
+        self._poll_interval = state["poll_interval"]
+        self._covered = covered
+        self._indices = list(indices)
+        self._sealed = sealed
+        self._closed = closed
+        self._pid = os.getpid()
+        self._lock = Lock()
 
     @classmethod
     def projected(
@@ -734,6 +842,7 @@ class _LiveSelectionView(LiveMapStyleABC):
         return self._selections
 
     def _refresh(self) -> None:
+        self._reset_after_fork()
         if self._sealed or self._closed:
             return
         with self._lock:
@@ -938,8 +1047,16 @@ class _LiveSelectionView(LiveMapStyleABC):
         self.close()
 
     def _ensure_open(self) -> None:
+        self._reset_after_fork()
         if self._closed:
             raise RuntimeError("live selection view is closed.")
+
+    def _reset_after_fork(self) -> None:
+        pid = os.getpid()
+        if pid == self._pid:
+            return
+        self._pid = pid
+        self._lock = Lock()
 
 
 def live_selection(value: object) -> object | None:
@@ -976,6 +1093,57 @@ class _AppendOnlyProjectedSelection:
         self._validated = 0
         self._resolved = 0
         self._indices: list[int] = []
+        self._pid = os.getpid()
+        self._lock = Lock()
+
+    def __getstate__(self) -> dict[str, Any]:
+        self._reset_after_fork()
+        return {
+            "source": self.source,
+            "universe": self._universe,
+            "poll_interval": self._poll_interval,
+            "validated": self._validated,
+            "resolved": self._resolved,
+            "indices": tuple(self._indices),
+        }
+
+    def __setstate__(self, state: object) -> None:
+        expected = {
+            "source",
+            "universe",
+            "poll_interval",
+            "validated",
+            "resolved",
+            "indices",
+        }
+        if not isinstance(state, Mapping) or set(state) != expected:
+            raise TypeError("Invalid projected selection pickle state.")
+        source = state["source"]
+        universe = state["universe"]
+        validated = state["validated"]
+        resolved = state["resolved"]
+        indices = state["indices"]
+        if not isinstance(source, Selection):
+            raise TypeError("Projected selection pickle source must be a Selection.")
+        if not isinstance(universe, DatasetUniverse):
+            raise TypeError(
+                "Projected selection pickle universe must be a DatasetUniverse."
+            )
+        if type(validated) is not int or type(resolved) is not int:
+            raise TypeError(
+                "Projected selection pickle positions must be integers."
+            )
+        if not isinstance(indices, tuple) or any(type(index) is not int for index in indices):
+            raise TypeError(
+                "Projected selection pickle indices must be an integer tuple."
+            )
+        self.source = source
+        self._universe = universe
+        self._poll_interval = state["poll_interval"]
+        self._validated = validated
+        self._resolved = resolved
+        self._indices = list(indices)
+        self._pid = os.getpid()
         self._lock = Lock()
 
     @property
@@ -983,6 +1151,7 @@ class _AppendOnlyProjectedSelection:
         return self._universe
 
     def _refresh(self, *, limit: int | None = None) -> None:
+        self._reset_after_fork()
         with self._lock:
             source_count = len(self.source.universe)
             target_count = len(self.universe)
@@ -1098,6 +1267,13 @@ class _AppendOnlyProjectedSelection:
             poll_interval=self._poll_interval,
         )
 
+    def _reset_after_fork(self) -> None:
+        pid = os.getpid()
+        if pid == self._pid:
+            return
+        self._pid = pid
+        self._lock = Lock()
+
 
 def _cached_selected_index(
     selection: Selection,
@@ -1119,6 +1295,7 @@ def _cached_selected_length(
     selection: Selection,
     state: _SelectionIndexState,
 ) -> int:
+    state.ensure_current_process()
     with state.lock:
         if not state.complete_waited:
             _wait_complete(selection)
@@ -1132,6 +1309,7 @@ def _fill_cached_selection(
     state: _SelectionIndexState,
     selected_count: int | None,
 ) -> None:
+    state.ensure_current_process()
     with state.lock:
         sample_count = len(selection.universe)
         while state.covered < sample_count and (

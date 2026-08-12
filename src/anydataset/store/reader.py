@@ -18,6 +18,7 @@ from ..dataset._shuffle import shuffle_index_groups
 from ..types import item
 from ..types.language import remap_lang
 from ._identity import materialized_universe_id
+from ._lifecycle import ResourceStack
 from ._pickle_state import decode_pickle_state, validate_pickle_fields
 from ._refs import view_path
 from .payload.files import StoreFilesLease, lease_store_files, payload_path, store_id
@@ -54,7 +55,7 @@ from .payload.archive import PayloadCache, payload_value, read_payload_bytes
 
 _SAMPLE_INDEX_VALIDATION_VERSION = 2
 _SAMPLE_ID_SET_LIMIT = 1_000_000
-STORE_DATASET_PICKLE_VERSION = 2
+STORE_DATASET_PICKLE_VERSION = 3
 FileMode = Literal["path", "bytes"]
 
 _STORE_DATASET_PICKLE_FIELDS = frozenset(
@@ -70,14 +71,23 @@ _STORE_DATASET_PICKLE_FIELDS = frozenset(
         "_payload_group_cache",
         "_manifest_cache",
         "_resource_state",
+        "_resources",
     }
 )
-_STORE_DATASET_PICKLE_V1_FIELDS = _STORE_DATASET_PICKLE_FIELDS - {"_file_mode"}
+_STORE_DATASET_PICKLE_V2_FIELDS = _STORE_DATASET_PICKLE_FIELDS - {"_resources"}
+_STORE_DATASET_PICKLE_V1_FIELDS = _STORE_DATASET_PICKLE_V2_FIELDS - {"_file_mode"}
 _STORE_DATASET_LEGACY_OPTIONAL_FIELDS = frozenset(
-    {"_unsafe_pickle_payloads", "_manifest_cache", "_resource_state"}
+    {
+        "_unsafe_pickle_payloads",
+        "_manifest_cache",
+        "_resource_state",
+        "_resources",
+    }
 )
 _STORE_DATASET_LEGACY_REQUIRED_FIELDS = (
-    _STORE_DATASET_PICKLE_V1_FIELDS - _STORE_DATASET_LEGACY_OPTIONAL_FIELDS
+    _STORE_DATASET_PICKLE_V1_FIELDS
+    - _STORE_DATASET_LEGACY_OPTIONAL_FIELDS
+    - {"_resources"}
 )
 
 # Legacy-v0 pickles written before payload grouping moved out of this module
@@ -120,6 +130,11 @@ class StoreDataset(MapStyleABC):
     )
     _resource_state: _DatasetResourceState = field(
         default_factory=_DatasetResourceState,
+        compare=False,
+        repr=False,
+    )
+    _resources: ResourceStack = field(
+        default_factory=ResourceStack,
         compare=False,
         repr=False,
     )
@@ -219,6 +234,7 @@ class StoreDataset(MapStyleABC):
             self._payloads,
             self._manifest_cache,
             self._file_lease,
+            self._resources,
         ):
             if resource is None:
                 continue
@@ -255,6 +271,7 @@ class StoreDataset(MapStyleABC):
             "_payload_group_cache": self._payload_group_cache,
             "_manifest_cache": self._manifest_cache,
             "_resource_state": self._resource_state,
+            "_resources": self._resources,
         }
 
     def __setstate__(self, state: object) -> None:
@@ -263,6 +280,8 @@ class StoreDataset(MapStyleABC):
             values = _migrate_store_dataset_pickle_v0(values)
         elif version == 1:
             values = _migrate_store_dataset_pickle_v1(values)
+        elif version == 2:
+            values = _migrate_store_dataset_pickle_v2(values)
         else:
             validate_pickle_fields(
                 values,
@@ -283,6 +302,7 @@ class StoreDataset(MapStyleABC):
     def _ensure_open(self) -> None:
         if self._resource_state.closed:
             raise RuntimeError("StoreDataset is closed.")
+        self._resources.ensure_active()
 
 
 def _migrate_store_dataset_pickle_v0(
@@ -299,6 +319,7 @@ def _migrate_store_dataset_pickle_v0(
     values.setdefault("_file_mode", "path")
     values.setdefault("_manifest_cache", ManifestParquetCache())
     values.setdefault("_resource_state", _DatasetResourceState())
+    values.setdefault("_resources", ResourceStack())
     return values
 
 
@@ -308,20 +329,38 @@ def _migrate_store_dataset_pickle_v1(
     validate_pickle_fields(
         state,
         kind="StoreDataset",
-        required=_STORE_DATASET_PICKLE_V1_FIELDS,
+        required=_STORE_DATASET_PICKLE_V1_FIELDS - {"_resources"},
+        optional={"_resources"},
     )
-    return {**state, "_file_mode": "path"}
+    return {
+        **state,
+        "_file_mode": "path",
+        "_resources": ResourceStack(),
+    }
+
+
+def _migrate_store_dataset_pickle_v2(
+    state: dict[str, Any],
+) -> dict[str, Any]:
+    validate_pickle_fields(
+        state,
+        kind="StoreDataset",
+        required=_STORE_DATASET_PICKLE_V2_FIELDS - {"_resources"},
+        optional={"_resources"},
+    )
+    return {**state, "_resources": ResourceStack()}
 
 
 def _store_dataset_pickle_state(state: object) -> tuple[int, dict[str, Any]]:
     if (
         isinstance(state, dict)
         and type(state.get("pickle_schema_version")) is int
-        and state.get("pickle_schema_version") == 1
+        and state.get("pickle_schema_version") in {1, 2}
     ):
+        version = cast(int, state["pickle_schema_version"])
         values = dict(state)
         values.pop("pickle_schema_version")
-        return 1, values
+        return version, values
     legacy, values = decode_pickle_state(
         state,
         kind="StoreDataset",
@@ -340,6 +379,7 @@ def _validate_store_dataset_pickle_state(state: Mapping[str, Any]) -> None:
         "_payload_group_cache": PayloadGroupCache,
         "_manifest_cache": ManifestParquetCache,
         "_resource_state": _DatasetResourceState,
+        "_resources": ResourceStack,
     }
     for name, field_type in expected.items():
         if not isinstance(state[name], field_type):

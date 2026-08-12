@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import operator
+import os
 import time
 from bisect import bisect_left
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from threading import Lock
+from typing import cast
 
 from ..dataset._segment import DatasetSegment
 from ..dataset.abc import MapStyleABC
@@ -54,8 +56,24 @@ class _DecisionIndex:
         self._segment_stops: tuple[int, ...] = ()
         self._selected_stops: tuple[int, ...] = ()
         self._cache: OrderedDict[int, tuple[int, ...]] = OrderedDict()
+        self._pid = os.getpid()
         self._lock = Lock()
         self.update(entries)
+
+    def __getstate__(self) -> dict[str, object]:
+        self._reset_after_fork()
+        return {"entries": self._entries, "labels": self._labels}
+
+    def __setstate__(self, state: object) -> None:
+        if not isinstance(state, dict) or set(state) != {"entries", "labels"}:
+            raise TypeError("Invalid decision index pickle state.")
+        entries = state["entries"]
+        labels = state["labels"]
+        if not isinstance(entries, tuple) or not isinstance(labels, tuple):
+            raise TypeError(
+                "Decision index pickle entries and labels must be tuples."
+            )
+        self.__init__(entries, labels)
 
     @property
     def covered_samples(self) -> int:
@@ -93,6 +111,7 @@ class _DecisionIndex:
         return 0 if not self._selected_stops else self._selected_stops[-1]
 
     def _indices(self, entry_index: int) -> tuple[int, ...]:
+        self._reset_after_fork()
         with self._lock:
             cached = self._cache.get(entry_index)
             if cached is not None:
@@ -114,6 +133,14 @@ class _DecisionIndex:
             while len(self._cache) > _MAX_CACHED_DECISION_SEGMENTS:
                 self._cache.popitem(last=False)
             return values
+
+    def _reset_after_fork(self) -> None:
+        pid = os.getpid()
+        if pid == self._pid:
+            return
+        self._pid = pid
+        self._cache = OrderedDict()
+        self._lock = Lock()
 
 
 class _DecisionSelection:
@@ -189,14 +216,79 @@ class _LiveDecisionSelection:
         self._covered = 0
         self._sealed = False
         self._closed = False
+        self._pid = os.getpid()
         self._lock = Lock()
         self._refresh()
+
+    def __getstate__(self) -> dict[str, object]:
+        self._reset_after_fork()
+        return {
+            "universe": self._universe,
+            "decision_input": self._decision_input,
+            "rule": self._rule,
+            "labels": self._labels,
+            "input_id": self._input_id,
+            "metrics": self._metrics,
+            "max_new_samples": self._max_new_samples,
+            "timeout": self._timeout,
+            "poll_interval": self._poll_interval,
+            "segments": self._segments,
+            "entries": self._entries,
+            "index": self._index,
+            "covered": self._covered,
+            "sealed": self._sealed,
+            "closed": self._closed,
+        }
+
+    def __setstate__(self, state: object) -> None:
+        expected = {
+            "universe",
+            "decision_input",
+            "rule",
+            "labels",
+            "input_id",
+            "metrics",
+            "max_new_samples",
+            "timeout",
+            "poll_interval",
+            "segments",
+            "entries",
+            "index",
+            "covered",
+            "sealed",
+            "closed",
+        }
+        if not isinstance(state, dict) or set(state) != expected:
+            raise TypeError("Invalid live decision selection pickle state.")
+        index = state["index"]
+        if not isinstance(index, _DecisionIndex):
+            raise TypeError(
+                "Live decision selection pickle index must be a decision index."
+            )
+        self._universe = cast(DatasetUniverse, state["universe"])
+        self._decision_input = cast(MapStyleABC, state["decision_input"])
+        self._rule = cast(_Rule, state["rule"])
+        self._labels = cast(tuple[str, ...], state["labels"])
+        self._input_id = cast(str | None, state["input_id"])
+        self._metrics = cast(bool, state["metrics"])
+        self._max_new_samples = cast(int, state["max_new_samples"])
+        self._timeout = cast(float | None, state["timeout"])
+        self._poll_interval = cast(float, state["poll_interval"])
+        self._segments = cast(tuple[DatasetSegment, ...], state["segments"])
+        self._entries = cast(tuple[_DecisionCatalogEntry, ...], state["entries"])
+        self._index = index
+        self._covered = cast(int, state["covered"])
+        self._sealed = cast(bool, state["sealed"])
+        self._closed = cast(bool, state["closed"])
+        self._pid = os.getpid()
+        self._lock = Lock()
 
     @property
     def universe(self) -> DatasetUniverse:
         return self._universe
 
     def _refresh(self) -> None:
+        self._reset_after_fork()
         if self._sealed or self._closed:
             return
         with self._lock:
@@ -292,8 +384,16 @@ class _LiveDecisionSelection:
         self._closed = True
 
     def _ensure_open(self) -> None:
+        self._reset_after_fork()
         if self._closed:
             raise RuntimeError("Live decision selection is closed.")
+
+    def _reset_after_fork(self) -> None:
+        pid = os.getpid()
+        if pid == self._pid:
+            return
+        self._pid = pid
+        self._lock = Lock()
 
 
 __all__: list[str] = []

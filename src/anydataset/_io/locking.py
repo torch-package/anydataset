@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import fcntl
+import os
 import threading
 import time
 from pathlib import Path
 from types import TracebackType
-from typing import TextIO
+from typing import Any, Literal, TextIO
 
 from .._validation import optional_positive_float, positive_float
 
@@ -16,6 +17,151 @@ _LOCKS_GUARD = threading.Lock()
 
 class FileLockError(RuntimeError):
     pass
+
+
+FileLeaseMode = Literal["shared", "exclusive"]
+
+
+class FileLease:
+    """Process-owned shared or exclusive advisory file lease.
+
+    Unlike ``FileLock``, a lease is acquired explicitly and can outlive one
+    context-manager frame. Active shared leases reacquire an independent
+    descriptor after pickle/spawn. A forked child closes, but never unlocks,
+    the inherited descriptor so it cannot release the parent's lease.
+    """
+
+    def __init__(
+        self,
+        path: str | Path,
+        *,
+        mode: FileLeaseMode,
+        wait_timeout: float | None = None,
+        poll_interval: float = 0.2,
+    ) -> None:
+        self.path = Path(path).expanduser().resolve()
+        if mode not in {"shared", "exclusive"}:
+            raise ValueError("file lease mode must be 'shared' or 'exclusive'.")
+        self.mode: FileLeaseMode = mode
+        self.wait_timeout = optional_positive_float("wait_timeout", wait_timeout)
+        self.poll_interval = positive_float("poll_interval", poll_interval)
+        self._fd: int | None = None
+        self._pid = os.getpid()
+
+    @property
+    def active(self) -> bool:
+        return self._fd is not None
+
+    def acquire(self) -> FileLease:
+        if self._fd is not None:
+            raise RuntimeError(f"File lease is already active: {self.path}")
+        deadline = (
+            None
+            if self.wait_timeout is None
+            else time.monotonic() + self.wait_timeout
+        )
+        while True:
+            try:
+                self._acquire()
+                return self
+            except FileLockError as exc:
+                if deadline is None:
+                    raise
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(
+                        f"Timed out waiting for file lease: {self.path}"
+                    ) from exc
+                time.sleep(min(self.poll_interval, remaining))
+
+    def ensure_active(self) -> None:
+        if self._fd is None:
+            raise RuntimeError(f"File lease is closed: {self.path}")
+        if self._pid == os.getpid():
+            return
+        inherited = self._fd
+        self._fd = None
+        self._pid = os.getpid()
+        os.close(inherited)
+        self.acquire()
+
+    def close(self) -> None:
+        if self._fd is None:
+            return
+        fd = self._fd
+        self._fd = None
+        if self._pid != os.getpid():
+            self._pid = os.getpid()
+            os.close(fd)
+            return
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+    def __enter__(self) -> FileLease:
+        return self.acquire()
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        self.close()
+
+    def __getstate__(self) -> dict[str, Any]:
+        if self._fd is not None:
+            self.ensure_active()
+        return {
+            "path": self.path,
+            "mode": self.mode,
+            "wait_timeout": self.wait_timeout,
+            "poll_interval": self.poll_interval,
+            "active": self.active,
+        }
+
+    def __setstate__(self, state: object) -> None:
+        if not isinstance(state, dict) or set(state) != {
+            "path",
+            "mode",
+            "wait_timeout",
+            "poll_interval",
+            "active",
+        }:
+            raise TypeError("Invalid FileLease pickle state.")
+        active = state["active"]
+        if type(active) is not bool:
+            raise TypeError("FileLease pickle active state must be a boolean.")
+        self.__init__(
+            state["path"],
+            mode=state["mode"],
+            wait_timeout=state["wait_timeout"],
+            poll_interval=state["poll_interval"],
+        )
+        if active:
+            self.acquire()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    def _acquire(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600)
+        operation = fcntl.LOCK_SH if self.mode == "shared" else fcntl.LOCK_EX
+        try:
+            fcntl.flock(fd, operation | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            os.close(fd)
+            raise FileLockError(f"File lease is already held: {self.path}") from exc
+        except BaseException:
+            os.close(fd)
+            raise
+        self._fd = fd
+        self._pid = os.getpid()
 
 
 class FileLock:

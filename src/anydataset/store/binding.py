@@ -4,14 +4,26 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from enum import auto
 from pathlib import Path
 from typing import Any
 
+from .._io.locking import FileLease
+from .._validation import optional_positive_float, positive_float
 from ..dataset.batching import CostBatching
 from ..runtime import Runtime
 from ..types import Schema, View
+from ..types._enum import _StrEnum
+from ._resources import own_materialization_resource
 from .config import DEFAULT_MAX_SHARD_BYTES, DEFAULT_MAX_SHARD_SAMPLES
 from .materialize.materializer import MaterializationStatus, ViewMaterializer
+
+
+class MaterializedViewAccess(_StrEnum):
+    """Permission role held by one materialized-view binding."""
+
+    READ = auto()
+    WRITE = auto()
 
 
 @dataclass(frozen=True)
@@ -46,11 +58,16 @@ class MaterializedViewBinding:
     """
 
     output_dir: str | Path
+    access: MaterializedViewAccess
     dataset_factory: Callable[[], Any] = field(repr=False, compare=False)
-    provider_factory: Callable[[str], Any] = field(repr=False, compare=False)
     provider_id: str
     output: View
     schema: Schema
+    provider_factory: Callable[[str], Any] | None = field(
+        default=None,
+        repr=False,
+        compare=False,
+    )
     split: str | None = None
     dataset_id: str | None = None
     keep_schema: Schema | None = None
@@ -66,14 +83,32 @@ class MaterializedViewBinding:
         compare=False,
     )
     staging_dir: str | Path | None = None
+    access_wait_timeout: float | None = None
+    access_poll_interval: float = 0.2
 
     def __post_init__(self) -> None:
+        if not isinstance(self.access, MaterializedViewAccess):
+            raise TypeError("materialized view access must be MaterializedViewAccess.")
         if not callable(self.dataset_factory):
             raise TypeError("materialized view dataset_factory must be callable.")
-        if not callable(self.provider_factory):
-            raise TypeError("materialized view provider_factory must be callable.")
+        if self.provider_factory is not None and not callable(self.provider_factory):
+            raise TypeError(
+                "materialized view provider_factory must be callable or None."
+            )
+        if self.access is MaterializedViewAccess.READ:
+            if self.provider_factory is not None:
+                raise ValueError(
+                    "read materialized view bindings cannot configure "
+                    "provider_factory."
+                )
+        elif self.provider_factory is None:
+            raise ValueError(
+                "write materialized view bindings require provider_factory."
+            )
         if self.selection_factory is not None and not callable(self.selection_factory):
             raise TypeError("materialized view selection_factory must be callable or None.")
+        optional_positive_float("access_wait_timeout", self.access_wait_timeout)
+        positive_float("access_poll_interval", self.access_poll_interval)
         self.materializer()
 
     def materializer(
@@ -114,10 +149,18 @@ class MaterializedViewBinding:
         self,
         options: ViewMaterializationOptions | None = None,
     ) -> Any:
-        return self.materializer(options).open(
-            dataset_factory=self.dataset_factory,
-            selection_factory=self.selection_factory,
-        )
+        self._require(MaterializedViewAccess.READ, "open")
+        lease = self._lease()
+        lease.acquire()
+        try:
+            dataset = self.materializer(options).open(
+                dataset_factory=self.dataset_factory,
+                selection_factory=self.selection_factory,
+            )
+            return own_materialization_resource(dataset, lease)
+        except BaseException:
+            lease.close()
+            raise
 
     def open_live(
         self,
@@ -126,18 +169,29 @@ class MaterializedViewBinding:
         timeout: float | None = None,
         poll_interval: float = 0.1,
     ) -> Any:
-        return self.materializer(options).open_live(
-            dataset_factory=self.dataset_factory,
-            selection_factory=self.selection_factory,
-            timeout=timeout,
-            poll_interval=poll_interval,
-        )
+        self._require(MaterializedViewAccess.READ, "open_live")
+        lease = self._lease()
+        lease.acquire()
+        try:
+            dataset = self.materializer(options).open_live(
+                dataset_factory=self.dataset_factory,
+                selection_factory=self.selection_factory,
+                timeout=timeout,
+                poll_interval=poll_interval,
+            )
+            return own_materialization_resource(dataset, lease)
+        except BaseException:
+            lease.close()
+            raise
 
     def status(
         self,
         options: ViewMaterializationOptions | None = None,
     ) -> MaterializationStatus:
-        return self.materializer(options).status(dataset_factory=self.dataset_factory)
+        with self._lease():
+            return self.materializer(options).status(
+                dataset_factory=self.dataset_factory
+            )
 
     def produce(
         self,
@@ -146,12 +200,49 @@ class MaterializedViewBinding:
         device: str | Sequence[str] = "cpu",
         max_new_samples: int | None = None,
     ) -> MaterializationStatus:
-        return self.materializer(options).produce(
-            dataset_factory=self.dataset_factory,
-            provider_factory=self.provider_factory,
-            device=device,
-            max_new_samples=max_new_samples,
+        self._require(MaterializedViewAccess.WRITE, "produce")
+        provider_factory = self.provider_factory
+        if provider_factory is None:
+            raise RuntimeError("write materialized view provider_factory is missing.")
+        with self._lease():
+            return self.materializer(options).produce(
+                dataset_factory=self.dataset_factory,
+                provider_factory=provider_factory,
+                device=device,
+                max_new_samples=max_new_samples,
+            )
+
+    def _require(self, access: MaterializedViewAccess, operation: str) -> None:
+        if self.access is access:
+            return
+        raise PermissionError(
+            f"Materialized view {operation}() requires {access.value!r} access; "
+            f"binding has {self.access.value!r} access."
+        )
+
+    def _lease(self) -> FileLease:
+        return FileLease(
+            _access_lock_path(self.output_dir, self.access),
+            mode=(
+                "shared"
+                if self.access is MaterializedViewAccess.READ
+                else "exclusive"
+            ),
+            wait_timeout=self.access_wait_timeout,
+            poll_interval=self.access_poll_interval,
         )
 
 
-__all__ = ["MaterializedViewBinding", "ViewMaterializationOptions"]
+def _access_lock_path(
+    output_dir: str | Path,
+    access: MaterializedViewAccess,
+) -> Path:
+    root = Path(output_dir).expanduser().resolve()
+    return root.parent / f".{root.name}.access-{access.value}.lock"
+
+
+__all__ = [
+    "MaterializedViewAccess",
+    "MaterializedViewBinding",
+    "ViewMaterializationOptions",
+]

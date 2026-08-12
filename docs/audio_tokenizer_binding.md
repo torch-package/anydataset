@@ -21,4 +21,7 @@ identity version and store migration.
 Dataset source identity, filters, device placement, cache paths, batching, and
 writer concurrency are outside this descriptor. A workspace or application
 pins the approved preset/artifact/revision/spec and combines the factory with
-`anydataset.store.MaterializedViewBinding`.
+`anydataset.store.MaterializedViewBinding`. Producer descriptors use
+`access=MaterializedViewAccess.WRITE` with this factory; independent training
+and evaluation descriptors use `MaterializedViewAccess.READ` and omit the
+provider factory.

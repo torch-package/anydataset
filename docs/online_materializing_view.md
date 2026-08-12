@@ -13,6 +13,27 @@ with the same root and compatible logical identity observe the same committed
 object. They do not coordinate through a provider instance, process-local
 state, device policy, or a caller-visible update check.
 
+`MaterializedViewBinding` adds an explicit permission role above those
+entrances. `access=MaterializedViewAccess.READ` permits `open()`, `open_live()`
+and `status()` and requires `provider_factory=None`.
+`access=MaterializedViewAccess.WRITE` permits `produce()` and `status()` and
+requires a provider factory. Passing raw strings, configuring a provider on a
+read binding, omitting one on a write binding, or calling an entrance outside
+the binding role fails at the public boundary.
+
+Every binding entrance obtains its permission lease before inspecting the
+catalog, resume metadata, source, reader, writer, or provider. Read leases are
+shared and remain held until the returned dataset closes. Write leases are
+exclusive against other write bindings and cover the complete bounded
+`produce()` call. Read and write permission channels intentionally remain
+compatible: a live reader must coexist with a producer. The existing
+`<root>/.producer.lock` remains the authority that serializes actual producers.
+`access_wait_timeout=None` fails immediately on a conflicting permission lease;
+a positive value waits with `access_poll_interval` polling and raises
+`TimeoutError` on expiry. Active read leases reacquire independent ownership
+after pickle/spawn or first child access after fork; child close never unlocks
+the parent's descriptor.
+
 A consumer opens the catalog once and receives the logical prefix committed at
 that instant. Its length remains fixed for the dataset lifetime. Training code
 reopens the entrance at each epoch boundary and therefore sees the newest
@@ -51,9 +72,11 @@ consumer opened after revision 1 -> fixed logical dataset [0, 100k)
 consumer opened after revision 2 -> fixed logical dataset [0, 127381)
 ```
 
-An absent root or catalog is the valid empty prefix. Opening it does not create
-directories, a catalog, a provider, a writer, or a lock. A legacy compatible
-ready store remains readable as one sealed store.
+An absent root or catalog is the valid empty prefix. The low-level
+`ViewMaterializer.open*()` calls do not create directories, a catalog, a
+provider, a writer, or a permission lock. A `MaterializedViewBinding` creates
+only its permission-lock file before inspection; it still creates no dataset
+state. A legacy compatible ready store remains readable as one sealed store.
 
 ## Public entrances
 

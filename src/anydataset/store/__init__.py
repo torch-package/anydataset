@@ -20,7 +20,11 @@ from .materialize.materializer import (
     SampleMaterializer,
     ViewMaterializer,
 )
-from .binding import MaterializedViewBinding, ViewMaterializationOptions
+from .binding import (
+    MaterializedViewAccess,
+    MaterializedViewBinding,
+    ViewMaterializationOptions,
+)
 from .indexes import rebuild_store_payload_indexes
 from .metadata import (
     ItemMetadataPatch,
@@ -45,6 +49,7 @@ __all__ = [
     "FunctionViewProvider",
     "ModalityMaterializer",
     "MaterializationStatus",
+    "MaterializedViewAccess",
     "MaterializedViewBinding",
     "ItemMetadataPatch",
     "MetadataMismatch",

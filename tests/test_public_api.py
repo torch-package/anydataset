@@ -338,6 +338,7 @@ def test_store_public_api_boundary() -> None:
             "FunctionViewProvider",
             "ModalityMaterializer",
             "MaterializationStatus",
+            "MaterializedViewAccess",
             "MaterializedViewBinding",
             "ItemMetadataPatch",
             "MetadataMismatch",
