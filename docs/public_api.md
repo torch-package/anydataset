@@ -38,11 +38,11 @@ Use these paths for application code:
 - `anydataset.filter`: cached filter rules, published-prefix `DecisionView` /
   `DecisionStatus`, typed `DecisionRecord` metrics, scalar and batch predicate
   contracts, blocking selection, and online reject / replace filtering.
-- `anydataset.store`: canonical store writing; view, modality, and complete-sample
-  materializers and provider protocols; scalar and batch transform types;
+- `anydataset.store`: canonical store writing; permission-bound view, modality,
+  and complete-sample materialization bindings and provider protocols; scalar and batch transform types;
   transactional item-metadata patches bound to sample identity;
   materialization status and the fixed-prefix segment-backed map-style datasets
-  returned by `ViewMaterializer.open()`;
+  returned by a READ binding's `open()`;
   explicit store migration; payload integrity checks; and retained-file leasing
   and cleanup. A selected input may return a `SelectionView` projected onto the
   committed prefix rather than the bare concatenated segment dataset.
@@ -145,7 +145,7 @@ source is sealed and all committed segments have decisions.
 The live selection view returned by incremental readers composes multiple
 selections without blocking `len()` and publishes only their common resolved
 universe prefix, so returned indexes are append-only.
-`ViewMaterializer.open_live(selection_factory=...)` projects an upstream fixed
+A READ binding's `open_live()` projects an upstream fixed
 or live selection onto a growing one-to-one materialized universe with
 incremental `sample_id` validation. A downstream `DecisionView` unwraps that
 view for full-universe decision production and reapplies the upstream selection
@@ -180,25 +180,25 @@ blocking convenience and returns `SelectionView`. Incremental resources use `bin
 explicit producer calls, then read through
 `DecisionView.open()` (fixed prefix) or `DecisionView.open_live()` (growing prefix).
 
-`ViewMaterializer.open()` is a read-only fixed-prefix consumer entrance. It opens a
+`MaterializedViewBinding.open()` under READ access is a fixed-prefix consumer entrance. It opens a
 legacy ready store or a fixed committed prefix without
 constructing a provider, writer, or lease. Reopen at an epoch boundary to see
 later publications; an opened dataset has stable length. With `input_id_factory`,
 only the input identity object is constructed to validate provenance, and a
 selection is projected by stable `sample_id` onto the published subset.
-`ViewMaterializer.open_live()` is the growing consumer entrance: `len()` returns
+The READ binding's `open_live()` is the growing consumer entrance: `len()` returns
 the current committed length and grows as the producer commits new segments;
 indexing past the committed watermark emits a `RuntimeWarning` and blocks until
 the producer commits that position (optional `timeout`), and `wait_until(count,
-timeout=None)` waits explicitly. `ViewMaterializer.produce()` is the separate
+timeout=None)` waits explicitly. The WRITE binding's `produce()` is the separate
 producer entrance: it owns the
 provider/device for one bounded call and atomically appends a durable dense
 sample prefix. Repeated explicit calls advance coverage. An optional logical
 `dataset_id` decouples catalog and universe identity from the physical
 `output_dir` basename.
 
-For reusable application and workspace descriptors, prefer
-`MaterializedViewBinding` and declare its permission role explicitly with
+Application and workspace descriptors use `MaterializedViewBinding`,
+`MaterializedSampleBinding`, or `MaterializedModalityBinding` and declare their permission role explicitly with
 `MaterializedViewAccess.READ` or `MaterializedViewAccess.WRITE`. Read bindings
 have no provider factory and expose fixed/live readers; write bindings require
 one and expose production. Both may inspect `status()` under their own lease.

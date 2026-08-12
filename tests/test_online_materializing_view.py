@@ -18,7 +18,8 @@ from anydataset.dataset.universe import DatasetUniverse
 from anydataset.dataset.view import DecisionSet, SelectionView
 from anydataset.provider_service import ProviderServer, RemoteProviderFactory
 from anydataset.runtime import Runtime
-from anydataset.store import DatasetWriter, MaterializationStatus, ViewMaterializer
+from anydataset.store import DatasetWriter, MaterializationStatus
+from anydataset.store.materialize.materializer import ViewMaterializer
 from anydataset.store.materialize.segments import (
     CATALOG_FILENAME,
     CATALOG_SCHEMA_VERSION,

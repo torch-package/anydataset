@@ -10,7 +10,8 @@ from anytrain.audio.codec import AudioCodeSpec, AudioCodeStreamSpec
 
 from anydataset.dataset.collate import FieldGroup, FieldRef, collate_fn
 from anydataset.provider.glm4 import GLM4Provider
-from anydataset.store import MaterializationStatus, ViewMaterializer
+from anydataset.store import MaterializationStatus
+from anydataset.store.materialize.materializer import ViewMaterializer
 from anydataset.store.reader import read_store_dataset, read_store_views
 from anydataset.types import AudioItem, AudioReq, AudioView, Modality, Role
 

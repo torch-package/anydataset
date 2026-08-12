@@ -16,11 +16,14 @@ from anydataset.dataset.universe import DatasetUniverse
 from anydataset.dataset.view import DecisionSet, SelectionView, _LiveSelectionView
 from anydataset.store import (
     DatasetWriter,
+    MaterializedModalityBinding,
+    MaterializedSampleBinding,
     MaterializedViewAccess,
     MaterializedViewBinding,
     ViewMaterializationOptions,
 )
 from anydataset.store.binding import _access_lock_path
+from anydataset.store.materialize.materializer import ViewMaterializer
 from anydataset.store.materialize.segments import (
     CATALOG_FILENAME,
     FixedSegmentDataset,
@@ -213,7 +216,16 @@ def _reader_binding(
 
 
 def _write_ready_reader_store(binding: MaterializedViewBinding) -> None:
-    output_id = binding.materializer()._output_id
+    materializer = ViewMaterializer(
+        binding.output_dir,
+        split=binding.split,
+        input_id=binding.input_id,
+        provider_id=binding.provider_id,
+        output=binding.output,
+        schema=binding.schema,
+        dataset_id=binding.dataset_id,
+    )
+    output_id = materializer._output_id
     assert output_id is not None
     DatasetWriter(
         binding.output_dir,
@@ -295,21 +307,13 @@ def _receive(connection: Any) -> tuple[Any, ...]:
     return message
 
 
-def test_binding_constructs_fresh_materializers_without_opening_dependencies(
+def test_binding_constructs_without_opening_dependencies(
     tmp_path: Path,
 ) -> None:
     binding = _binding(tmp_path)
-    options = ViewMaterializationOptions(batch_size=4, fragment_samples=16)
-
-    first = binding.materializer(options)
-    second = binding.materializer(options)
-
-    assert first is not second
-    assert first.output_dir == tmp_path / "tokens"
-    assert first.staging_dir == tmp_path / "staging"
-    assert first.batch_size == 4
-    assert first.fragment_samples == 16
-    assert first.provider_id == "binding-provider-v1"
+    assert binding.output_dir == tmp_path / "tokens"
+    assert binding.staging_dir == tmp_path / "staging"
+    assert binding.provider_id == "binding-provider-v1"
 
 
 def test_binding_validates_factories_and_options(tmp_path: Path) -> None:
@@ -329,9 +333,8 @@ def test_binding_validates_factories_and_options(tmp_path: Path) -> None:
             },
         )
 
-    binding = _binding(tmp_path)
     with pytest.raises(TypeError, match="options"):
-        binding.materializer(object())  # type: ignore[arg-type]
+        _binding(tmp_path).status(object())  # type: ignore[arg-type]
 
 
 def test_binding_requires_explicit_valid_access_and_role_dependencies(
@@ -373,6 +376,69 @@ def test_binding_rejects_operations_outside_access_role(tmp_path: Path) -> None:
         write.open()
     with pytest.raises(PermissionError, match="requires 'read' access"):
         write.open_live()
+    with pytest.raises(PermissionError, match="requires 'write' access"):
+        read.write()
+
+
+@pytest.mark.parametrize(
+    "binding_type",
+    [MaterializedViewBinding, MaterializedSampleBinding, MaterializedModalityBinding],
+)
+def test_all_binding_modes_enforce_access_roles(
+    tmp_path: Path,
+    binding_type: type[MaterializedViewBinding],
+) -> None:
+    values = {
+        "output_dir": tmp_path / binding_type.__name__,
+        "dataset_factory": _dataset_factory,
+        "provider_id": "binding-provider-v1",
+        "output": AudioView.DAC,
+        "schema": {
+            (Role.DEFAULT, Modality.AUDIO): AudioReq(
+                views=frozenset({AudioView.DAC})
+            )
+        },
+        "input_id": "binding-input-v1",
+    }
+    read = binding_type(access=MaterializedViewAccess.READ, **values)
+    write = binding_type(
+        access=MaterializedViewAccess.WRITE,
+        provider_factory=_provider_factory,
+        **values,
+    )
+
+    with pytest.raises(PermissionError, match="requires 'write' access"):
+        read.produce()
+    with pytest.raises(PermissionError, match="requires 'read' access"):
+        write.open()
+
+
+def test_modality_binding_requires_an_immutable_role_set(tmp_path: Path) -> None:
+    values = {
+        "output_dir": tmp_path / "modality",
+        "access": MaterializedViewAccess.READ,
+        "dataset_factory": _dataset_factory,
+        "provider_id": "binding-provider-v1",
+        "output": AudioView.DAC,
+        "schema": {
+            (Role.DEFAULT, Modality.AUDIO): AudioReq(
+                views=frozenset({AudioView.DAC})
+            )
+        },
+        "input_id": "binding-input-v1",
+    }
+    with pytest.raises(TypeError, match="frozenset"):
+        MaterializedModalityBinding(
+            **values,
+            roles={Role.DEFAULT},  # type: ignore[arg-type]
+        )
+    with pytest.raises(ValueError, match="must not be empty"):
+        MaterializedModalityBinding(**values, roles=frozenset())
+    with pytest.raises(TypeError, match="only Role"):
+        MaterializedModalityBinding(
+            **values,
+            roles=frozenset({"default"}),  # type: ignore[arg-type]
+        )
 
 
 def test_access_lease_compatibility_matrix(tmp_path: Path) -> None:
@@ -393,7 +459,7 @@ def test_open_holds_read_lease_through_reader_close(tmp_path: Path) -> None:
     materializer = Mock()
     materializer.open.return_value = dataset
     with (
-        patch.object(MaterializedViewBinding, "materializer", return_value=materializer),
+        patch.object(MaterializedViewBinding, "_materializer", return_value=materializer),
         patch.object(MaterializedViewBinding, "_lease", return_value=lease),
         pytest.raises(TypeError, match="lifecycle resource ownership"),
     ):

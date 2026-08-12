@@ -14,14 +14,11 @@ from ..view import (
     ViewProvider,
     ViewTransform,
 )
-from .materialize.materializer import (
-    MaterializationStatus,
-    ModalityMaterializer,
-    SampleMaterializer,
-    ViewMaterializer,
-)
+from .materialize.materializer import MaterializationStatus
 from .binding import (
     MaterializedViewAccess,
+    MaterializedModalityBinding,
+    MaterializedSampleBinding,
     MaterializedViewBinding,
     ViewMaterializationOptions,
 )
@@ -47,9 +44,10 @@ __all__ = [
     "BatchViewTransform",
     "FunctionModalityProvider",
     "FunctionViewProvider",
-    "ModalityMaterializer",
     "MaterializationStatus",
     "MaterializedViewAccess",
+    "MaterializedModalityBinding",
+    "MaterializedSampleBinding",
     "MaterializedViewBinding",
     "ItemMetadataPatch",
     "MetadataMismatch",
@@ -63,11 +61,9 @@ __all__ = [
     "ModalityTransform",
     "Provider",
     "rebuild_store_payload_indexes",
-    "SampleMaterializer",
     "SampleProvider",
     "validate_store_payloads",
     "validate_store_view_payloads",
-    "ViewMaterializer",
     "ViewMaterializationOptions",
     "ViewProvider",
     "ViewTransform",

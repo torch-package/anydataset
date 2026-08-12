@@ -192,10 +192,10 @@ Translation remains a specialization of complete-sample materialization:
 1. a branch projection retains its configured source text role and adds an
    empty generated text item with the requested language;
 2. `TranslationProvider` returns sparse generated text for the configured role;
-3. `TranslationBranch` configures `SampleMaterializer` with that branch's role
-   pair and canonical text schema;
-4. `SampleMaterializer` owns merge, lineage, cost-aware loading, fragments,
+3. `TranslationBranch` configures a write binding with that branch's role pair
+   and canonical text schema;
+4. The internal sample materialization engine owns merge, lineage, cost-aware loading, fragments,
    resume, segments, and publication.
 
-Later text-to-waveform and waveform-to-codes stages use the same execution layer
-through `ModalityMaterializer` and `ViewMaterializer`.
+Later text-to-waveform and waveform-to-codes stages use the same internal
+materialization engine through their corresponding permission-bound bindings.

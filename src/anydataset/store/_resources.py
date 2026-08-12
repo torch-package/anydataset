@@ -1,4 +1,4 @@
-"""Lifecycle ownership for materialized-view reader resources."""
+"""Lifecycle ownership for materialization reader resources."""
 
 from __future__ import annotations
 
@@ -34,5 +34,5 @@ def own_materialization_resource(
     if callable(close):
         close()
     raise TypeError(
-        "Materialized view reader does not support lifecycle resource ownership."
+        "Materialization reader does not support lifecycle resource ownership."
     )

@@ -17,11 +17,7 @@ from anydataset import AnyDataset, Source, Spec
 from anydataset.dataset.collate import FieldGroup, FieldRef
 from anydataset.provider_service import ProviderServer, RemoteProviderFactory
 from anydataset.runtime import Runtime
-from anydataset.store import (
-    MaterializationStatus,
-    ModalityMaterializer,
-    SampleMaterializer,
-)
+from anydataset.store import MaterializationStatus
 from anydataset.types import (
     AudioItem,
     AudioMeta,
@@ -38,10 +34,15 @@ from anydataset.types import (
     TextReq,
     TextView,
 )
-from anydataset.store import DatasetWriter, ViewMaterializer
+from anydataset.store import DatasetWriter
 from anydataset.store.jsonio import read_json, write_json
 from anydataset.store.manifest.io import read_samples_manifest, read_view_manifest
 from anydataset.store.materialize.identity import callable_id
+from anydataset.store.materialize.materializer import (
+    ModalityMaterializer,
+    SampleMaterializer,
+    ViewMaterializer,
+)
 from anydataset.store.paths import view_dir
 from anydataset.store.reader import read_store_dataset
 from anydataset._runtime.parallel import iter_shard

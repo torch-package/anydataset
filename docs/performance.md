@@ -5,7 +5,7 @@
 
 ## 当前边界
 
-- `ViewMaterializer` 和 `FilterRule` 都依赖稳定的全局 `sample_index`，用于分片写入、
+- 内部 materialization engine 和 `FilterRule` 都依赖稳定的全局 `sample_index`，用于分片写入、
   resume fragment、filter partition 和后续 standalone store 的覆盖校验。
 - 外层 device/provider worker 继续保持 spawn-friendly。provider 可能加载 CUDA 模型，
   不应为了 DataLoader 读取性能把外层进程模型改成 fork。
@@ -53,7 +53,7 @@
   并由 `MapStyleSampleIndexDataset` 返回 `(sample_index, sample)`。
 - wrapper 可以在当前进程复用已构造 dataset；spawn 序列化时丢弃该缓存，让 worker 通过
   `dataset_factory` 懒加载重建。
-- `ViewMaterializer` 和多设备 `FilterRule` 对默认 map-style shard 语义的数据集使用该
+- 内部 materialization engine 和多设备 `FilterRule` 对默认 map-style shard 语义的数据集使用该
   loader；source 显式提供全局 `iter_shard` 的 iterable dataset 继续走 runtime loader。
 - dataset 层 `iter_shard` 是 index-preserving 的 dense global modulo 分区。原生加速
   只通过 source 的 `ShardingSource` opt-in，不调用 raw dataset 的 `shard()` 或局部
@@ -144,7 +144,7 @@
 | `Runtime()` | reader/writer 的 `auto` 始终解析为 spawn；writer 默认 thread backend | 不让平台或 server 拓扑静默改变进程语义，避免继承设备状态 | 验证目标平台和设备边界后可显式覆盖 reader/writer start method；只有明确需要跨进程写入时才改 writer backend |
 | `DatasetWriter` | `num_shards=1`、`num_workers=0`、`prefetch_factor=None`、`max_shard_bytes=None` | 默认串行写，支持任意 iterable，避免默认要求 dataset factory 可 pickle；不猜物理容量上限 | 大数据集显式传 `dataset_factory`，按数据源和存储调 `num_shards`、`num_workers`、`prefetch_factor`、`max_shard_samples` 和 `max_shard_bytes` |
 | `FilterRule.apply` | `device="auto"`、`batch_size=1`、`num_workers=0`、`prefetch_factor=None`、`commit_samples=100_000`、`write_workers=1` | 兼容只实现逐样本 `__call__` 的 predicate，并用后台 writer 重叠 partition cache 落盘 | predicate 支持 `call_batch` 时显式增大 `batch_size`；CPU decode 或特征读取重时调 `num_workers`/`prefetch_factor`；落盘慢时调 `write_workers`/`write_prefetch` |
-| `ViewMaterializer` / `ModalityMaterializer` | `batch_size=1`、`num_workers=0`、`prefetch_factor=None`、`fragment_samples=max(batch_size, 1024)`、`write_workers=1`、`max_shard_bytes=None` | 默认单样本 provider 可运行，以有界 checkpoint 内存让 provider 执行与落盘重叠；durable fragment 完成后立即尝试推进在线稠密前缀，最终 store 仍按 sample/byte shard 上限流式 repack | GPU/provider 生产任务在 workflow/job wrapper 中显式调 `batch_size`、`num_workers`、`prefetch_factor`、`write_workers`、`write_prefetch`、`fragment_samples`、`max_shard_samples`、`max_shard_bytes` 和 `device`（可为设备序列） |
+| materialization bindings | `batch_size=1`、`num_workers=0`、`prefetch_factor=None`、`fragment_samples=max(batch_size, 1024)`、`write_workers=1`、`max_shard_bytes=None` | 默认单样本 provider 可运行，以有界 checkpoint 内存让 provider 执行与落盘重叠；durable fragment 完成后立即尝试推进在线稠密前缀，最终 store 仍按 sample/byte shard 上限流式 repack | GPU/provider 生产任务在 workflow/job wrapper 中显式调 `ViewMaterializationOptions` 的执行参数和 binding 的 `device`（可为设备序列） |
 | `AnyDataset.from_store(...)` | `views=None` 读取完整 store 语义 | 默认保留数据集语义，不猜训练只需要哪些 view | 训练、过滤或物化只需要部分 payload 时显式传 `views=...`，减少 manifest 和 payload 读取 |
 
 如果某个 workflow 已经有稳定 benchmark，例如固定 A100、固定 provider、固定 store 后端，

@@ -1158,7 +1158,7 @@ and its `select_by(...)` API disappear; label reselection is
 
 Implemented for 2.0: remove `FilterRule.apply_with_report()` and
 `FilterApplyResult`. `DecisionView.produce()` continues to return only
-`DecisionStatus`, matching `ViewMaterializer.produce()`.
+`DecisionStatus`, matching the materialization binding's `produce()`.
 
 The historical `FilterRule.apply_with_report()` returns a `FilterApplyResult`
 that bundles a selected dataset with one `FilterApplyReport`. This shape belongs
@@ -1315,7 +1315,7 @@ class LiveMapStyleABC(AppendOnlyMapStyleABC):
     def close(self) -> None: ...
 ```
 
-Both `DecisionView.open_live()` and `ViewMaterializer.open_live()` return
+Both `DecisionView.open_live()` and a READ binding's `open_live()` return
 `LiveMapStyleABC`. Their catalog polling, selection composition, blocking
 indexing, and resource ownership stay in private implementations. Remove the
 public filter-specific `LiveDecisionView`; do not make `LiveSegmentDataset` or
@@ -1553,19 +1553,19 @@ materialization status, integrity checks, migrations, and retained-file
 maintenance. It does not own task-specific schemas, language policy, provider
 selection, or a business workflow merely because that workflow writes samples.
 
-The public materializer surface is fixed to three generic operations:
+The internal materialization engine supports three generic operations:
 
-- `ViewMaterializer` writes one derived view while retaining the existing
+- the internal view engine writes one derived view while retaining the existing
   sample contract;
-- `ModalityMaterializer` writes one derived modality item with its view and
+- the internal modality engine writes one derived modality item with its view and
   role rules;
-- `SampleMaterializer` writes a complete output sample produced by a
+- the internal sample engine writes a complete output sample produced by a
   sample-level provider.
 
 These are distinct materialization modes, not aliases for task names. Their
 provider protocols and `MaterializationStatus` remain public through
-`anydataset.store`; part, fragment, manifest, payload, and commit helpers stay
-private.
+`anydataset.store`; callers use permission-bound bindings, while part,
+fragment, manifest, payload, and commit helpers stay private.
 
 ### Translation-specific facade
 
@@ -1573,7 +1573,7 @@ Implemented for 2.0: remove the store-level public
 `TranslationMaterializer`, `translation_schema()`, and
 `translation_source_schema()`.
 
-`TranslationMaterializer` currently only preconfigures `SampleMaterializer`
+The removed translation facade only preconfigured the internal sample engine
 with `TextView.TEXT`, source/target roles, and canonical text requirements. It
 does not add a storage mode or a commit invariant. The complete machine
 translation workflow already belongs to `anydataset.translation`, so keeping
@@ -1584,9 +1584,9 @@ The target is:
 
 - move the translation schema helpers next to the translation workflow as
   private helpers;
-- make `TranslationBranch.materializer()` return a configured generic
-  `SampleMaterializer` with the same output, schema, retained-source, and
-  provenance values;
+- make `TranslationBranch` expose high-level `open()`, `open_live()`,
+  `open_complete()`, `status()`, and `produce()` methods backed by a
+  permission-bound `MaterializedSampleBinding`;
 - keep translation provider selection and branch policy in
   `anydataset.provider` / `anydataset.translation`;
 - update the store public API, translation docs, examples, and tests in the
@@ -1729,7 +1729,7 @@ The public workflow keeps the current invariants:
 - source factories are replayable and are bound to one physical source ID;
 - only the current source may grow or add branches;
 - branch output is qualified by source and branch identity;
-- branch production uses the generic `SampleMaterializer` and injected
+- branch production uses a permission-bound sample binding and injected
   `TranslationProviderFactory`;
 - `open()` observes a fixed committed prefix, while branch `open_live()` is the
   growing reader contract already shared with materialization.
@@ -1757,7 +1757,7 @@ source payload and not a replacement for materialization status.
 
 Update `docs/machine_translation.md`, public API references, examples, and
 tests in the same change set. Replace `TranslationMaterializer` mentions with
-the configured `SampleMaterializer`; keep source/branch lifecycle and
+the configured sample binding; keep source/branch lifecycle and
 concurrency semantics explicit, and do not document private catalog paths or
 worker handles.
 

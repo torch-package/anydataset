@@ -465,11 +465,9 @@ class ViewMaterializer:
         self,
         *,
         dataset_factory: DatasetFactory | None = None,
-        provider_factory: ProviderFactory | None = None,
     ) -> MaterializationStatus:
         """Inspect the currently committed consumer prefix without a provider."""
 
-        del provider_factory
         self._validate_online_contract()
         expected: int | None = None
         source: Any | None = None

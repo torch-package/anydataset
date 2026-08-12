@@ -9,8 +9,9 @@ import torch
 from anydataset.dataset.abc import MapStyleABC
 from anydataset.dataset.universe import DatasetUniverse
 from anydataset.dataset.view import SelectionView
-from anydataset.store import DatasetWriter, ViewMaterializer
+from anydataset.store import DatasetWriter
 from anydataset.store.manifest.io import read_samples_manifest
+from anydataset.store.materialize.materializer import ViewMaterializer
 from anydataset.store.reader import read_store_dataset
 from anydataset.types import AudioItem, AudioView, Modality, Role
 

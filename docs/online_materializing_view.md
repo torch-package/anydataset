@@ -2,11 +2,11 @@
 
 ## Status
 
-An online materialized view has explicit roles:
+An online materialized view has explicit permission-bound roles:
 
-- `ViewMaterializer.open()` — read-only fixed-prefix consumer.
-- `ViewMaterializer.open_live()` — read-only live consumer (growing prefix).
-- `ViewMaterializer.produce()` — the only producer entrance.
+- READ binding `open()` — read-only fixed-prefix consumer.
+- READ binding `open_live()` — read-only live consumer (growing prefix).
+- WRITE binding `produce()` — bounded producer entrance.
 
 The physical output root is their coordination address. Entrances configured
 with the same root and compatible logical identity observe the same committed
@@ -72,11 +72,10 @@ consumer opened after revision 1 -> fixed logical dataset [0, 100k)
 consumer opened after revision 2 -> fixed logical dataset [0, 127381)
 ```
 
-An absent root or catalog is the valid empty prefix. The low-level
-`ViewMaterializer.open*()` calls do not create directories, a catalog, a
-provider, a writer, or a permission lock. A `MaterializedViewBinding` creates
-only its permission-lock file before inspection; it still creates no dataset
-state. A legacy compatible ready store remains readable as one sealed store.
+An absent root or catalog is the valid empty prefix. A READ binding creates only
+its permission-lock file before inspection; it creates no dataset state,
+provider, or writer. A legacy compatible ready store remains readable as one
+sealed store.
 
 ## Public entrances
 
@@ -91,8 +90,13 @@ side (`DecisionView.open()` / `open_live()` / `produce()`):
 | Live | Prefix grows as the producer commits; length is monotonic; readers always see every committed fragment | `open_live()` |
 
 ```python
-materializer = ViewMaterializer(
-    store_root,
+from anydataset.store import MaterializedViewAccess, MaterializedViewBinding
+
+write_binding = MaterializedViewBinding(
+    output_dir=store_root,
+    access=MaterializedViewAccess.WRITE,
+    dataset_factory=source_factory,
+    provider_factory=provider_factory,
     dataset_id=logical_dataset_id,
     staging_dir=staging_dir,
     input_id=input_id,
@@ -103,9 +107,7 @@ materializer = ViewMaterializer(
 )
 
 # Dedicated producer job.
-materializer.produce(
-    dataset_factory=source_factory,
-    provider_factory=provider_factory,
+write_binding.produce(
     device=("cuda:0", "cuda:1"),
     max_new_samples=50_000,
 )
@@ -113,7 +115,19 @@ materializer.produce(
 # Repeat explicitly when the job intends to advance the committed prefix.
 
 # Training process: reopen this at every epoch boundary.
-with materializer.open(dataset_factory=source_factory) as dataset:
+read_binding = MaterializedViewBinding(
+    output_dir=store_root,
+    access=MaterializedViewAccess.READ,
+    dataset_factory=source_factory,
+    dataset_id=logical_dataset_id,
+    staging_dir=staging_dir,
+    input_id=input_id,
+    provider_id=provider_id,
+    keep_schema=keep_schema,
+    output=AudioView.LONGCAT,
+    schema=output_schema,
+)
+with read_binding.open() as dataset:
     train_one_epoch(dataset)
 ```
 

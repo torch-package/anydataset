@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from ._runtime.devices import Devices
@@ -34,7 +34,12 @@ from .dataset import (
 from .dataset.abc import MapStyleABC
 from .provider import TranslationProviderFactory
 from .runtime import Runtime
-from .store import MaterializationStatus, SampleMaterializer
+from .store import (
+    MaterializationStatus,
+    MaterializedSampleBinding,
+    MaterializedViewAccess,
+    ViewMaterializationOptions,
+)
 from .store.config import DEFAULT_MAX_SHARD_BYTES, DEFAULT_MAX_SHARD_SAMPLES
 from .types import (
     Lang,
@@ -49,28 +54,14 @@ from .types import (
 
 
 @dataclass(frozen=True)
-class _MaterializerOptions:
-    split: str | None
-    max_shard_samples: int
-    max_shard_bytes: int | None
-    batch_size: int
-    cost_batching: CostBatching
-    fragment_samples: int | None
-    num_workers: int
-    prefetch_factor: int | None
-    write_workers: int
-    write_prefetch: int | None
-    runtime: Runtime
-
-
-@dataclass(frozen=True)
 class _MachineTranslationConfig:
     output_dir: Path
     staging_dir: Path | None
+    split: str | None
     dataset_id: str
     provider_factory: TranslationProviderFactory | None = field(repr=False)
     provider_id: str
-    options: _MaterializerOptions
+    options: ViewMaterializationOptions
 
 
 @dataclass(frozen=True)
@@ -128,40 +119,58 @@ class TranslationBranch:
             return self.request_factory
         return TranslationRequestFactory(self._branch, factory)
 
-    def materializer(self) -> SampleMaterializer:
-        options = self._config.options
-        staging = self._config.staging_dir
-        return SampleMaterializer(
-            self.output_dir,
-            split=options.split,
-            max_shard_samples=options.max_shard_samples,
-            max_shard_bytes=options.max_shard_bytes,
-            batch_size=options.batch_size,
+    def _options(self) -> ViewMaterializationOptions:
+        """Apply branch-specific costs to the shared execution options."""
+
+        return replace(
+            self._config.options,
             costs=self._branch.costs,
             cost_name=self._branch.cost_name,
             max_batch_memory=self._branch.max_batch_memory,
-            cost_batching=options.cost_batching,
             work_metrics=self._branch.work_metrics,
-            fragment_samples=options.fragment_samples,
-            num_workers=options.num_workers,
-            prefetch_factor=options.prefetch_factor,
-            write_workers=options.write_workers,
-            write_prefetch=options.write_prefetch,
-            runtime=options.runtime,
+        )
+
+    def _binding(
+        self,
+        access: MaterializedViewAccess,
+        *,
+        selection: bool = False,
+    ) -> MaterializedSampleBinding:
+        provider_factory = self._config.provider_factory
+        if access is MaterializedViewAccess.WRITE:
+            if provider_factory is None:
+                raise RuntimeError(
+                    "translation production requires a TranslationProviderFactory; "
+                    "read-only collections may omit provider_factory."
+                )
+            provider_factory = provider_factory.with_roles(
+                source_role=self.source_role,
+                target_role=self.target_role,
+            )
+        elif provider_factory is not None:
+            provider_factory = None
+        staging = self._config.staging_dir
+        return MaterializedSampleBinding(
+            output_dir=self.output_dir,
+            access=access,
+            split=self._config.split,
+            dataset_id=f"{self._config.dataset_id}:{self.qualified_id}",
+            dataset_factory=self.request_factory,
+            provider_factory=provider_factory,
+            input_id=self.request_factory.input_id,
+            provider_id=self._config.provider_id,
             output=TextView.TEXT,
             keep_schema=_translation_source_schema(self.source_role),
             schema=_translation_schema(
                 source_role=self.source_role,
                 target_role=self.target_role,
             ),
-            input_id=self.request_factory.input_id,
-            provider_id=self._config.provider_id,
+            selection_factory=self.selection_factory if selection else None,
             staging_dir=(
                 None
                 if staging is None
                 else staging / "sources" / self.source_id / "branches" / self.branch_id
             ),
-            dataset_id=f"{self._config.dataset_id}:{self.qualified_id}",
         )
 
     def produce(
@@ -170,27 +179,22 @@ class TranslationBranch:
         device: Devices = "cpu",
         max_new_samples: int | None = None,
     ) -> MaterializationStatus:
-        provider_factory = self._config.provider_factory
-        if provider_factory is None:
-            raise RuntimeError(
-                "translation production requires a TranslationProviderFactory; "
-                "read-only collections may omit provider_factory."
-            )
-        return self.materializer().produce(
-            dataset_factory=self.request_factory,
-            provider_factory=provider_factory.with_roles(
-                source_role=self.source_role,
-                target_role=self.target_role,
-            ),
+        return self._binding(MaterializedViewAccess.WRITE).produce(
+            self._options(),
             device=device,
             max_new_samples=max_new_samples,
         )
 
     def open(self) -> MapStyleABC:
-        return self.materializer().open(
-            dataset_factory=self.request_factory,
-            selection_factory=self.selection_factory,
-        )
+        return self._binding(
+            MaterializedViewAccess.READ,
+            selection=True,
+        ).open(self._options())
+
+    def open_complete(self) -> MapStyleABC:
+        """Open the complete fixed branch without selection projection."""
+
+        return self._binding(MaterializedViewAccess.READ).open(self._options())
 
     def open_live(
         self,
@@ -200,13 +204,14 @@ class TranslationBranch:
     ) -> MapStyleABC:
         """Open the complete growing branch without selection projection."""
 
-        return self.materializer().open_live(
+        return self._binding(MaterializedViewAccess.READ).open_live(
+            self._options(),
             timeout=timeout,
             poll_interval=poll_interval,
         )
 
     def status(self) -> MaterializationStatus:
-        return self.materializer().status(dataset_factory=self.request_factory)
+        return self._binding(MaterializedViewAccess.READ).status(self._options())
 
 
 def _translation_source_schema(source_role: Role) -> Schema:
@@ -554,8 +559,8 @@ def machine_translation(
         dataset_id=logical_id,
         provider_factory=provider_factory,
         provider_id=semantic_id("provider_id", provider_id),
-        options=_MaterializerOptions(
-            split=split,
+        split=split,
+        options=ViewMaterializationOptions(
             max_shard_samples=max_shard_samples,
             max_shard_bytes=max_shard_bytes,
             batch_size=batch_size,

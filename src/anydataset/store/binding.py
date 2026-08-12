@@ -6,17 +6,26 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import auto
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 from .._io.locking import FileLease
+from .._runtime.devices import Devices
 from .._validation import optional_positive_float, positive_float
 from ..dataset.batching import CostBatching
 from ..runtime import Runtime
-from ..types import Schema, View
+from ..types import Role, Schema, View
 from ..types._enum import _StrEnum
 from ._resources import own_materialization_resource
 from .config import DEFAULT_MAX_SHARD_BYTES, DEFAULT_MAX_SHARD_SAMPLES
-from .materialize.materializer import MaterializationStatus, ViewMaterializer
+from .materialize.materializer import (
+    MaterializationStatus,
+    ModalityMaterializer,
+    SampleMaterializer,
+    ViewMaterializer,
+)
+
+
+_MaterializerT = TypeVar("_MaterializerT", bound=ViewMaterializer)
 
 
 class MaterializedViewAccess(_StrEnum):
@@ -49,11 +58,11 @@ class ViewMaterializationOptions:
 
 
 @dataclass(frozen=True)
-class MaterializedViewBinding:
-    """Complete lazy contract for one canonical materialized view.
+class _MaterializedBinding:
+    """Shared permission and lifecycle contract for one materialization.
 
-    Constructing the binding and reading status never construct the provider.
-    Every operation creates a fresh ``ViewMaterializer`` so resolving an
+    Constructing a binding and reading status never construct the provider.
+    Every operation creates a fresh internal materializer so resolving an
     ``input_id_factory`` cannot mutate the logical resource object.
     """
 
@@ -88,37 +97,44 @@ class MaterializedViewBinding:
 
     def __post_init__(self) -> None:
         if not isinstance(self.access, MaterializedViewAccess):
-            raise TypeError("materialized view access must be MaterializedViewAccess.")
+            raise TypeError("materialization access must be MaterializedViewAccess.")
         if not callable(self.dataset_factory):
-            raise TypeError("materialized view dataset_factory must be callable.")
+            raise TypeError("materialization dataset_factory must be callable.")
         if self.provider_factory is not None and not callable(self.provider_factory):
             raise TypeError(
-                "materialized view provider_factory must be callable or None."
+                "materialization provider_factory must be callable or None."
             )
         if self.access is MaterializedViewAccess.READ:
             if self.provider_factory is not None:
                 raise ValueError(
-                    "read materialized view bindings cannot configure "
-                    "provider_factory."
+                    "read materialization bindings cannot configure provider_factory."
                 )
         elif self.provider_factory is None:
-            raise ValueError(
-                "write materialized view bindings require provider_factory."
-            )
+            raise ValueError("write materialization bindings require provider_factory.")
         if self.selection_factory is not None and not callable(self.selection_factory):
-            raise TypeError("materialized view selection_factory must be callable or None.")
+            raise TypeError(
+                "materialization selection_factory must be callable or None."
+            )
         optional_positive_float("access_wait_timeout", self.access_wait_timeout)
         positive_float("access_poll_interval", self.access_poll_interval)
-        self.materializer()
+        self._materializer()
 
-    def materializer(
+    def _materializer(
         self,
         options: ViewMaterializationOptions | None = None,
     ) -> ViewMaterializer:
+        raise NotImplementedError
+
+    def _build_materializer(
+        self,
+        materializer: type[_MaterializerT],
+        options: ViewMaterializationOptions | None,
+        **kwargs: Any,
+    ) -> _MaterializerT:
         selected = ViewMaterializationOptions() if options is None else options
         if not isinstance(selected, ViewMaterializationOptions):
-            raise TypeError("materialized view options must be ViewMaterializationOptions.")
-        return ViewMaterializer(
+            raise TypeError("materialization options must be ViewMaterializationOptions.")
+        return materializer(
             self.output_dir,
             split=self.split,
             max_shard_samples=selected.max_shard_samples,
@@ -143,6 +159,7 @@ class MaterializedViewBinding:
             schema=self.schema,
             staging_dir=self.staging_dir,
             dataset_id=self.dataset_id,
+            **kwargs,
         )
 
     def open(
@@ -153,7 +170,7 @@ class MaterializedViewBinding:
         lease = self._lease()
         lease.acquire()
         try:
-            dataset = self.materializer(options).open(
+            dataset = self._materializer(options).open(
                 dataset_factory=self.dataset_factory,
                 selection_factory=self.selection_factory,
             )
@@ -173,7 +190,7 @@ class MaterializedViewBinding:
         lease = self._lease()
         lease.acquire()
         try:
-            dataset = self.materializer(options).open_live(
+            dataset = self._materializer(options).open_live(
                 dataset_factory=self.dataset_factory,
                 selection_factory=self.selection_factory,
                 timeout=timeout,
@@ -189,7 +206,7 @@ class MaterializedViewBinding:
         options: ViewMaterializationOptions | None = None,
     ) -> MaterializationStatus:
         with self._lease():
-            return self.materializer(options).status(
+            return self._materializer(options).status(
                 dataset_factory=self.dataset_factory
             )
 
@@ -197,26 +214,51 @@ class MaterializedViewBinding:
         self,
         options: ViewMaterializationOptions | None = None,
         *,
-        device: str | Sequence[str] = "cpu",
+        device: Devices = "cpu",
         max_new_samples: int | None = None,
     ) -> MaterializationStatus:
         self._require(MaterializedViewAccess.WRITE, "produce")
         provider_factory = self.provider_factory
         if provider_factory is None:
-            raise RuntimeError("write materialized view provider_factory is missing.")
+            raise RuntimeError("write materialization provider_factory is missing.")
         with self._lease():
-            return self.materializer(options).produce(
+            return self._materializer(options).produce(
                 dataset_factory=self.dataset_factory,
                 provider_factory=provider_factory,
                 device=device,
                 max_new_samples=max_new_samples,
             )
 
+    def write(
+        self,
+        options: ViewMaterializationOptions | None = None,
+        *,
+        devices: Devices = "auto",
+        sample_indexes: Sequence[int] | None = None,
+        max_new_samples: int | None = None,
+        finalize: bool = True,
+    ) -> Path | MaterializationStatus:
+        """Run one complete or explicitly bounded write under WRITE access."""
+
+        self._require(MaterializedViewAccess.WRITE, "write")
+        provider_factory = self.provider_factory
+        if provider_factory is None:
+            raise RuntimeError("write materialization provider_factory is missing.")
+        with self._lease():
+            return self._materializer(options).write(
+                dataset_factory=self.dataset_factory,
+                provider_factory=provider_factory,
+                devices=devices,
+                sample_indexes=sample_indexes,
+                max_new_samples=max_new_samples,
+                finalize=finalize,
+            )
+
     def _require(self, access: MaterializedViewAccess, operation: str) -> None:
         if self.access is access:
             return
         raise PermissionError(
-            f"Materialized view {operation}() requires {access.value!r} access; "
+            f"Materialization {operation}() requires {access.value!r} access; "
             f"binding has {self.access.value!r} access."
         )
 
@@ -233,6 +275,55 @@ class MaterializedViewBinding:
         )
 
 
+@dataclass(frozen=True)
+class MaterializedViewBinding(_MaterializedBinding):
+    """Permission-bound materialization of one derived view."""
+
+    def _materializer(
+        self,
+        options: ViewMaterializationOptions | None = None,
+    ) -> ViewMaterializer:
+        return self._build_materializer(ViewMaterializer, options)
+
+
+@dataclass(frozen=True)
+class MaterializedSampleBinding(_MaterializedBinding):
+    """Permission-bound materialization of complete provider output samples."""
+
+    def _materializer(
+        self,
+        options: ViewMaterializationOptions | None = None,
+    ) -> SampleMaterializer:
+        return self._build_materializer(SampleMaterializer, options)
+
+
+@dataclass(frozen=True)
+class MaterializedModalityBinding(_MaterializedBinding):
+    """Permission-bound materialization of one modality for selected roles."""
+
+    roles: frozenset[Role] | None = None
+
+    def __post_init__(self) -> None:
+        if self.roles is not None:
+            if not isinstance(self.roles, frozenset):
+                raise TypeError("materialization roles must be a frozenset or None.")
+            if not self.roles:
+                raise ValueError("materialization roles must not be empty.")
+            if any(not isinstance(role, Role) for role in self.roles):
+                raise TypeError("materialization roles must contain only Role values.")
+        super().__post_init__()
+
+    def _materializer(
+        self,
+        options: ViewMaterializationOptions | None = None,
+    ) -> ModalityMaterializer:
+        return self._build_materializer(
+            ModalityMaterializer,
+            options,
+            roles=self.roles,
+        )
+
+
 def _access_lock_path(
     output_dir: str | Path,
     access: MaterializedViewAccess,
@@ -243,6 +334,8 @@ def _access_lock_path(
 
 __all__ = [
     "MaterializedViewAccess",
+    "MaterializedModalityBinding",
+    "MaterializedSampleBinding",
     "MaterializedViewBinding",
     "ViewMaterializationOptions",
 ]

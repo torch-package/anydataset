@@ -62,8 +62,12 @@ from anydataset import AnyDataset, Source, Spec
 from anydataset.provider import LongCatProvider
 from anydataset.provider_service import ProviderServer, RemoteProviderFactory
 from anydataset.runtime import Runtime
-from anydataset.store import ViewMaterializer
-from anydataset.types import AudioView
+from anydataset.store import (
+    MaterializedViewAccess,
+    MaterializedViewBinding,
+    ViewMaterializationOptions,
+)
+from anydataset.types import AudioReq, AudioView, Modality, Role
 
 
 BASE_STORE = Path("/data/audio")
@@ -90,17 +94,25 @@ def main() -> None:
     )
 
     with server:
-        ViewMaterializer(
-            "/data/audio-longcat",
-            batch_size=8,
-            num_workers=2,
-            runtime=Runtime(server_start_method=server.start_method),
-        ).write(
+        MaterializedViewBinding(
+            output_dir="/data/audio-longcat",
+            access=MaterializedViewAccess.WRITE,
             dataset_factory=dataset_factory,
             provider_factory=RemoteProviderFactory(
                 output=AudioView.LONGCAT,
                 addresses={DEVICE: address},
                 authkey=AUTHKEY,
+            ),
+            provider_id="longcat-server-v1",
+            output=AudioView.LONGCAT,
+            schema={(Role.DEFAULT, Modality.AUDIO): AudioReq(
+                views=frozenset({AudioView.LONGCAT}),
+            )},
+        ).write(
+            ViewMaterializationOptions(
+                batch_size=8,
+                num_workers=2,
+                runtime=Runtime(server_start_method=server.start_method),
             ),
             devices=DEVICE,
         )

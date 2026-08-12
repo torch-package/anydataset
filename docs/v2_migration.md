@@ -32,7 +32,7 @@ public workflow that owns them rather than retaining private paths or handles.
 | `FilterRule.apply_with_report()` and `FilterApply*` values | `FilterRule.apply()` or `bind()` / `produce()` / `open()` | `produce()` returns `DecisionStatus`; structured logs own operational diagnostics. |
 | `cleanup_filter_generations(path)` | No public replacement | Generation paths and cleanup are private publication details. |
 | `QualityRule` | `FilterPredicate` for the callable contract; `quality.Rule` for named quality composition | Filtering owns predicate execution, while quality owns rule policy. |
-| `TranslationMaterializer` and store-level translation schema helpers | `machine_translation(...)` or a configured `SampleMaterializer` | Translation is a workflow; store exposes only generic materialization modes. |
+| `TranslationMaterializer` and store-level translation schema helpers | `machine_translation(...)` or a configured `MaterializedSampleBinding` | Translation is a workflow; store exposes generic materialization bindings with explicit READ/WRITE access. |
 
 `anydataset.filter` also adds `FilterPipeline`, `FilterStage`,
 `BoundFilterPipeline`, and `DecisionRecord`. `anydataset.store` adds reusable

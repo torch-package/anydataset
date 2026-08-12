@@ -4,6 +4,7 @@ import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from unittest.mock import patch
 from typing import Any
 
 import pytest
@@ -235,7 +236,7 @@ def test_source_projects_wmt_roles_and_runs_languages_concurrently(
         ("en-zh", Role.SOURCE, Lang.ZH),
     ):
         branch = source.branch(branch_id)
-        complete = branch.materializer().open(dataset_factory=branch.request_factory)
+        complete = branch.open_complete()
         selected_branch = branch.open()
         try:
             assert len(complete) == 2
@@ -355,7 +356,7 @@ def test_source_uses_cost_aware_provider_batches(tmp_path: Path) -> None:
         dataset.close()
 
 
-def test_branch_passes_named_cost_and_work_metrics_to_materializer(
+def test_branch_passes_named_cost_and_work_metrics_to_binding_options(
     tmp_path: Path,
 ) -> None:
     batching = CostBatching(oldest_pending_policy="include")
@@ -372,11 +373,21 @@ def test_branch_passes_named_cost_and_work_metrics_to_materializer(
         work_metrics={"target_text_units": _TargetTextLength()},
     )
 
-    materializer = source.branch(Lang.EN).materializer()
+    expected = MaterializationStatus(
+        output_dir=tmp_path / "translations" / "sources" / "mono" / "branches" / "en",
+        expected_samples=1,
+        completed_samples=0,
+    )
+    with patch(
+        "anydataset.store.binding.SampleMaterializer"
+    ) as materializer_cls:
+        materializer_cls.return_value.status.return_value = expected
+        assert source.branch(Lang.EN).status() is expected
 
-    assert materializer.cost_name == "prompt_tokens"
-    assert materializer.cost_batching is batching
-    assert tuple(materializer.work_metrics) == ("target_text_units",)
+    kwargs = materializer_cls.call_args.kwargs
+    assert kwargs["cost_name"] == "prompt_tokens"
+    assert kwargs["cost_batching"] is batching
+    assert tuple(kwargs["work_metrics"]) == ("target_text_units",)
 
 
 def test_sources_must_be_finished_before_append_and_remain_frozen(
