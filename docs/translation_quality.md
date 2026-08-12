@@ -218,8 +218,11 @@ identity；调用方仍须用 parity/threshold-margin 测试证明不同目标 r
 
 `Bicleaner` 是 score-to-decision adapter。标量 scorer 仍受支持；实现 `call_batch(source,
 target)` 的 scorer 会由 `Bicleaner.call_batch()` 每批调用一次。内置 `BicleanerAIScorer` 延迟
-下载和加载 pinned Hugging Face snapshot，校验 `bicleaner-ai` package version、metadata
-语言方向、输出数量/范围，并把 TensorFlow OOM 转成带上下文的 `RuntimeError`：
+加载 pinned Hugging Face snapshot，校验 `bicleaner-ai` package version、metadata 语言方向、
+输出数量/范围，并把 TensorFlow OOM 转成带上下文的 `RuntimeError`。默认由 scorer 按固定的
+`model` 和 `revision` 下载 snapshot；调用方已经物化模型时可以传 `model_path`，此时 scorer
+只加载该本地目录，不导入 Hugging Face Hub，也不发起下载。`model_path` 是运行时物理位置，
+不参与 scorer equality/hash；`model` 和 `revision` 仍定义语义 identity：
 
 ```python
 scorer = BicleanerAIScorer(

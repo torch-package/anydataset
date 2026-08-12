@@ -164,6 +164,7 @@ class TranslationQualityTest(unittest.TestCase):
         load.assert_called_once_with(
             "org/model",
             "model-revision",
+            None,
             "3.6",
             Lang.EN,
             Lang.ZH,
@@ -262,6 +263,74 @@ class TranslationQualityTest(unittest.TestCase):
         classifier.load.assert_called_once_with()
         self.assertIn(("visible", ["gpu-0"], "GPU"), config.calls)
         self.assertIn(("growth", "gpu-0", True), config.calls)
+
+    def test_bicleaner_ai_scorer_uses_explicit_local_model_path(self):
+        classifier = mock.Mock()
+        classifier.predict.return_value = [[0.8]]
+        tf = SimpleNamespace(
+            config=SimpleNamespace(
+                list_physical_devices=lambda _kind: (),
+                set_visible_devices=lambda _devices, _kind: None,
+                experimental=SimpleNamespace(set_memory_growth=mock.Mock()),
+            )
+        )
+        yaml = SimpleNamespace(
+            safe_load=lambda _text: {
+                "source_lang": "en",
+                "target_lang": "zh",
+                "classifier_settings": {"layers": 2},
+            }
+        )
+        bicleaner = SimpleNamespace(__version__="3.6")
+        models = SimpleNamespace(BCXLMRoberta=mock.Mock(return_value=classifier))
+
+        with tempfile.TemporaryDirectory() as directory:
+            Path(directory, "metadata.yaml").write_text("metadata", encoding="utf-8")
+            modules = {
+                "tensorflow": tf,
+                "yaml": yaml,
+                "bicleaner_ai": bicleaner,
+                "bicleaner_ai.models": models,
+            }
+            scorer = BicleanerAIScorer(
+                model="org/pinned-loader-test",
+                revision="loader-revision",
+                model_path=directory,
+                package_version="3.6",
+                source_lang=Lang.EN,
+                target_lang=Lang.ZH,
+            )
+            with mock.patch(
+                "anydataset.quality.translation.importlib.import_module",
+                side_effect=modules.__getitem__,
+            ) as import_module:
+                self.assertEqual(scorer.call_batch(("one",), ("一",)), (0.8,))
+
+        self.assertNotIn(
+            "huggingface_hub",
+            (call.args[0] for call in import_module.call_args_list),
+        )
+        models.BCXLMRoberta.assert_called_once_with(
+            str(Path(directory).resolve()),
+            {"layers": 2},
+        )
+
+    def test_bicleaner_ai_scorer_model_path_is_not_semantic_identity(self):
+        values = {
+            "model": "org/pinned-loader-test",
+            "revision": "loader-revision",
+            "package_version": "3.6",
+            "source_lang": Lang.EN,
+            "target_lang": Lang.ZH,
+        }
+
+        with tempfile.TemporaryDirectory() as first, tempfile.TemporaryDirectory() as second:
+            first_scorer = BicleanerAIScorer(model_path=first, **values)
+            second_scorer = BicleanerAIScorer(model_path=second, **values)
+
+        self.assertNotEqual(first_scorer.model_path, second_scorer.model_path)
+        self.assertEqual(first_scorer, second_scorer)
+        self.assertEqual(hash(first_scorer), hash(second_scorer))
 
     def test_bicleaner_ai_scorer_converts_tensorflow_oom(self):
         class ResourceExhaustedError(RuntimeError):

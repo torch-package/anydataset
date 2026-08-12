@@ -13,7 +13,7 @@ import re
 import unicodedata
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from enum import auto
 from functools import lru_cache
@@ -441,6 +441,7 @@ def _bicleaner_decision(
 class BicleanerAIScorer(Immutable):
     model: str
     revision: str
+    model_path: str | None = field(compare=False, hash=False)
     package_version: str
     source_lang: Lang
     target_lang: Lang
@@ -451,6 +452,7 @@ class BicleanerAIScorer(Immutable):
         *,
         model: str,
         revision: str,
+        model_path: str | Path | None = None,
         package_version: str,
         source_lang: Lang,
         target_lang: Lang,
@@ -458,6 +460,14 @@ class BicleanerAIScorer(Immutable):
     ) -> None:
         self.model = _required_string("bicleaner model", model)
         self.revision = _required_string("bicleaner revision", revision)
+        if model_path is None:
+            self.model_path = None
+        elif isinstance(model_path, (str, Path)):
+            if not str(model_path):
+                raise ValueError("bicleaner model_path must not be empty.")
+            self.model_path = str(Path(model_path).expanduser().resolve())
+        else:
+            raise TypeError("bicleaner model_path must be a path or None.")
         self.package_version = _required_string(
             "bicleaner package_version",
             package_version,
@@ -486,6 +496,7 @@ class BicleanerAIScorer(Immutable):
         classifier = _bicleaner_classifier(
             self.model,
             self.revision,
+            self.model_path,
             self.package_version,
             self.source_lang,
             self.target_lang,
@@ -513,6 +524,7 @@ class BicleanerAIScorer(Immutable):
 def _bicleaner_classifier(
     model: str,
     revision: str,
+    model_path: str | None,
     package_version: str,
     source_lang: Lang,
     target_lang: Lang,
@@ -525,11 +537,9 @@ def _bicleaner_classifier(
         yaml = importlib.import_module("yaml")
         bicleaner = importlib.import_module("bicleaner_ai")
         models = importlib.import_module("bicleaner_ai.models")
-        hub = importlib.import_module("huggingface_hub")
     except ImportError as exc:
         raise ImportError(
-            "BicleanerAIScorer requires bicleaner-ai, TensorFlow, PyYAML, and "
-            "huggingface_hub."
+            "BicleanerAIScorer requires bicleaner-ai, TensorFlow, and PyYAML."
         ) from exc
     installed = bicleaner.__version__
     if installed != package_version:
@@ -538,7 +548,20 @@ def _bicleaner_classifier(
             f"got {installed}."
         )
     _configure_tensorflow(tf, device)
-    model_dir = Path(hub.snapshot_download(repo_id=model, revision=revision))
+    if model_path is None:
+        try:
+            hub = importlib.import_module("huggingface_hub")
+        except ImportError as exc:
+            raise ImportError(
+                "Downloading a Bicleaner model requires huggingface_hub."
+            ) from exc
+        model_dir = Path(hub.snapshot_download(repo_id=model, revision=revision))
+    else:
+        model_dir = Path(model_path)
+        if not model_dir.is_dir():
+            raise FileNotFoundError(
+                f"Bicleaner model directory does not exist: {model_dir}"
+            )
     metadata_path = model_dir / "metadata.yaml"
     try:
         metadata = yaml.safe_load(metadata_path.read_text(encoding="utf-8"))
