@@ -14,7 +14,8 @@ from anydataset._runtime.logging import (
     write_event,
     write_warning,
 )
-from anydataset.cache import CacheManager, FileLock, FileLockError
+from anydataset._io.locking import FileLock, FileLockError
+from anydataset.cache import CacheManager
 
 
 class CacheManagerTest(unittest.TestCase):
@@ -52,7 +53,7 @@ class CacheManagerTest(unittest.TestCase):
             path = Path(tmpdir) / "work.lock"
 
             with mock.patch(
-                "anydataset.cache.fcntl.flock",
+                "anydataset._io.locking.fcntl.flock",
                 side_effect=BlockingIOError,
             ):
                 with self.assertRaisesRegex(

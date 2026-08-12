@@ -49,6 +49,24 @@ from anydataset._runtime.resume import resume_dir
 
 
 class ViewMaterializerTest(unittest.TestCase):
+    def test_materialization_status_has_stable_json_representation(self):
+        status = MaterializationStatus(
+            output_dir=Path("target"),
+            expected_samples=7,
+            completed_samples=3,
+        )
+
+        self.assertEqual(
+            status.to_dict(),
+            {
+                "output_dir": "target",
+                "expected_samples": 7,
+                "completed_samples": 3,
+                "pending_samples": 4,
+                "sealed": False,
+            },
+        )
+
     def test_default_fragment_is_bounded_independently_of_shard_size(self):
         materializer = ViewMaterializer(
             Path("target"),
@@ -709,6 +727,35 @@ class ViewMaterializerTest(unittest.TestCase):
             self.assertEqual(
                 stored[1][Role.DEFAULT, Modality.TEXT].views[TextView.TEXT],
                 "remote:world",
+            )
+
+    def test_materializer_uses_scalar_remote_provider_with_canonical_item(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            target = root / "target"
+            address = (
+                Path("/tmp") / f"anydataset-provider-{os.getpid()}-{id(self)}.sock"
+            )
+            server = ProviderServer(
+                address=address,
+                provider_factory=_TextProviderFactory(prefix="remote"),
+                device="cpu",
+            )
+
+            with server:
+                ViewMaterializer(target).write(
+                    dataset_factory=_DatasetFactory((_text_sample("hello"),)),
+                    provider_factory=RemoteProviderFactory(
+                        TextView.TEXT,
+                        {"cpu": address},
+                    ),
+                    devices="cpu",
+                )
+
+            stored = read_store_dataset(target)
+            self.assertEqual(
+                stored[0][Role.DEFAULT, Modality.TEXT].views[TextView.TEXT],
+                "remote:hello",
             )
 
     def test_materializer_collates_multiple_roles_for_one_batch_provider_call(self):

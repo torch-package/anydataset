@@ -28,6 +28,10 @@ serialize Python factories and is not a dataset snapshot. Reconstructing a
 process binds the same source IDs and branches again; each materializer still
 validates its physical universe and lineage.
 
+Read-only reconstruction may omit `provider_factory`. `provider_id` remains
+required because it validates published branch provenance; only
+`TranslationBranch.produce()` requires a concrete `TranslationProviderFactory`.
+
 ## WMT19 in both directions
 
 One WMT19 factory is one source. Its Chinese and English roles become two
@@ -188,7 +192,8 @@ Translation remains a specialization of complete-sample materialization:
 1. a branch projection retains its configured source text role and adds an
    empty generated text item with the requested language;
 2. `TranslationProvider` returns sparse generated text for the configured role;
-3. `TranslationMaterializer` fixes that branch's configured role pair;
+3. `TranslationBranch` configures `SampleMaterializer` with that branch's role
+   pair and canonical text schema;
 4. `SampleMaterializer` owns merge, lineage, cost-aware loading, fragments,
    resume, segments, and publication.
 

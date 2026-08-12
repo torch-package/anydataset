@@ -34,9 +34,11 @@ class NSynth(AnyDataset):
 
 
 def create_spec(split: str | None = None, **load_options: Any) -> Spec:
+    if "config_name" in load_options:
+        raise ValueError("NSynth load options reserve config_name.")
     return Spec(
         source=Source.HF,
         path="confit/nsynth-parquet",
         split="train" if split is None else split,
-        load_options={"config_name": "instrument", **load_options},
+        load_options={**load_options, "config_name": "instrument"},
     )

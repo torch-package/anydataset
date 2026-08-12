@@ -256,7 +256,9 @@ def _fragment_sort_key(path: Path) -> tuple[int, str]:
     data = _read_fragment_manifest(path)
     raw = data.get("scan_indexes")
     if not isinstance(raw, list) or not raw:
-        raise ValueError("Filter resume fragment scan_indexes must be a non-empty list.")
+        raise ValueError(
+            "Filter resume fragment scan_indexes must be a non-empty list."
+        )
     if _fragment_scan_count(data) != len(raw):
         raise ValueError("Filter resume fragment scan_count mismatch.")
     return min(_scan_index(value) for value in raw), path.name
@@ -271,8 +273,7 @@ def _fragment_scan_indexes(path: Path) -> array[int]:
         raise ValueError("Filter resume fragment scan_count mismatch.")
     stored = read_index_rows(path / _INDEXES_FILE)
     if len(raw) != len(stored) or any(
-        _scan_index(value) != stored[position]
-        for position, value in enumerate(raw)
+        _scan_index(value) != stored[position] for position, value in enumerate(raw)
     ):
         raise ValueError("Filter resume fragment index file mismatch.")
     if any(left >= right for left, right in zip(stored, stored[1:])):

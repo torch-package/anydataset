@@ -30,9 +30,11 @@ class LibriSpeechASR(AnyDataset):
 
 
 def create_spec(split: str | None = None, **load_options: Any) -> Spec:
+    if "config_name" in load_options:
+        raise ValueError("LibriSpeechASR load options reserve config_name.")
     return Spec(
         source=Source.HF,
         path="openslr/librispeech_asr",
         split="train.100" if split is None else split,
-        load_options={"config_name": "clean", **load_options},
+        load_options={**load_options, "config_name": "clean"},
     )

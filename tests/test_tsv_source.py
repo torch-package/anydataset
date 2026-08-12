@@ -10,9 +10,9 @@ import anydataset.dataset.source._tabular_parquet as tabular_parquet
 from anydataset import (
     AnyDataset,
     Spec,
-    resolve_dataset,
+    resolve_spec,
 )
-from anydataset.dataset.source._registry import source_exists
+from anydataset.dataset.source.registry import source_exists
 
 
 class TsvSourceTest(unittest.TestCase):
@@ -20,7 +20,7 @@ class TsvSourceTest(unittest.TestCase):
         self.assertTrue(source_exists("tsv"))
 
     def test_resolves_registered_source_shorthand(self):
-        spec = resolve_dataset("tsv:///tmp/data:train")
+        spec = resolve_spec("tsv:///tmp/data:train")
 
         self.assertEqual((spec.source, spec.path, spec.split), (
             "tsv",

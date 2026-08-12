@@ -21,7 +21,7 @@ from .._runtime.sharding import (
 from ..types import Preset, Source, Spec
 from ..types._sample import select as select_sample
 from ..types.item import Modality, Role, View
-from ..resolver import resolve_dataset, split_name_and_split
+from ..resolver import resolve_spec, split_name_and_split
 from ._ddp import minimum_rank_length
 from ._shuffle import index_groups, shuffle_index_groups
 from .loading import LoadingPlan
@@ -30,7 +30,6 @@ if TYPE_CHECKING:
     from ..cache import CacheManager
     from ..types.item import Sample, Schema, Transforms
     from .source.protocol import DatasetSource
-    from torch.utils.data import DataLoader, Sampler
 
 
 _DEFAULT_MAX_SHARD_SAMPLES = 100_000
@@ -101,12 +100,12 @@ class _DatasetOperations:
 class _Base(_DatasetOperations, ABC):
     def __init__(
         self,
-        spec: str | Preset | Spec,
+        spec: str | Spec,
         parse_fn: Callable[[Any], Sample] | None = None,
         transforms: Transforms | None = None,
     ) -> None:
         _reject_preset_input(spec)
-        self.spec = resolve_dataset(spec)
+        self.spec = resolve_spec(spec)
         self._cache_manager = None
         self._dataset = None
         self._source: DatasetSource | None = None
@@ -138,7 +137,7 @@ class _Base(_DatasetOperations, ABC):
     @property
     def source(self) -> DatasetSource:
         if self._source is None:
-            from .source._registry import create_source
+            from .source.registry import create_source
 
             self._source = create_source(self.spec.source)
         return self._source
@@ -236,53 +235,6 @@ class MapStyleABC(_DatasetOperations, Dataset, ABC):
     @abstractmethod
     def __getitem__(self, index: int) -> Sample:
         raise NotImplementedError
-
-    def dataloader(
-        self,
-        *,
-        costs: None | Iterable[int] | Callable[[Any], int],
-        max_batch_memory: int,
-        materialize_callable_costs: bool = False,
-        cost_aggregation: Literal["sum", "padded_max"] = "sum",
-        shuffle: bool = False,
-        sampler: Sampler[int] | None = None,
-        seed: int = 0,
-        epoch: int = 0,
-        planning_window: int = 256,
-        distributed_plan_window: int = 32,
-        distributed_plan_sync: Literal["epoch", "window"] = "epoch",
-        locality_window: int | None = None,
-        max_batch_samples: int | None = None,
-        max_padding_ratio: float = 0.2,
-        oldest_pending_policy: Literal["singleton", "include", "defer"] = "singleton",
-        drop_distributed_tail: bool = True,
-        plan_observer: Callable[[Sequence[int], Sequence[int], int, int], None]
-        | None = None,
-        **loader_kwargs: Any,
-    ) -> DataLoader[Any]:
-        from .batching import _DataLoader
-
-        return _DataLoader(
-            self,
-            costs=costs,
-            max_batch_memory=max_batch_memory,
-            materialize_callable_costs=materialize_callable_costs,
-            cost_aggregation=cost_aggregation,
-            shuffle=shuffle,
-            sampler=sampler,
-            seed=seed,
-            epoch=epoch,
-            planning_window=planning_window,
-            distributed_plan_window=distributed_plan_window,
-            distributed_plan_sync=distributed_plan_sync,
-            locality_window=locality_window,
-            max_batch_samples=max_batch_samples,
-            max_padding_ratio=max_padding_ratio,
-            oldest_pending_policy=oldest_pending_policy,
-            drop_distributed_tail=drop_distributed_tail,
-            plan_observer=plan_observer,
-            **loader_kwargs,
-        )
 
     def loading(self, preset: str = "sequential") -> LoadingPlan:
         """Return a configurable loading plan builder for this dataset."""
@@ -409,6 +361,29 @@ class AppendOnlyMapStyleABC(MapStyleABC, ABC):
         raise NotImplementedError
 
 
+class LiveMapStyleABC(AppendOnlyMapStyleABC, ABC):
+    """Public lifecycle contract for append-only live dataset readers."""
+
+    @property
+    @abstractmethod
+    def sealed(self) -> bool:
+        """Whether the reader can no longer publish additional samples."""
+
+        raise NotImplementedError
+
+    @abstractmethod
+    def wait_until(self, count: int, *, timeout: float | None = None) -> None:
+        """Wait until at least ``count`` samples are visible."""
+
+        raise NotImplementedError
+
+    @abstractmethod
+    def close(self) -> None:
+        """Release resources owned by the live reader."""
+
+        raise NotImplementedError
+
+
 class AnyDataset(_Base, MapStyleABC):
     @property
     def selected_store_views(
@@ -443,7 +418,7 @@ class AnyDataset(_Base, MapStyleABC):
             raise TypeError("file_mode must be a string.")
         if file_mode not in {"path", "bytes"}:
             raise ValueError("file_mode must be 'path' or 'bytes'.")
-        from .source._registry import create_source
+        from .source.registry import create_source
 
         load_options: dict[str, object] = {}
         if legacy_policy != "reject":
@@ -619,7 +594,7 @@ def _identity_sample(row: Any) -> Sample:
     return row
 
 
-def _reject_preset_input(spec: str | Preset | Spec) -> None:
+def _reject_preset_input(spec: str | Spec) -> None:
     preset: Preset | None = None
     if isinstance(spec, Preset):
         preset = spec

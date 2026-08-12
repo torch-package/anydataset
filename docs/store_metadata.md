@@ -1,0 +1,30 @@
+# Store item metadata patches
+
+`anydataset.store.patch_item_metadata()` updates only canonical item metadata in
+an existing ready store. It does not interpret metadata keys, decode payloads,
+change item refs, or rewrite view manifests.
+
+Each `ItemMetadataPatch` binds values to a stable `sample_id`, its dense
+`sample_index`, and one `(Role, Modality)` item ref. Patches must follow sample
+manifest order. Missing keys are merged, equal values are skipped, and existing
+conflicts fail by default. Callers may explicitly choose `on_mismatch="skip"`
+or `on_mismatch="overwrite"`.
+
+The complete stream is written and validated as a temporary Parquet manifest.
+Sample count, identity, item refs, and recursive JSON values are checked before
+one atomic replacement. Any input, validation, or conflict error leaves the
+original sample manifest unchanged. `MetadataPatchSummary` reports patch-level
+`updated`, `skipped`, and `mismatched` counts and has a JSON-compatible
+`to_dict()` representation.
+
+An already-open `StoreDataset` remains pinned to the sample-manifest snapshot
+it opened. After an atomic metadata patch, cached row groups continue to read
+that same snapshot and never mix old and new rows. If its pinned Parquet handle
+has already been evicted, a later uncached access fails explicitly and requires
+the caller to reopen the store. A newly opened reader observes the patched
+manifest.
+
+Dataset-specific alignment remains outside this primitive. For example, a
+duration rebase must validate the source store identity and match rows by
+`sample_id`; a speaker-grid migration must derive the expected language from
+its versioned grid manifest before constructing patches.

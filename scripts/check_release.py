@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import os
 import shutil
 import subprocess
 import sys
@@ -68,8 +69,10 @@ def main() -> None:
         _smoke_install(root, project_version)
 
 
-def _run(command: list[str], root: Path) -> None:
-    subprocess.run(command, cwd=root, check=True)
+def _run(
+    command: list[str], root: Path, *, env: dict[str, str] | None = None
+) -> None:
+    subprocess.run(command, cwd=root, check=True, env=env)
 
 
 def _require_module(name: str) -> None:
@@ -106,7 +109,13 @@ def _smoke_install(root: Path, version: str) -> None:
         shutil.rmtree(smoke_dir)
     venv.EnvBuilder(with_pip=True, clear=True).create(smoke_dir)
     python = _venv_python(smoke_dir)
-    _run([str(python), "-m", "pip", "install", "--no-deps", str(wheel)], root)
+    smoke_env = dict(os.environ)
+    smoke_env.pop("PYTHONPATH", None)
+    _run(
+        [str(python), "-m", "pip", "install", "--no-deps", str(wheel)],
+        root,
+        env=smoke_env,
+    )
     _run(
         [
             str(python),
@@ -121,6 +130,7 @@ def _smoke_install(root: Path, version: str) -> None:
             ),
         ],
         root,
+        env=smoke_env,
     )
 
 

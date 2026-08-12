@@ -14,7 +14,7 @@ from anydataset import (
     Preset,
     Source,
     Spec,
-    resolve_dataset,
+    resolve_spec,
 )
 from anydataset._runtime.sharding import runtime_shard
 from anydataset.dataset import MapStyleABC
@@ -221,7 +221,7 @@ class CanonicalDatasetTest(unittest.TestCase):
         self.assertEqual(explicit_split, "validation")
 
     def test_resolves_preset_to_spec(self):
-        spec = resolve_dataset("fleurs:validation")
+        spec = resolve_spec("fleurs:validation")
 
         self.assertEqual(spec.source, Source.HF)
         self.assertEqual(spec.path, "google/fleurs")
@@ -420,7 +420,7 @@ class CanonicalDatasetTest(unittest.TestCase):
         self.assertEqual(target.views, frozenset({TextView.TEXT}))
 
     def test_wmt19_preset_resolves_to_hf_spec(self):
-        spec = resolve_dataset("wmt19:validation")
+        spec = resolve_spec("wmt19:validation")
 
         self.assertEqual(spec.source, Source.HF)
         self.assertEqual(spec.path, "wmt/wmt19")
@@ -443,8 +443,8 @@ class CanonicalDatasetTest(unittest.TestCase):
         self.assertEqual(source.views[TextView.TEXT], "Caj je horky.")
         self.assertEqual(target.views[TextView.TEXT], "The tea is hot.")
 
-    def test_wmt19_preset_uses_config_language_pair(self):
-        dataset = WMT19(config_name="DE-EN")
+    def test_wmt19_preset_uses_explicit_language_pair(self):
+        dataset = WMT19(source_lang="DE", target_lang="EN")
         sample = dataset.parse_fn(
             {
                 "translation": {
@@ -506,9 +506,6 @@ class CanonicalDatasetTest(unittest.TestCase):
             ({"source_lang": 1}, TypeError, "source_lang"),
             ({"source_lang": "Lang.ZH"}, ValueError, "source_lang"),
             ({"source_lang": "zh-CN"}, ValueError, "source_lang"),
-            ({"config_name": 1}, TypeError, "config_name"),
-            ({"config_name": "Lang.ZH-en"}, ValueError, "config_name source"),
-            ({"config_name": "zh-CN-en"}, ValueError, "<source>-<target>"),
         )
 
         for kwargs, error, message in cases:
@@ -516,8 +513,8 @@ class CanonicalDatasetTest(unittest.TestCase):
                 with self.assertRaisesRegex(error, message):
                     WMT19(**kwargs)
 
-    def test_wmt19_preset_rejects_conflicting_config_and_languages(self):
-        with self.assertRaises(ValueError):
+    def test_wmt19_preset_reserves_physical_config_name(self):
+        with self.assertRaisesRegex(ValueError, "reserve config_name"):
             WMT19(config_name="cs-en", source_lang="de", target_lang="en")
 
     def test_resolve_sample_trims_to_schema(self):

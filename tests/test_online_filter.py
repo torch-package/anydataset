@@ -7,8 +7,13 @@ from collections.abc import Iterator, Sequence
 import pytest
 
 from anydataset.dataset import MapStyleABC
-from anydataset.filter import FilterDecision, RejectReplaceDataset
-from anydataset.types import AudioItem, AudioView, Modality, Role, Sample
+from anydataset.filter import (
+    FilterDecision,
+    MaxAudioDuration,
+    RejectReplaceDataset,
+    all_of,
+)
+from anydataset.types import AudioItem, AudioMeta, AudioView, Modality, Role, Sample
 
 
 class _Dataset(MapStyleABC):
@@ -44,6 +49,11 @@ def _value(sample: Sample) -> int:
 
 def _even(sample: Sample) -> bool:
     return _value(sample) % 2 == 0
+
+
+class _AcceptAll:
+    def __call__(self, _sample: Sample) -> bool:
+        return True
 
 
 def test_keeps_accept_and_preserves_length() -> None:
@@ -198,6 +208,43 @@ def test_pickle_roundtrip_keeps_worker_local_state() -> None:
     assert len(restored) == 6
     assert restored.buffer_filled == 1
     assert _value(restored[2]) == 2
+
+
+def test_max_audio_duration_checks_all_audio_and_is_picklable() -> None:
+    predicate = pickle.loads(pickle.dumps(MaxAudioDuration(2.0)))
+    sample: Sample = {
+        (Role.SOURCE, Modality.AUDIO): AudioItem(
+            views={AudioView.WAVEFORM: 1},
+            meta={AudioMeta.DURATION: 1.5},
+        ),
+        (Role.TARGET, Modality.AUDIO): AudioItem(
+            views={AudioView.WAVEFORM: 2},
+            meta={AudioMeta.DURATION: 2.5},
+        ),
+    }
+
+    assert not predicate(sample)
+    assert MaxAudioDuration(2.0, roles=(Role.SOURCE,))(sample)
+
+
+@pytest.mark.parametrize("duration", [0.0, -1.0, float("nan"), float("inf")])
+def test_max_audio_duration_rejects_invalid_metadata(duration: float) -> None:
+    sample: Sample = {
+        (Role.DEFAULT, Modality.AUDIO): AudioItem(
+            views={AudioView.WAVEFORM: 1},
+            meta={AudioMeta.DURATION: duration},
+        )
+    }
+
+    with pytest.raises(ValueError, match="finite and positive"):
+        MaxAudioDuration(2.0)(sample)
+
+
+def test_all_of_uses_filter_label_semantics_and_is_picklable() -> None:
+    predicate = pickle.loads(pickle.dumps(all_of(_even, _AcceptAll())))
+
+    assert predicate(_Dataset((2,))[0])
+    assert not predicate(_Dataset((1,))[0])
 
 
 def test_delegates_shuffle_to_base() -> None:

@@ -294,12 +294,14 @@ def main() -> None:
     )
 
     views = audio_views(batched_longcat_dataset())
-    result = FilterRule(RULE_NAME, quality_factory).apply(
+    decisions = FilterRule(RULE_NAME, quality_factory).bind(
         dataset_factory=batched_longcat_dataset,
         metrics=True,
-        device=os.environ.get(QUALITY_DEVICES_ENV, "auto"),
     )
-    accepted = result.select_by("accept")
+    status = decisions.status()
+    while status.completed_samples < status.total_samples:
+        status = decisions.produce(device=os.environ.get(QUALITY_DEVICES_ENV, "auto"))
+    accepted = decisions.open()
 
     summary = {
         "root": str(root),
@@ -308,11 +310,11 @@ def main() -> None:
         "longcat_batched": batched,
         "longcat_comparison": comparison,
         "longcat_audio_views": views,
-        "filter_cache": str(result.cache_path),
-        "metrics": None if result.metrics_path is None else str(result.metrics_path),
-        "counts": dict(result.counts),
+        "decision_samples": status.completed_samples,
+        "counts": dict(status.counts),
         "accepted": len(accepted),
     }
+    accepted.close()
     print(json.dumps(summary, indent=2, sort_keys=True))
 
 

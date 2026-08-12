@@ -1,4 +1,4 @@
-"""Debug translation-pair quality filtering with cached partitions.
+"""Debug translation-pair quality decisions for a local bitext table.
 
 The example provides a lightweight local TSV/CSV source and a picklable
 predicate for canonical machine-translation samples. It outputs cached
@@ -12,7 +12,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -23,6 +23,7 @@ from anydataset import (
     remap_lang,
     register_source,
 )
+from anydataset.filter import DecisionRecord
 from anydataset.quality.rules import QualityChain
 from anydataset.quality.rules import Rule
 from anydataset.quality.text import TextQuality
@@ -61,7 +62,7 @@ class BitextParser:
 
 
 @dataclass(frozen=True)
-class DatasetFactory:
+class BitextDatasetFactory:
     spec: Spec
     parser: BitextParser
 
@@ -157,7 +158,7 @@ def main() -> None:
     source_lang = remap_lang(args.source_lang)
     target_lang = remap_lang(args.target_lang)
 
-    dataset_factory = DatasetFactory(
+    dataset_factory = BitextDatasetFactory(
         spec=Spec(
             source=TABLE_SOURCE,
             path=str(args.input),
@@ -195,21 +196,21 @@ def main() -> None:
             translation_profile=translation_profile,
         ),
     )
-    result = rule.apply(
+    decisions = rule.bind(
         dataset_factory=dataset_factory,
         metrics=True,
-        device=args.device,
     )
+    status = decisions.status()
+    while status.completed_samples < status.total_samples:
+        status = decisions.produce(device=args.device)
     summary: dict[str, Any] = {
-        "cache_path": str(result.cache_path),
-        "metrics_path": None
-        if result.metrics_path is None
-        else str(result.metrics_path),
-        "counts": dict(result.counts),
-        "labels": result.labels,
+        "total_samples": status.total_samples,
+        "completed_samples": status.completed_samples,
+        "counts": dict(status.counts),
+        "selected_labels": decisions.labels,
     }
     if args.preview > 0:
-        summary["preview"] = preview_metrics(result.iter_metrics(), args.preview)
+        summary["preview"] = preview_metrics(decisions.iter_metrics(), args.preview)
     print(json.dumps(summary, ensure_ascii=False, indent=2, sort_keys=True))
 
 
@@ -267,12 +268,21 @@ def delimiter(value: str) -> str:
     return value
 
 
-def preview_metrics(rows: Any, limit: int) -> list[Mapping[str, Any]]:
-    output = []
+def preview_metrics(
+    rows: Iterable[DecisionRecord],
+    limit: int,
+) -> list[Mapping[str, Any]]:
+    output: list[Mapping[str, Any]] = []
     for index, row in enumerate(rows):
         if index >= limit:
             break
-        output.append(row)
+        output.append(
+            {
+                "sample_id": row.sample_id,
+                "label": row.label,
+                "metrics": dict(row.metrics),
+            }
+        )
     return output
 
 

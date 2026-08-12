@@ -644,6 +644,10 @@ def bench_filter_parallel(
             commit_samples=commit_samples,
         )
         seconds = time.perf_counter() - start
+        try:
+            counts = dict(rule.bind(dataset_factory=factory).status().counts)
+        finally:
+            result.close()
     finally:
         if previous_home is None:
             os.environ.pop("ANYDATASET_HOME", None)
@@ -659,7 +663,7 @@ def bench_filter_parallel(
             "prefetch_factor": prefetch_factor,
             "commit_samples": commit_samples,
             "payload_bytes": payload_bytes,
-            "counts": dict(result.counts),
+            "counts": counts,
         },
     )
 

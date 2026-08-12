@@ -48,9 +48,7 @@ class CommonVoice(AnyDataset):
         split: str | None = None,
         *,
         root: str | Path | None = None,
-        language: str | None = None,
         languages: Languages | None = None,
-        langs: Languages | None = None,
         version: str | None = None,
         sample_rate: int | None = None,
         transforms: Transforms | None = None,
@@ -60,9 +58,7 @@ class CommonVoice(AnyDataset):
         dataset_spec = create_spec(
             split=split,
             root=root,
-            language=language,
             languages=languages,
-            langs=langs,
             version=version,
             **load_options,
         )
@@ -134,17 +130,12 @@ def create_spec(
     split: str | None = None,
     *,
     root: str | Path | None = None,
-    language: str | None = None,
     languages: Languages | None = None,
-    langs: Languages | None = None,
     version: str | None = None,
     **load_options: Any,
 ) -> Spec:
-    requested_languages = _requested_languages(
-        language,
-        languages=languages,
-        langs=langs,
-    )
+    requested_languages = _requested_languages(languages)
+    _validate_load_options(load_options)
     resolved_split = "train" if split is None else split
     if resolved_split not in _SPLITS:
         valid = ", ".join(sorted(_SPLITS))
@@ -220,7 +211,9 @@ def _is_corpus_root(path: Path) -> bool:
 def _corpus_version(corpus_root: Path) -> str:
     name = corpus_root.name
     if not name.startswith("cv-corpus-"):
-        raise ValueError(f"Common Voice language root must be under cv-corpus-* directory: {corpus_root}")
+        raise ValueError(
+            f"Common Voice language root must be under cv-corpus-* directory: {corpus_root}"
+        )
     return name.removeprefix("cv-corpus-")
 
 
@@ -263,16 +256,14 @@ def _selected_languages(
         return tuple(sorted(languages))
     names = tuple(sorted(available))
     if not names:
-        raise FileNotFoundError(f"No Common Voice language directories found under: {corpus_root}")
+        raise FileNotFoundError(
+            f"No Common Voice language directories found under: {corpus_root}"
+        )
     return names
 
 
 def _language_names(corpus_root: Path) -> set[str]:
-    return {
-        path.name
-        for path in corpus_root.iterdir()
-        if _is_language_root(path)
-    }
+    return {path.name for path in corpus_root.iterdir() if _is_language_root(path)}
 
 
 def _is_language_root(path: Path) -> bool:
@@ -300,23 +291,9 @@ def _ensure_latest_has_all_languages(root: Path, latest: Path) -> None:
         )
 
 
-def _requested_languages(
-    language: str | None,
-    *,
-    languages: Languages | None,
-    langs: Languages | None,
-) -> tuple[str, ...] | None:
-    provided = [
-        value
-        for value in (language, languages, langs)
-        if value is not None
-    ]
-    if len(provided) > 1:
-        raise ValueError("Use only one of language, languages or langs.")
-    if not provided:
+def _requested_languages(value: Languages | None) -> tuple[str, ...] | None:
+    if value is None:
         return None
-
-    value = provided[0]
     if isinstance(value, str):
         result = (value,)
     else:
@@ -342,16 +319,19 @@ def _load_options(
     *,
     languages: tuple[str, ...],
 ) -> dict[str, Any]:
-    reserved = {"subdirs", "root_field"}
-    overlap = reserved.intersection(load_options)
-    if overlap:
-        names = ", ".join(sorted(overlap))
-        raise ValueError(f"Common Voice load options reserve: {names}.")
     return {
         **load_options,
         "subdirs": languages,
         "root_field": _LANGUAGE_ROOT_FIELD,
     }
+
+
+def _validate_load_options(load_options: Mapping[str, Any]) -> None:
+    reserved = {"language", "langs", "subdirs", "root_field"}
+    overlap = reserved.intersection(load_options)
+    if overlap:
+        names = ", ".join(sorted(overlap))
+        raise ValueError(f"Common Voice load options reserve: {names}.")
 
 
 def _base_root(root: str | Path | None) -> Path:

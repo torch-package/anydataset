@@ -15,7 +15,7 @@ from typing import Any, cast, overload
 from ..._io.parquet import pyarrow, read_rows, write_columns
 from ..._io.shard import BufferedShardWriter
 from ...store.jsonio import read_json, write_json
-from ..rules import label_file_id
+from .._rule import label_file_id
 from ..types import JsonValue, _FilterMetricsRow, _Index, validate_metrics
 
 _METRICS_SCHEMA_VERSION = 1

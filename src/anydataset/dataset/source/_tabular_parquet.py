@@ -27,7 +27,7 @@ from ..._runtime.logging import write_info
 from ..._runtime.parallel import multiprocessing_context
 from ..._runtime.sharding import validate_shard
 from ..._validation import validate_path_segment
-from ...cache import FileLock
+from ..._io.locking import FileLock
 from ...store.jsonio import read_json, write_json
 
 JsonMapping = Mapping[str, Any]

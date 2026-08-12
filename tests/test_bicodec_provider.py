@@ -1,27 +1,27 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
 from types import ModuleType
 from unittest.mock import patch
 
 import torch
+from anytrain.audio.codec import AudioCodeSpec, AudioCodeStreamSpec
 
 from anydataset.provider.bicodec import BiCodecProvider
 from anydataset.types import AudioView
 
 
-@dataclass(frozen=True)
-class _Spec:
-    names: tuple[str, ...] = ("semantic", "global")
-    vocab_sizes: tuple[int, ...] = (8192, 4096)
-    sample_rate: int = 16_000
-    frame_rates: tuple[float | None, ...] = (50.0, None)
-
-
 class _Tokenizer:
-    code_spec = _Spec()
+    code_spec = AudioCodeSpec(
+        sample_rate=16_000,
+        streams=(
+            AudioCodeStreamSpec("semantic", 8192, frame_rate=50.0),
+            AudioCodeStreamSpec("global", 4096, fixed_units=3),
+        ),
+    )
 
-    def tokenize(self, audio: torch.Tensor, sample_rate: int) -> dict[str, torch.Tensor]:
+    def tokenize(
+        self, audio: torch.Tensor, sample_rate: int
+    ) -> dict[str, torch.Tensor]:
         assert tuple(audio.shape) == (1, 1, 3)
         assert sample_rate == 16_000
         return {
@@ -42,9 +42,7 @@ def test_bicodec_provider_loads_named_audio_tokenizer() -> None:
     with patch.dict("sys.modules", {"anytrain.audio.tokenizer": module}):
         provider = BiCodecProvider(device="cpu")
 
-    output = provider(
-        {AudioView.WAVEFORM: (torch.tensor([1.0, 2.0, 3.0]), 16_000)}
-    )
+    output = provider({AudioView.WAVEFORM: (torch.tensor([1.0, 2.0, 3.0]), 16_000)})
 
     assert calls == [("bicodec", "cpu")]
     assert provider.output is AudioView.BICODEC

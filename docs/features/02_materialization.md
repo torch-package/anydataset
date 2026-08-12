@@ -123,7 +123,8 @@ view 的 reader 持有共享 lease。`file_mode="bytes"` 直接返回保留 suff
 ### 底层训练读取
 
 训练时如果需要避免样本级 shuffle 频繁跨 tar shard，仍使用统一入口
-`dataset.dataloader(..., shuffle=True)`。底层 `StoreDataset` 通过私有 `_shuffle` 生成
+`dataset.loading(...).batching(shuffle=True).runtime(...).build()`。底层
+`StoreDataset` 通过私有 `_shuffle` 生成
 payload-shard-local 读取计划：先按已选择 view manifest 的 shard group 排序或 shuffle，
 再在 group 内 shuffle 样本；batch planner 只在同一个 group 内组 batch。`sharded_csv` 和
 `tsv` 使用 Parquet row group 作为同类 index group。详见
@@ -192,7 +193,7 @@ materializer = ViewMaterializer(
 ### Provider 契约
 
 `AudioTokenizerProvider` 只依赖 AnyTrain 的 `AudioTokenizer` capability，严格保留
-`AudioCodeSpec.schema` 声明的原生输出，不要求 backend 暴露 decode：
+`AudioCodeSpec.streams` 声明的原生输出，不要求 backend 暴露 decode：
 
 - `FRAME` 的单样本值是整数 Tensor `[unit, codebook]`；
 - `SEMANTIC_ACOUSTIC` 的公开类型是 `SemanticAcousticView`，值为
@@ -200,9 +201,10 @@ materializer = ViewMaterializer(
 - `SEMANTIC_GLOBAL` 的公开类型是 `SemanticGlobalView`，值为
   `{"semantic": Tensor[time, codebook], "global": Tensor[fixed_unit, codebook]}`。
 
-provider 要求 `spec.view` 与 output view 精确一致，并校验 native result 类型、batch、
-rank、codebook 轴、structured layout / fixed unit length 和逐码本值域。每个 id 必须是
-signed integer 且满足 `0 <= id < codebook_sizes[k]`，越界时在写入前显式报错。batch
+provider 在构造时校验 stream layout 与 output view 精确一致，并在执行时校验 native
+result 类型、batch、rank、codebook 轴、structured layout / `fixed_units` 和逐码本值域。
+每个 id 必须是 signed integer 且满足 `0 <= id < stream.vocab_size`，越界时在写入前
+显式报错。batch
 provider 按真实输入 sample rate 和未 padding waveform length 分组调用 tokenizer，再
 恢复原 sample 顺序；不会用 `frame_rate` 推算或裁剪 tokenizer 的实际输出长度。
 
@@ -213,7 +215,7 @@ tokenizer。`GLM4Provider` 是 FRAME 方向性入口，输出 `AudioView.GLM4` �
 provider 级值域校验；已有 view 进入 collate 时只检查通用形状契约。
 
 provider 可选择性实现 `call_batch(batch)` 做模型侧 batching，参数是 `collate_fn`
-返回的 `Batch(sample, masks)`。`batch_size=1` 走 per-sample `__call__`；
+返回的 `SchemaBatch`。`batch_size=1` 走 per-sample `__call__`；
 `batch_size>1` 要求 `call_batch`，缺失时抛 `TypeError`。单输入引用时 `call_batch` 可
 返回一个输出 sequence；多输入引用时返回 `(role, modality)` 到该引用输出 sequence 的
 mapping。batch provider 遇到 OOM 时，materializer 清理缓存并按原顺序递归二分 batch
@@ -228,9 +230,9 @@ canonical sample mapping。
 
 LLM 翻译使用同一边界。`translation_request()` 为调用方选择的生成 role 绑定目标语言；
 调用方注入只接收 canonical `Lang` 的 backend，`TranslationProvider` 负责配置的输入/生成
-role 文本和语言校验并返回稀疏输出 sample。`TranslationMaterializer` 在
-`SampleMaterializer` 上固定单个 branch 的 role pair schema，并继续拥有输入保留、
-`sample_id` lineage、resume 和 commit。
+role 文本和语言校验并返回稀疏输出 sample。`TranslationBranch` 用单个 branch 的 role
+pair schema 配置通用 `SampleMaterializer`；后者继续拥有输入保留、`sample_id` lineage、
+resume 和 commit。
 Qwen 等 runtime 的模型侧语言名映射属于调用方的 backend adapter，不能进入 canonical
 sample 或 AnyDataset provider identity。
 
@@ -306,10 +308,10 @@ assignment 支持与 dataset 等长的 `aligned`、循环复用 speaker list 的
 sample index 和显式 seed 做确定性伪随机选择的 `random`。`random` 不使用进程内 RNG 状态，
 因此 DataLoader 顺序、多 worker、resume 和跨机器读取不会改变同一 index 的 speaker。
 `SpeakerCartesianDataset` 只对一个显式 text reference 做 text × speakers 展开。
-`GroupedSpeakerAudioDataset` 把 flat speaker grid 按原 text index 聚合回 speaker 轴，
-用 `AudioView.SPEAKERS` 和 `AudioView.SPEAKER_LENGTHS` 描述轴顺序和未 padding 长度。
-`SpeakerAudioGrid` 在 text-major flat store 上保留 `text × speaker` 二维语义，支持
-`select()` 惰性选择行/列/cell 并 `load(view=...)` 成 `SpeakerAudioBlock`。
+消费已生成的 text-major flat cells 时，`SpeechGridView(cells, speaker_ids, texts,
+audio_ref)` 直接按显式 `speaker_ids × texts` 轴组装 waveform-only、speaker-first 的
+`SpeechGridBatch`。`full()`、`by_speaker()`、`by_text()` 和 `cell()` 只读取所选矩形；
+role 和 source index 不构成 grid 轴，也不需要额外的 grouped/block/selection 中间类型。
 TTS provider 只消费已经存在的 `TextView.TEXT`、`TextView.SPEAKERS` 和可选语言 meta；
 speaker 分配由调用方先组合 speaker dataset 完成。
 
@@ -348,6 +350,9 @@ store 并清理 resume 目录。fragment 仍使用普通 store 校验，损坏�
 - 每个 materializer rank 的 writer 完成 fragment 后，会在 rank 进程内把确定性分配给
   自己的 fragment 归并成一个 rank part。主进程最终只归并这些 part，并负责全局索引覆盖
   校验、统一 manifest 和原子 ready 标记。
+- `device="auto"` 尊重父进程的 `CUDA_VISIBLE_DEVICES`；未设置时使用 PyTorch 可见的全部
+  CUDA 设备。多卡时每张卡启动一个 spawn worker，每个 worker 只继承分配给自己的物理卡，
+  并在进程内统一以 `cuda:0` 加载 provider。
 
 ### 一次性预览
 

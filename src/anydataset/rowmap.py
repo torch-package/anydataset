@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import operator
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -125,6 +126,12 @@ def load_audio(row: Mapping[str, Any], fields: AudioFields) -> AudioItem:
                 if sample_rate is None:
                     raise ValueError("audio waveform views require sample_rate.")
                 _assign(views, key, (waveform, sample_rate), target="audio view")
+                _assign(
+                    meta,
+                    AudioMeta.DURATION,
+                    _waveform_duration(waveform, sample_rate),
+                    target="audio metadata",
+                )
                 continue
             _assign(views, key, value, target="audio view")
         elif isinstance(key, AudioMeta):
@@ -272,6 +279,30 @@ def _maybe_int(value: Any) -> int | None:
                 "audio sampling_rate must be a positive integer."
             ) from exc
     return positive_int("audio sampling_rate", result)
+
+
+def _waveform_duration(waveform: Any, sample_rate: int) -> float:
+    shape = getattr(waveform, "shape", None)
+    if shape is None:
+        try:
+            frames = len(waveform)
+        except TypeError as exc:
+            raise TypeError("audio waveform must expose a time dimension.") from exc
+    else:
+        try:
+            frames = operator.index(shape[-1])
+        except (IndexError, TypeError) as exc:
+            raise TypeError("audio waveform must expose a time dimension.") from exc
+
+    if frames <= 0:
+        raise ValueError("audio waveform duration must be positive.")
+    try:
+        duration = frames / sample_rate
+    except OverflowError as exc:
+        raise ValueError("audio waveform duration must be finite.") from exc
+    if not math.isfinite(duration) or duration <= 0:
+        raise ValueError("audio waveform duration must be finite and positive.")
+    return duration
 
 
 def _assign(mapping: dict[Any, Any], key: Any, value: Any, *, target: str) -> None:

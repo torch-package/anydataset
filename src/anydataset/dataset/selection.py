@@ -1,66 +1,74 @@
 from __future__ import annotations
 
-from collections.abc import Iterator, Sequence
-from typing import Any, Callable, cast
+import operator
+from bisect import bisect_left
+from collections.abc import Sequence
 
-from ..types.item import Sample
-from ._selection import selected_index_groups
-from .abc import MapStyleABC
+from .universe import DatasetUniverse
+from .view import Selection
 
 
-class IndexSelection(MapStyleABC):
-    """Read a stable set of positions from a map-style dataset."""
+class IndexSelection:
+    """Fixed index membership bound to one complete dataset universe."""
 
-    __slots__ = ("_dataset", "_indices")
+    __slots__ = ("_indices", "_universe")
 
-    def __init__(self, dataset: MapStyleABC, indices: Sequence[int]) -> None:
-        if not isinstance(dataset, MapStyleABC):
-            raise TypeError("dataset must be a MapStyleABC.")
-        self._dataset = dataset
-        self._indices = _indices(indices, len(dataset))
+    def __init__(
+        self,
+        universe: DatasetUniverse,
+        indices: Sequence[int],
+    ) -> None:
+        if not isinstance(universe, DatasetUniverse):
+            raise TypeError("universe must be a DatasetUniverse.")
+        self._universe = universe
+        self._indices = _indices(indices, len(universe))
 
     @property
-    def dataset(self) -> MapStyleABC:
-        return self._dataset
+    def universe(self) -> DatasetUniverse:
+        return self._universe
 
     @property
     def indices(self) -> tuple[int, ...]:
         return self._indices
 
+    def contains(self, universe_index: int) -> bool:
+        position = _position(universe_index, len(self.universe))
+        offset = bisect_left(self.indices, position)
+        return offset < len(self.indices) and self.indices[offset] == position
+
+    def selected_index(self, position: int) -> int:
+        return self.indices[_position(position, len(self.indices))]
+
     def __len__(self) -> int:
-        return len(self._indices)
+        return len(self.indices)
 
-    def __getitem__(self, index: int) -> Sample:
-        return self.dataset[self._indices[index]]
+    def rebase(self, universe: DatasetUniverse) -> Selection:
+        if not isinstance(universe, DatasetUniverse):
+            raise TypeError("universe must be a DatasetUniverse.")
+        if universe is self.universe:
+            return self
 
-    def cost_row(self, index: int) -> Any:
-        return self.dataset.cost_row(self._indices[index])
-
-    def global_index(self, index: int) -> int:
-        position = self._indices[index]
-        method = getattr(self.dataset, "global_index", None)
-        if not callable(method):
-            return position
-        return cast(Callable[[int], int], method)(position)
-
-    def _shuffle(
-        self,
-        *,
-        shuffle: bool,
-        seed: int,
-        epoch: int,
-        num_replicas: int,
-        rank: int,
-    ) -> Iterator[Sequence[int]]:
-        yield from selected_index_groups(
-            self.dataset,
-            self._indices,
-            shuffle=shuffle,
-            seed=seed,
-            epoch=epoch,
-            num_replicas=num_replicas,
-            rank=rank,
-        )
+        target_positions = _sample_positions(universe)
+        if len(self.universe) != len(universe):
+            raise ValueError("universes do not have one-to-one sample lineage.")
+        source_ids: set[str] = set()
+        selected: list[int] = []
+        for source_index in range(len(self.universe)):
+            sample_id = self.universe.sample_id(source_index)
+            if sample_id in source_ids:
+                raise ValueError(f"duplicate sample_id {sample_id!r} in source universe.")
+            source_ids.add(sample_id)
+            try:
+                target_index = target_positions[sample_id]
+            except KeyError as exc:
+                raise ValueError(
+                    f"target universe is missing sample_id {sample_id!r}."
+                ) from exc
+            if self.contains(source_index):
+                selected.append(target_index)
+        if len(source_ids) != len(target_positions):
+            raise ValueError("universes do not have one-to-one sample lineage.")
+        return IndexSelection(universe, tuple(sorted(selected)))
 
 
 def _indices(values: Sequence[int], length: int) -> tuple[int, ...]:
@@ -74,10 +82,29 @@ def _indices(values: Sequence[int], length: int) -> tuple[int, ...]:
         if value <= previous:
             raise ValueError("indices must be strictly increasing.")
         if value >= length:
-            raise ValueError("index exceeds the dataset length.")
+            raise ValueError("index exceeds the universe length.")
         output.append(value)
         previous = value
     return tuple(output)
+
+
+def _sample_positions(universe: DatasetUniverse) -> dict[str, int]:
+    positions: dict[str, int] = {}
+    for index in range(len(universe)):
+        sample_id = universe.sample_id(index)
+        if sample_id in positions:
+            raise ValueError(f"duplicate sample_id {sample_id!r} in target universe.")
+        positions[sample_id] = index
+    return positions
+
+
+def _position(index: int, length: int) -> int:
+    position = operator.index(index)
+    if position < 0:
+        position += length
+    if position < 0 or position >= length:
+        raise IndexError("selection index out of range")
+    return position
 
 
 __all__ = ["IndexSelection"]

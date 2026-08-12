@@ -1,23 +1,22 @@
 from __future__ import annotations
 
 import unittest
+from collections.abc import Sequence
 from dataclasses import replace
 from io import BytesIO
+from typing import Any, cast
 from unittest import mock
 
+import anydataset.dataset.morphology as morphology
 import torch
 from anydataset.dataset.morphology import (
     AudioBatch,
-    Morphology,
     SpeechBatch,
     SpeechGridBatch,
+    SpeechGridView,
     audio_collate,
-    build_toy_audio_dataset,
-    build_toy_speech_dataset,
-    build_toy_speech_grid,
     load_audio_file,
     speech_collate,
-    speech_grid_batch,
     speech_grid_collate,
 )
 from anydataset.types import (
@@ -27,6 +26,9 @@ from anydataset.types import (
     FileBytes,
     Modality,
     Role,
+    Sample,
+    TextItem,
+    TextView,
 )
 
 
@@ -83,9 +85,7 @@ class MorphologyContractTest(unittest.TestCase):
     def test_audio_collate_passes_file_bytes_to_loader(self) -> None:
         payload = FileBytes(b"encoded", ".flac")
         sample = {
-            (Role.DEFAULT, Modality.AUDIO): AudioItem(
-                views={AudioView.FILE: payload}
-            )
+            (Role.DEFAULT, Modality.AUDIO): AudioItem(views={AudioView.FILE: payload})
         }
         seen = []
 
@@ -155,7 +155,106 @@ class MorphologyContractTest(unittest.TestCase):
         self.assertEqual(view.by_speaker("speaker-a").shape, (1, 1, 2))
         self.assertEqual(view.by_text(0).shape, (1, 2, 1))
         self.assertEqual(view.by_text(-1).texts, (("world",),))
-        self.assertEqual(Morphology.SPEECH_GRID.name, "SPEECH_GRID")
+
+    def test_speech_grid_assembles_text_major_cells_as_speaker_first(self) -> None:
+        cells = [
+            _waveform_cell(torch.tensor([[1.0, 2.0]])),
+            _waveform_cell(torch.tensor([[3.0]])),
+            _waveform_cell(torch.tensor([[4.0]])),
+            _waveform_cell(torch.tensor([[5.0, 6.0]])),
+        ]
+        view = SpeechGridView(cells, ("a", "b"), ("hello", "world"))
+
+        batch = view.full()
+
+        self.assertTrue(
+            torch.equal(
+                batch.waveforms,
+                torch.tensor(
+                    [
+                        [
+                            [[[1.0, 2.0]], [[4.0, 0.0]]],
+                            [[[3.0, 0.0]], [[5.0, 6.0]]],
+                        ]
+                    ]
+                ),
+            )
+        )
+        self.assertTrue(torch.equal(batch.lengths, torch.tensor([[[2, 1], [1, 2]]])))
+
+    def test_speech_grid_uses_explicit_labels_and_audio_reference(self) -> None:
+        audio_ref = (Role.TARGET, Modality.AUDIO)
+        cells = [
+            {
+                audio_ref: AudioItem(
+                    views={AudioView.WAVEFORM: (torch.ones(1, 2), 16_000)}
+                )
+            }
+        ]
+
+        view = SpeechGridView(
+            cells,
+            speaker_ids=("speaker",),
+            texts=("text",),
+            audio_ref=audio_ref,
+        )
+
+        self.assertIs(view.cells, cells)
+        self.assertEqual(view.audio_ref, audio_ref)
+        self.assertEqual(view.full().texts, (("text",),))
+
+    def test_speech_grid_selection_reads_only_requested_cells(self) -> None:
+        cells = _TrackingCells(
+            [
+                _waveform_cell(torch.tensor([[1.0]])),
+                _waveform_cell(torch.tensor([[2.0]])),
+                _waveform_cell(torch.tensor([[3.0]])),
+                _waveform_cell(torch.tensor([[4.0]])),
+            ]
+        )
+        view = SpeechGridView(cells, ("a", "b"), ("x", "y"))
+
+        speaker = view.by_speaker("a")
+        cell = view.cell(text=1, speaker="b")
+
+        self.assertEqual(cells.batch_reads, [(0, 2), (3,)])
+        self.assertEqual(speaker.speaker_ids, (("a",),))
+        self.assertEqual(cell.texts, (("y",),))
+        self.assertEqual(len(view.pairs(text=0, speakers=("a", "b"))), 2)
+
+    def test_speech_grid_validates_axes_and_waveform_contract(self) -> None:
+        with self.assertRaisesRegex(ValueError, "expected 2"):
+            SpeechGridView(
+                [_waveform_cell(torch.ones(1, 1))],
+                ("a", "b"),
+                ("text",),
+            )
+        with self.assertRaisesRegex(ValueError, "must not contain duplicates"):
+            SpeechGridView([], ("a", "a"), ("text",))
+
+        mismatched_rate = SpeechGridView(
+            [
+                _waveform_cell(torch.ones(1, 1), sample_rate=16_000),
+                _waveform_cell(torch.ones(1, 1), sample_rate=24_000),
+            ],
+            ("a", "b"),
+            ("text",),
+        )
+        with self.assertRaisesRegex(ValueError, "share one sample rate"):
+            mismatched_rate.full()
+
+        mismatched_speaker = SpeechGridView(
+            [
+                _waveform_cell(
+                    torch.ones(1, 1),
+                    speaker_id="unexpected",
+                )
+            ],
+            ("expected",),
+            ("text",),
+        )
+        with self.assertRaisesRegex(ValueError, "expected 'expected'"):
+            mismatched_speaker.full()
 
     def test_speech_grid_text_index_requires_an_integer(self) -> None:
         view = build_toy_speech_grid()
@@ -170,10 +269,17 @@ class MorphologyContractTest(unittest.TestCase):
 
         with self.assertRaises(TypeError):
             view.full(view=AudioView.LONGCAT)
-        block = mock.Mock()
-        block.audio_view = AudioView.LONGCAT
-        with self.assertRaisesRegex(ValueError, "waveform audio block"):
-            speech_grid_batch(block)
+
+    def test_test_builders_and_redundant_tags_are_not_public(self) -> None:
+        for name in (
+            "Morphology",
+            "build_toy_audio_dataset",
+            "build_toy_speech_dataset",
+            "build_toy_speech_grid",
+            "speech_grid_batch",
+        ):
+            with self.subTest(name=name):
+                self.assertFalse(hasattr(morphology, name))
 
     def test_speech_grid_collate_pads_independent_axes(self) -> None:
         left = build_toy_speech_grid(
@@ -283,6 +389,126 @@ class MorphologyContractTest(unittest.TestCase):
                 speaker_ids=(("a", "b"),),
                 texts=(("hello",),),
             )
+
+
+def build_toy_audio_dataset(
+    *,
+    samples: int,
+    seconds: float,
+    sample_rate: int,
+) -> list[Sample]:
+    return _toy_utterances(
+        samples=samples,
+        seconds=seconds,
+        sample_rate=sample_rate,
+        speech=False,
+        include_speaker=False,
+    )
+
+
+def build_toy_speech_dataset(
+    *,
+    samples: int,
+    seconds: float,
+    sample_rate: int,
+    include_speaker: bool = False,
+) -> list[Sample]:
+    return _toy_utterances(
+        samples=samples,
+        seconds=seconds,
+        sample_rate=sample_rate,
+        speech=True,
+        include_speaker=include_speaker,
+    )
+
+
+def _toy_utterances(
+    *,
+    samples: int,
+    seconds: float,
+    sample_rate: int,
+    speech: bool,
+    include_speaker: bool,
+) -> list[Sample]:
+    steps = max(1, int(seconds * sample_rate))
+    time = torch.linspace(0.0, seconds, steps=steps)
+    dataset: list[Sample] = []
+    for index in range(samples):
+        frequency = 220.0 + 55.0 * (index % 4)
+        waveform = torch.sin(2 * torch.pi * frequency * time).unsqueeze(0) * 0.05
+        meta = (
+            {AudioMeta.SPEAKER_ID: f"toy-speaker-{index % 2}"}
+            if include_speaker
+            else {}
+        )
+        sample: dict[Any, Any] = {
+            (Role.DEFAULT, Modality.AUDIO): AudioItem(
+                views={AudioView.WAVEFORM: (waveform, sample_rate)},
+                meta=meta,
+            )
+        }
+        if speech:
+            sample[Role.DEFAULT, Modality.TEXT] = TextItem(
+                views={TextView.TEXT: f"toy-text-{index}"}
+            )
+        dataset.append(cast(Sample, sample))
+    return dataset
+
+
+def build_toy_speech_grid(
+    *,
+    texts: Sequence[str] = ("hello", "world"),
+    speakers: Sequence[str] = ("speaker-a", "speaker-b"),
+    seconds: float = 0.25,
+    sample_rate: int = 16_000,
+) -> SpeechGridView:
+    steps = max(1, int(seconds * sample_rate))
+    time = torch.linspace(0.0, seconds, steps=steps)
+    cells: list[Sample] = []
+    for text_index, _ in enumerate(texts):
+        for speaker_index, speaker in enumerate(speakers):
+            frequency = 220.0 + 55.0 * speaker_index + 10.0 * text_index
+            waveform = torch.sin(2 * torch.pi * frequency * time).unsqueeze(0) * 0.05
+            cells.append(
+                {
+                    (Role.DEFAULT, Modality.AUDIO): AudioItem(
+                        views={AudioView.WAVEFORM: (waveform, sample_rate)},
+                        meta={AudioMeta.SPEAKER_ID: speaker},
+                    ),
+                }
+            )
+    return SpeechGridView(cells, speakers, texts)
+
+
+class _TrackingCells:
+    def __init__(self, cells: Sequence[Sample]) -> None:
+        self.cells = tuple(cells)
+        self.batch_reads: list[tuple[int, ...]] = []
+
+    def __len__(self) -> int:
+        return len(self.cells)
+
+    def __getitem__(self, index: int) -> Sample:
+        return self.cells[index]
+
+    def __getitems__(self, indexes: Sequence[int]) -> list[Sample]:
+        positions = tuple(indexes)
+        self.batch_reads.append(positions)
+        return [self.cells[index] for index in positions]
+
+
+def _waveform_cell(
+    waveform: torch.Tensor,
+    *,
+    sample_rate: int = 16_000,
+    speaker_id: str | None = None,
+) -> Sample:
+    return {
+        (Role.DEFAULT, Modality.AUDIO): AudioItem(
+            views={AudioView.WAVEFORM: (waveform, sample_rate)},
+            meta=({AudioMeta.SPEAKER_ID: speaker_id} if speaker_id is not None else {}),
+        )
+    }
 
 
 if __name__ == "__main__":

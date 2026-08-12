@@ -9,21 +9,21 @@ from anydataset.types import Modality, Role, TextItem, TextMeta
 
 
 class FleursPresetTest(unittest.TestCase):
-    def test_default_config_drives_spec_and_sample_language(self):
+    def test_default_locale_drives_spec_and_sample_language(self):
         dataset = _dataset()
 
         self.assertEqual(dataset.spec.load_options["config_name"], "en_us")
         self.assertEqual(_sample_lang(dataset), Lang.EN)
 
-    def test_explicit_config_drives_spec_and_sample_language(self):
-        dataset = _dataset(config_name="fr_fr")
-        spec = Preset.FLEURS.spec(config_name="fr_fr")
+    def test_explicit_locale_drives_spec_and_sample_language(self):
+        dataset = _dataset(locale="fr_fr")
+        spec = Preset.FLEURS.spec(locale="fr_fr")
 
         self.assertEqual(dataset.spec.load_options["config_name"], "fr_fr")
         self.assertEqual(spec.load_options["config_name"], "fr_fr")
         self.assertEqual(_sample_lang(dataset), Lang.FR)
 
-    def test_rejects_invalid_config_before_prepare(self):
+    def test_rejects_invalid_locale_before_prepare(self):
         cases: tuple[tuple[object, type[Exception]], ...] = (
             (None, TypeError),
             (1, TypeError),
@@ -34,13 +34,17 @@ class FleursPresetTest(unittest.TestCase):
             ("en_us ", ValueError),
         )
 
-        for config_name, error in cases:
-            with self.subTest(config_name=config_name, entry="dataset"):
-                with self.assertRaisesRegex(error, "FLEURS config_name"):
-                    Fleurs(config_name=config_name)
-            with self.subTest(config_name=config_name, entry="spec"):
-                with self.assertRaisesRegex(error, "FLEURS config_name"):
-                    Preset.FLEURS.spec(config_name=config_name)
+        for locale, error in cases:
+            with self.subTest(locale=locale, entry="dataset"):
+                with self.assertRaisesRegex(error, "FLEURS locale"):
+                    Fleurs(locale=locale)  # type: ignore[arg-type]
+            with self.subTest(locale=locale, entry="spec"):
+                with self.assertRaisesRegex(error, "FLEURS locale"):
+                    Preset.FLEURS.spec(locale=locale)
+
+    def test_reserves_physical_config_name(self):
+        with self.assertRaisesRegex(ValueError, "reserve config_name"):
+            Fleurs(config_name="fr_fr")
 
 
 def _dataset(**load_options: Any) -> Fleurs:

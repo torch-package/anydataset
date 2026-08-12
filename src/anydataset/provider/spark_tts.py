@@ -12,7 +12,7 @@ from typing import Any
 
 import torch
 
-from ..dataset.collate import Batch, FieldGroup, FieldRef
+from ..dataset.collate import FieldGroup, FieldRef, SchemaBatch
 from ..types.item import (
     AudioItem,
     AudioMeta,
@@ -81,7 +81,7 @@ class SparkTTSProvider:
 
     def call_batch(
         self,
-        batch: Batch,
+        batch: SchemaBatch,
     ) -> Sequence[AudioItem] | Mapping[tuple[Role, Modality], Sequence[AudioItem]]:
         refs = _target_text_refs(
             batch,
@@ -95,7 +95,7 @@ class SparkTTSProvider:
 
     def _synthesize_ref_batch(
         self,
-        batch: Batch,
+        batch: SchemaBatch,
         ref: tuple[Role, Modality],
     ) -> Sequence[AudioItem]:
         if self.reference_role is None:
@@ -130,7 +130,7 @@ class SparkTTSProvider:
             "AudioView.WAVEFORM."
         )
 
-    def _references(self, batch: Batch, count: int) -> Sequence[Any]:
+    def _references(self, batch: SchemaBatch, count: int) -> Sequence[Any]:
         if self.reference_role is None:
             raise ValueError("SparkTTSProvider requires reference_role.")
         ref = (self.reference_role, Modality.AUDIO)
@@ -187,7 +187,7 @@ class SparkTTSProvider:
 
 
 def _target_text_refs(
-    batch: Batch,
+    batch: SchemaBatch,
     *,
     reference_role: Role | None,
     target_role: Role | None,
@@ -205,7 +205,7 @@ def _target_text_refs(
     return refs
 
 
-def _prompt_texts(batch: Batch, role: Role, count: int) -> list[str]:
+def _prompt_texts(batch: SchemaBatch, role: Role, count: int) -> list[str]:
     ref = (role, Modality.TEXT)
     item = batch.sample[ref]
     if not isinstance(item, TextItem):

@@ -7,10 +7,12 @@ from .registry import _load_export
 if TYPE_CHECKING:
     from .cifar10 import CIFAR10 as CIFAR10
     from .common_voice import CommonVoice as CommonVoice
+    from .covost2 import CoVoST2 as CoVoST2
     from .esc50 import ESC50 as ESC50
     from .fleurs import Fleurs as Fleurs
     from .fsd50k import FSD50K as FSD50K
     from .librispeech_asr import LibriSpeechASR as LibriSpeechASR
+    from .libritts import LibriTTS as LibriTTS
     from .mnist import MNIST as MNIST
     from .nsynth import NSynth as NSynth
     from .wmt19 import WMT19 as WMT19
@@ -18,10 +20,12 @@ if TYPE_CHECKING:
 __all__ = [
     "CIFAR10",
     "CommonVoice",
+    "CoVoST2",
     "ESC50",
     "FSD50K",
     "Fleurs",
     "LibriSpeechASR",
+    "LibriTTS",
     "MNIST",
     "NSynth",
     "WMT19",

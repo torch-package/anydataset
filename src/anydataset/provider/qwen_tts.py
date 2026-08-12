@@ -4,7 +4,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from ..dataset.collate import Batch
+from ..dataset.collate import SchemaBatch
 from ..types.item import (
     AudioItem,
     AudioMeta,
@@ -70,7 +70,7 @@ class QwenTTSProvider:
 
     def call_batch(
         self,
-        batch: Batch,
+        batch: SchemaBatch,
     ) -> Sequence[AudioItem] | Mapping[tuple[Role, Modality], Sequence[AudioItem]]:
         refs = _text_refs(batch)
         outputs = {ref: self._synthesize_ref_batch(batch, ref) for ref in refs}
@@ -80,7 +80,7 @@ class QwenTTSProvider:
 
     def _synthesize_ref_batch(
         self,
-        batch: Batch,
+        batch: SchemaBatch,
         ref: tuple[Role, Modality],
     ) -> Sequence[AudioItem]:
         text_item = batch.sample[ref]
@@ -113,7 +113,7 @@ class QwenTTSProvider:
         ]
 
 
-def _text_refs(batch: Batch) -> tuple[tuple[Role, Modality], ...]:
+def _text_refs(batch: SchemaBatch) -> tuple[tuple[Role, Modality], ...]:
     refs = tuple(
         ref
         for ref in batch.sample

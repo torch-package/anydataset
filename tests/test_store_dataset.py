@@ -1109,11 +1109,11 @@ class StoreSourceTest(unittest.TestCase):
             )
             dataset = AnyDataset(Spec(source=Source.STORE, path=str(output)))
 
-            loader = dataset.dataloader(
-                costs=None,
-                max_batch_memory=3,
-                max_batch_samples=3,
-                collate_fn=_sample_indexes,
+            loader = (
+                dataset.loading()
+                .batching(batch_size=3, max_batch_samples=3)
+                .runtime(collate_fn=_sample_indexes)
+                .build()
             )
 
             self.assertEqual(list(loader), [[0, 1], [2, 3], [4]])
@@ -1132,13 +1132,16 @@ class StoreSourceTest(unittest.TestCase):
                 ]
             )
             dataset = AnyDataset(Spec(source=Source.STORE, path=str(output)))
-            loader = dataset.dataloader(
-                costs=None,
-                max_batch_memory=2,
-                max_batch_samples=2,
-                shuffle=True,
-                seed=13,
-                collate_fn=_sample_indexes,
+            loader = (
+                dataset.loading()
+                .batching(
+                    batch_size=2,
+                    max_batch_samples=2,
+                    shuffle=True,
+                    seed=13,
+                )
+                .runtime(collate_fn=_sample_indexes)
+                .build()
             )
             store = dataset.dataset
             view = (Role.DEFAULT, Modality.AUDIO, AudioView.WAVEFORM)
@@ -1535,10 +1538,11 @@ class StoreSourceTest(unittest.TestCase):
             dataset = read_store_dataset(output)
 
             with self.assertRaisesRegex(ValueError, "owns loader kwargs"):
-                dataset.dataloader(
-                    costs=None,
-                    max_batch_memory=1,
-                    batch_size=1,
+                (
+                    dataset.loading()
+                    .batching(batch_size=1)
+                    .runtime(batch_size=1)
+                    .build()
                 )
 
     def test_reader_discovers_all_views_without_preloading_indexes(self):

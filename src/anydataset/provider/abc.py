@@ -10,7 +10,7 @@ import torch
 from torch import Tensor
 
 from ..types import AudioItem, AudioView, FileBytes
-from ..dataset.collate import Batch, FieldGroup, FieldRef
+from ..dataset.collate import FieldGroup, FieldRef, SchemaBatch
 from ..types.item import Modality, Role
 
 torchaudio: Any | None = None
@@ -33,7 +33,7 @@ class AudioProvider(ABC):
 
     def _waveform_batch(
         self,
-        batch: Batch,
+        batch: SchemaBatch,
         ref: tuple[Role, Modality],
     ) -> tuple[Tensor, Tensor, Tensor]:
         item = batch.sample[ref]

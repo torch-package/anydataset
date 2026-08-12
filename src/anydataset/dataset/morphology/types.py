@@ -1,18 +1,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from enum import Enum, auto
 
 import torch
 from torch import Tensor
-
-class Morphology(Enum):
-    """Top-level sample shape for audio-task loaders."""
-
-    AUDIO = auto()
-    SPEECH = auto()
-    SPEECH_GRID = auto()
-
 
 @dataclass(eq=False)
 class AudioBatch:

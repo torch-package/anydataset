@@ -53,7 +53,7 @@ from ..._validation import (
     optional_positive_int,
     positive_int,
 )
-from ...cache import FileLock
+from ..._io.locking import FileLock
 from ...dataset.abc import MapStyleABC
 from ...dataset.batching import CostBatching
 from ...dataset.coverage import CoverageCoordinator, CoverageLease
@@ -67,9 +67,6 @@ from ...types.item import (
     Role,
     Sample,
     Schema,
-    TextMeta,
-    TextReq,
-    TextView,
     View,
 )
 from ...view import BatchSampleProvider, Provider, SampleProvider
@@ -190,6 +187,17 @@ class MaterializationStatus:
         if self.expected_samples is None:
             return None
         return self.expected_samples - self.completed_samples
+
+    def to_dict(self) -> dict[str, str | int | bool | None]:
+        """Return the stable JSON-compatible status representation."""
+
+        return {
+            "output_dir": str(self.output_dir),
+            "expected_samples": self.expected_samples,
+            "completed_samples": self.completed_samples,
+            "pending_samples": self.pending_samples,
+            "sealed": self.sealed,
+        }
 
 
 @dataclass
@@ -2580,74 +2588,6 @@ class SampleMaterializer(ViewMaterializer):
         )
         validate_batch_outputs(outputs, len(samples))
         yield from self._output_samples(samples, iter(outputs))
-
-
-@dataclass
-class TranslationMaterializer(SampleMaterializer):
-    """Materialize canonical source/target text translation samples.
-
-    The provider is still supplied by the caller, so model loading and
-    language-name adaptation remain outside anydataset. This class only fixes
-    the canonical translation output contract and its default text schemas.
-    """
-
-    source_role: Role = Role.SOURCE
-    target_role: Role = Role.TARGET
-
-    def __post_init__(self) -> None:
-        if not isinstance(self.source_role, Role) or not isinstance(
-            self.target_role,
-            Role,
-        ):
-            raise TypeError("translation roles must be Role values.")
-        if self.source_role is self.target_role:
-            raise ValueError("translation source_role and target_role must differ.")
-        if self.output is None:
-            self.output = TextView.TEXT
-        if self.output is not TextView.TEXT:
-            raise ValueError("TranslationMaterializer output must be TextView.TEXT.")
-        if self.keep_schema is None:
-            self.keep_schema = translation_source_schema(self.source_role)
-        if self.schema is None:
-            self.schema = translation_schema(
-                source_role=self.source_role,
-                target_role=self.target_role,
-            )
-        super().__post_init__()
-
-
-def translation_source_schema(source_role: Role = Role.SOURCE) -> Schema:
-    """Return the retained canonical source-text contract for translation."""
-
-    if not isinstance(source_role, Role):
-        raise TypeError("translation source_role must be a Role.")
-    return {
-        (source_role, Modality.TEXT): TextReq(
-            views=frozenset({TextView.TEXT}),
-            meta=frozenset({TextMeta.LANG}),
-        )
-    }
-
-
-def translation_schema(
-    *,
-    source_role: Role = Role.SOURCE,
-    target_role: Role = Role.TARGET,
-) -> Schema:
-    """Return the complete canonical source/target translation contract."""
-
-    if not isinstance(target_role, Role):
-        raise TypeError("translation target_role must be a Role.")
-    if source_role is target_role:
-        raise ValueError("translation source_role and target_role must differ.")
-    requirement = TextReq(
-        views=frozenset({TextView.TEXT}),
-        meta=frozenset({TextMeta.LANG}),
-    )
-    return {
-        **translation_source_schema(source_role),
-        (target_role, Modality.TEXT): requirement,
-    }
 
 
 @dataclass

@@ -6,7 +6,7 @@ from unittest import mock
 
 import torch
 
-from anydataset import Preset, resolve_dataset
+from anydataset import Preset, resolve_spec
 from anydataset.types import (
     AudioMeta,
     AudioView,
@@ -42,7 +42,7 @@ class CommonVoicePresetTest(unittest.TestCase):
 
             spec = Preset.COMMON_VOICE.spec(
                 root=root,
-                language="zh-CN",
+                languages="zh-CN",
                 version="23.0-2025-09-17",
             )
 
@@ -88,7 +88,7 @@ class CommonVoicePresetTest(unittest.TestCase):
             root = Path(tmpdir)
             (root / "cv-corpus-24.0-2025-12-05" / "en").mkdir(parents=True)
             with mock.patch.dict("os.environ", {"COMMON_VOICE_DATASET_DIR": tmpdir}):
-                spec = resolve_dataset("common_voice:dev")
+                spec = resolve_spec("common_voice:dev")
 
         self.assertEqual(spec.source, "tsv")
         self.assertEqual(spec.split, "dev")
@@ -137,6 +137,12 @@ class CommonVoicePresetTest(unittest.TestCase):
             with self.subTest(languages=languages):
                 with self.assertRaisesRegex(error, message):
                     Preset.COMMON_VOICE.spec(root="unused", languages=languages)
+
+    def test_rejects_removed_language_aliases(self):
+        for name in ("language", "langs"):
+            with self.subTest(name=name):
+                with self.assertRaisesRegex(ValueError, "load options reserve"):
+                    Preset.COMMON_VOICE.spec(root="unused", **{name: "en"})
 
     def test_rejects_empty_split(self):
         with self.assertRaisesRegex(ValueError, "split"):

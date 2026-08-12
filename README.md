@@ -48,46 +48,59 @@ and source-conditioned target generation.
 
 Use `AnyDataset.preset()` when a built-in dataset already knows both its source
 and parser. Built-in presets are all map-style: `MNIST`, `CIFAR10`, `FSD50K`,
-`COMMON_VOICE`, `FLEURS`, `LIBRISPEECH_ASR`, `ESC50`, `NSYNTH`, and `WMT19`.
+`COMMON_VOICE`, `COVOST2`, `FLEURS`, `LIBRISPEECH_ASR`, `LIBRITTS`, `ESC50`,
+`NSYNTH`, and `WMT19`.
 Built-in presets are not exposed on `IterableAnyDataset`; use it only for custom
 sources that are truly stream-only. Both constructors accept `transforms=...`
 for item-level transforms after parsing.
 
 ```python
 from anydataset import AnyDataset
-from anydataset.types import AudioView, Modality, Role
+from anydataset.types import Modality, Role
 
 dataset = AnyDataset.preset("fleurs", split="validation")
 sample = dataset[0]
 
 audio = sample[Role.DEFAULT, Modality.AUDIO]
-waveform, sample_rate = audio.views[AudioView.WAVEFORM]
+waveform, sample_rate = audio.waveform()
 ```
 
+Canonical waveform row mappings also set `AudioMeta.DURATION` from the decoded
+time dimension and sample rate. Empty or otherwise non-positive waveform
+durations fail at the row-mapping boundary.
+
 A quick dataflow example: define a schema, plan cost-aware dynamic batches, and
-collate:
+collate them into a `SchemaBatch`:
 
 ```python
-from anydataset import AnyDataset, Spec, Source
-from anydataset.dataset import collate_fn
+from anydataset import AnyDataset
+from anydataset.dataset import SchemaBatch, collate_fn
 from anydataset.types import AudioReq, AudioView, Modality, Role
 
 dataset = AnyDataset.preset("fleurs", split="train")
-dataloader = dataset.dataloader(
-    costs=lambda row: row["frames"],
-    max_batch_memory=64_000,
-    shuffle=True,
-    collate_fn=collate_fn(
-        {
-            (Role.DEFAULT, Modality.AUDIO): AudioReq(
-                views=frozenset({AudioView.WAVEFORM}),
-            )
-        }
-    ),
-    num_workers=4,
+dataloader = (
+    dataset.loading("cost_aware")
+    .costs(lambda row: row["frames"], max_batch_memory=64_000)
+    .batching(shuffle=True)
+    .runtime(
+        collate_fn=collate_fn(
+            {
+                (Role.DEFAULT, Modality.AUDIO): AudioReq(
+                    views=frozenset({AudioView.WAVEFORM}),
+                )
+            }
+        ),
+        num_workers=4,
+    )
+    .build()
 )
-batch = next(iter(dataloader))
+batch: SchemaBatch = next(iter(dataloader))
 ```
+
+Use `anydataset.runtime.resolve_devices(...)` when an application must freeze
+`"auto"` to the devices visible in the current process before handing work to
+another process or a machine-specific router. The helper only resolves names;
+it does not reserve devices or load a model.
 
 ## Feature documentation
 
@@ -128,6 +141,10 @@ python -m pytest -q
 ```
 
 ## Release
+
+See [Migrating to anydataset 2.0](docs/v2_migration.md) for the breaking Python
+API replacements. The 2.0 package version does not change the canonical store
+schema or stable data identities.
 
 ```bash
 python scripts/check_release.py

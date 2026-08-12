@@ -13,11 +13,11 @@ import pyarrow.parquet as pyarrow_parquet
 from anydataset import (
     AnyDataset,
     Spec,
-    resolve_dataset,
+    resolve_spec,
 )
 from anydataset._runtime.parallel import can_select_indexes, map_style_sample_index_loader
-from anydataset.cache import FileLock
-from anydataset.dataset.source._registry import source_exists
+from anydataset._io.locking import FileLock
+from anydataset.dataset.source.registry import source_exists
 from anydataset.dataset.source.sharded_csv import (
     _CsvShard,
     _ShardedCsvDataset,
@@ -144,7 +144,7 @@ class ShardedCsvSourceTest(unittest.TestCase):
             dataset.prepare()
 
     def test_resolves_registered_source_shorthand(self):
-        spec = resolve_dataset("sharded_csv:///tmp/data:train")
+        spec = resolve_spec("sharded_csv:///tmp/data:train")
 
         self.assertEqual((spec.source, spec.path, spec.split), (
             "sharded_csv",

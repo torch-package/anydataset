@@ -4,6 +4,7 @@ import unittest
 from typing import Any, ClassVar, cast
 
 import torch
+import torchaudio
 
 from anydataset.dataset.collate import collate_fn
 from anydataset.provider.cosyvoice_tts import (
@@ -23,6 +24,8 @@ from anydataset.types import (
 )
 from anytrain.tts import TTSOptions, WaveformReference
 
+_V3_PROMPT_PREFIX = "You are a helpful assistant.<|endofprompt|>"
+
 
 class CosyVoiceProviderTest(unittest.TestCase):
     def test_provider_preserves_base_prompt_options_without_default_override(self):
@@ -36,7 +39,7 @@ class CosyVoiceProviderTest(unittest.TestCase):
 
         self.assertEqual(
             FakeCosyVoiceModel.loaded.calls[0][1:3],
-            ("hello", "base prompt"),
+            ("hello", f"{_V3_PROMPT_PREFIX}base prompt"),
         )
 
     def test_provider_maps_default_prompt_to_audio_item(self):
@@ -51,10 +54,13 @@ class CosyVoiceProviderTest(unittest.TestCase):
         output = provider({TextView.TEXT: "hello"})
 
         waveform, sample_rate = output.views[AudioView.WAVEFORM]
-        self.assertTrue(torch.equal(waveform, torch.tensor([[5.0, 5.0]])))
+        self.assertTrue(torch.equal(waveform, torch.tensor([[0.5, 0.5]])))
         self.assertEqual(sample_rate, 16_000)
         self.assertEqual(output.meta[AudioMeta.DURATION], 2 / 16_000)
-        self.assertEqual(FakeCosyVoiceModel.loaded.calls[0][1:3], ("hello", "prompt"))
+        self.assertEqual(
+            FakeCosyVoiceModel.loaded.calls[0][1:3],
+            ("hello", f"{_V3_PROMPT_PREFIX}prompt"),
+        )
 
     def test_provider_call_batch_preserves_text_roles(self):
         with _fake_cosyvoice():
@@ -103,6 +109,7 @@ class CosyVoiceProviderTest(unittest.TestCase):
                 cast(AudioItem, sample[Role.SOURCE, Modality.AUDIO])
                 .views[AudioView.WAVEFORM][0][0, 0]
                 .item()
+                * 10
             )
             for sample in outputs
         ]
@@ -111,13 +118,20 @@ class CosyVoiceProviderTest(unittest.TestCase):
                 cast(AudioItem, sample[Role.TARGET, Modality.AUDIO])
                 .views[AudioView.WAVEFORM][0][0, 0]
                 .item()
+                * 10
             )
             for sample in outputs
         ]
         self.assertEqual(source_markers, [1, 2])
         self.assertEqual(target_markers, [11, 12])
         target_calls = FakeCosyVoiceModel.loaded.calls[2:]
-        self.assertEqual([call[2] for call in target_calls], ["source-1", "source-2"])
+        self.assertEqual(
+            [call[2] for call in target_calls],
+            [
+                f"{_V3_PROMPT_PREFIX}source-1",
+                f"{_V3_PROMPT_PREFIX}source-2",
+            ],
+        )
         self.assertEqual([call[3] for call in target_calls], [1, 2])
 
 
@@ -149,7 +163,10 @@ class FakeCosyVoiceModel:
         **kwargs,
     ):
         del zero_shot_spk_id, kwargs
-        reference_marker = round(prompt_speech.mean().item())
+        if not isinstance(prompt_speech, str):
+            raise TypeError("CosyVoice prompt speech must be a WAV path.")
+        waveform, _sample_rate = torchaudio.load(prompt_speech)
+        reference_marker = round(waveform.mean().item() * 10)
         self.calls.append(("zero_shot", text, prompt_text, reference_marker))
         if text.startswith("source-"):
             marker = int(text.removeprefix("source-"))
@@ -157,7 +174,7 @@ class FakeCosyVoiceModel:
             marker = reference_marker + 10
         else:
             marker = 5
-        yield {"tts_speech": torch.full((1, 2), float(marker))}
+        yield {"tts_speech": torch.full((1, 2), float(marker) / 10)}
 
 
 class _fake_cosyvoice:

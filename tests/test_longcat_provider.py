@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
 from types import ModuleType
 from unittest.mock import patch
 
@@ -8,23 +7,25 @@ import torch
 
 from anydataset.provider.longcat import LongCatProvider
 from anydataset.types import AudioView
-
-
-@dataclass(frozen=True)
-class _Spec:
-    names: tuple[str, ...] = ("semantic", "rvq_0", "rvq_1")
-    vocab_sizes: tuple[int, ...] = (8192, 8100, 8100)
-    sample_rate: int = 16_000
-    frame_rates: tuple[float, ...] = (50.0, 50.0, 50.0)
+from anytrain.audio.codec import AudioCodeSpec, AudioCodeStreamSpec
 
 
 class _Tokenizer:
-    code_spec = _Spec()
+    code_spec = AudioCodeSpec(
+        sample_rate=16_000,
+        streams=(
+            AudioCodeStreamSpec("semantic", 8192, frame_rate=50.0),
+            AudioCodeStreamSpec("rvq_0", 8100, frame_rate=50.0),
+            AudioCodeStreamSpec("rvq_1", 8100, frame_rate=50.0),
+        ),
+    )
 
     def __init__(self) -> None:
         self.calls: list[tuple[tuple[int, ...], int]] = []
 
-    def tokenize(self, audio: torch.Tensor, sample_rate: int) -> dict[str, torch.Tensor]:
+    def tokenize(
+        self, audio: torch.Tensor, sample_rate: int
+    ) -> dict[str, torch.Tensor]:
         self.calls.append((tuple(audio.shape), sample_rate))
         units = audio[:, 0].to(torch.int64)
         return {
@@ -47,9 +48,7 @@ def test_longcat_provider_loads_named_audio_tokenizer() -> None:
     with patch.dict("sys.modules", {"anytrain.audio.tokenizer": module}):
         provider = LongCatProvider(device="cpu")
 
-    output = provider(
-        {AudioView.WAVEFORM: (torch.tensor([1.0, 2.0, 3.0]), 16_000)}
-    )
+    output = provider({AudioView.WAVEFORM: (torch.tensor([1.0, 2.0, 3.0]), 16_000)})
 
     assert calls == [("longcat", "cpu")]
     assert tokenizer.calls == [((1, 1, 3), 16_000)]

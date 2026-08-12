@@ -61,11 +61,15 @@ def factory():
         decode_options={"language": "en", "temperature": 0.0},
     )
 
-result = FilterRule("speech_quality_v1_en", factory).apply(
+decisions = FilterRule("speech_quality_v1_en", factory).bind(
     dataset_factory=dataset_factory,
     metrics=True,
 )
-accepted = result.select_by("accept")
+status = decisions.status()
+while status.completed_samples < status.total_samples:
+    status = decisions.produce(device="cpu")
+accepted = decisions.open()
+audit_rows = decisions.iter_metrics()
 ```
 
 To evaluate one materialized codec view, construct the existing

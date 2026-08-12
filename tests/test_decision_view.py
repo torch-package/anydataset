@@ -8,16 +8,19 @@ from pathlib import Path
 from typing import cast
 
 import pytest
-import anydataset.filter.decision as decision_module
+import anydataset.filter._catalog as catalog_module
+import anydataset.filter._selection as selection_module
 
 from anydataset.dataset import (
     DatasetSegment,
     DatasetUniverse,
     MapStyleABC,
+    SampleIdentity,
     SegmentedDataset,
+    SelectionView,
 )
 from anydataset.dataset.view import _LiveSelectionView
-from anydataset.filter import FilterRule
+from anydataset.filter import DecisionRecord, FilterDecision, FilterRule
 from anydataset.types import Modality, Role, Sample, TextItem, TextView
 
 
@@ -33,9 +36,9 @@ class _Rows(MapStyleABC):
         return cast(
             Sample,
             {
-            (Role.DEFAULT, Modality.TEXT): TextItem(
-                views={TextView.TEXT: str(self.values[index])}
-            )
+                (Role.DEFAULT, Modality.TEXT): TextItem(
+                    views={TextView.TEXT: str(self.values[index])}
+                )
             },
         )
 
@@ -116,6 +119,13 @@ def _rule_factory():
     return lambda sample: "accept" if _value(sample) % 2 == 0 else "review"
 
 
+def _metric_rule_factory():
+    return lambda sample: FilterDecision(
+        label="accept" if _value(sample) % 2 == 0 else "review",
+        metrics={"value": _value(sample)},
+    )
+
+
 def test_decisions_publish_one_internal_segment_per_call(
     tmp_path: Path,
     monkeypatch,
@@ -126,16 +136,18 @@ def test_decisions_publish_one_internal_segment_per_call(
     assert view.status().completed_samples == 0
     first = view.produce(device="cpu")
 
-    assert first.expected_samples == 5
+    assert first.total_samples == 5
     assert first.completed_samples == 3
+    assert first.counts == {"accept": 2, "review": 1}
     first_prefix = view.open()
     try:
         assert [_value(sample) for sample in first_prefix] == [0, 2]
 
         second = view.produce(device="cpu")
 
-        assert second.complete
+        assert second.completed_samples == second.total_samples
         assert second.completed_samples == 5
+        assert second.counts == {"accept": 3, "review": 2}
         assert [_value(sample) for sample in first_prefix] == [0, 2]
         with view.open() as accepted:
             assert [_value(sample) for sample in accepted] == [0, 2, 4]
@@ -160,7 +172,8 @@ def test_decision_production_reuses_one_predicate_across_segments(
     view = FilterRule("session-parity", factory).bind(dataset_factory=_source)
 
     assert view.produce(device="cpu", write_workers=0).completed_samples == 3
-    assert view.produce(device="cpu", write_workers=0).complete
+    status = view.produce(device="cpu", write_workers=0)
+    assert status.completed_samples == status.total_samples
     assert constructions == 1
 
 
@@ -176,9 +189,10 @@ def test_decision_open_uses_catalog_without_generation_readiness_scans(
     def fail_readiness(*_args, **_kwargs):
         raise AssertionError("catalog readers must not scan filter generations")
 
-    monkeypatch.setattr(decision_module, "ready_filter_generation", fail_readiness)
+    monkeypatch.setattr(catalog_module, "ready_filter_generation", fail_readiness)
 
-    assert view.status().complete
+    status = view.status()
+    assert status.completed_samples == status.total_samples
     with view.open() as accepted:
         assert len(accepted) == 3
         assert [_value(sample) for sample in accepted] == [0, 2, 4]
@@ -195,14 +209,14 @@ def test_decision_catalog_loads_segment_indexes_only_on_access(
     view.produce(device="cpu", write_workers=0)
     view.produce(device="cpu", write_workers=0)
     reads = 0
-    original = decision_module.read_partitions
+    original = selection_module.read_partitions
 
     def counted(path):
         nonlocal reads
         reads += 1
         return original(path)
 
-    monkeypatch.setattr(decision_module, "read_partitions", counted)
+    monkeypatch.setattr(selection_module, "read_partitions", counted)
     accepted = view.open()
     try:
         assert len(accepted) == 3
@@ -238,7 +252,8 @@ def test_produce_explicitly_backfills_ready_generations_into_catalog(
     catalog.unlink()
 
     assert view.status().completed_samples == 0
-    assert view.produce(device="cpu", write_workers=0).complete
+    status = view.produce(device="cpu", write_workers=0)
+    assert status.completed_samples == status.total_samples
     assert constructions == 1
     assert catalog.is_file()
 
@@ -284,7 +299,7 @@ def test_segment_id_separates_segments_with_the_same_universe_identity(
     second_status = view.produce(device="cpu", write_workers=0)
 
     assert first_status.completed_samples == 2
-    assert second_status.complete
+    assert second_status.completed_samples == second_status.total_samples
     with view.open() as accepted:
         assert [_value(sample) for sample in accepted] == [0, 2]
 
@@ -304,7 +319,7 @@ def test_decision_segment_completes_when_selected_partition_is_empty(
 
     status = view.produce(device="cpu")
 
-    assert status.complete
+    assert status.completed_samples == status.total_samples
     assert status.completed_samples == 2
     with view.open() as accepted:
         assert len(accepted) == 0
@@ -321,10 +336,84 @@ def test_plain_map_dataset_is_one_logical_segment(
 
     status = view.produce(device="cpu", write_workers=0)
 
-    assert status.expected_samples == 3
+    assert status.total_samples == 3
     assert status.completed_samples == 3
     with view.open() as accepted:
         assert [_value(sample) for sample in accepted] == [0, 2]
+
+
+def test_decision_metrics_pin_prefix_and_ignore_selected_labels(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("ANYDATASET_HOME", str(tmp_path / "home"))
+    view = FilterRule("metric-parity", _metric_rule_factory).bind(
+        dataset_factory=_source,
+        labels="review",
+        metrics=True,
+        max_new_samples=2,
+    )
+    view.produce(device="cpu", write_workers=0)
+
+    records = view.iter_metrics()
+    first = next(records)
+    view.produce(device="cpu", write_workers=0)
+
+    assert first == DecisionRecord("sample-0", "accept", {"value": 0})
+    assert list(records) == [DecisionRecord("sample-1", "review", {"value": 1})]
+
+    while True:
+        status = view.produce(device="cpu", write_workers=0)
+        if status.completed_samples == status.total_samples:
+            break
+    assert list(view.iter_metrics()) == [
+        DecisionRecord(
+            f"sample-{value}",
+            "accept" if value % 2 == 0 else "review",
+            {"value": value},
+        )
+        for value in range(5)
+    ]
+
+
+def test_decision_metrics_require_metrics_binding() -> None:
+    view = FilterRule("no-metrics", _rule_factory).bind(dataset_factory=_source)
+
+    with pytest.raises(ValueError, match="not enabled"):
+        view.iter_metrics()
+
+
+def test_decision_status_counts_are_immutable(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("ANYDATASET_HOME", str(tmp_path / "home"))
+    view = FilterRule("immutable-counts", _rule_factory).bind(dataset_factory=_source)
+    status = view.produce(device="cpu", write_workers=0)
+
+    assert status.counts == {"accept": 2, "review": 1}
+    with pytest.raises(TypeError):
+        status.counts["accept"] = 0  # type: ignore[index]
+
+
+def test_blocking_rule_apply_returns_complete_selection_view(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("ANYDATASET_HOME", str(tmp_path / "home"))
+
+    selected = FilterRule("blocking-parity", _rule_factory).apply(
+        dataset_factory=_source,
+        labels="review",
+        max_new_samples=2,
+        device="cpu",
+        write_workers=0,
+    )
+    try:
+        assert isinstance(selected, SelectionView)
+        assert [_value(sample) for sample in selected] == [1, 3]
+    finally:
+        selected.close()
 
 
 def test_open_live_grows_with_publications(
@@ -363,13 +452,13 @@ def test_open_live_follows_new_source_segments(
 
         state.segments.append(("first", (0, 1, 2)))
         first = view.produce(device="cpu", write_workers=0)
-        assert (first.expected_samples, first.completed_samples) == (3, 3)
+        assert (first.total_samples, first.completed_samples) == (3, 3)
         assert [_value(sample) for sample in live] == [0, 2]
         assert not live.sealed
 
         state.segments.append(("second", (3, 4)))
         second = view.produce(device="cpu", write_workers=0)
-        assert (second.expected_samples, second.completed_samples) == (5, 5)
+        assert (second.total_samples, second.completed_samples) == (5, 5)
         assert [_value(sample) for sample in live] == [0, 2, 4]
         assert not live.sealed
 
@@ -379,8 +468,8 @@ def test_open_live_follows_new_source_segments(
         assert not live.sealed
 
         final = view.produce(device="cpu", write_workers=0)
-        assert final.complete
-        assert (final.expected_samples, final.completed_samples) == (7, 7)
+        assert final.completed_samples == final.total_samples
+        assert (final.total_samples, final.completed_samples) == (7, 7)
         assert [_value(sample) for sample in live] == [0, 2, 4, 6]
         assert live.sealed
     finally:
@@ -443,7 +532,7 @@ def test_open_live_chains_growing_cross_stage_filters(
         translation_state.segments.append(("translation-1", (4, 5)))
         translation_state.sealed = True
         translation_final = translation.produce(device="cpu", write_workers=0)
-        assert translation_final.complete
+        assert translation_final.completed_samples == translation_final.total_samples
         speech_state.segments.append(("speech-1", (4, 5)))
         speech_state.sealed = True
 
@@ -451,10 +540,11 @@ def test_open_live_chains_growing_cross_stage_filters(
         assert not final.sealed
 
         speech_final = speech.produce(device="cpu", write_workers=0)
-        assert speech_final.complete
+        assert speech_final.completed_samples == speech_final.total_samples
         assert speech_final.completed_samples == 6
         assert [_value(sample) for sample in final] == [2, 4]
-        assert [final.sample_id(index) for index in range(len(final))] == [
+        identity = cast(SampleIdentity, final)
+        assert [identity.sample_id(index) for index in range(len(final))] == [
             "sample-2",
             "sample-4",
         ]

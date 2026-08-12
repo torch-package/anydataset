@@ -4,7 +4,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Generic, Protocol, TypeVar, Union
 
-from .dataset.collate import Batch
+from .dataset.collate import SchemaBatch
 from .types.item import AudioView, ImageView, Reference, Role, Sample, TextView, View
 
 ViewT = TypeVar("ViewT", bound=View)
@@ -18,9 +18,9 @@ ViewMap = Union[
 
 ViewTransform = Callable[[Mapping[ViewT, Any]], Any]
 BatchOutput = Union[Sequence[Any], Mapping[Reference, Sequence[Any]]]
-BatchViewTransform = Callable[[Batch], BatchOutput]
+BatchViewTransform = Callable[[SchemaBatch], BatchOutput]
 ModalityTransform = Callable[[Mapping[View, Any]], Any]
-BatchModalityTransform = Callable[[Batch], BatchOutput]
+BatchModalityTransform = Callable[[SchemaBatch], BatchOutput]
 
 
 class ViewProvider(Protocol[ViewT]):
@@ -34,7 +34,7 @@ class BatchViewProvider(Protocol[ViewT]):
 
     def __call__(self, views: Mapping[ViewT, Any]) -> Any: ...
 
-    def call_batch(self, batch: Batch) -> BatchOutput: ...
+    def call_batch(self, batch: SchemaBatch) -> BatchOutput: ...
 
 
 class ModalityProvider(Protocol[ViewT]):
@@ -50,7 +50,7 @@ class BatchModalityProvider(Protocol[ViewT]):
 
     def __call__(self, views: Mapping[View, Any]) -> Any: ...
 
-    def call_batch(self, batch: Batch) -> BatchOutput: ...
+    def call_batch(self, batch: SchemaBatch) -> BatchOutput: ...
 
 
 class SampleProvider(Protocol):
@@ -85,7 +85,7 @@ class FunctionViewProvider(Generic[ViewT]):
     def __call__(self, views: Mapping[ViewT, Any]) -> Any:
         return self.transform_fn(views)
 
-    def call_batch(self, batch: Batch) -> BatchOutput:
+    def call_batch(self, batch: SchemaBatch) -> BatchOutput:
         if self.batch_transform_fn is None:
             raise TypeError("batch_transform_fn is not configured.")
         return self.batch_transform_fn(batch)
@@ -108,7 +108,7 @@ class FunctionModalityProvider(Generic[ViewT]):
     def __call__(self, views: Mapping[View, Any]) -> Any:
         return self.transform_fn(views)
 
-    def call_batch(self, batch: Batch) -> BatchOutput:
+    def call_batch(self, batch: SchemaBatch) -> BatchOutput:
         if self.batch_transform_fn is None:
             raise TypeError("batch_transform_fn is not configured.")
         return self.batch_transform_fn(batch)

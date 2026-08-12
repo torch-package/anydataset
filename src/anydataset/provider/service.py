@@ -5,12 +5,15 @@ import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from multiprocessing import current_process
+from threading import Thread
 from types import TracebackType
 from typing import TYPE_CHECKING, Any
 
 from .._runtime.logging import write_info, write_warning
 from .._runtime.parallel import (
     StartMethod,
+    cuda_worker_visibility,
+    isolated_worker_device,
     multiprocessing_context,
     validate_process_value,
     validate_start_method,
@@ -31,7 +34,7 @@ from ._transport import request
 if TYPE_CHECKING:
     from multiprocessing.process import BaseProcess
 
-    from ..dataset.collate import Batch
+    from ..dataset.collate import SchemaBatch
 
 ProviderFactory = Callable[[str], Any]
 
@@ -47,16 +50,19 @@ class RemoteProvider:
     authkey: bytes | None = field(default_factory=_default_authkey, repr=False)
 
     def __call__(self, views: ViewMap) -> Any:
-        return _value(request(self.address, self.authkey, _ProviderCommand.CALL, views))
+        return _value(
+            request(
+                self.address,
+                self.authkey,
+                _ProviderCommand.CALL,
+                {key: value for key, value in views.items()},
+            )
+        )
 
-    def call_batch(self, batch: Batch) -> BatchOutput:
+    def call_batch(self, batch: SchemaBatch) -> BatchOutput:
         return _value(
             request(self.address, self.authkey, _ProviderCommand.CALL_BATCH, batch)
         )
-
-    def close(self) -> None:
-        _value(request(self.address, self.authkey, _ProviderCommand.CLOSE, None))
-
 
 @dataclass(frozen=True)
 class RemoteProviderFactory:
@@ -85,10 +91,6 @@ class RemoteFilterPredicate:
 
     def __call__(self, sample: Any) -> Any:
         return _value(request(self.address, self.authkey, _ProviderCommand.CALL, sample))
-
-    def close(self) -> None:
-        _value(request(self.address, self.authkey, _ProviderCommand.CLOSE, None))
-
 
 @dataclass(frozen=True)
 class RemoteFilterFactory:
@@ -145,9 +147,10 @@ class ProviderServer:
         )
         unlink_address(self.address, self.authkey)
         context = multiprocessing_context(self.start_method)
+        worker_device = isolated_worker_device(self.device, self.start_method)
         config = _ProviderServerConfig(
             address=self.address,
-            device=self.device,
+            device=worker_device,
             authkey=self.authkey,
         )
         write_info(
@@ -164,7 +167,8 @@ class ProviderServer:
             name=f"anydataset-provider-{self.device}",
         )
         self._process = process
-        process.start()
+        with cuda_worker_visibility(self.device):
+            process.start()
         try:
             self._wait_ready()
         except Exception as exc:
@@ -205,10 +209,13 @@ class ProviderServer:
             event="provider_server_stopping",
             fields=self._log_fields(process=process),
         )
-        try:
-            _value(request(self.address, self.authkey, _ProviderCommand.CLOSE, None))
-        except (ConnectionError, EOFError, FileNotFoundError, OSError):
-            pass
+        close_request = Thread(
+            target=_request_close,
+            args=(self.address, self.authkey),
+            name=f"anydataset-provider-close-{self.device}",
+            daemon=True,
+        )
+        close_request.start()
         process.join(self.shutdown_timeout)
         if process.is_alive():
             write_warning(
@@ -232,6 +239,7 @@ class ProviderServer:
             )
             process.kill()
             process.join(self.shutdown_timeout)
+        close_request.join(0)
         unlink_address(self.address, self.authkey)
         write_info(
             "provider",
@@ -310,6 +318,13 @@ class RemoteProviderError(RuntimeError):
             f"Remote provider raised {error.type_name}: {error.message}\n"
             f"{error.traceback}"
         )
+
+
+def _request_close(address: ProviderAddress, authkey: bytes | None) -> None:
+    try:
+        _value(request(address, authkey, _ProviderCommand.CLOSE, None))
+    except (ConnectionError, EOFError, FileNotFoundError, OSError):
+        pass
 
 
 def _value(response: _ProviderResponse) -> Any:

@@ -2,12 +2,13 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from enum import StrEnum, auto
+from enum import auto
 from typing import Any, Union, cast
 
 import torch
 
 from ..types import item
+from ..types._enum import _StrEnum
 
 FieldKey = Union[
     item.AudioView,
@@ -19,7 +20,7 @@ FieldKey = Union[
 ]
 
 
-class FieldGroup(StrEnum):
+class FieldGroup(_StrEnum):
     VIEWS = auto()
     META = auto()
 
@@ -32,27 +33,27 @@ class FieldRef:
 
 
 @dataclass(frozen=True)
-class Batch:
+class SchemaBatch:
     sample: item.Sample
     masks: Mapping[FieldRef, torch.Tensor]
 
     def lengths(self, field: FieldRef) -> torch.Tensor:
-        return field_lengths(self, field)
+        return _field_lengths(self, field)
 
 
 @dataclass(frozen=True)
 class _Collator:
     fields: tuple[tuple[item.Reference, item.Requirement], ...]
 
-    def __call__(self, samples: Sequence[item.Sample]) -> Batch:
+    def __call__(self, samples: Sequence[item.Sample]) -> SchemaBatch:
         return _collate_samples(samples, self.fields)
 
 
-def field_lengths(batch: Batch, field: FieldRef) -> torch.Tensor:
+def _field_lengths(batch: SchemaBatch, field: FieldRef) -> torch.Tensor:
     try:
         mask = batch.masks[field]
     except KeyError as exc:
-        raise KeyError(f"Batch has no mask for {field!r}.") from exc
+        raise KeyError(f"SchemaBatch has no mask for {field!r}.") from exc
     if mask.ndim < 2:
         raise ValueError(f"Cannot derive sequence lengths from mask for {field!r}.")
     if mask.ndim > 2:
@@ -63,14 +64,14 @@ def field_lengths(batch: Batch, field: FieldRef) -> torch.Tensor:
 
 def collate_fn(
     schema: item.Schema,
-) -> Callable[[Sequence[item.Sample]], Batch]:
+) -> Callable[[Sequence[item.Sample]], SchemaBatch]:
     return _Collator(tuple(schema.items()))
 
 
 def _collate_samples(
     samples: Sequence[item.Sample],
     fields: Sequence[tuple[item.Reference, item.Requirement]],
-) -> Batch:
+) -> SchemaBatch:
     if not samples:
         raise ValueError("Cannot collate an empty sample batch.")
 
@@ -81,7 +82,7 @@ def _collate_samples(
         item, item_masks = _collate_item(ref, items, requirement)
         sample[ref] = item
         masks.update(item_masks)
-    return Batch(sample=sample, masks=masks)
+    return SchemaBatch(sample=sample, masks=masks)
 
 
 def _sample_item(
@@ -406,7 +407,9 @@ def _mapping_keys(
     expected = set(keys)
     for value in values:
         if set(value) != expected:
-            raise ValueError(f"Cannot collate mappings with different keys for {field!r}.")
+            raise ValueError(
+                f"Cannot collate mappings with different keys for {field!r}."
+            )
     return keys
 
 

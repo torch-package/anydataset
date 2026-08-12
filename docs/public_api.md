@@ -29,30 +29,35 @@ Use these paths for application code:
   mapping contracts.
 - `anydataset.presets`: built-in dataset preset classes.
 - `anydataset.dataset`: dataset base classes including `AppendOnlyMapStyleABC`
-  and `DatasetGrowth`, the `LoadingPlan` builder and immutable `CostBatching`
-  planner configuration, index selection, generic
-  collate helpers, fixed `SelectionView`, and morphology
+  and `LiveMapStyleABC`, plus `DatasetGrowth`, the `LoadingPlan` builder and immutable `CostBatching`
+  planner configuration, index selection, explicit-order `OrderedIndexView`,
+  generic collate helpers, fixed `SelectionView`, and morphology
   collate/view contracts, plus `SegmentedDataset` / `DatasetSegment` for
   composing immutable dense segment prefixes. Focused universe and selection
   extension contracts are listed below.
 - `anydataset.filter`: cached filter rules, published-prefix `DecisionView` /
-  `DecisionStatus`, scalar and batch filter predicate contracts, explicit
-  blocking apply reports, online reject / replace filtering, filter decisions,
-  and cleanup entry points.
+  `DecisionStatus`, typed `DecisionRecord` metrics, scalar and batch predicate
+  contracts, blocking selection, and online reject / replace filtering.
 - `anydataset.store`: canonical store writing; view, modality, and complete-sample
   materializers and provider protocols; scalar and batch transform types;
+  transactional item-metadata patches bound to sample identity;
   materialization status and the fixed-prefix segment-backed map-style datasets
   returned by `ViewMaterializer.open()`;
   explicit store migration; payload integrity checks; and retained-file leasing
   and cleanup. A selected input may return a `SelectionView` projected onto the
   committed prefix rather than the bare concatenated segment dataset.
-- `anydataset.runtime`: process/device runtime configuration.
+- `anydataset.runtime`: process/device runtime configuration and the
+  `resolve_devices(...)` boundary for freezing `"auto"` to concrete visible
+  device names before process or location-specific routing.
 - `anydataset.provider`: built-in model/provider classes, including canonical
   translation request/provider helpers, the device-aware
-  `TranslationProviderFactory`, named audio-tokenizer providers, and the
+  `TranslationProviderFactory`, named audio-tokenizer providers, pinned
+  structured audio-tokenizer descriptors/factories, and the
+  `audio_view_for_tokenizer(...)` built-in output binding lookup, plus the
   `CosyVoiceTTSProvider` / `PairedCosyVoiceTTSProvider` waveform providers,
   plus the model-neutral `SourceReferenceTTSBackend` /
-  `SourceReferenceTTSProvider` complete-sample composition contract.
+  `SourceReferenceTTSProvider` complete-sample composition contract, and
+  waveform-to-file provider composition with the optional Ogg/Opus encoder.
 - `anydataset.provider_service`: provider process server and remote provider /
   filter client factories.
 - `anydataset.quality`: quality rule-building utilities for text,
@@ -61,6 +66,31 @@ Use these paths for application code:
 Built-in presets are map-style and are constructed through
 `AnyDataset.preset()`. `IterableAnyDataset` is constructed directly for custom
 streaming sources; it does not expose a preset constructor.
+
+Freeze automatic device selection at the owning process boundary when later
+routing must be deterministic:
+
+```python
+from anydataset.runtime import resolve_devices
+
+devices = resolve_devices("auto")
+```
+
+The result is a non-empty tuple such as `("cuda:0", "cuda:1")` or `("cpu",)`.
+It records the currently visible devices; it does not reserve them, start a
+worker, or move a model.
+
+Canonical item payloads remain passive mappings so dataset construction and
+field selection do not scan unused tensors. Consumers that cross a payload
+boundary should use the typed, validated accessors on `AudioItem` and
+`TextItem`: `waveform()`, `tokenizer_codes(view)`, `frame_codes(view)`,
+`semantic_acoustic()`, `semantic_global()`, `duration()`, `text()`, and
+`language()`. `tokenizer_codes(view)` is the discriminated entrance for views
+that have both legacy packed and structured payload variants. Structured code
+accessors require exact field sets and non-empty non-negative integer matrices.
+`semantic_acoustic(frame_aligned=True)` additionally requires a shared frame
+axis; the default also supports a fixed-unit acoustic axis. BiCodec semantic and
+global axes are intentionally independent.
 
 `anydataset.provider` and `anydataset.provider_service` are intentionally
 separate public surfaces. Provider modules define model/data transformation
@@ -121,8 +151,32 @@ incremental `sample_id` validation. A downstream `DecisionView` unwraps that
 view for full-universe decision production and reapplies the upstream selection
 only when opening the final reader.
 
+`DecisionStatus` reports one catalog observation as `total_samples`,
+`completed_samples`, and immutable all-label `counts`. It intentionally has no
+`complete` or `pending_samples` aliases because a growing source may append
+after the observation.
+
+`FilterPipeline.append(rule, labels=None, metrics=False)` records an ordered
+stage. `metrics` is part of that stage's decision-catalog contract. Bind or open
+the pipeline with the shared `input_id` and `max_new_samples` used by every
+stage's producer:
+
+```python
+pipeline = FilterPipeline().append(quality_rule, metrics=True)
+with pipeline.open(
+    dataset_factory=dataset_factory,
+    input_id="published-source-v1",
+    max_new_samples=4096,
+) as selected:
+    consume(selected)
+```
+
+`bind()`, `selection_factory()`, and `open()` validate these values before
+opening the source and only read committed decisions. They never run a filter
+predicate or choose device, batching, worker, or writer execution options.
+
 `FilterRule.bind()` returns a `DecisionView`; `FilterRule.apply()` is the
-blocking compatibility surface. Incremental resources should use `bind()` and
+blocking convenience and returns `SelectionView`. Incremental resources use `bind()` and
 explicit producer calls, then read through
 `DecisionView.open()` (fixed prefix) or `DecisionView.open_live()` (growing prefix).
 
@@ -203,13 +257,13 @@ Do not depend on these paths from user code:
   `anydataset._runtime.*`, and `anydataset._validation`.
 - `anydataset.dataset._shuffle` and source-specific prepare helpers or
   prepared-row implementation details.
-- `anydataset.dataset.source._registry`; this is source registry plumbing used by
+- `anydataset.dataset.source.registry`; this is source registry plumbing used by
   resolver/dataset internals, not an application extension point.
 - Concrete dataset helpers embedded in presets, such as FSD50K parser/load
   helpers, unless they are explicitly exported from `anydataset.presets`.
-- `anydataset.filter.cache.*`, `anydataset.filter.runtime.*`, and the concrete
-  `anydataset.filter.live` implementation module are internal filter plumbing
-  and are not public API.
+- `anydataset.filter._catalog`, `anydataset.filter._selection`,
+  `anydataset.filter.cache.*`, and `anydataset.filter.runtime.*` are internal
+  filter plumbing and are not public API.
 - `anydataset.store.config`, `anydataset.store.jsonio`,
   `anydataset.store.paths`, `anydataset.store.reader`,
   `anydataset.store.manifest.*`, `anydataset.store.materialize.*`,

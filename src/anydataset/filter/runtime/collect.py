@@ -26,6 +26,8 @@ from ..._runtime.performance import (
 from ..._runtime.parallel import (
     DeviceWorker,
     ProcessHandle,
+    cuda_worker_visibility,
+    isolated_worker_device,
     multiprocessing_context,
     restore_environment,
     sample_index_loader,
@@ -37,16 +39,16 @@ from ..._runtime.parallel import (
 from ..._runtime.progress import write_progress_message
 from ...runtime import Runtime
 from ...types import Sample
-from ..rules import label
+from .._rule import label
 from ..cache.storage import validate_metrics
 from ..types import (
     BatchFilterPredicate,
-    DatasetFactory,
     FilterDecision,
     FilterFactory,
     FilterPredicate,
     FilterOutput,
     JsonValue,
+    _DatasetFactory,
     _FilterChunk,
     _FilterDecision,
     _FilterMetricsRow,
@@ -74,6 +76,7 @@ class _IndexedFilterChunk:
 @dataclass(frozen=True)
 class _FilterWorkerConfig:
     worker: DeviceWorker
+    device: str
     batch_size: int
     num_workers: int
     prefetch_factor: int | None
@@ -174,7 +177,7 @@ def collect_ranges(
     *,
     skip_indexes: Collection[int] = frozenset(),
     sample_indexes: Sequence[int] | None = None,
-    dataset_factory: DatasetFactory,
+    dataset_factory: _DatasetFactory,
     batch_size: int,
     num_workers: int,
     prefetch_factor: int | None,
@@ -213,7 +216,7 @@ def collect_ranges_sequential(
     *,
     skip_indexes: Collection[int] = frozenset(),
     sample_indexes: Sequence[int] | None = None,
-    dataset_factory: DatasetFactory,
+    dataset_factory: _DatasetFactory,
     batch_size: int,
     num_workers: int,
     prefetch_factor: int | None,
@@ -295,7 +298,7 @@ def collect_ranges_sequential(
 
 
 def collect_ranges_parallel(
-    dataset_factory: DatasetFactory,
+    dataset_factory: _DatasetFactory,
     factory: FilterFactory,
     devices: tuple[str, ...],
     metrics: bool,
@@ -332,6 +335,21 @@ def collect_ranges_parallel(
     )
     logs_dir = run_logs_dir()
     worker_logs_dir = logs_dir / "filter"
+    assigned_workers = worker_configs(devices[:workers])
+    execution_workers = tuple(
+        DeviceWorker(
+            device=(
+                isolated_worker_device(worker.device, runtime.process_start_method)
+                if runtime.uses_local_device
+                else worker.device
+            ),
+            rank=worker.rank,
+            world_size=worker.world_size,
+            master_addr=worker.master_addr,
+            master_port=worker.master_port,
+        )
+        for worker in assigned_workers
+    )
     processes = [
         context.Process(
             target=_filter_worker,
@@ -341,7 +359,8 @@ def collect_ranges_parallel(
                 metrics,
                 worker_commit_samples,
                 _FilterWorkerConfig(
-                    worker=worker,
+                    worker=execution_worker,
+                    device=assigned_worker.device,
                     batch_size=batch_size,
                     num_workers=num_workers,
                     prefetch_factor=prefetch_factor,
@@ -357,14 +376,20 @@ def collect_ranges_parallel(
             ),
             name=f"anydataset-filter-{rank}",
         )
-        for rank, worker in enumerate(worker_configs(devices[:workers]))
+        for rank, (assigned_worker, execution_worker) in enumerate(
+            zip(assigned_workers, execution_workers, strict=True)
+        )
     ]
     started: list[ProcessHandle] = []
     completed = False
     forced: tuple[ProcessHandle, ...] = ()
     try:
-        for process in processes:
-            process.start()
+        for process, worker in zip(processes, assigned_workers, strict=True):
+            if runtime.uses_local_device:
+                with cuda_worker_visibility(worker.device):
+                    process.start()
+            else:
+                process.start()
             started.append(process)
         yield from _ordered_worker_chunks(
             outputs,
@@ -445,7 +470,7 @@ def decision(value: FilterOutput, *, metrics: bool) -> _FilterDecision:
 
 
 def _filter_worker(
-    dataset_factory: DatasetFactory,
+    dataset_factory: _DatasetFactory,
     factory: FilterFactory,
     metrics: bool,
     commit_samples: int,
@@ -459,7 +484,7 @@ def _filter_worker(
             "starting shard %s/%s on %s map_style=%s",
             worker.rank,
             worker.world_size,
-            worker.device,
+            config.device,
             config.use_map_style_loader,
         )
         env = set_worker_environment(worker, device_env="ANYDATASET_FILTER_DEVICE")
@@ -519,7 +544,7 @@ def _filter_worker(
 
 
 def collect_shard(
-    dataset_factory: DatasetFactory,
+    dataset_factory: _DatasetFactory,
     predicate: FilterPredicate,
     write_metrics: bool,
     commit_samples: int,
@@ -725,7 +750,7 @@ def _worker_commit_samples(commit_samples: int) -> int:
 def _filter_loader(
     dataset,
     *,
-    dataset_factory: DatasetFactory,
+    dataset_factory: _DatasetFactory,
     sample_count: int | None = None,
     use_map_style_loader: bool | None = None,
     batch_size: int,

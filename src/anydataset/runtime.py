@@ -9,6 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal, Union
 
+from ._runtime.devices import Devices, resolve_devices
 from ._runtime.parallel import StartMethod, validate_start_method
 
 AutoStartMethod = Union[StartMethod, Literal["auto"]]
@@ -55,4 +56,4 @@ class Runtime:
         return "spawn" if value == "auto" else value
 
 
-__all__ = ["AutoStartMethod", "Runtime"]
+__all__ = ["AutoStartMethod", "Devices", "Runtime", "resolve_devices"]

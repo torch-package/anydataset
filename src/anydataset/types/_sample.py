@@ -5,7 +5,7 @@ from typing import Any, TypeVar
 
 import torch
 
-from enum import StrEnum
+from ._enum import _StrEnum
 from .item import (
     AudioItem,
     AudioReq,
@@ -20,8 +20,8 @@ from .item import (
     _Item,
 )
 
-ViewT = TypeVar("ViewT", bound=StrEnum)
-MetaT = TypeVar("MetaT", bound=StrEnum)
+ViewT = TypeVar("ViewT", bound=_StrEnum)
+MetaT = TypeVar("MetaT", bound=_StrEnum)
 ItemT = TypeVar("ItemT", bound=Item)
 
 

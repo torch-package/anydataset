@@ -2,14 +2,27 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from enum import StrEnum, auto
+from enum import auto
 from io import BytesIO
+from math import isfinite
+from numbers import Real
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Generic, Self, TypeVar, Union, cast
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Generic,
+    Literal,
+    Self,
+    TypeVar,
+    Union,
+    cast,
+    overload,
+)
 
 from typing_extensions import TypedDict
 
 from .._immutable import Immutable
+from ._enum import _StrEnum
 from .language import Lang
 
 KeyT = TypeVar("KeyT")
@@ -94,14 +107,14 @@ class _Item(Immutable, Generic[ViewT, MetaT]):
         )
 
 
-class AudioMeta(StrEnum):
+class AudioMeta(_StrEnum):
     DURATION = auto()
     LABEL = auto()
     LABELS = auto()
     SPEAKER_ID = auto()
 
 
-class AudioView(StrEnum):
+class AudioView(_StrEnum):
     WAVEFORM = auto()
     FILE = auto()
     BICODEC = auto()
@@ -112,6 +125,17 @@ class AudioView(StrEnum):
     GLM4 = auto()
     SPEAKERS = auto()
     SPEAKER_LENGTHS = auto()
+
+
+_FRAME_CODE_VIEWS = frozenset(
+    {
+        AudioView.LONGCAT,
+        AudioView.DAC,
+        AudioView.STABLE,
+        AudioView.UNICODEC,
+        AudioView.GLM4,
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -175,12 +199,185 @@ class AudioItem(_Item[AudioView, AudioMeta]):
         self.meta = _enum_mapping("AudioItem.meta", self.meta, AudioMeta)
         self.seal()
 
+    def waveform(self) -> tuple[Tensor, int]:
+        """Return the validated canonical waveform view."""
 
-class ImageMeta(StrEnum):
+        value = _required(
+            self.views,
+            AudioView.WAVEFORM,
+            "AudioItem is missing AudioView.WAVEFORM.",
+        )
+        if not isinstance(value, tuple) or len(value) != 2:
+            raise TypeError(
+                "AudioView.WAVEFORM must be a (waveform, sample_rate) tuple."
+            )
+        waveform, sample_rate = value
+        tensor = _tensor(waveform, "AudioView.WAVEFORM waveform")
+        if isinstance(sample_rate, bool) or not isinstance(sample_rate, int):
+            raise TypeError("AudioView.WAVEFORM sample rate must be an integer.")
+        if sample_rate <= 0:
+            raise ValueError("AudioView.WAVEFORM sample rate must be positive.")
+        return tensor, sample_rate
+
+    def frame_codes(self, view: AudioView) -> Tensor:
+        """Return one validated frame-code tensor with shape [frame, codebook]."""
+
+        if not isinstance(view, AudioView):
+            raise TypeError("frame code view must be an AudioView.")
+        if view not in _FRAME_CODE_VIEWS:
+            raise ValueError(f"AudioView.{view.name} is not a frame-code view.")
+        value = _required(
+            self.views,
+            view,
+            f"AudioItem is missing AudioView.{view.name}.",
+        )
+        return _code_tensor(value, f"AudioView.{view.name}")
+
+    @overload
+    def tokenizer_codes(
+        self,
+        view: Literal[AudioView.BICODEC],
+        *,
+        frame_aligned: bool = False,
+    ) -> SemanticGlobalView: ...
+
+    @overload
+    def tokenizer_codes(
+        self,
+        view: Literal[AudioView.LONGCAT],
+        *,
+        frame_aligned: bool = False,
+    ) -> Tensor | SemanticAcousticView: ...
+
+    @overload
+    def tokenizer_codes(
+        self,
+        view: Literal[
+            AudioView.DAC,
+            AudioView.STABLE,
+            AudioView.UNICODEC,
+            AudioView.GLM4,
+        ],
+        *,
+        frame_aligned: bool = False,
+    ) -> Tensor: ...
+
+    @overload
+    def tokenizer_codes(
+        self,
+        view: AudioView,
+        *,
+        frame_aligned: bool = False,
+    ) -> Tensor | SemanticAcousticView | SemanticGlobalView: ...
+
+    def tokenizer_codes(
+        self,
+        view: AudioView,
+        *,
+        frame_aligned: bool = False,
+    ) -> Tensor | SemanticAcousticView | SemanticGlobalView:
+        """Return the validated payload variant for one audio-tokenizer view."""
+
+        if not isinstance(view, AudioView):
+            raise TypeError("audio tokenizer view must be an AudioView.")
+        if not isinstance(frame_aligned, bool):
+            raise TypeError("frame_aligned must be a boolean.")
+        if view is AudioView.BICODEC:
+            return self.semantic_global()
+        if view is AudioView.LONGCAT:
+            value = _required(
+                self.views,
+                view,
+                "AudioItem is missing AudioView.LONGCAT.",
+            )
+            if isinstance(value, Mapping):
+                return self.semantic_acoustic(frame_aligned=frame_aligned)
+        return self.frame_codes(view)
+
+    def semantic_acoustic(
+        self,
+        *,
+        frame_aligned: bool = False,
+    ) -> SemanticAcousticView:
+        """Return the validated canonical LongCat semantic/acoustic view."""
+
+        if not isinstance(frame_aligned, bool):
+            raise TypeError("frame_aligned must be a boolean.")
+        value = _required(
+            self.views,
+            AudioView.LONGCAT,
+            "AudioItem is missing AudioView.LONGCAT.",
+        )
+        fields = _code_mapping(
+            value,
+            view=AudioView.LONGCAT,
+            keys=("semantic", "acoustic"),
+        )
+        semantic = _code_tensor(
+            fields["semantic"],
+            "AudioView.LONGCAT semantic codes",
+        )
+        acoustic = _code_tensor(
+            fields["acoustic"],
+            "AudioView.LONGCAT acoustic codes",
+        )
+        if frame_aligned and semantic.shape[0] != acoustic.shape[0]:
+            raise ValueError(
+                "AudioView.LONGCAT semantic and acoustic codes must align on frames."
+            )
+        return {"semantic": semantic, "acoustic": acoustic}
+
+    def semantic_global(self) -> SemanticGlobalView:
+        """Return the validated canonical BiCodec semantic/global view."""
+
+        value = _required(
+            self.views,
+            AudioView.BICODEC,
+            "AudioItem is missing AudioView.BICODEC.",
+        )
+        fields = _code_mapping(
+            value,
+            view=AudioView.BICODEC,
+            keys=("semantic", "global"),
+        )
+        return {
+            "semantic": _code_tensor(
+                fields["semantic"],
+                "AudioView.BICODEC semantic codes",
+            ),
+            "global": _code_tensor(
+                fields["global"],
+                "AudioView.BICODEC global codes",
+                axis="unit",
+            ),
+        }
+
+    def duration(self) -> float:
+        """Return finite, non-negative canonical duration metadata in seconds."""
+
+        value = _required(
+            self.meta,
+            AudioMeta.DURATION,
+            "AudioItem is missing AudioMeta.DURATION.",
+        )
+        if isinstance(value, bool) or not isinstance(value, Real):
+            raise TypeError("AudioMeta.DURATION must be a number.")
+        try:
+            duration = float(value)
+        except OverflowError as exc:
+            raise ValueError(
+                "AudioMeta.DURATION must be finite and non-negative."
+            ) from exc
+        if not isfinite(duration) or duration < 0.0:
+            raise ValueError("AudioMeta.DURATION must be finite and non-negative.")
+        return duration
+
+
+class ImageMeta(_StrEnum):
     LABEL = auto()
 
 
-class ImageView(StrEnum):
+class ImageView(_StrEnum):
     PIXEL = auto()
 
 
@@ -195,12 +392,12 @@ class ImageItem(_Item[ImageView, ImageMeta]):
         self.seal()
 
 
-class TextMeta(StrEnum):
+class TextMeta(_StrEnum):
     LANG = auto()
     SOURCE_INDEX = auto()
 
 
-class TextView(StrEnum):
+class TextView(_StrEnum):
     TEXT = auto()
     SPEAKERS = auto()
 
@@ -214,6 +411,30 @@ class TextItem(_Item[TextView, TextMeta]):
         self.views = _enum_mapping("TextItem.views", self.views, TextView)
         self.meta = _text_meta_mapping("TextItem.meta", self.meta)
         self.seal()
+
+    def text(self) -> str:
+        """Return the validated canonical scalar text view."""
+
+        value = _required(
+            self.views,
+            TextView.TEXT,
+            "TextItem is missing TextView.TEXT.",
+        )
+        if not isinstance(value, str):
+            raise TypeError("TextView.TEXT must be a string.")
+        return value
+
+    def language(self) -> Lang:
+        """Return the validated canonical scalar language metadata."""
+
+        value = _required(
+            self.meta,
+            TextMeta.LANG,
+            "TextItem is missing TextMeta.LANG.",
+        )
+        if not isinstance(value, Lang):
+            raise TypeError("TextMeta.LANG must be a scalar Lang value.")
+        return value
 
 
 @dataclass(unsafe_hash=True)
@@ -279,14 +500,68 @@ def _mapping(name: str, value: object) -> Mapping[Any, Any]:
     return MappingProxyType(dict(value))
 
 
+def _required(
+    values: Mapping[KeyT, ValueT],
+    key: KeyT,
+    message: str,
+) -> ValueT:
+    try:
+        return values[key]
+    except KeyError as exc:
+        raise ValueError(message) from exc
+
+
+def _tensor(value: object, name: str) -> Tensor:
+    from torch import Tensor
+
+    if not isinstance(value, Tensor):
+        raise TypeError(f"{name} must be a Tensor.")
+    return value
+
+
+def _code_tensor(value: object, name: str, *, axis: str = "frame") -> Tensor:
+    import torch
+
+    codes = _tensor(value, name)
+    if codes.ndim != 2:
+        raise ValueError(f"{name} must have shape [{axis}, codebook].")
+    if codes.numel() == 0:
+        raise ValueError(f"{name} must not be empty.")
+    if codes.dtype == torch.bool or codes.is_floating_point() or codes.is_complex():
+        raise TypeError(f"{name} must contain integer code ids.")
+    if bool((codes < 0).any().item()):
+        raise ValueError(f"{name} must contain non-negative code ids.")
+    return codes
+
+
+def _code_mapping(
+    value: object,
+    *,
+    view: AudioView,
+    keys: tuple[str, str],
+) -> Mapping[str, object]:
+    if not isinstance(value, Mapping):
+        names = "/".join(keys)
+        raise TypeError(f"AudioView.{view.name} must be a {names} mapping.")
+    fields = cast(Mapping[object, object], value)
+    if set(fields) != set(keys):
+        quoted = " and ".join(repr(key) for key in keys)
+        raise ValueError(f"AudioView.{view.name} must contain exactly {quoted}.")
+    return cast(Mapping[str, object], fields)
+
+
 def _text_meta_mapping(name: str, value: object) -> Mapping[TextMeta, Any]:
     output = _enum_mapping(name, value, TextMeta)
     lang = output.get(TextMeta.LANG)
     if lang is not None and not _lang_value(lang):
-        raise TypeError("TextMeta.LANG must be a Lang value or sequence of Lang values.")
+        raise TypeError(
+            "TextMeta.LANG must be a Lang value or sequence of Lang values."
+        )
     source_index = output.get(TextMeta.SOURCE_INDEX)
     if source_index is not None and not _source_index_value(source_index):
-        raise TypeError("TextMeta.SOURCE_INDEX must be an integer or sequence of integers.")
+        raise TypeError(
+            "TextMeta.SOURCE_INDEX must be an integer or sequence of integers."
+        )
     return output
 
 
@@ -309,13 +584,16 @@ def _source_index_value(value: object) -> bool:
         return False
     return all(not isinstance(item, bool) and isinstance(item, int) for item in value)
 
+
 def _enum_keys(name: str, value: object, key_type: type[KeyT]) -> frozenset[KeyT]:
     if not isinstance(value, Iterable):
         raise TypeError(f"{name} must be an iterable of {key_type.__name__} values.")
     try:
         output = frozenset(cast(Iterable[KeyT], value))
     except TypeError as exc:
-        raise TypeError(f"{name} must be an iterable of {key_type.__name__} values.") from exc
+        raise TypeError(
+            f"{name} must be an iterable of {key_type.__name__} values."
+        ) from exc
     if any(not isinstance(key, key_type) for key in output):
         raise TypeError(f"{name} must contain {key_type.__name__} values.")
     return output
@@ -327,13 +605,13 @@ Item = Union[AudioItem, ImageItem, TextItem]
 Requirement = Union[AudioReq, ImageReq, TextReq]
 
 
-class Role(StrEnum):
+class Role(_StrEnum):
     DEFAULT = auto()
     SOURCE = auto()
     TARGET = auto()
 
 
-class Modality(StrEnum):
+class Modality(_StrEnum):
     AUDIO = auto()
     IMAGE = auto()
     TEXT = auto()

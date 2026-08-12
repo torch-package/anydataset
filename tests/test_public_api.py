@@ -53,7 +53,7 @@ def test_top_level_public_api_boundary() -> None:
             "machine_translation",
             "register_source",
             "remap_lang",
-            "resolve_dataset",
+            "resolve_spec",
         ],
         private_allowed={"__version__"},
     )
@@ -65,6 +65,7 @@ def test_top_level_public_api_boundary() -> None:
             "source_exists",
             "DatasetWriter",
             "read_store_dataset",
+            "resolve_dataset",
         ],
     )
 
@@ -74,13 +75,7 @@ def test_source_public_api_boundary() -> None:
         source,
         [
             "DatasetSource",
-            "HuggingFaceDiskSource",
-            "HuggingFaceFilesSource",
-            "HuggingFaceSource",
-            "ShardedCsvSource",
             "ShardingSource",
-            "StoreSource",
-            "TsvSource",
             "register_source",
         ],
     )
@@ -89,7 +84,13 @@ def test_source_public_api_boundary() -> None:
         [
             "FSD50KSource",
             "FSD50KDataset",
+            "HuggingFaceDiskSource",
+            "HuggingFaceFilesSource",
+            "HuggingFaceSource",
+            "ShardedCsvSource",
             "ShardedCsvDataset",
+            "StoreSource",
+            "TsvSource",
             "TsvDataset",
             "SourceFactory",
             "prepare_hf",
@@ -155,10 +156,12 @@ def test_presets_public_api_boundary() -> None:
         [
             "CIFAR10",
             "CommonVoice",
+            "CoVoST2",
             "ESC50",
             "FSD50K",
             "Fleurs",
             "LibriSpeechASR",
+            "LibriTTS",
             "MNIST",
             "NSynth",
             "WMT19",
@@ -199,7 +202,6 @@ def test_dataset_public_api_boundary() -> None:
             "AppendOnlyMapStyleABC",
             "AnyDataset",
             "AudioBatch",
-            "Batch",
             "CostBatching",
             "DatasetUniverse",
             "DatasetGrowth",
@@ -210,9 +212,11 @@ def test_dataset_public_api_boundary() -> None:
             "IndexSelection",
             "IndexIdentity",
             "LoadingPlan",
+            "LiveMapStyleABC",
             "MapStyleABC",
-            "Morphology",
+            "OrderedIndexView",
             "SampleIdentity",
+            "SchemaBatch",
             "Selection",
             "SelectionView",
             "DatasetSegment",
@@ -224,16 +228,23 @@ def test_dataset_public_api_boundary() -> None:
             "UnknownDecisionError",
             "UniverseIdentity",
             "audio_collate",
-            "build_toy_audio_dataset",
-            "build_toy_speech_dataset",
-            "build_toy_speech_grid",
             "collate_fn",
-            "field_lengths",
             "load_audio_file",
             "prepare_audio",
             "speech_collate",
-            "speech_grid_batch",
             "speech_grid_collate",
+        ],
+    )
+    _assert_not_exported(
+        dataset,
+        [
+            "Batch",
+            "Morphology",
+            "build_toy_audio_dataset",
+            "build_toy_speech_dataset",
+            "build_toy_speech_grid",
+            "field_lengths",
+            "speech_grid_batch",
         ],
     )
 
@@ -243,49 +254,73 @@ def test_filter_public_api_boundary() -> None:
         filter_api,
         [
             "BatchFilterPredicate",
-            "DatasetFactory",
+            "BoundFilterPipeline",
+            "DecisionRecord",
             "DecisionStatus",
             "DecisionView",
+            "FilterDecision",
+            "FilterFactory",
+            "FilterLabel",
+            "FilterPipeline",
+            "FilterPredicate",
+            "FilterRule",
+            "FilterStage",
+            "MaxAudioDuration",
+            "RejectReplaceDataset",
+            "all_of",
+        ],
+    )
+    _assert_not_exported(
+        filter_api,
+        [
+            "DatasetFactory",
             "FilterApplyKwargs",
             "FilterApplyReport",
             "FilterApplyResult",
-            "FilterDecision",
-            "FilterFactory",
             "FilteredDataset",
-            "FilterLabel",
-            "FilterPredicate",
-            "FilterRule",
-            "RejectReplaceDataset",
             "cleanup_filter_generations",
+            "filter_identity",
+            "filter_path",
         ],
     )
-    _assert_not_exported(filter_api, ["filter_identity", "filter_path"])
 
 
 def test_quality_public_api_boundary() -> None:
     _assert_public_all(
         quality,
         [
+            "BatchScorer",
             "Bicleaner",
+            "BicleanerAIScorer",
             "ChineseGEC",
             "QualityChain",
             "QualityLabel",
-            "QualityRule",
+            "QualityOutcome",
+            "RejectDisposition",
+            "ReviewAuthority",
             "Rule",
             "Scorer",
             "SpeechQuality",
             "SpeechQualityProfile",
             "TextAcceptability",
+            "TextFinding",
+            "TextInspection",
             "TextQuality",
             "TextQualityProfile",
+            "TranslationFinding",
+            "TranslationInspection",
             "TranslationQuality",
             "TranslationQualityProfile",
         ],
     )
+    _assert_not_exported(quality, ["QualityRule"])
 
 
 def test_runtime_public_api_boundary() -> None:
-    _assert_public_all(runtime, ["AutoStartMethod", "Runtime"])
+    _assert_public_all(
+        runtime,
+        ["AutoStartMethod", "Devices", "Runtime", "resolve_devices"],
+    )
 
 
 def test_store_public_api_boundary() -> None:
@@ -303,24 +338,27 @@ def test_store_public_api_boundary() -> None:
             "FunctionViewProvider",
             "ModalityMaterializer",
             "MaterializationStatus",
+            "MaterializedViewBinding",
+            "ItemMetadataPatch",
+            "MetadataMismatch",
+            "MetadataPatchSummary",
             "StoreFilesInUseError",
             "cleanup_store_files",
             "lease_store_files",
             "migrate_store",
+            "patch_item_metadata",
             "ModalityProvider",
             "ModalityTransform",
             "Provider",
             "rebuild_store_payload_indexes",
             "SampleMaterializer",
             "SampleProvider",
-            "TranslationMaterializer",
             "validate_store_payloads",
             "validate_store_view_payloads",
             "ViewMaterializer",
+            "ViewMaterializationOptions",
             "ViewProvider",
             "ViewTransform",
-            "translation_schema",
-            "translation_source_schema",
         ],
     )
     _assert_not_exported(
@@ -335,6 +373,9 @@ def test_store_public_api_boundary() -> None:
             "sample_manifest_writer",
             "read_view_manifest",
             "payload_groups",
+            "TranslationMaterializer",
+            "translation_schema",
+            "translation_source_schema",
         ],
     )
 
@@ -344,12 +385,16 @@ def test_provider_public_api_boundary() -> None:
         provider,
         [
             "AudioTokenizerProvider",
+            "AudioTokenizerSpec",
+            "AudioTokenizerStreamSpec",
             "BiCodecProvider",
             "CosyVoiceTTSProvider",
             "GLM4Provider",
             "LongCatProvider",
             "MossTTSProvider",
+            "OpusEncoder",
             "PairedCosyVoiceTTSProvider",
+            "PinnedAudioTokenizerFactory",
             "QwenTTSProvider",
             "SourceReferenceTTSBackend",
             "SourceReferenceTTSProvider",
@@ -358,6 +403,9 @@ def test_provider_public_api_boundary() -> None:
             "TranslationProvider",
             "TranslationProviderFactory",
             "WhisperASRProvider",
+            "WaveformFileEncoder",
+            "WaveformToFileProvider",
+            "audio_view_for_tokenizer",
             "translation_request",
         ],
     )

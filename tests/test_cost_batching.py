@@ -72,34 +72,54 @@ def test_loading_cost_aware_plan_matches_dataloader() -> None:
 
 def test_cost_aware_plan_observer_reports_budget_cost() -> None:
     observed: list[tuple[list[int], list[int], int, int]] = []
-    dataloader = _dataset([0, 1]).dataloader(
-        costs=[6, 4],
-        max_batch_memory=12,
-        cost_aggregation="padded_max",
-        max_padding_ratio=1.0,
-        plan_observer=lambda indexes, costs, cost, budget: observed.append(
-            (list(indexes), list(costs), cost, budget)
-        ),
+
+    def observe(indexes, costs, cost, budget) -> None:
+        observed.append((list(indexes), list(costs), cost, budget))
+
+    plan = (
+        _dataset([0, 1])
+        .loading("cost_aware")
+        .costs([6, 4], max_batch_memory=12)
+        .batching(
+            cost_aggregation="padded_max",
+            max_padding_ratio=1.0,
+            plan_observer=observe,
+        )
     )
+    dataloader = plan.build()
 
     assert list(dataloader.batch_sampler) == [[0, 1]]
     assert observed == [([0, 1], [6, 4], 12, 12)]
+    assert plan.effective_config()["plan_observer"] == (
+        f"{observe.__module__}.{observe.__qualname__}"
+    )
+    assert (
+        f"plan_observer={observe.__module__}.{observe.__qualname__}" in plan.explain()
+    )
 
 
-def test_remote_audio_requires_costs() -> None:
-    config = _dataset([1]).loading("remote_audio").effective_config()
-    assert config["planning_window"] == 2048
+def test_loading_plan_requires_callable_plan_observer() -> None:
+    with pytest.raises(TypeError, match="plan_observer must be callable"):
+        _dataset([1]).loading().batching(
+            batch_size=1,
+            plan_observer=object(),  # type: ignore[arg-type]
+        )
+
+
+def test_locality_aware_requires_costs() -> None:
+    config = _dataset([1]).loading("locality_aware").effective_config()
+    assert config["cost_batching"]["planning_window"] == 2048
     assert config["locality_window"] == 2048
     assert config["materialize_callable_costs"] is True
 
     with pytest.raises(ValueError, match="requires explicit costs"):
-        _dataset([1]).loading("remote_audio").batching(max_batch_memory=1).build()
+        _dataset([1]).loading("locality_aware").batching(max_batch_memory=1).build()
 
 
 def test_loading_effective_config_records_preset_and_overrides() -> None:
     plan = (
         _dataset([1])
-        .loading("remote_audio")
+        .loading("locality_aware")
         .costs([1], max_batch_memory=4)
         .batching(
             cost_aggregation="padded_max",
@@ -113,12 +133,12 @@ def test_loading_effective_config_records_preset_and_overrides() -> None:
 
     config = plan.effective_config()
 
-    assert config["preset"] == "remote_audio"
-    assert config["planning_window"] == 512
+    assert config["preset"] == "locality_aware"
+    assert config["cost_batching"]["planning_window"] == 512
     assert config["locality_window"] == 128
-    assert config["cost_aggregation"] == "padded_max"
-    assert config["max_padding_ratio"] == 0.1
-    assert config["oldest_pending_policy"] == "include"
+    assert config["cost_batching"]["cost_aggregation"] == "padded_max"
+    assert config["cost_batching"]["max_padding_ratio"] == 0.1
+    assert config["cost_batching"]["oldest_pending_policy"] == "include"
     assert config["loader_kwargs"] == {
         "collate_fn": "builtins.list",
         "num_workers": 2,
@@ -133,12 +153,16 @@ def test_loading_effective_config_records_preset_and_overrides() -> None:
 
 
 def test_locality_window_bounds_cost_planner_reordering() -> None:
-    dataloader = _dataset([0, 1, 2, 3]).dataloader(
-        costs=[1, 100, 1, 100],
-        max_batch_memory=101,
-        planning_window=4,
-        locality_window=2,
-        max_padding_ratio=1.0,
+    dataloader = (
+        _dataset([0, 1, 2, 3])
+        .loading("cost_aware")
+        .costs([1, 100, 1, 100], max_batch_memory=101)
+        .batching(
+            planning_window=4,
+            locality_window=2,
+            max_padding_ratio=1.0,
+        )
+        .build()
     )
 
     assert list(dataloader.batch_sampler) == [[0, 1], [2, 3]]
@@ -205,11 +229,10 @@ def test_cost_batching_validates_and_serializes_fields() -> None:
 
 def test_requires_positive_locality_window() -> None:
     with pytest.raises(ValueError, match="locality_window"):
-        _dataset([1]).dataloader(
-            costs=None,
+        _dataset([1]).loading().batching(
             max_batch_memory=1,
             locality_window=0,
-        )
+        ).build()
 
 
 def test_cost_does_not_parse_sample() -> None:
@@ -223,11 +246,12 @@ def test_cost_does_not_parse_sample() -> None:
 
     dataset = _dataset(rows, parse_fn=parse)
 
-    loader = dataset.dataloader(
-        costs=lambda row: measured.append(row) or row,
-        max_batch_memory=8,
-        planning_window=4,
-        collate_fn=list,
+    loader = (
+        dataset.loading("cost_aware")
+        .costs(lambda row: measured.append(row) or row, max_batch_memory=8)
+        .batching(planning_window=4)
+        .runtime(collate_fn=list)
+        .build()
     )
 
     iterator = iter(loader)
@@ -259,13 +283,16 @@ def test_each_loader_cycle_refreshes_growing_dataset_and_callable_costs() -> Non
             return self.rows[index]
 
     dataset = GrowingDataset()
-    loader = dataset.dataloader(
-        costs=lambda row: measured.append(row) or row,
-        max_batch_memory=2,
-        max_batch_samples=1,
-        materialize_callable_costs=True,
-        shuffle=False,
-        collate_fn=list,
+    loader = (
+        dataset.loading("cost_aware")
+        .costs(
+            lambda row: measured.append(row) or row,
+            max_batch_memory=2,
+            materialize_callable_costs=True,
+        )
+        .batching(max_batch_samples=1, shuffle=False)
+        .runtime(collate_fn=list)
+        .build()
     )
 
     assert list(loader) == [[1]]
@@ -292,10 +319,12 @@ def test_fixed_costs_reject_append_only_dataset_growth() -> None:
         def __getitem__(self, index: int) -> int:
             return self.rows[index]
 
-    loader = GrowingDataset().dataloader(
-        costs=(1,),
-        max_batch_memory=1,
-        collate_fn=list,
+    loader = (
+        GrowingDataset()
+        .loading("cost_aware")
+        .costs((1,), max_batch_memory=1)
+        .runtime(collate_fn=list)
+        .build()
     )
 
     assert list(loader) == [[1]]
@@ -358,29 +387,34 @@ def test_callable_cost_cache_is_bounded_and_reuses_small_epochs() -> None:
 
 
 def test_accepts_plain_iterable_costs() -> None:
-    loader = _dataset([4, 1, 3, 2]).dataloader(
-        costs=(cost for cost in [4, 1, 3, 2]),
-        max_batch_memory=8,
-        planning_window=4,
-        collate_fn=list,
+    loader = (
+        _dataset([4, 1, 3, 2])
+        .loading("cost_aware")
+        .costs((cost for cost in [4, 1, 3, 2]), max_batch_memory=8)
+        .batching(planning_window=4)
+        .runtime(collate_fn=list)
+        .build()
     )
 
     assert list(loader) == [[4, 3], [1, 2]]
 
 
 def test_padded_max_enforces_padded_batch_cost() -> None:
-    summed = _dataset([60, 40]).dataloader(
-        costs=[60, 40],
-        max_batch_memory=100,
-        planning_window=2,
-        collate_fn=list,
+    summed = (
+        _dataset([60, 40])
+        .loading("cost_aware")
+        .costs([60, 40], max_batch_memory=100)
+        .batching(planning_window=2)
+        .runtime(collate_fn=list)
+        .build()
     )
-    padded = _dataset([60, 40]).dataloader(
-        costs=[60, 40],
-        max_batch_memory=100,
-        cost_aggregation="padded_max",
-        planning_window=2,
-        collate_fn=list,
+    padded = (
+        _dataset([60, 40])
+        .loading("cost_aware")
+        .costs([60, 40], max_batch_memory=100)
+        .batching(cost_aggregation="padded_max", planning_window=2)
+        .runtime(collate_fn=list)
+        .build()
     )
 
     assert list(summed) == [[60, 40]]
@@ -388,13 +422,17 @@ def test_padded_max_enforces_padded_batch_cost() -> None:
 
 
 def test_padded_max_fallback_never_exceeds_budget() -> None:
-    loader = _dataset([100, 1]).dataloader(
-        costs=[100, 1],
-        max_batch_memory=101,
-        cost_aggregation="padded_max",
-        planning_window=2,
-        max_padding_ratio=0.0,
-        collate_fn=list,
+    loader = (
+        _dataset([100, 1])
+        .loading("cost_aware")
+        .costs([100, 1], max_batch_memory=101)
+        .batching(
+            cost_aggregation="padded_max",
+            planning_window=2,
+            max_padding_ratio=0.0,
+        )
+        .runtime(collate_fn=list)
+        .build()
     )
 
     assert list(loader) == [[100], [1]]
@@ -416,14 +454,17 @@ def test_padded_max_still_maximizes_effective_sample_cost() -> None:
     assert plans[0].cost == 54
 
 
-@pytest.mark.parametrize("cost_aggregation", [None, "mean"])
+@pytest.mark.parametrize("cost_aggregation", ["mean"])
 def test_requires_supported_cost_aggregation(cost_aggregation: object) -> None:
-    error = TypeError if cost_aggregation is None else ValueError
-    with pytest.raises(error, match="cost_aggregation"):
-        _dataset([1]).dataloader(
-            costs=[1],
-            max_batch_memory=1,
-            cost_aggregation=cost_aggregation,  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="cost_aggregation"):
+        (
+            _dataset([1])
+            .loading("cost_aware")
+            .costs([1], max_batch_memory=1)
+            .batching(
+                cost_aggregation=cost_aggregation,  # type: ignore[arg-type]
+            )
+            .build()
         )
 
 
@@ -431,25 +472,25 @@ def test_requires_supported_costs() -> None:
     dataset = _dataset([1])
 
     with pytest.raises(TypeError, match="costs must be None"):
-        dataset.dataloader(
-            costs=object(),
-            max_batch_memory=1,
+        (
+            dataset.loading("cost_aware")
+            .costs(object(), max_batch_memory=1)  # type: ignore[arg-type]
+            .build()
         )
 
 
 def test_requires_costs_to_match_dataset_length() -> None:
     with pytest.raises(ValueError, match="costs and dataset must have equal length"):
-        _dataset([1]).dataloader(
-            costs=[1, 1],
-            max_batch_memory=1,
-        )
+        (_dataset([1]).loading("cost_aware").costs([1, 1], max_batch_memory=1).build())
 
 
 def test_none_costs_use_unit_cost() -> None:
-    loader = _dataset([1, 2, 3]).dataloader(
-        costs=None,
-        max_batch_memory=2,
-        collate_fn=list,
+    loader = (
+        _dataset([1, 2, 3])
+        .loading()
+        .batching(batch_size=2)
+        .runtime(collate_fn=list)
+        .build()
     )
 
     assert list(loader) == [[1, 2], [3]]
@@ -457,37 +498,30 @@ def test_none_costs_use_unit_cost() -> None:
 
 def test_rejects_integer_costs() -> None:
     with pytest.raises(TypeError, match="costs must be None"):
-        _dataset([1]).dataloader(
-            costs=99,  # type: ignore[arg-type]
-            max_batch_memory=1,
+        (
+            _dataset([1])
+            .loading("cost_aware")
+            .costs(99, max_batch_memory=1)  # type: ignore[arg-type]
+            .build()
         )
 
 
 def test_rejects_oversized_sample() -> None:
-    loader = _dataset([9]).dataloader(
-        costs=[9],
-        max_batch_memory=8,
-    )
+    loader = _dataset([9]).loading("cost_aware").costs([9], max_batch_memory=8).build()
 
     with pytest.raises(ValueError, match="index=0 memory=9 budget=8"):
         list(loader)
 
 
 def test_rejects_non_positive_sample_cost() -> None:
-    loader = _dataset([0]).dataloader(
-        costs=[0],
-        max_batch_memory=1,
-    )
+    loader = _dataset([0]).loading("cost_aware").costs([0], max_batch_memory=1).build()
 
     with pytest.raises(ValueError, match="sample cost must be a positive integer"):
         list(loader)
 
 
 def test_batch_count_is_explicitly_unavailable() -> None:
-    loader = _dataset([1]).dataloader(
-        costs=[1],
-        max_batch_memory=1,
-    )
+    loader = _dataset([1]).loading("cost_aware").costs([1], max_batch_memory=1).build()
 
     with pytest.raises(TypeError, match="unavailable before planning"):
         len(loader)
@@ -504,10 +538,12 @@ def test_set_epoch_forwards_to_custom_sampler() -> None:
             self.epoch = epoch
 
     sampler = EpochSampler()
-    loader = _dataset([1]).dataloader(
-        costs=[1],
-        max_batch_memory=1,
-        sampler=sampler,
+    loader = (
+        _dataset([1])
+        .loading("cost_aware")
+        .costs([1], max_batch_memory=1)
+        .batching(sampler=sampler)
+        .build()
     )
 
     loader.set_epoch(4)
@@ -517,14 +553,17 @@ def test_set_epoch_forwards_to_custom_sampler() -> None:
 
 def test_dataloader_uses_dataset_shuffle_groups() -> None:
     dataset = _GroupedDataset()
-    loader = dataset.dataloader(
-        costs=None,
-        max_batch_memory=2,
-        max_batch_samples=2,
-        shuffle=True,
-        seed=7,
-        epoch=2,
-        collate_fn=list,
+    loader = (
+        dataset.loading()
+        .batching(
+            batch_size=2,
+            max_batch_samples=2,
+            shuffle=True,
+            seed=7,
+            epoch=2,
+        )
+        .runtime(collate_fn=list)
+        .build()
     )
 
     assert list(loader) == [[1, 0], [3, 2]]
@@ -538,14 +577,17 @@ def test_dataloader_uses_dataset_shuffle_groups() -> None:
 
 def test_pytorch_sampler_epoch_contract_advances_dataset_shuffle() -> None:
     dataset = _GroupedDataset()
-    loader = dataset.dataloader(
-        costs=None,
-        max_batch_memory=2,
-        max_batch_samples=2,
-        shuffle=True,
-        seed=7,
-        epoch=2,
-        collate_fn=list,
+    loader = (
+        dataset.loading()
+        .batching(
+            batch_size=2,
+            max_batch_samples=2,
+            shuffle=True,
+            seed=7,
+            epoch=2,
+        )
+        .runtime(collate_fn=list)
+        .build()
     )
 
     loader.batch_sampler.sampler.set_epoch(5)
@@ -554,14 +596,15 @@ def test_pytorch_sampler_epoch_contract_advances_dataset_shuffle() -> None:
     assert dataset.calls == [(True, 7, 5, 1, 0)]
 
 
-def test_map_style_abc_can_use_dataloader() -> None:
+def test_map_style_abc_can_build_loading_plan() -> None:
     dataset = _IndexDataset([4, 1, 3, 2])
 
-    loader = dataset.dataloader(
-        costs=dataset.rows,
-        max_batch_memory=8,
-        planning_window=4,
-        collate_fn=list,
+    loader = (
+        dataset.loading("cost_aware")
+        .costs(dataset.rows, max_batch_memory=8)
+        .batching(planning_window=4)
+        .runtime(collate_fn=list)
+        .build()
     )
 
     assert list(loader) == [[40, 30], [10, 20]]
@@ -570,11 +613,12 @@ def test_map_style_abc_can_use_dataloader() -> None:
 def test_callable_costs_use_map_style_cost_row() -> None:
     dataset = _CostRowDataset([4, 1, 3, 2])
 
-    loader = dataset.dataloader(
-        costs=lambda row: row["cost"],
-        max_batch_memory=8,
-        planning_window=4,
-        collate_fn=list,
+    loader = (
+        dataset.loading("cost_aware")
+        .costs(lambda row: row["cost"], max_batch_memory=8)
+        .batching(planning_window=4)
+        .runtime(collate_fn=list)
+        .build()
     )
 
     assert list(loader) == [[40, 30], [10, 20]]
@@ -583,11 +627,15 @@ def test_callable_costs_use_map_style_cost_row() -> None:
 
 def test_callable_costs_materialize_in_global_index_order_once() -> None:
     dataset = _CostRowDataset([4, 1, 3, 2])
-    loader = dataset.dataloader(
-        costs=lambda row: row["cost"],
-        max_batch_memory=8,
-        max_batch_samples=1,
-        materialize_callable_costs=True,
+    loader = (
+        dataset.loading("cost_aware")
+        .costs(
+            lambda row: row["cost"],
+            max_batch_memory=8,
+            materialize_callable_costs=True,
+        )
+        .batching(max_batch_samples=1)
+        .build()
     )
 
     def shuffled(**_kwargs: object):
@@ -621,11 +669,15 @@ def test_callable_cost_materialization_is_atomic_after_failure() -> None:
             raise ValueError("boom")
         return value
 
-    loader = dataset.dataloader(
-        costs=cost,
-        max_batch_memory=4,
-        max_batch_samples=1,
-        materialize_callable_costs=True,
+    loader = (
+        dataset.loading("cost_aware")
+        .costs(
+            cost,
+            max_batch_memory=4,
+            materialize_callable_costs=True,
+        )
+        .batching(max_batch_samples=1)
+        .build()
     )
 
     with pytest.raises(ValueError, match="boom"):
@@ -640,10 +692,11 @@ def test_callable_cost_materialization_is_atomic_after_failure() -> None:
 
 def test_callable_costs_remain_lazy_without_materialization() -> None:
     dataset = _CostRowDataset([1] * 100)
-    loader = dataset.dataloader(
-        costs=lambda row: row["cost"],
-        max_batch_memory=1,
-        max_batch_samples=1,
+    loader = (
+        dataset.loading("cost_aware")
+        .costs(lambda row: row["cost"], max_batch_memory=1)
+        .batching(max_batch_samples=1)
+        .build()
     )
 
     assert next(iter(loader.batch_sampler)) == [0]
@@ -704,12 +757,13 @@ def test_cost_dataloader_uses_rank_environment() -> None:
 def test_cost_planning_is_lazy() -> None:
     measured: list[int] = []
     costs = _MeasuredCosts([1] * 100, measured)
-    loader = _dataset([1] * 100).dataloader(
-        costs=costs,
-        max_batch_memory=1,
-        max_batch_samples=1,
-        planning_window=4,
-        collate_fn=list,
+    loader = (
+        _dataset([1] * 100)
+        .loading("cost_aware")
+        .costs(costs, max_batch_memory=1)
+        .batching(max_batch_samples=1, planning_window=4)
+        .runtime(collate_fn=list)
+        .build()
     )
 
     first = next(iter(loader))
@@ -719,11 +773,13 @@ def test_cost_planning_is_lazy() -> None:
 
 
 def test_bucket_planner_selects_sorted_length_window() -> None:
-    loader = _dataset([100, 1, 100, 1, 100, 1]).dataloader(
-        costs=[100, 1, 100, 1, 100, 1],
-        max_batch_memory=201,
-        planning_window=6,
-        collate_fn=list,
+    loader = (
+        _dataset([100, 1, 100, 1, 100, 1])
+        .loading("cost_aware")
+        .costs([100, 1, 100, 1, 100, 1], max_batch_memory=201)
+        .batching(planning_window=6)
+        .runtime(collate_fn=list)
+        .build()
     )
 
     assert next(iter(loader)) == [100, 100]
@@ -1186,20 +1242,22 @@ def test_distributed_planning_requires_equal_counts_without_tail_drop() -> None:
 
 
 def test_distributed_plan_window_is_loader_configurable() -> None:
-    loader = _dataset([1]).dataloader(
-        costs=None,
-        max_batch_memory=1,
-        distributed_plan_window=4,
+    loader = (
+        _dataset([1])
+        .loading()
+        .batching(batch_size=1, distributed_plan_window=4)
+        .build()
     )
 
     assert loader.batch_sampler.distributed_plan_window == 4
 
 
 def test_distributed_plan_sync_is_loader_configurable() -> None:
-    loader = _dataset([1]).dataloader(
-        costs=None,
-        max_batch_memory=1,
-        distributed_plan_sync="window",
+    loader = (
+        _dataset([1])
+        .loading()
+        .batching(batch_size=1, distributed_plan_sync="window")
+        .build()
     )
 
     assert loader.batch_sampler.distributed_plan_sync == "window"
@@ -1282,39 +1340,36 @@ def test_debug_rank_local_index_groups() -> None:
 
 def test_requires_positive_distributed_plan_window() -> None:
     with pytest.raises(ValueError, match="distributed_plan_window"):
-        _dataset([1]).dataloader(
-            costs=None,
-            max_batch_memory=1,
+        _dataset([1]).loading().batching(
+            batch_size=1,
             distributed_plan_window=0,
-        )
+        ).build()
 
 
 def test_requires_boolean_callable_cost_materialization() -> None:
     with pytest.raises(TypeError, match="materialize_callable_costs"):
-        _dataset([1]).dataloader(
-            costs=None,
+        _dataset([1]).loading("cost_aware").costs(
+            [1],
             max_batch_memory=1,
             materialize_callable_costs=1,  # type: ignore[arg-type]
         )
 
 
-@pytest.mark.parametrize("value", [None, 1, True])
+@pytest.mark.parametrize("value", [1, True])
 def test_requires_string_distributed_plan_sync(value: object) -> None:
     with pytest.raises(TypeError, match="distributed_plan_sync"):
-        _dataset([1]).dataloader(
-            costs=None,
-            max_batch_memory=1,
+        _dataset([1]).loading().batching(
+            batch_size=1,
             distributed_plan_sync=value,  # type: ignore[arg-type]
-        )
+        ).build()
 
 
 def test_requires_supported_distributed_plan_sync() -> None:
     with pytest.raises(ValueError, match="distributed_plan_sync"):
-        _dataset([1]).dataloader(
-            costs=None,
-            max_batch_memory=1,
+        _dataset([1]).loading().batching(
+            batch_size=1,
             distributed_plan_sync="batch",  # type: ignore[arg-type]
-        )
+        ).build()
 
 
 def test_distributed_plan_counts_use_scalar_list_collective() -> None:
@@ -1513,8 +1568,9 @@ def test_streaming_planner_preserves_fallback_float_plateau() -> None:
     assert [[record.index for record in plan.records] for plan in plans] == [[0, 1, 2]]
 
 
-def test_loader_class_is_not_public_api() -> None:
-    assert callable(MapStyleABC.dataloader)
+def test_loading_plan_is_the_only_public_loader_entrance() -> None:
+    assert not hasattr(MapStyleABC, "dataloader")
+    assert callable(MapStyleABC.loading)
     assert "AnyDataset" in anydataset.__all__
     assert "has_source" not in anydataset.__all__
     assert "MapStyleABC" in anydataset.dataset.__all__

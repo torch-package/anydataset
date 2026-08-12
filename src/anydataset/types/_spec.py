@@ -3,16 +3,16 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import dataclass, field
-from enum import StrEnum
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Callable, Mapping, Union
 
 from .._immutable import Immutable
 from .._source_identity import physical_load_options as _source_physical_load_options
+from ._enum import _StrEnum
 
 
-class Source(StrEnum):
+class Source(_StrEnum):
     HF = "hf"
     HF_DISK = "hf-disk"
     HF_FILES = "hf-files"
@@ -188,7 +188,7 @@ def _payload_value(value: Any) -> Any:
         return [_payload_value(child) for child in value]
     if isinstance(value, (set, frozenset)):
         return sorted(_payload_value(child) for child in value)
-    if isinstance(value, StrEnum):
+    if isinstance(value, _StrEnum):
         return value.value
     if isinstance(value, Path):
         return str(value)

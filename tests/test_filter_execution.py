@@ -1,0 +1,475 @@
+from __future__ import annotations
+
+import pickle
+from collections.abc import Iterator, Sequence
+from dataclasses import dataclass
+from enum import StrEnum, auto
+from pathlib import Path
+from typing import cast
+
+import pytest
+import torch
+
+from anydataset._runtime.resume import CompactIndexes
+from anydataset.dataset import MapStyleABC
+from anydataset.filter import DecisionRecord, FilterDecision, FilterRule
+from anydataset.filter.cache.resume import (
+    completed_filter_indexes,
+    prepare_filter_resume_dir,
+    write_filter_fragment,
+)
+from anydataset.filter.cache.storage import (
+    MetricsWriter,
+    PartitionWriter,
+    merged_index,
+    read_metrics,
+    read_partitions,
+)
+from anydataset.filter.types import _FilterChunk, _FilterMetricsRow
+from anydataset.runtime import Runtime
+from anydataset.types import Modality, Role, Sample, TextItem, TextView
+
+
+_TEXT = (Role.DEFAULT, Modality.TEXT)
+
+
+class _Rows(MapStyleABC):
+    def __init__(self, values: Sequence[int], universe: str) -> None:
+        self.values = tuple(values)
+        self._universe = universe
+
+    def __len__(self) -> int:
+        return len(self.values)
+
+    def __getitem__(self, index: int) -> Sample:
+        return {
+            _TEXT: TextItem(
+                views={TextView.TEXT: str(self.values[index])},
+                meta={},
+            )
+        }
+
+    def sample_id(self, index: int) -> str:
+        return f"{self._universe}:{self.values[index]}"
+
+    def universe_id(self) -> str:
+        return self._universe
+
+
+@dataclass(frozen=True)
+class _RowsFactory:
+    values: tuple[int, ...]
+    universe: str
+
+    def __call__(self) -> _Rows:
+        return _Rows(self.values, self.universe)
+
+
+class _Route(StrEnum):
+    REVIEW = auto()
+
+
+def _value(sample: Sample) -> int:
+    item = cast(TextItem, sample[_TEXT])
+    return int(cast(str, item.views[TextView.TEXT]))
+
+
+def _route(sample: Sample):
+    value = _value(sample)
+    if value == 0:
+        return True
+    if value in {1, 2}:
+        return _Route.REVIEW
+    return "reject"
+
+
+def _route_factory():
+    return _route
+
+
+def _mod_three(sample: Sample) -> str:
+    return ("zero", "one", "two")[_value(sample) % 3]
+
+
+def _mod_three_factory():
+    return _mod_three
+
+
+class _BatchModThree:
+    def __call__(self, _sample: Sample):
+        raise AssertionError("batched predicates must use call_batch().")
+
+    def call_batch(self, samples: Sequence[Sample]):
+        return tuple(_mod_three(sample) for sample in samples)
+
+
+class _SplitOnOom:
+    def __init__(self) -> None:
+        self.batches: list[tuple[int, ...]] = []
+
+    def __call__(self, _sample: Sample):
+        raise AssertionError("batched predicates must use call_batch().")
+
+    def call_batch(self, samples: Sequence[Sample]):
+        values = tuple(_value(sample) for sample in samples)
+        self.batches.append(values)
+        if len(samples) > 1:
+            raise torch.OutOfMemoryError("CUDA out of memory")
+        return tuple(_mod_three(sample) for sample in samples)
+
+
+class _ShortBatch:
+    def __call__(self, _sample: Sample):
+        raise AssertionError("batched predicates must use call_batch().")
+
+    def call_batch(self, samples: Sequence[Sample]):
+        return [True] * (len(samples) - 1)
+
+
+class _UnorderedBatch:
+    def __call__(self, _sample: Sample):
+        raise AssertionError("batched predicates must use call_batch().")
+
+    def call_batch(self, samples: Sequence[Sample]):
+        return (True for _sample in samples)
+
+
+class _FailOnce:
+    def __init__(self, calls: Path, marker: Path) -> None:
+        self.calls = calls
+        self.marker = marker
+
+    def __call__(self, sample: Sample) -> bool:
+        value = _value(sample)
+        with self.calls.open("a", encoding="utf-8") as file:
+            file.write(f"{value}\n")
+        if value == 2 and not self.marker.exists():
+            self.marker.write_text("failed\n", encoding="utf-8")
+            raise RuntimeError("fail after first fragment")
+        return value % 2 == 0
+
+
+@dataclass(frozen=True)
+class _FailOnceFactory:
+    calls: Path
+    marker: Path
+
+    def __call__(self) -> _FailOnce:
+        return _FailOnce(self.calls, self.marker)
+
+
+def _metric(sample: Sample) -> FilterDecision:
+    value = _value(sample)
+    return FilterDecision(
+        label=value % 2 == 0,
+        metrics={"value": value, "tags": ["even" if value % 2 == 0 else "odd"]},
+    )
+
+
+def _metric_factory():
+    return _metric
+
+
+def _complete(view, **kwargs):
+    status = view.status()
+    while status.completed_samples < status.total_samples:
+        status = view.produce(**kwargs)
+    return status
+
+
+def test_rule_routes_labels_and_reselects_complete_decisions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ANYDATASET_HOME", str(tmp_path / "home"))
+    factory = _RowsFactory((0, 1, 2, 3), "route-rows")
+    decisions = FilterRule("route", _route_factory).bind(
+        dataset_factory=factory,
+        labels=(True, _Route.REVIEW, "reject"),
+    )
+
+    status = _complete(decisions, device="cpu", write_workers=0)
+
+    assert status.counts == {"accept": 1, "reject": 1, "review": 2}
+    with decisions.open() as selected:
+        assert selected.indices == (0, 1, 2, 3)
+    with decisions.select(_Route.REVIEW, "reject").open() as selected:
+        assert selected.indices == (1, 2, 3)
+    with decisions.select("missing").open() as selected:
+        assert selected.indices == ()
+
+
+def test_filter_rule_identity_is_immutable_and_pickleable() -> None:
+    rule = FilterRule(
+        "display",
+        _route_factory,
+        rule_id="semantic",
+        version="2",
+        content_id="sha256:test",
+    )
+
+    assert pickle.loads(pickle.dumps(rule)) == rule
+    assert rule != FilterRule("display", _route_factory)
+    with pytest.raises(AttributeError):
+        rule.name = "changed"  # type: ignore[misc]
+
+
+def test_batch_predicate_preserves_decision_order(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ANYDATASET_HOME", str(tmp_path / "home"))
+    factory = _RowsFactory(tuple(range(7)), "batch-rows")
+    decisions = FilterRule("batch-mod-three", _BatchModThree).bind(
+        dataset_factory=factory,
+        labels=("one", "two"),
+    )
+
+    status = _complete(
+        decisions,
+        device="cpu",
+        batch_size=3,
+        write_workers=0,
+    )
+
+    assert status.counts == {"one": 2, "two": 2, "zero": 3}
+    with decisions.open() as selected:
+        assert selected.indices == (1, 2, 4, 5)
+
+
+def test_oom_batches_split_without_reordering(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ANYDATASET_HOME", str(tmp_path / "home"))
+    predicate = _SplitOnOom()
+    decisions = FilterRule("oom-mod-three", lambda: predicate).bind(
+        dataset_factory=_RowsFactory((0, 1, 2, 3), "oom-rows"),
+        labels=("zero", "one", "two"),
+    )
+
+    _complete(decisions, device="cpu", batch_size=4, write_workers=0)
+
+    assert predicate.batches == [
+        (0, 1, 2, 3),
+        (0, 1),
+        (0,),
+        (1,),
+        (2, 3),
+        (2,),
+        (3,),
+    ]
+    with decisions.select("zero").open() as zero:
+        assert zero.indices == (0, 3)
+
+
+@pytest.mark.parametrize(
+    ("factory", "message"),
+    [
+        (_ShortBatch, "one output per input sample"),
+        (_UnorderedBatch, "ordered sequence"),
+    ],
+)
+def test_batch_predicate_output_contract_is_explicit(
+    factory,
+    message: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ANYDATASET_HOME", str(tmp_path / "home"))
+    decisions = FilterRule(f"invalid-{factory.__name__}", factory).bind(
+        dataset_factory=_RowsFactory((0, 1, 2), f"invalid-{factory.__name__}"),
+    )
+
+    with pytest.raises((TypeError, ValueError), match=message):
+        decisions.produce(device="cpu", batch_size=3, write_workers=0)
+
+
+def test_filter_resume_reuses_committed_fragments(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ANYDATASET_HOME", str(tmp_path / "home"))
+    calls = tmp_path / "calls.txt"
+    marker = tmp_path / "marker.txt"
+    decisions = FilterRule(
+        "resume-even",
+        _FailOnceFactory(calls, marker),
+    ).bind(dataset_factory=_RowsFactory((0, 1, 2, 3), "resume-rows"))
+
+    with pytest.raises(RuntimeError, match="first fragment"):
+        decisions.produce(
+            device="cpu",
+            commit_samples=2,
+            write_workers=0,
+        )
+    status = decisions.produce(
+        device="cpu",
+        commit_samples=2,
+        write_workers=0,
+    )
+
+    assert status.counts == {"accept": 2, "reject": 2}
+    assert calls.read_text(encoding="utf-8").splitlines() == [
+        "0",
+        "1",
+        "2",
+        "2",
+        "3",
+    ]
+
+
+def test_metrics_are_typed_and_resolve_sample_lineage(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ANYDATASET_HOME", str(tmp_path / "home"))
+    decisions = FilterRule("metric-even", _metric_factory).bind(
+        dataset_factory=_RowsFactory((10, 11), "metric-rows"),
+        metrics=True,
+    )
+    _complete(decisions, device="cpu", write_workers=0)
+
+    assert list(decisions.iter_metrics()) == [
+        DecisionRecord(
+            "metric-rows:10",
+            "accept",
+            {"tags": ["even"], "value": 10},
+        ),
+        DecisionRecord(
+            "metric-rows:11",
+            "reject",
+            {"tags": ["odd"], "value": 11},
+        ),
+    ]
+
+
+def test_metrics_require_decisions_and_json_values(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ANYDATASET_HOME", str(tmp_path / "home"))
+    missing = FilterRule("missing-metrics", lambda: lambda _sample: True).bind(
+        dataset_factory=_RowsFactory((0,), "missing-metrics"),
+        metrics=True,
+    )
+    with pytest.raises(TypeError, match="FilterDecision"):
+        missing.produce(device="cpu", write_workers=0)
+
+    invalid = FilterRule(
+        "invalid-metrics",
+        lambda: lambda _sample: FilterDecision(True, {"score": float("nan")}),
+    ).bind(
+        dataset_factory=_RowsFactory((0,), "invalid-metrics"),
+        metrics=True,
+    )
+    with pytest.raises(ValueError, match="NaN or infinity"):
+        invalid.produce(device="cpu", write_workers=0)
+
+
+def test_loader_workers_cover_every_sample(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ANYDATASET_HOME", str(tmp_path / "home"))
+    decisions = FilterRule("loader-workers", _mod_three_factory).bind(
+        dataset_factory=_RowsFactory(tuple(range(10)), "loader-workers"),
+        labels=("zero", "one", "two"),
+    )
+
+    status = _complete(
+        decisions,
+        device="cpu",
+        batch_size=3,
+        num_workers=2,
+        write_workers=0,
+    )
+
+    assert status.completed_samples == 10
+    assert sum(status.counts.values()) == 10
+
+
+def test_parallel_devices_cover_tail_samples(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ANYDATASET_HOME", str(tmp_path / "home"))
+    decisions = FilterRule("parallel-tail", _mod_three_factory).bind(
+        dataset_factory=_RowsFactory(tuple(range(7)), "parallel-tail"),
+        labels=("zero", "one", "two"),
+    )
+
+    status = _complete(
+        decisions,
+        device=("cpu:0", "cpu:1"),
+        batch_size=2,
+        write_workers=0,
+        runtime=Runtime(process_start_method="spawn"),
+    )
+
+    assert status.counts == {"one": 2, "two": 2, "zero": 3}
+
+
+def test_partition_storage_keeps_lazy_sorted_selection(tmp_path: Path) -> None:
+    writer = PartitionWriter(tmp_path, max_shard_samples=2)
+    writer.write_partitions({"even": (0, 2, 4), "odd": (1, 3, 5)})
+    writer.close()
+    (tmp_path / ".ready").write_text("ready\n", encoding="utf-8")
+
+    partitions = read_partitions(tmp_path)
+    assert tuple(partitions["even"]) == (0, 2, 4)
+    assert tuple(merged_index((partitions["even"], partitions["odd"]))) == tuple(
+        range(6)
+    )
+
+
+def test_metrics_storage_round_trips_validated_rows(tmp_path: Path) -> None:
+    writer = MetricsWriter(tmp_path, max_shard_samples=1)
+    writer.write_rows(
+        (
+            _FilterMetricsRow(0, "accept", {"score": 1}),
+            _FilterMetricsRow(1, "reject", {"score": 0}),
+        )
+    )
+    writer.close()
+
+    assert list(read_metrics(tmp_path)) == [
+        {"index": 0, "label": "accept", "metrics": {"score": 1}},
+        {"index": 1, "label": "reject", "metrics": {"score": 0}},
+    ]
+
+
+def test_resume_indexes_remain_compact_and_complete(tmp_path: Path) -> None:
+    path = prepare_filter_resume_dir(
+        tmp_path / "cache",
+        {"sample_count": 4},
+        metrics=False,
+    )
+    write_filter_fragment(
+        path,
+        (0, 2),
+        _FilterChunk(partitions={"accept": (0, 2)}, metrics=()),
+    )
+    write_filter_fragment(
+        path,
+        (1, 3),
+        _FilterChunk(partitions={"reject": (1, 3)}, metrics=()),
+    )
+
+    completed = completed_filter_indexes(path, expected=4)
+    assert isinstance(completed, CompactIndexes)
+    assert tuple(completed) == (0, 1, 2, 3)
+
+
+def test_map_style_default_shuffle_stays_available() -> None:
+    rows = _Rows((0, 1, 2), "shuffle")
+
+    groups: Iterator[Sequence[int]] = rows._shuffle(
+        shuffle=False,
+        seed=0,
+        epoch=0,
+        num_replicas=1,
+        rank=0,
+    )
+
+    assert tuple(tuple(group) for group in groups) == ((0, 1, 2),)

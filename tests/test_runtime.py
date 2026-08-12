@@ -1,11 +1,20 @@
 from __future__ import annotations
 
 import unittest
+from unittest.mock import patch
 
-from anydataset.runtime import Runtime
+from anydataset.runtime import Runtime, resolve_devices
 
 
 class RuntimeTest(unittest.TestCase):
+    def test_resolve_devices_freezes_auto_to_visible_cuda_devices(self):
+        with patch("anydataset._runtime.devices._cuda_device_count", return_value=2):
+            self.assertEqual(resolve_devices("auto"), ("cuda:0", "cuda:1"))
+
+    def test_resolve_devices_auto_falls_back_to_cpu(self):
+        with patch("anydataset._runtime.devices._cuda_device_count", return_value=0):
+            self.assertEqual(resolve_devices("auto"), ("cpu",))
+
     def test_auto_start_methods_keep_local_spawn(self):
         runtime = Runtime()
 

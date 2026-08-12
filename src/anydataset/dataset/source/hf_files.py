@@ -9,7 +9,7 @@ from urllib.parse import quote, urlsplit, urlunsplit
 from urllib.request import Request, urlopen
 
 from ..._runtime.sharding import iter_map_style_shard
-from ...cache import FileLock
+from ..._io.locking import FileLock
 from ...types import Spec
 from .protocol import _validate_load_options
 

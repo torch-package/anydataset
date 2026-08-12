@@ -1,0 +1,136 @@
+# Migrating to anydataset 2.0
+
+anydataset 2.0 removes overlapping public entrances and task-specific wrappers.
+The release is intentionally breaking at the Python API boundary. It does not
+silently add compatibility aliases for the removed names.
+
+## Compatibility boundary
+
+The 2.0 Python API cleanup does not change the canonical `Sample` mapping, enum
+values, `Spec` identity, stable sample IDs, translation identities, or the
+canonical store schema. Existing store migration and legacy-read policies still
+apply according to the store's own schema version. A Python major-version bump
+does not authorize rewriting or relabeling persisted data.
+
+Private filter catalogs, materialization catalogs, process messages, and cache
+paths are implementation details. Applications should reopen them through the
+public workflow that owns them rather than retaining private paths or handles.
+
+## Public API changes
+
+| Before 2.0 | 2.0 | Migration |
+| --- | --- | --- |
+| `resolve_dataset(...)` | `resolve_spec(...)` | The function returns a physical `Spec`, not a parsed dataset. |
+| Concrete classes from `anydataset.dataset.source` | `Source`, `Spec`, source shorthands, or `register_source(...)` | Concrete built-in source implementations are registry details. |
+| `Batch` | `SchemaBatch` | `collate_fn(schema)` still constructs the generic schema-driven batch. |
+| `batch.field_lengths(...)` or public `field_lengths(...)` | `batch.lengths(field)` | Length derivation belongs to `SchemaBatch`. |
+| `dataset.dataloader(...)` | `dataset.loading(...).costs(...).batching(...).runtime(...).build()` | `LoadingPlan` is the only public DataLoader configuration entrance. |
+| loading preset `remote_audio` | `locality_aware` | The policy is payload-agnostic and still requires explicit costs. |
+| `IndexSelection(dataset, indices)` as a dataset wrapper | `IndexSelection(DatasetUniverse(dataset), indices)` plus `universe.select(selection)` | `IndexSelection` now represents membership; `SelectionView` remains the selected dataset. |
+| `Morphology`, `build_toy_*`, and `speech_grid_batch(...)` | `AudioBatch`, `SpeechBatch`, `SpeechGridBatch`, `SpeechGridView`, and their collators | Test builders and intermediate grid representations are not public API. |
+| `FilteredDataset` and `select_by(...)` | `DecisionView.select(...).open()` | All selected datasets use `SelectionView`. |
+| `FilterRule.apply_with_report()` and `FilterApply*` values | `FilterRule.apply()` or `bind()` / `produce()` / `open()` | `produce()` returns `DecisionStatus`; structured logs own operational diagnostics. |
+| `cleanup_filter_generations(path)` | No public replacement | Generation paths and cleanup are private publication details. |
+| `QualityRule` | `FilterPredicate` for the callable contract; `quality.Rule` for named quality composition | Filtering owns predicate execution, while quality owns rule policy. |
+| `TranslationMaterializer` and store-level translation schema helpers | `machine_translation(...)` or a configured `SampleMaterializer` | Translation is a workflow; store exposes only generic materialization modes. |
+
+`anydataset.filter` also adds `FilterPipeline`, `FilterStage`,
+`BoundFilterPipeline`, and `DecisionRecord`. `anydataset.store` adds reusable
+materialized-view binding and item-metadata patch contracts. Provider additions
+include pinned audio-tokenizer bindings and waveform-to-file composition.
+
+## Loading migration
+
+Before:
+
+```python
+loader = dataset.dataloader(
+    costs=costs,
+    max_batch_memory=64_000,
+    shuffle=True,
+    collate_fn=collate,
+    num_workers=4,
+)
+```
+
+After:
+
+```python
+loader = (
+    dataset.loading("cost_aware")
+    .costs(costs, max_batch_memory=64_000)
+    .batching(shuffle=True)
+    .runtime(collate_fn=collate, num_workers=4)
+    .build()
+)
+```
+
+For shard-local planning, use `dataset.loading("locality_aware")` and provide
+explicit costs. Unit-cost loading starts with `dataset.loading()` and sets
+`batch_size` through `.batching(...)`.
+
+## Filtering migration
+
+Before:
+
+```python
+applied = rule.apply_with_report(dataset_factory=dataset_factory, device="cpu")
+filtered = applied.dataset.select_by("accept")
+report = applied.report
+```
+
+After, for the blocking case:
+
+```python
+selected = rule.apply(
+    dataset_factory=dataset_factory,
+    labels="accept",
+    device="cpu",
+)
+```
+
+After, when status, metrics, or incremental publication is needed:
+
+```python
+decisions = rule.bind(
+    dataset_factory=dataset_factory,
+    labels="accept",
+    metrics=True,
+)
+status = decisions.produce(device="cpu")
+selected = decisions.open()
+records = tuple(decisions.iter_metrics())
+```
+
+`DecisionStatus.counts` describes every label in one published-prefix
+observation. `DecisionRecord` carries stable `sample_id`, label, and JSON metrics.
+Neither API exposes physical generation paths.
+
+For multiple published rules, use `FilterPipeline`. Record `metrics=True` on
+the stages whose catalogs were produced with metrics, then pass the same shared
+`input_id` and `max_new_samples` when opening the pipeline. The pipeline is a
+read-only intersection; produce each stage explicitly through its own
+`DecisionView` before opening it.
+
+## Source and preset migration
+
+Import only the source extension contracts:
+
+```python
+from anydataset import Source, Spec, register_source, resolve_spec
+from anydataset.dataset.source import DatasetSource, ShardingSource
+```
+
+Use `CommonVoice(languages=...)`; the `language` and `langs` aliases are removed.
+Use `WMT19(source_lang=..., target_lang=...)` and `Fleurs(locale=...)`. Preset-owned
+physical options such as `config_name` cannot be overridden through untyped load
+options; construct a raw `Spec` when intentionally bypassing a preset contract.
+
+## Release checklist
+
+1. Replace removed imports and loader calls.
+2. Stop retaining filter cache paths or apply-report objects.
+3. Confirm custom sources use `register_source(...)` and stable source keys.
+4. Run application tests against `SchemaBatch` and the new selection model.
+5. Validate persisted stores with the existing store integrity and migration
+   tools; do not infer a physical schema migration from the package version.

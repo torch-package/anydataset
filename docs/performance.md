@@ -20,8 +20,8 @@
   `write_workers`、`write_prefetch`、materializer 的 `fragment_samples`、filter 的
   `commit_samples` 或 `num_shards`，并把
   依赖具体数据集、存储和 GPU 的 benchmark 结论留在对应项目文档中。
-- 默认用户数据集以 map-style 为主。`StoreDataset`、`FilteredDataset` 这类默认
-  map-style shard 语义的 materializer/filter 热路径会使用 map-style indexed
+- 默认用户数据集以 map-style 为主。`StoreDataset`、`SelectionView` 这类默认
+  map-style 语义的 materializer/filter 热路径会使用 map-style indexed
   loader；`AnyDataset` 仍优先保留 source-aware `iter_shard` 路径，避免把顺序
   source 退化成随机访问。`tsv` 和 `sharded_csv` prepare 后使用按源文件生成的
   Parquet cache，因此也走 map-style indexed loader。

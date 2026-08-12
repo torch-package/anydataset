@@ -11,7 +11,8 @@ from typing import Any, Literal, cast
 
 from .._io.files import StatFingerprint as _StatFingerprint
 from .._io.files import atomic_write_bytes, stat_fingerprint
-from ..cache import FileLock, anydataset_home
+from .._io.locking import FileLock
+from ..cache import anydataset_home
 from ..dataset.abc import MapStyleABC
 from ..dataset._shuffle import shuffle_index_groups
 from ..types import item
@@ -417,6 +418,7 @@ def read_store_dataset(
             root,
             count=manifest.sample_count,
             row_groups=row_groups,
+            fingerprint=fingerprint,
             manifest_cache=manifest_cache,
         )
 

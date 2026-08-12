@@ -73,7 +73,8 @@ def test_open_live_reuses_decisions_across_resolved_prefix(
         "resolved-prefix",
         lambda: lambda sample: _value(sample) % 2 == 0,
     ).bind(dataset_factory=lambda: _GrowingRows(state))
-    assert view.produce(device="cpu", write_workers=0).complete
+    status = view.produce(device="cpu", write_workers=0)
+    assert status.completed_samples == status.total_samples
 
     state.segment_reads = 0
     live = view.open_live()

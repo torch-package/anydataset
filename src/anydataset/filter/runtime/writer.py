@@ -27,8 +27,8 @@ from ..cache.resume import (
 )
 from ..cache.storage import MetricsWriter, PartitionWriter
 from ..types import (
-    DatasetFactory,
     FilterChunkObserver,
+    _DatasetFactory,
     _Rule,
     _FilterChunk,
     _FilterMetricsRow,
@@ -210,7 +210,7 @@ def write_partitions(
     write_prefetch: int | None,
     worker_timeout: float | None,
     runtime: Runtime,
-    dataset_factory: DatasetFactory,
+    dataset_factory: _DatasetFactory,
     chunk_observer: FilterChunkObserver | None = None,
 ) -> None:
     resume_dir = prepare_filter_resume_dir(cache_path, metadata, metrics=metrics)
@@ -308,7 +308,7 @@ class _FilterResumeFragmentWriter:
     prefetch_factor: int | None
     commit_samples: int
     runtime: Runtime
-    dataset_factory: DatasetFactory
+    dataset_factory: _DatasetFactory
     completed: Collection[int]
     missing: Sequence[int]
     worker_timeout: float | None
@@ -500,8 +500,8 @@ def filter_chunk_indexes(chunk: _FilterChunk) -> tuple[int, ...]:
 
 
 def parallel_dataset_factory(
-    factory: DatasetFactory, runtime: Runtime
-) -> DatasetFactory:
+    factory: _DatasetFactory, runtime: Runtime
+) -> _DatasetFactory:
     validate_process_value(
         "dataset_factory",
         factory,

@@ -4,25 +4,22 @@ from .abc import (
     AnyDataset,
     DatasetGrowth,
     IterableAnyDataset,
+    LiveMapStyleABC,
     MapStyleABC,
 )
 from .batching import CostBatching
-from .collate import Batch, FieldGroup, FieldRef, collate_fn, field_lengths
+from .collate import FieldGroup, FieldRef, SchemaBatch, collate_fn
+from .index_view import OrderedIndexView
 from .loading import LoadingPlan
 from .morphology import (
     AudioBatch,
-    Morphology,
     SpeechBatch,
     SpeechGridBatch,
     SpeechGridView,
     audio_collate,
-    build_toy_audio_dataset,
-    build_toy_speech_dataset,
-    build_toy_speech_grid,
     load_audio_file,
     prepare_audio,
     speech_collate,
-    speech_grid_batch,
     speech_grid_collate,
 )
 from .selection import IndexSelection
@@ -39,7 +36,6 @@ __all__ = [
     "AppendOnlyMapStyleABC",
     "AnyDataset",
     "AudioBatch",
-    "Batch",
     "CostBatching",
     "DatasetUniverse",
     "DatasetGrowth",
@@ -50,9 +46,11 @@ __all__ = [
     "IndexSelection",
     "IndexIdentity",
     "LoadingPlan",
+    "LiveMapStyleABC",
     "MapStyleABC",
-    "Morphology",
+    "OrderedIndexView",
     "SampleIdentity",
+    "SchemaBatch",
     "Selection",
     "SelectionView",
     "DatasetSegment",
@@ -64,14 +62,9 @@ __all__ = [
     "UnknownDecisionError",
     "UniverseIdentity",
     "audio_collate",
-    "build_toy_audio_dataset",
-    "build_toy_speech_dataset",
-    "build_toy_speech_grid",
     "collate_fn",
-    "field_lengths",
     "load_audio_file",
     "prepare_audio",
     "speech_collate",
-    "speech_grid_batch",
     "speech_grid_collate",
 ]

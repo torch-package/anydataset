@@ -55,9 +55,9 @@ def test_decision_windows_publish_and_pin_committed_prefix(
     )
     first = decisions.open()
 
-    assert first_status.expected_samples == 5
+    assert first_status.total_samples == 5
     assert first_status.completed_samples == 2
-    assert first_status.pending_samples == 3
+    assert first_status.total_samples - first_status.completed_samples == 3
     assert [_value(first[index]) for index in range(len(first))] == [0, 1]
     assert not first.sealed
     assert calls == [0, 1]
@@ -72,7 +72,7 @@ def test_decision_windows_publish_and_pin_committed_prefix(
 
     assert len(first) == 2
     assert second_status.completed_samples == 4
-    assert second_status.pending_samples == 1
+    assert second_status.total_samples - second_status.completed_samples == 1
     assert [_value(second[index]) for index in range(len(second))] == [0, 1, 2, 3]
     assert not second.sealed
     assert calls == [0, 1, 2, 3]
@@ -85,7 +85,7 @@ def test_decision_windows_publish_and_pin_committed_prefix(
     )
     final = decisions.open()
 
-    assert final_status.complete
+    assert final_status.completed_samples == final_status.total_samples
     assert final_status.completed_samples == 5
     assert [_value(final[index]) for index in range(len(final))] == [0, 1, 2, 3, 4]
     assert final.sealed

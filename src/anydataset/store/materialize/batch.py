@@ -10,7 +10,7 @@ from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, S
 from typing import Any
 
 from ..._runtime.oom import OomCallback, iter_resilient_batch_outputs
-from ...dataset.collate import Batch, collate_fn
+from ...dataset.collate import SchemaBatch, collate_fn
 from ...types.item import Item, Modality, Requirement, Role, Sample
 from ...view import BatchOutput
 from .modality import modality_inputs, role_items, with_modality_view
@@ -227,7 +227,7 @@ def _sorted_refs(
 
 def _call_batch(
     provider: BatchProviderLike,
-    batch: Batch,
+    batch: SchemaBatch,
 ) -> BatchOutput:
     try:
         call_batch = provider.call_batch

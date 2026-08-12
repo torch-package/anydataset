@@ -36,6 +36,9 @@ The server process and the dataset-wide outer workers are separate concerns:
   does not start an outer device worker.
 - Multiple resolved devices start one outer worker per device using
   `Runtime.process_start_method`, which defaults to `spawn`.
+- A CUDA provider server inherits only its assigned physical device and receives
+  process-local `cuda:0`; its original device string remains the remote routing
+  key.
 - `num_workers` controls the DataLoader readers inside the calling process or
   each outer device worker. Their `auto` start method is `spawn` with or without
   a server declaration.
@@ -221,7 +224,8 @@ transport boundary.
 For multiple devices, start one server per device and provide every exact
 device-to-address mapping to the remote factory. `RemoteProviderFactory`
 receives the device directly. `RemoteFilterFactory` obtains it from
-`ANYDATASET_FILTER_DEVICE`.
+`ANYDATASET_FILTER_DEVICE`. These routing keys use the caller's logical device
+names even though each CUDA server loads its provider on local `cuda:0`.
 
 ## Serialization Boundary
 
@@ -230,7 +234,7 @@ The following values must be picklable:
 - `ProviderServer.provider_factory` when the server uses `spawn`.
 - Dataset, provider, and predicate factories sent to multi-device outer workers.
 - Every IPC request and response, including canonical `Sample` mappings,
-  provider view mappings, `Batch` objects, filter decisions, and provider
+  provider view mappings, `SchemaBatch` objects, filter decisions, and provider
   outputs.
 
 Define factories as module-level functions or callable classes. Do not use
@@ -247,14 +251,20 @@ given request, or own any retry-sensitive state explicitly.
 
 Use `ProviderServer` as a context manager when possible. `start()` spawns the
 process and waits for a successful readiness ping until `startup_timeout`.
-`stop()` sends the close command, waits up to `shutdown_timeout`, and terminates
-the process if it does not exit. Calling `start()` twice is an error; calling
-`stop()` on a stopped server is harmless.
+`stop()` sends the close command asynchronously, waits up to `shutdown_timeout`,
+and terminates the process if it does not exit. The timeout therefore still
+applies when another client has a blocked or long-running provider call.
+Calling `start()` twice is an error; calling `stop()` on a stopped server is
+harmless.
 
-The server constructs one provider instance and reuses it until shutdown.
-Calling `RemoteProvider.close()` or `RemoteFilterPredicate.close()` sends the
-same service-wide close command, so do not call proxy `close()` when a
-`ProviderServer` context owns the lifecycle.
+The server constructs one provider instance and reuses it until shutdown. The
+remote provider and filter proxies do not own that service lifecycle: closing a
+bounded materializer or filter request cannot stop the caller-managed server.
+`ProviderServer.stop()` sends the service-wide close command, and graceful
+server shutdown closes the underlying provider exactly once when it exposes
+`close()`. Forced termination after the timeout cannot guarantee provider-level
+cleanup, so providers must not rely on `close()` as their only durable commit
+boundary.
 
 Provider and predicate exceptions are returned as `RemoteProviderError` with
 the remote exception type, message, and traceback. The server remains available
