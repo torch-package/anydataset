@@ -10,7 +10,7 @@ import pytest
 
 from anydataset import AnyDataset
 from anydataset.store import DatasetWriter, StoreInfo, inspect_store
-from anydataset.types import Modality, Role, TextItem, TextView
+from anydataset.types import AudioView, Modality, Role, TextItem, TextView
 
 
 def _write_text_store(root: Path) -> None:
@@ -82,6 +82,13 @@ def test_inspect_store_reports_published_views(tmp_path: Path) -> None:
 
     assert info.sample_count == 1
     assert info.views == ((Role.DEFAULT, Modality.TEXT, TextView.TEXT),)
+
+
+def test_inspect_store_preserves_manifest_dataset_id_contract(tmp_path: Path) -> None:
+    root = tmp_path / "store"
+    DatasetWriter(root, dataset_id="").write([])
+
+    assert inspect_store(root).dataset_id == ""
 
 
 def test_store_info_fields_are_immutable(tmp_path: Path) -> None:
@@ -159,6 +166,47 @@ def test_inspect_store_rejects_invalid_manifest_values(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="sample_count"):
         inspect_store(root)
+
+
+def test_inspect_store_rejects_sample_manifest_count_mismatch(tmp_path: Path) -> None:
+    root = tmp_path / "store"
+    DatasetWriter(root, dataset_id="toy-store").write([])
+    manifest = _read_manifest(root)
+    manifest["sample_count"] = 1
+    _write_manifest(root, manifest)
+
+    with pytest.raises(ValueError, match="row count must match"):
+        inspect_store(root)
+
+
+def test_store_info_reuses_manifest_and_view_contracts(tmp_path: Path) -> None:
+    root = tmp_path / "store"
+    with pytest.raises(ValueError, match="expected 2 or 3"):
+        StoreInfo(root, "toy-store", None, 0, 999, {}, ())
+    with pytest.raises(ValueError, match="unsupported field"):
+        StoreInfo(root, "toy-store", None, 0, 3, {"unexpected": "value"}, ())
+    with pytest.raises(TypeError, match="audio view enum"):
+        StoreInfo(
+            root,
+            "toy-store",
+            None,
+            0,
+            3,
+            {},
+            ((Role.DEFAULT, Modality.AUDIO, TextView.TEXT),),
+        )
+
+
+def test_store_info_orders_views_and_rejects_duplicates(tmp_path: Path) -> None:
+    root = tmp_path / "store"
+    text = (Role.DEFAULT, Modality.TEXT, TextView.TEXT)
+    audio = (Role.DEFAULT, Modality.AUDIO, AudioView.WAVEFORM)
+
+    info = StoreInfo(root, "toy-store", None, 0, 3, {}, (text, audio))
+    assert info.views == (audio, text)
+
+    with pytest.raises(ValueError, match="must not contain duplicates"):
+        StoreInfo(root, "toy-store", None, 0, 3, {}, (text, text))
 
 
 def test_inspect_store_rejects_an_unpublished_view(tmp_path: Path) -> None:
