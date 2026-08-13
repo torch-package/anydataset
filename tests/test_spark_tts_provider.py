@@ -147,3 +147,53 @@ def test_spark_provider_rejects_missing_reference_role(monkeypatch) -> None:
         assert "reference_role" in str(exc)
     else:
         raise AssertionError("missing reference_role must fail")
+
+
+def test_spark_provider_accepts_call_local_prompt_text(monkeypatch) -> None:
+    class FakeDirectSparkTTS:
+        loaded: ClassVar[FakeDirectSparkTTS | None] = None
+
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, str]] = []
+            type(self).loaded = self
+
+        @classmethod
+        def from_pretrained(
+            cls,
+            *_args: object,
+            **_kwargs: object,
+        ) -> FakeDirectSparkTTS:
+            return cls()
+
+        def synthesize(
+            self,
+            text: str,
+            options: TTSOptions,
+            *,
+            reference_audio: Any,
+        ) -> SimpleNamespace:
+            del reference_audio
+            prompt_text = cast(str, options.prompt_text)
+            self.calls.append((text, prompt_text))
+            return SimpleNamespace(
+                waveform=torch.tensor([[1.0]]),
+                sample_rate=16_000,
+                duration=1 / 16_000,
+            )
+
+    monkeypatch.setattr(spark_module, "SparkTTS", FakeDirectSparkTTS)
+    provider = SparkTTSProvider(prompt_text="default prompt", device="cpu")
+
+    output = provider.synthesize(
+        {
+            TextView.TEXT: "target",
+            AudioView.WAVEFORM: (torch.tensor([[1.0, 2.0]]), 16_000),
+        },
+        prompt_text="call prompt",
+    )
+
+    backend = FakeDirectSparkTTS.loaded
+    assert backend is not None
+    assert backend.calls == [("target", "call prompt")]
+    assert provider.prompt_text == "default prompt"
+    assert isinstance(output, AudioItem)

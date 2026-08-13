@@ -18,6 +18,7 @@ from typing import Any, cast
 
 from ..types import AudioItem, AudioMeta, AudioView, Modality, Role, Sample
 from ._identity import SampleIdentity
+from ._segment import DatasetSegment, GrowingSegmentPartitioned
 from .abc import DatasetGrowth, MapStyleABC
 from .morphology import AudioLoader, load_audio_file, prepare_audio
 
@@ -186,6 +187,20 @@ class NamespacedConcatDataset(MapStyleABC):
 class AudioWaveformView(MapStyleABC):
     """Lazily replace selected audio FILE views with canonical waveforms."""
 
+    def __new__(
+        cls,
+        dataset: MapStyleABC,
+        roles: Sequence[Role],
+        **kwargs: Any,
+    ) -> AudioWaveformView:
+        del roles, kwargs
+        resolved = (
+            _GrowingAudioWaveformView
+            if cls is AudioWaveformView and isinstance(dataset, GrowingSegmentPartitioned)
+            else cls
+        )
+        return object.__new__(resolved)
+
     def __init__(
         self,
         dataset: MapStyleABC,
@@ -225,6 +240,21 @@ class AudioWaveformView(MapStyleABC):
         self._trim_to_duration = trim_to_duration
         self._audio_loader = audio_loader
         self._closed = False
+
+    def __getnewargs_ex__(
+        self,
+    ) -> tuple[tuple[MapStyleABC, tuple[Role, ...]], dict[str, Any]]:
+        """Recreate the dynamic view subtype when workers unpickle this view."""
+
+        return (
+            (self._dataset, self._roles),
+            {
+                "sample_rate": self._sample_rate,
+                "channels": self._channels,
+                "trim_to_duration": self._trim_to_duration,
+                "audio_loader": self._audio_loader,
+            },
+        )
 
     @property
     def dataset(self) -> MapStyleABC:
@@ -374,6 +404,94 @@ class AudioWaveformView(MapStyleABC):
     def _ensure_open(self) -> None:
         if self._closed:
             raise RuntimeError("AudioWaveformView is closed.")
+
+
+class _GrowingAudioWaveformView(AudioWaveformView):
+    """Preserve an append-only source catalog through waveform decoding."""
+
+    @property
+    def follows_segment_growth(self) -> bool:
+        source = cast(GrowingSegmentPartitioned, self.dataset)
+        value = source.follows_segment_growth
+        if type(value) is not bool:
+            raise TypeError("dataset follows_segment_growth must be a boolean.")
+        return value
+
+    @property
+    def segments(self) -> tuple[DatasetSegment, ...]:
+        source = cast(GrowingSegmentPartitioned, self.dataset)
+        return tuple(
+            DatasetSegment(
+                segment_id=segment.segment_id,
+                start=segment.start,
+                sample_count=segment.sample_count,
+                dataset=_AudioWaveformSegment(self, segment.dataset),
+            )
+            for segment in source.segments
+        )
+
+    def segment_catalog_id(self) -> str | None:
+        identity = getattr(self.dataset, "segment_catalog_id", None)
+        if not callable(identity):
+            return None
+        value = identity()
+        if value is not None and (not isinstance(value, str) or not value):
+            raise ValueError(
+                "segment_catalog_id() must return a non-empty string or None."
+            )
+        return value
+
+
+class _AudioWaveformSegment(MapStyleABC):
+    """One non-owning decoded view over an immutable source segment."""
+
+    def __init__(
+        self,
+        view: AudioWaveformView,
+        dataset: MapStyleABC,
+    ) -> None:
+        if not isinstance(view, AudioWaveformView):
+            raise TypeError("waveform segment view must be an AudioWaveformView.")
+        if not isinstance(dataset, MapStyleABC):
+            raise TypeError("waveform segment dataset must be a MapStyleABC.")
+        if not isinstance(dataset, SampleIdentity):
+            raise TypeError("waveform segment dataset must provide sample_id().")
+        self._view = view
+        self._dataset = dataset
+
+    def __len__(self) -> int:
+        return len(self._dataset)
+
+    def __getitem__(self, index: int) -> Sample:
+        return self._view._transform(self._dataset[_position(index, len(self))])
+
+    def __getitems__(self, indexes: Sequence[int]) -> list[Sample]:
+        positions = tuple(_position(index, len(self)) for index in indexes)
+        getitems = getattr(self._dataset, "__getitems__", None)
+        if callable(getitems):
+            values = getitems(positions)
+            if not isinstance(values, Sequence):
+                raise TypeError("segment dataset batch read must return a sequence.")
+            samples = list(cast(Sequence[Sample], values))
+        else:
+            samples = [self._dataset[index] for index in positions]
+        if len(samples) != len(positions):
+            raise ValueError("segment dataset batch read returned the wrong sample count.")
+        return [self._view._transform(sample) for sample in samples]
+
+    def sample_id(self, index: int) -> str:
+        value = cast(SampleIdentity, self._dataset).sample_id(
+            _position(index, len(self))
+        )
+        if not isinstance(value, str) or not value:
+            raise ValueError("segment sample_id() must return a non-empty string.")
+        return value
+
+    def global_index(self, index: int) -> int:
+        return _position(index, len(self))
+
+    def cost_row(self, index: int) -> Any:
+        return self._dataset.cost_row(_position(index, len(self)))
 
 
 def _waveform_channels(waveform: Any) -> int:

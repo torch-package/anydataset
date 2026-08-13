@@ -1,13 +1,20 @@
 from __future__ import annotations
 
 from collections.abc import Iterator, Sequence
+from pathlib import Path
+import pickle
 
 import pytest
 import torch
 
-from anydataset.dataset import AudioWaveformView, NamespacedConcatDataset
+from anydataset.dataset import (
+    AudioWaveformView,
+    DatasetSegment,
+    NamespacedConcatDataset,
+)
 from anydataset.dataset.abc import DatasetGrowth, MapStyleABC
 from anydataset.dataset.morphology.utterance import AudioSource
+from anydataset.filter import FilterRule
 from anydataset.types import (
     AudioItem,
     AudioMeta,
@@ -88,6 +95,61 @@ class _GrowingDataset(_Dataset):
 
     def wait_until(self, count: int, *, timeout: float | None = None) -> None:
         self.waited = (count, timeout)
+
+
+class _GrowingAudioDataset(MapStyleABC):
+    def __init__(self) -> None:
+        self._segments: list[tuple[str, _Dataset]] = []
+        self._sealed = False
+
+    @property
+    def follows_segment_growth(self) -> bool:
+        return True
+
+    @property
+    def segments(self) -> tuple[DatasetSegment, ...]:
+        start = 0
+        output: list[DatasetSegment] = []
+        for segment_id, dataset in self._segments:
+            output.append(DatasetSegment(segment_id, start, len(dataset), dataset))
+            start += len(dataset)
+        return tuple(output)
+
+    @property
+    def sealed(self) -> bool:
+        return self._sealed
+
+    def append(self, segment_id: str, sample_ids: Sequence[str]) -> None:
+        self._segments.append((segment_id, _Dataset(sample_ids)))
+
+    def __len__(self) -> int:
+        return sum(len(dataset) for _segment_id, dataset in self._segments)
+
+    def __getitem__(self, index: int) -> Sample:
+        _segment_id, dataset, position = self._locate(index)
+        return dataset[position]
+
+    def sample_id(self, index: int) -> str:
+        _segment_id, dataset, position = self._locate(index)
+        return dataset.sample_id(position)
+
+    def cost_row(self, index: int) -> tuple[str, int]:
+        _segment_id, dataset, position = self._locate(index)
+        return dataset.cost_row(position)
+
+    def universe_id(self) -> str:
+        return "growing-audio"
+
+    def segment_catalog_id(self) -> str:
+        return "growing-audio-catalog"
+
+    def _locate(self, index: int) -> tuple[str, _Dataset, int]:
+        position = index
+        for segment_id, dataset in self._segments:
+            if position < len(dataset):
+                return segment_id, dataset, position
+            position -= len(dataset)
+        raise IndexError(index)
 
 
 def test_namespaced_concat_routes_payload_batch_identity_cost_and_close() -> None:
@@ -209,6 +271,77 @@ def test_audio_waveform_view_batch_reads_and_keeps_existing_waveform() -> None:
         audio = sample[Role.SOURCE, Modality.AUDIO]
         assert isinstance(audio, AudioItem)
         assert audio.waveform() == (waveform, 24_000)
+
+
+def test_audio_waveform_view_pickles_ordinary_and_growing_sources() -> None:
+    ordinary = AudioWaveformView(_Dataset(("row-0",)), (Role.SOURCE,))
+    restored = pickle.loads(pickle.dumps(ordinary))
+
+    assert type(restored) is AudioWaveformView
+    assert restored.sample_id(0) == "row-0"
+
+    growing_source = _GrowingAudioDataset()
+    growing_source.append("first", ("row-0",))
+    growing = AudioWaveformView(growing_source, (Role.SOURCE,))
+    restored_growing = pickle.loads(pickle.dumps(growing))
+
+    assert restored_growing.follows_segment_growth
+    assert [segment.segment_id for segment in restored_growing.segments] == ["first"]
+
+
+def test_audio_waveform_view_preserves_growing_segments_for_decisions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ANYDATASET_HOME", str(tmp_path / "home"))
+    source = _GrowingAudioDataset()
+    source.append("first", ("row-0", "row-1"))
+
+    def dataset_factory() -> AudioWaveformView:
+        return AudioWaveformView(
+            source,
+            (Role.SOURCE,),
+            audio_loader=lambda _payload: (torch.zeros(1, 4), 16),
+        )
+
+    view = FilterRule("growing-waveform", lambda: lambda _sample: True).bind(
+        dataset_factory=dataset_factory,
+        input_id="growing-waveform-input",
+    )
+
+    first = view.produce(device="cpu", write_workers=0)
+
+    assert (first.total_samples, first.completed_samples) == (2, 2)
+    decoded = dataset_factory()
+    try:
+        assert decoded.follows_segment_growth
+        assert not decoded.sealed
+        assert decoded.segment_catalog_id() == "growing-audio-catalog"
+        assert [segment.segment_id for segment in decoded.segments] == ["first"]
+        # Filter fragments address rows inside each immutable decision segment.
+        assert decoded.segments[0].dataset.global_index(1) == 1
+    finally:
+        decoded.close()
+
+    source.append("second", ("row-2", "row-3"))
+    decoded = dataset_factory()
+    try:
+        assert [segment.segment_id for segment in decoded.segments] == [
+            "first",
+            "second",
+        ]
+    finally:
+        decoded.close()
+    second = view.produce(device="cpu", write_workers=0)
+
+    assert (second.total_samples, second.completed_samples) == (4, 4)
+    with view.open() as selected:
+        assert [selected.sample_id(index) for index in range(len(selected))] == [
+            "row-0",
+            "row-1",
+            "row-2",
+            "row-3",
+        ]
 
 
 def test_audio_waveform_view_validates_missing_audio_and_duration() -> None:

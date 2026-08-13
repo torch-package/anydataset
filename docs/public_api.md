@@ -325,7 +325,8 @@ These paths are intended for users extending anydataset:
   while qualifying each `sample_id()` with its branch namespace.
   `AudioWaveformView` lazily decodes selected canonical `AudioView.FILE` items
   and preserves the underlying identity, ordering, cost, and lifecycle
-  contracts.
+  contracts. Over a growing segmented source, it also preserves the
+  append-only segment catalog for downstream decision production.
 - `anydataset.dataset.view` exports the `Selection` protocol, `DecisionSet`,
   `StaticSelection`, `SelectionView`, and `UnknownDecisionError`. These types
   describe membership and ordered return-boundary intersection; they do not
