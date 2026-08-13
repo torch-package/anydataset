@@ -1,13 +1,19 @@
 from __future__ import annotations
 
+import os
+import stat
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from unittest.mock import patch
 from typing import Any
 
 import pytest
 
 from anydataset import Lang, machine_translation
+from anydataset.permissions import WritePermissions
+from anydataset._translation.execution import produce_branches
 from anydataset.dataset import (
     CostBatching,
     DatasetUniverse,
@@ -16,6 +22,8 @@ from anydataset.dataset import (
     SelectionView,
 )
 from anydataset.provider import TranslationProviderFactory
+from anydataset.runtime import Runtime
+from anydataset.store import MaterializationStatus
 from anydataset.types import Modality, Role, Sample, TextItem, TextMeta, TextView
 
 
@@ -143,6 +151,55 @@ class _TargetTextLength:
         return len(_text(sample, Role.TARGET))
 
 
+@dataclass(frozen=True)
+class _BlockingTranslationBranch:
+    branch_id: str
+    qualified_id: str
+    target_language: Lang
+    started: Path
+    completed: Path
+
+    def produce(
+        self,
+        *,
+        device: Any = "cpu",
+        max_new_samples: int | None = None,
+    ) -> MaterializationStatus:
+        del device, max_new_samples
+        self.started.write_text("started")
+        time.sleep(5)
+        self.completed.write_text("completed")
+        return MaterializationStatus(
+            output_dir=self.completed.parent,
+            expected_samples=1,
+            completed_samples=1,
+        )
+
+
+@dataclass(frozen=True)
+class _FailingTranslationBranch:
+    branch_id: str
+    qualified_id: str
+    target_language: Lang
+    started: Path
+    failed: Path
+
+    def produce(
+        self,
+        *,
+        device: Any = "cpu",
+        max_new_samples: int | None = None,
+    ) -> MaterializationStatus:
+        del device, max_new_samples
+        deadline = time.monotonic() + 2
+        while not self.started.exists():
+            if time.monotonic() >= deadline:
+                raise RuntimeError("earlier branch did not start")
+            time.sleep(0.01)
+        self.failed.write_text(str(time.monotonic()))
+        raise RuntimeError("later branch failed")
+
+
 def test_source_projects_wmt_roles_and_runs_languages_concurrently(
     tmp_path: Path,
 ) -> None:
@@ -182,7 +239,7 @@ def test_source_projects_wmt_roles_and_runs_languages_concurrently(
         ("en-zh", Role.SOURCE, Lang.ZH),
     ):
         branch = source.branch(branch_id)
-        complete = branch.materializer().open(dataset_factory=branch.request_factory)
+        complete = branch.open_complete()
         selected_branch = branch.open()
         try:
             assert len(complete) == 2
@@ -205,6 +262,42 @@ def test_source_projects_wmt_roles_and_runs_languages_concurrently(
         dataset.close()
 
 
+def test_later_branch_failure_terminates_an_earlier_blocked_branch(
+    tmp_path: Path,
+) -> None:
+    started = tmp_path / "started"
+    completed = tmp_path / "completed"
+    failed = tmp_path / "failed"
+    branches = (
+        _BlockingTranslationBranch(
+            "blocked",
+            "source:blocked",
+            Lang.EN,
+            started,
+            completed,
+        ),
+        _FailingTranslationBranch(
+            "failed",
+            "source:failed",
+            Lang.JA,
+            started,
+            failed,
+        ),
+    )
+
+    with pytest.raises(RuntimeError, match="later branch failed"):
+        produce_branches(
+            branches,
+            assignments={"blocked": "cpu", "failed": "cpu"},
+            max_new_samples=None,
+            runtime=Runtime(process_start_method="spawn"),
+        )
+    returned_at = time.monotonic()
+
+    assert returned_at - float(failed.read_text()) < 2
+    assert not completed.exists()
+
+
 def test_source_accepts_an_unsupervised_default_role(tmp_path: Path) -> None:
     translations = _translations(tmp_path)
     source = translations.add_source(
@@ -225,6 +318,22 @@ def test_source_accepts_an_unsupervised_default_role(tmp_path: Path) -> None:
         assert _text(dataset[0], Role.TARGET) == "zh>en:你好:n1:cpu"
     finally:
         dataset.close()
+
+
+def test_language_assignment_maps_to_an_explicit_branch_id(tmp_path: Path) -> None:
+    wmt = _ParallelFactory((("你", "hi"),))
+    translations = _translations(tmp_path)
+    source = translations.add_source("wmt19", wmt)
+    source.lang(
+        Lang.EN,
+        from_role=Role.SOURCE,
+        into=Role.TARGET,
+        branch_id="zh-en",
+    )
+
+    status = source.produce(assignments={Lang.EN: "cpu"})
+
+    assert status["zh-en"].completed_samples == 1
 
 
 def test_source_uses_cost_aware_provider_batches(tmp_path: Path) -> None:
@@ -250,7 +359,7 @@ def test_source_uses_cost_aware_provider_batches(tmp_path: Path) -> None:
         dataset.close()
 
 
-def test_branch_passes_named_cost_and_work_metrics_to_materializer(
+def test_branch_passes_named_cost_and_work_metrics_to_binding_options(
     tmp_path: Path,
 ) -> None:
     batching = CostBatching(oldest_pending_policy="include")
@@ -267,11 +376,59 @@ def test_branch_passes_named_cost_and_work_metrics_to_materializer(
         work_metrics={"target_text_units": _TargetTextLength()},
     )
 
-    materializer = source.branch(Lang.EN).materializer()
+    expected = MaterializationStatus(
+        output_dir=tmp_path / "translations" / "sources" / "mono" / "branches" / "en",
+        expected_samples=1,
+        completed_samples=0,
+    )
+    with patch(
+        "anydataset.store.binding.SampleMaterializer"
+    ) as materializer_cls:
+        materializer_cls.return_value.status.return_value = expected
+        assert source.branch(Lang.EN).status() is expected
 
-    assert materializer.cost_name == "prompt_tokens"
-    assert materializer.cost_batching is batching
-    assert tuple(materializer.work_metrics) == ("target_text_units",)
+    kwargs = materializer_cls.call_args.kwargs
+    assert kwargs["cost_name"] == "prompt_tokens"
+    assert kwargs["cost_batching"] is batching
+    assert tuple(kwargs["work_metrics"]) == ("target_text_units",)
+
+
+def test_collection_and_branch_propagate_write_permissions(tmp_path: Path) -> None:
+    permissions = WritePermissions(file=0o664, directory=0o775)
+    cache_permissions = WritePermissions(file=0o640, directory=0o750)
+    umask = 0o077
+    output = tmp_path / "translations"
+    previous_umask = os.umask(umask)
+    try:
+        translations = machine_translation(
+            output_dir=output,
+            provider_id="translator-v1",
+            permissions=permissions,
+            cache_permissions=cache_permissions,
+            write_workers=0,
+        )
+        source = translations.add_source(
+            "mono",
+            _UnsupervisedFactory(("hello",)),
+        )
+        source.lang(Lang.EN)
+
+        expected = MaterializationStatus(
+            output_dir=output / "sources" / "mono" / "branches" / "en",
+            expected_samples=1,
+            completed_samples=0,
+        )
+        with patch("anydataset.translation.MaterializedSampleBinding") as binding:
+            binding.return_value.status.return_value = expected
+            assert source.branch(Lang.EN).status() is expected
+
+        assert binding.call_args.kwargs["permissions"] is permissions
+        assert binding.call_args.kwargs["cache_permissions"] is cache_permissions
+        assert stat.S_IMODE(output.stat().st_mode) == permissions.directory & ~umask
+        for path in (output / ".sources.lock", output / "sources.json"):
+            assert stat.S_IMODE(path.stat().st_mode) == permissions.file & ~umask
+    finally:
+        os.umask(previous_umask)
 
 
 def test_sources_must_be_finished_before_append_and_remain_frozen(
@@ -334,6 +491,31 @@ def test_catalog_can_be_rebound_in_a_later_process_configuration(
         assert _text(dataset[0], Role.TARGET) == "zh>en:你好:n1:cpu"
     finally:
         dataset.close()
+
+
+def test_catalog_can_be_read_without_provider_factory(tmp_path: Path) -> None:
+    factory = _UnsupervisedFactory(("你好",))
+    translations = _translations(tmp_path)
+    source = translations.add_source("mono", factory)
+    source.lang(Lang.EN)
+    source.produce(assignments={Lang.EN: "cpu"})
+    source.seal()
+
+    reopened = machine_translation(
+        output_dir=tmp_path / "translations",
+        staging_dir=tmp_path / "staging",
+        provider_id="translator-v1",
+        write_workers=0,
+    )
+    rebound = reopened.add_source("mono", factory)
+    rebound.lang(Lang.EN)
+    branch = rebound.branch(Lang.EN)
+
+    assert branch.status().sealed
+    with branch.open() as dataset:
+        assert _text(dataset[0], Role.TARGET) == "zh>en:你好:n1:cpu"
+    with pytest.raises(RuntimeError, match="production requires"):
+        branch.produce(device="cpu")
 
 
 def test_source_validates_languages_and_assignments(tmp_path: Path) -> None:

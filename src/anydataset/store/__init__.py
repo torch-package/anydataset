@@ -14,16 +14,22 @@ from ..view import (
     ViewProvider,
     ViewTransform,
 )
-from .materialize.materializer import (
-    MaterializationStatus,
-    ModalityMaterializer,
-    SampleMaterializer,
-    TranslationMaterializer,
-    ViewMaterializer,
-    translation_schema,
-    translation_source_schema,
+from ..permissions import WritePermissions
+from .materialize.materializer import MaterializationStatus
+from .binding import (
+    MaterializedViewAccess,
+    MaterializedModalityBinding,
+    MaterializedSampleBinding,
+    MaterializedViewBinding,
+    ViewMaterializationOptions,
 )
 from .indexes import rebuild_store_payload_indexes
+from .metadata import (
+    ItemMetadataPatch,
+    MetadataMismatch,
+    MetadataPatchSummary,
+    patch_item_metadata,
+)
 from .migration import migrate_store
 from .payload.files import StoreFilesInUseError, cleanup_store_files, lease_store_files
 from .payload.integrity import validate_store_payloads, validate_store_view_payloads
@@ -39,24 +45,28 @@ __all__ = [
     "BatchViewTransform",
     "FunctionModalityProvider",
     "FunctionViewProvider",
-    "ModalityMaterializer",
     "MaterializationStatus",
+    "MaterializedViewAccess",
+    "MaterializedModalityBinding",
+    "MaterializedSampleBinding",
+    "MaterializedViewBinding",
+    "ItemMetadataPatch",
+    "MetadataMismatch",
+    "MetadataPatchSummary",
     "StoreFilesInUseError",
     "cleanup_store_files",
     "lease_store_files",
     "migrate_store",
+    "patch_item_metadata",
     "ModalityProvider",
     "ModalityTransform",
     "Provider",
     "rebuild_store_payload_indexes",
-    "SampleMaterializer",
     "SampleProvider",
-    "TranslationMaterializer",
     "validate_store_payloads",
     "validate_store_view_payloads",
-    "ViewMaterializer",
+    "ViewMaterializationOptions",
     "ViewProvider",
     "ViewTransform",
-    "translation_schema",
-    "translation_source_schema",
+    "WritePermissions",
 ]

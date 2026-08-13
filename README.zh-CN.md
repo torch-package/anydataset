@@ -2,12 +2,12 @@
 
 [English](README.md)
 
-`anydataset` 是一个面向 PyTorch 的数据集抽象层，用来把不同来源的数据统一成同一种逻辑样本结构。数据集产出 `Sample` 映射；`Schema` 描述训练需要哪些 role、模态、视图和字段；`collate_fn(schema)` 把样本整理成可以交给 PyTorch `DataLoader` 使用的 `Batch`。
+`anydataset` 是一个面向 PyTorch 的数据集抽象层，用来把不同来源的数据统一成同一种逻辑样本结构。数据集产出 `Sample` 映射；`Schema` 描述训练需要哪些 role、模态、视图和字段；`collate_fn(schema)` 把样本整理成可以交给 PyTorch `DataLoader` 使用的 `SchemaBatch`。
 
 主流程是：
 
 ```text
-Spec/Preset -> AnyDataset/IterableAnyDataset -> Sample -> Schema -> collate_fn -> Batch
+Spec/Preset -> AnyDataset/IterableAnyDataset -> Sample -> Schema -> collate_fn -> SchemaBatch
 ```
 
 ## 安装
@@ -37,45 +37,80 @@ pip install -e '.[huggingface,audio,dev]'
 ## 快速开始
 
 使用内置数据集时，`AnyDataset.preset()` 同时提供 source 和 parser。内置 preset 全部是
-map-style：`MNIST`、`CIFAR10`、`FSD50K`、`COMMON_VOICE`、`FLEURS`、
-`LIBRISPEECH_ASR`、`ESC50`、`NSYNTH` 和 `WMT19`；`IterableAnyDataset` 只用于真正
+map-style：`MNIST`、`CIFAR10`、`FSD50K`、`COMMON_VOICE`、`COVOST2`、`FLEURS`、
+`LIBRISPEECH_ASR`、`LIBRITTS`、`ESC50`、`NSYNTH` 和 `WMT19`；`IterableAnyDataset` 只用于真正
 流式-only 的自定义 source。两个构造器都接受 `transforms=...` 做 parse 之后的
 item-level 变换。
 
 ```python
 from anydataset import AnyDataset
-from anydataset.types import AudioView, Modality, Role
+from anydataset.types import Modality, Role
 
 dataset = AnyDataset.preset("fleurs", split="validation")
 sample = dataset[0]
 
 audio = sample[Role.DEFAULT, Modality.AUDIO]
-waveform, sample_rate = audio.views[AudioView.WAVEFORM]
+waveform, sample_rate = audio.waveform()
 ```
 
 一个完整的快速数据流示例：定义 schema、规划 cost-aware 动态 batch、collate：
 
 ```python
 from anydataset import AnyDataset
-from anydataset.dataset import collate_fn
+from anydataset.dataset import SchemaBatch, collate_fn
 from anydataset.types import AudioReq, AudioView, Modality, Role
 
 dataset = AnyDataset.preset("fleurs", split="train")
-dataloader = dataset.dataloader(
-    costs=lambda row: row["frames"],
-    max_batch_memory=64_000,
-    shuffle=True,
-    collate_fn=collate_fn(
-        {
-            (Role.DEFAULT, Modality.AUDIO): AudioReq(
-                views=frozenset({AudioView.WAVEFORM}),
-            )
-        }
-    ),
-    num_workers=4,
+dataloader = (
+    dataset.loading("cost_aware")
+    .costs(lambda row: row["frames"], max_batch_memory=64_000)
+    .batching(shuffle=True)
+    .runtime(
+        collate_fn=collate_fn(
+            {
+                (Role.DEFAULT, Modality.AUDIO): AudioReq(
+                    views=frozenset({AudioView.WAVEFORM}),
+                )
+            }
+        ),
+        num_workers=4,
+    )
+    .build()
 )
-batch = next(iter(dataloader))
+batch: SchemaBatch = next(iter(dataloader))
 ```
+
+应用需要在交给子进程或机器特定路由前，把 `"auto"` 冻结为当前进程可见的具体设备时，
+使用 `anydataset.runtime.resolve_devices(...)`。该函数只解析设备名称，不占用设备，也不加载模型。
+
+## POSIX 写入权限
+
+anydataset 自己持有的写入流程统一接受一个权限值：
+
+```python
+from anydataset.store import DatasetWriter, WritePermissions
+
+permissions = WritePermissions(file=0o640, directory=0o750)
+DatasetWriter(
+    "/data/my_anydataset",
+    dataset_id="shared-store",
+    permissions=permissions,
+).write(samples)
+```
+
+显式值是流程创建文件或目录时传给创建 syscall 的 requested mode；effective mode 仍受进程
+`umask`、default ACL 和文件系统语义约束。`permissions=None` 使用各操作的默认 requested
+mode，同样受这些机制约束。requested 文件 mode 必须至少包含 owner 读写权限（`0o600`），
+requested 目录 mode 必须至少包含 owner 读写与 search 权限（`0o700`）。materializer 和
+filter 续跑必须使用创建 staging 状态时相同的 requested 值，但不记录或校验 `umask`；需要
+effective mode 保持一致时，调用方应保持 launcher 的 `umask` 稳定。构造 dataset 时另用
+`cache_permissions=`，它只覆盖 anydataset 自建的 source metadata、转换后的 Parquet、
+store validation、`AudioView.FILE` 解包 cache 及相关锁。
+
+两个参数都不会仅因流程选择该策略而 chmod 既有路径，也不控制 `datasets` /
+`huggingface_hub` 自管 cache、自定义 source 或 provider 创建的文件、进程私有 scratch、
+runtime logs、ACL、owner、UID 或 GID。完整所有权边界见
+[公共 API 边界](docs/public_api.md#posix-write-permissions)。
 
 ## 功能文档
 
@@ -84,7 +119,7 @@ batch = next(iter(dataloader))
 | 模块 | 范围 |
 | --- | --- |
 | [1. 数据集与 cost-aware dataloader](docs/features/01_dataset_dataloader.md) | 核心数据模型（`Spec`/`Source`/`Preset`/`Sample`/`Schema`/`View`/`Meta`）、`DatasetUniverse` 与 `SelectionView`、source 注册、cost-aware 动态 batch、DDP 规划同步、schema collate。 |
-| [2. 物化](docs/features/02_materialization.md) | store 格式与写入、view 转换物化（`ViewMaterializer`、`SampleMaterializer`）、模态增加物化（`ModalityMaterializer`、speaker 条件）、可续跑 fragment 流水线，以及两种对齐读取视图的一边生成一边读取：`open()`（固定快照）与 `open_live()`（增长前缀，警告+等待）。 |
+| [2. 物化](docs/features/02_materialization.md) | store 格式与写入、显式权限的 view/sample/modality 物化 binding、speaker 条件、可续跑 fragment 流水线，以及两种对齐读取视图的一边生成一边读取：`open()`（固定快照）与 `open_live()`（增长前缀，警告+等待）。 |
 | [3. 过滤](docs/features/03_filtering.md) | predicate 契约、过滤入口（`apply` / `bind`+`produce` 配合 `open()` / `open_live()`）、decision cache identity 与 generation、质量规则，以及与物化对齐的一边生成一边读取和 `RejectReplaceDataset`。 |
 
 其他专题文档：
@@ -109,12 +144,14 @@ python -m pytest -q
 
 ## 发布
 
+Python API 的破坏性替换见 [anydataset 2.0 迁移指南](docs/v2_migration.md)。2.0 包版本
+不会自动改变 canonical store schema 或稳定数据 identity。
+
 ```bash
 python scripts/check_release.py
 ```
 
-`anydataset` v1 把 canonical `Sample` 映射、source registry、filter cache
-布局、store schema 和 materializer API 作为公开稳定面。包会暴露
+包会暴露
 `anydataset.__version__`，发布检查会先确认它和 `pyproject.toml` 版本一致，
 再运行 pytest、Ruff、BasedPyright 和导出类型完整度 ratchet，然后构建
 sdist/wheel、执行 `twine check`，并在隔离虚拟环境里安装 wheel 做 smoke test。

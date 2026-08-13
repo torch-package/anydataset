@@ -1,1 +1,1 @@
-"""Filter apply runtime: collect, options, factory, and resume writers."""
+"""Private decision execution, collection, and fragment-writing runtime."""

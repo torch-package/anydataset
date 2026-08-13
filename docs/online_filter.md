@@ -3,7 +3,7 @@
 `RejectReplaceDataset` is a map-style wrapper that skips rejected primary
 samples at read time and returns a nearby accept, or an accept from a
 worker-local buffer. It is a **low reject-rate CPU safety net**, not a
-replacement for cached `FilteredDataset` partitions.
+replacement for offline `DecisionView` production and `SelectionView` reading.
 
 ```python
 from anydataset.filter import RejectReplaceDataset
@@ -11,8 +11,9 @@ from anydataset.filter import RejectReplaceDataset
 def cheap_cpu_rule(sample):
     return is_finite_waveform(sample) and duration_ok(sample)
 
+accepted = rule.apply(dataset_factory=dataset_factory, labels="accept")
 train = RejectReplaceDataset(
-    accepted_store,  # usually FilteredDataset.select_by("accept")
+    accepted,
     cheap_cpu_rule,
     name="tts_safety_v1",
 )
@@ -21,14 +22,14 @@ train = RejectReplaceDataset(
 ## Boundary
 
 - Offline quality rules (GPU ASR, UTMOS, translation models, full-corpus
-  scans) stay on `FilterRule` / `FilteredDataset`.
+  scans) stay on `FilterRule.bind()` / `DecisionView`.
 - The online predicate must be cheap CPU logic over an already materialized
   canonical `Sample`. Do not attach CUDA models, remote providers, or
   `RemoteFilterFactory`.
 - The wrapper does **not** enter filter cache identity and does not change
   `Spec` or store provenance.
 - `__len__` equals the wrapped dataset; rejects are replaced, not dropped.
-- Prefer offline `select_by("accept")` first, then wrap with online rules for
+- Prefer offline `DecisionView.select("accept").open()` first, then wrap with online rules for
   rare hard failures (empty audio, non-finite waveform, extreme duration).
 
 ## Replacement order
@@ -56,7 +57,7 @@ Primary-index accept/reject decisions are tracked in a sliding
 | `max_reject_ratio` | `0.20` | Raise `RuntimeError` |
 | cold start / `max_probe` miss | — | Raise when buffer is still below `min_buffer` |
 
-Frequent online rejects mean the rule belongs in `FilteredDataset`, not a
+Frequent online rejects mean the rule belongs in an offline `FilterRule`, not a
 larger buffer.
 
 ## Defaults

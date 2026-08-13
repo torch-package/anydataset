@@ -48,46 +48,93 @@ and source-conditioned target generation.
 
 Use `AnyDataset.preset()` when a built-in dataset already knows both its source
 and parser. Built-in presets are all map-style: `MNIST`, `CIFAR10`, `FSD50K`,
-`COMMON_VOICE`, `FLEURS`, `LIBRISPEECH_ASR`, `ESC50`, `NSYNTH`, and `WMT19`.
+`COMMON_VOICE`, `COVOST2`, `FLEURS`, `LIBRISPEECH_ASR`, `LIBRITTS`, `ESC50`,
+`NSYNTH`, and `WMT19`.
 Built-in presets are not exposed on `IterableAnyDataset`; use it only for custom
 sources that are truly stream-only. Both constructors accept `transforms=...`
 for item-level transforms after parsing.
 
 ```python
 from anydataset import AnyDataset
-from anydataset.types import AudioView, Modality, Role
+from anydataset.types import Modality, Role
 
 dataset = AnyDataset.preset("fleurs", split="validation")
 sample = dataset[0]
 
 audio = sample[Role.DEFAULT, Modality.AUDIO]
-waveform, sample_rate = audio.views[AudioView.WAVEFORM]
+waveform, sample_rate = audio.waveform()
 ```
 
+Canonical waveform row mappings also set `AudioMeta.DURATION` from the decoded
+time dimension and sample rate. Empty or otherwise non-positive waveform
+durations fail at the row-mapping boundary.
+
 A quick dataflow example: define a schema, plan cost-aware dynamic batches, and
-collate:
+collate them into a `SchemaBatch`:
 
 ```python
-from anydataset import AnyDataset, Spec, Source
-from anydataset.dataset import collate_fn
+from anydataset import AnyDataset
+from anydataset.dataset import SchemaBatch, collate_fn
 from anydataset.types import AudioReq, AudioView, Modality, Role
 
 dataset = AnyDataset.preset("fleurs", split="train")
-dataloader = dataset.dataloader(
-    costs=lambda row: row["frames"],
-    max_batch_memory=64_000,
-    shuffle=True,
-    collate_fn=collate_fn(
-        {
-            (Role.DEFAULT, Modality.AUDIO): AudioReq(
-                views=frozenset({AudioView.WAVEFORM}),
-            )
-        }
-    ),
-    num_workers=4,
+dataloader = (
+    dataset.loading("cost_aware")
+    .costs(lambda row: row["frames"], max_batch_memory=64_000)
+    .batching(shuffle=True)
+    .runtime(
+        collate_fn=collate_fn(
+            {
+                (Role.DEFAULT, Modality.AUDIO): AudioReq(
+                    views=frozenset({AudioView.WAVEFORM}),
+                )
+            }
+        ),
+        num_workers=4,
+    )
+    .build()
 )
-batch = next(iter(dataloader))
+batch: SchemaBatch = next(iter(dataloader))
 ```
+
+Use `anydataset.runtime.resolve_devices(...)` when an application must freeze
+`"auto"` to the devices visible in the current process before handing work to
+another process or a machine-specific router. The helper only resolves names;
+it does not reserve devices or load a model.
+
+## POSIX write permissions
+
+AnyDataset-owned write workflows accept one shared permission value:
+
+```python
+from anydataset.store import DatasetWriter, WritePermissions
+
+permissions = WritePermissions(file=0o640, directory=0o750)
+DatasetWriter(
+    "/data/my_anydataset",
+    dataset_id="shared-store",
+    permissions=permissions,
+).write(samples)
+```
+
+An explicit value is the requested mode passed when the workflow creates a
+file or directory. The effective mode remains subject to the process `umask`,
+default ACLs, and filesystem semantics. `permissions=None` uses each
+operation's default requested mode under the same controls. Requested file
+modes must include owner read and write (`0o600`); requested directory modes
+must include owner read, write, and search (`0o700`). Materializer and filter
+resumes require the same requested value that created their staging state but
+do not track `umask`; keep the launcher `umask` stable when effective modes
+must remain uniform. Dataset construction uses the separate
+`cache_permissions=` keyword for AnyDataset-owned source metadata, converted
+Parquet, store validation, `AudioView.FILE` extraction, and related locks.
+
+Neither option chmods an existing path merely because a workflow selects it, or
+controls `datasets` / `huggingface_hub` managed caches, files created by custom
+sources or providers, process-private scratch, runtime logs, ACLs, ownership,
+UID, or GID. See
+[Public API Boundaries](docs/public_api.md#posix-write-permissions) for
+the full ownership boundary.
 
 ## Feature documentation
 
@@ -97,7 +144,7 @@ generate-while-read semantics where applicable.
 | Module | Scope |
 | --- | --- |
 | [1. Dataset & cost-aware dataloader](docs/features/01_dataset_dataloader.md) | Core data model (`Spec`/`Source`/`Preset`/`Sample`/`Schema`/`View`/`Meta`), `DatasetUniverse` and `SelectionView`, source registration, cost-aware dynamic batching, DDP plan synchronization, schema collation. |
-| [2. Materialization](docs/features/02_materialization.md) | Store format and writing, view-transform materialization (`ViewMaterializer`, `SampleMaterializer`), modality-addition materialization (`ModalityMaterializer`, speaker conditioning), resumable fragment pipelines, and generate-while-read via two aligned read views: `open()` (fixed prefix) and `open_live()` (growing prefix, warn-and-wait). |
+| [2. Materialization](docs/features/02_materialization.md) | Store format and writing, permission-bound view/sample/modality materialization, speaker conditioning, resumable fragment pipelines, and generate-while-read via two aligned read views: `open()` (fixed prefix) and `open_live()` (growing prefix, warn-and-wait). |
 | [3. Filtering](docs/features/03_filtering.md) | Predicate contract, filter entrances (`apply` / `bind`+`produce` with `open()` / `open_live()`), decision cache identity and generations, quality rules, and generate-while-read aligned with materialization plus `RejectReplaceDataset`. |
 
 Additional focused documents:
@@ -128,6 +175,10 @@ python -m pytest -q
 ```
 
 ## Release
+
+See [Migrating to anydataset 2.0](docs/v2_migration.md) for the breaking Python
+API replacements. The 2.0 package version does not change the canonical store
+schema or stable data identities.
 
 ```bash
 python scripts/check_release.py

@@ -1,17 +1,21 @@
 from __future__ import annotations
 
-from enum import StrEnum, auto
+from enum import auto
+from importlib import import_module
 
-from typing import Any
+from typing import Any, Callable, cast
 
+from ._enum import _StrEnum
 from ._spec import Spec
 
 
-class Preset(StrEnum):
+class Preset(_StrEnum):
     MNIST = auto()
     CIFAR10 = auto()
+    COVOST2 = auto()
     FLEURS = auto()
     LIBRISPEECH_ASR = auto()
+    LIBRITTS = auto()
     COMMON_VOICE = auto()
     ESC50 = auto()
     NSYNTH = auto()
@@ -19,16 +23,6 @@ class Preset(StrEnum):
     WMT19 = auto()
 
     def spec(self, split: str | None = None, **load_options: Any) -> Spec:
-        from ..presets.registry import _preset_spec
-
+        registry = import_module("..presets.registry", __package__)
+        _preset_spec = cast(Callable[..., Spec], getattr(registry, "_preset_spec"))
         return _preset_spec(self, split=split, **load_options)
-
-
-def _validate_preset_registry() -> None:
-    from ..presets.registry import _preset_values
-
-    if _preset_values() != frozenset(preset.value for preset in Preset):
-        raise RuntimeError("Preset registry must contain every Preset member.")
-
-
-_validate_preset_registry()

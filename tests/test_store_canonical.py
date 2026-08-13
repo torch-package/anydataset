@@ -15,7 +15,8 @@ from anydataset.types import (
     TextItem,
     TextView,
 )
-from anydataset.store import DatasetWriter, ViewMaterializer
+from anydataset.store import DatasetWriter
+from anydataset.store.materialize.materializer import ViewMaterializer
 from anydataset.store.reader import read_store_dataset
 
 

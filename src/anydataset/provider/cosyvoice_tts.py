@@ -14,7 +14,7 @@ from typing import Any
 
 import torch
 
-from ..dataset.collate import Batch
+from ..dataset.collate import SchemaBatch
 from ..types.item import (
     AudioItem,
     AudioMeta,
@@ -108,7 +108,7 @@ class CosyVoiceTTSProvider:
 
     def call_batch(
         self,
-        batch: Batch,
+        batch: SchemaBatch,
     ) -> Sequence[AudioItem] | Mapping[tuple[Role, Modality], Sequence[AudioItem]]:
         refs = _text_refs(batch)
         outputs: dict[tuple[Role, Modality], list[AudioItem]] = {}
@@ -285,7 +285,7 @@ class PairedCosyVoiceTTSProvider(SourceReferenceTTSProvider):
         )
 
 
-def _text_refs(batch: Batch) -> tuple[tuple[Role, Modality], ...]:
+def _text_refs(batch: SchemaBatch) -> tuple[tuple[Role, Modality], ...]:
     refs = tuple(
         ref
         for ref, item in batch.sample.items()

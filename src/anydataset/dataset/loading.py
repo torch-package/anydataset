@@ -1,31 +1,35 @@
 """Public loading-plan builder for map-style dataset DataLoaders.
 
 The builder keeps batching presets, cost metadata, and PyTorch runtime kwargs
-as one auditable value before constructing the concrete DataLoader.  It is a
-thin public layer over :meth:`MapStyleABC.dataloader`; it does not introduce a
-second planner or change dataset ordering semantics.
+as one auditable value before constructing the concrete DataLoader. It is the
+only public loader entrance for map-style datasets.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from math import isfinite
 from typing import TYPE_CHECKING, Any, Literal, cast
 
+from ._map_style import _BatchDataset
 from .batching import CostAggregation, CostBatching, OldestPendingPolicy
-from ._map_style import _LoadableDataset
 
 if TYPE_CHECKING:
     from torch.utils.data import DataLoader, Sampler
 
 
-LoadingPreset = Literal["sequential", "cost_aware", "remote_audio"]
+LoadingPreset = Literal["sequential", "cost_aware", "locality_aware"]
 DistributedPlanSync = Literal["epoch", "window"]
 CostFn = Callable[[Any], int]
+PlanObserver = Callable[[Sequence[int], Sequence[int], int, int], None]
 
 
-_PRESETS: tuple[LoadingPreset, ...] = ("sequential", "cost_aware", "remote_audio")
+_PRESETS: tuple[LoadingPreset, ...] = (
+    "sequential",
+    "cost_aware",
+    "locality_aware",
+)
 
 
 @dataclass(frozen=True)
@@ -37,30 +41,28 @@ class LoadingPlan:
     overrides without mutating the original configuration.
     """
 
-    dataset: _LoadableDataset
+    dataset: _BatchDataset
     preset: LoadingPreset
     cost_source: None | Iterable[int] | CostFn = None
     max_batch_memory: int | None = None
     materialize_callable_costs: bool = False
-    cost_aggregation: CostAggregation = "sum"
+    cost_batching: CostBatching = field(default_factory=CostBatching)
     shuffle: bool = False
     sampler: Sampler[int] | None = None
     seed: int = 0
     epoch: int = 0
-    planning_window: int = 256
     distributed_plan_window: int = 32
     distributed_plan_sync: DistributedPlanSync = "epoch"
     locality_window: int | None = None
     max_batch_samples: int | None = None
-    max_padding_ratio: float = 0.2
-    oldest_pending_policy: OldestPendingPolicy = "singleton"
     drop_distributed_tail: bool = True
+    plan_observer: PlanObserver | None = None
     loader_kwargs: Mapping[str, Any] = field(default_factory=dict)
 
     @classmethod
     def create(
         cls,
-        dataset: _LoadableDataset,
+        dataset: _BatchDataset,
         *,
         preset: str = "sequential",
     ) -> LoadingPlan:
@@ -72,16 +74,18 @@ class LoadingPlan:
                 dataset=dataset,
                 preset=selected,
                 cost_source=None,
-                max_padding_ratio=0.0,
+                cost_batching=CostBatching(max_padding_ratio=0.0),
             )
         if selected == "cost_aware":
             return cls(dataset=dataset, preset=selected)
         return cls(
             dataset=dataset,
             preset=selected,
-            planning_window=2048,
+            cost_batching=CostBatching(
+                planning_window=2048,
+                max_padding_ratio=0.2,
+            ),
             locality_window=2048,
-            max_padding_ratio=0.2,
             materialize_callable_costs=True,
         )
 
@@ -127,6 +131,7 @@ class LoadingPlan:
         sampler: Sampler[int] | None = None,
         seed: int | None = None,
         epoch: int | None = None,
+        plan_observer: PlanObserver | None = None,
     ) -> LoadingPlan:
         """Override planning, locality, shuffle, and distributed batching knobs."""
 
@@ -139,22 +144,25 @@ class LoadingPlan:
             memory = _positive_int("batch_size", batch_size)
         if max_batch_memory is not None:
             memory = _positive_int("max_batch_memory", max_batch_memory)
-        batching = CostBatching(
+        batching = replace(
+            self.cost_batching,
             cost_aggregation=(
-                self.cost_aggregation if cost_aggregation is None else cost_aggregation
+                self.cost_batching.cost_aggregation
+                if cost_aggregation is None
+                else cost_aggregation
             ),
             planning_window=(
-                self.planning_window
+                self.cost_batching.planning_window
                 if planning_window is None
                 else _positive_int("planning_window", planning_window)
             ),
             max_padding_ratio=(
-                self.max_padding_ratio
+                self.cost_batching.max_padding_ratio
                 if max_padding_ratio is None
                 else _non_negative_float("max_padding_ratio", max_padding_ratio)
             ),
             oldest_pending_policy=(
-                self.oldest_pending_policy
+                self.cost_batching.oldest_pending_policy
                 if oldest_pending_policy is None
                 else oldest_pending_policy
             ),
@@ -162,8 +170,7 @@ class LoadingPlan:
         return replace(
             self,
             max_batch_memory=memory,
-            cost_aggregation=batching.cost_aggregation,
-            planning_window=batching.planning_window,
+            cost_batching=batching,
             locality_window=(
                 self.locality_window
                 if locality_window is None
@@ -174,8 +181,6 @@ class LoadingPlan:
                 if max_batch_samples is None
                 else _positive_int("max_batch_samples", max_batch_samples)
             ),
-            max_padding_ratio=batching.max_padding_ratio,
-            oldest_pending_policy=batching.oldest_pending_policy,
             distributed_plan_window=(
                 self.distributed_plan_window
                 if distributed_plan_window is None
@@ -195,6 +200,11 @@ class LoadingPlan:
             sampler=self.sampler if sampler is None else sampler,
             seed=self.seed if seed is None else _int("seed", seed),
             epoch=self.epoch if epoch is None else _non_negative_int("epoch", epoch),
+            plan_observer=(
+                self.plan_observer
+                if plan_observer is None
+                else _plan_observer(plan_observer)
+            ),
         )
 
     def runtime(self, **loader_kwargs: Any) -> LoadingPlan:
@@ -204,17 +214,6 @@ class LoadingPlan:
         merged.update(loader_kwargs)
         return replace(self, loader_kwargs=merged)
 
-    @property
-    def cost_batching(self) -> CostBatching:
-        """Return the dataset-independent cost planner configuration."""
-
-        return CostBatching(
-            cost_aggregation=self.cost_aggregation,
-            planning_window=self.planning_window,
-            max_padding_ratio=self.max_padding_ratio,
-            oldest_pending_policy=self.oldest_pending_policy,
-        )
-
     def build(self) -> DataLoader[Any]:
         """Construct the concrete PyTorch DataLoader."""
 
@@ -222,25 +221,29 @@ class LoadingPlan:
             raise ValueError(
                 "loading plan requires batch_size or max_batch_memory before build()."
             )
-        if self.preset == "remote_audio" and self.cost_source is None:
-            raise ValueError("remote_audio loading preset requires explicit costs.")
-        return self.dataset.dataloader(
+        if self.preset == "locality_aware" and self.cost_source is None:
+            raise ValueError("locality_aware loading preset requires explicit costs.")
+        from .batching import _DataLoader
+
+        return _DataLoader(
+            self.dataset,
             costs=self.cost_source,
             max_batch_memory=self.max_batch_memory,
             materialize_callable_costs=self.materialize_callable_costs,
-            cost_aggregation=self.cost_aggregation,
+            cost_aggregation=self.cost_batching.cost_aggregation,
             shuffle=self.shuffle,
             sampler=self.sampler,
             seed=self.seed,
             epoch=self.epoch,
-            planning_window=self.planning_window,
+            planning_window=self.cost_batching.planning_window,
             distributed_plan_window=self.distributed_plan_window,
             distributed_plan_sync=self.distributed_plan_sync,
             locality_window=self.locality_window,
             max_batch_samples=self.max_batch_samples,
-            max_padding_ratio=self.max_padding_ratio,
-            oldest_pending_policy=self.oldest_pending_policy,
+            max_padding_ratio=self.cost_batching.max_padding_ratio,
+            oldest_pending_policy=self.cost_batching.oldest_pending_policy,
             drop_distributed_tail=self.drop_distributed_tail,
+            plan_observer=self.plan_observer,
             **self.loader_kwargs,
         )
 
@@ -259,19 +262,17 @@ class LoadingPlan:
             "cost_source": cost_source,
             "max_batch_memory": self.max_batch_memory,
             "materialize_callable_costs": self.materialize_callable_costs,
-            "cost_aggregation": self.cost_aggregation,
+            "cost_batching": self.cost_batching.fields(),
             "shuffle": self.shuffle,
             "sampler": None if self.sampler is None else type(self.sampler).__name__,
             "seed": self.seed,
             "epoch": self.epoch,
-            "planning_window": self.planning_window,
             "distributed_plan_window": self.distributed_plan_window,
             "distributed_plan_sync": self.distributed_plan_sync,
             "locality_window": self.locality_window,
             "max_batch_samples": self.max_batch_samples,
-            "max_padding_ratio": self.max_padding_ratio,
-            "oldest_pending_policy": self.oldest_pending_policy,
             "drop_distributed_tail": self.drop_distributed_tail,
+            "plan_observer": _describe(self.plan_observer),
             "loader_kwargs": {
                 key: _describe(value)
                 for key, value in sorted(self.loader_kwargs.items())
@@ -289,15 +290,19 @@ class LoadingPlan:
                 else "explicit cost-aware batches"
             ),
             f"max_batch_memory={self.max_batch_memory}",
-            f"planning_window={self.planning_window}",
-            f"oldest_pending_policy={self.oldest_pending_policy}",
+            f"planning_window={self.cost_batching.planning_window}",
+            f"oldest_pending_policy={self.cost_batching.oldest_pending_policy}",
         ]
         if self.locality_window is not None:
             notes.append(f"locality_window={self.locality_window}")
         if self.materialize_callable_costs:
             notes.append("callable costs materialized once per loader")
-        if self.preset == "remote_audio":
-            notes.append("remote audio preset preserves source locality within windows")
+        if self.preset == "locality_aware":
+            notes.append(
+                "locality-aware preset preserves source locality within windows"
+            )
+        if self.plan_observer is not None:
+            notes.append(f"plan_observer={_describe(self.plan_observer)}")
         return tuple(notes)
 
 
@@ -311,6 +316,8 @@ def _preset(value: str) -> LoadingPreset:
 
 
 def _distributed_plan_sync(value: str) -> DistributedPlanSync:
+    if not isinstance(value, str):
+        raise TypeError("distributed_plan_sync must be a string.")
     if value in ("epoch", "window"):
         return cast(DistributedPlanSync, value)
     raise ValueError("distributed_plan_sync must be 'epoch' or 'window'.")
@@ -319,6 +326,12 @@ def _distributed_plan_sync(value: str) -> DistributedPlanSync:
 def _bool(name: str, value: bool) -> bool:
     if not isinstance(value, bool):
         raise TypeError(f"{name} must be a bool.")
+    return value
+
+
+def _plan_observer(value: PlanObserver) -> PlanObserver:
+    if not callable(value):
+        raise TypeError("plan_observer must be callable.")
     return value
 
 

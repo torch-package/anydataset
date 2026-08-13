@@ -10,8 +10,8 @@ from types import TracebackType
 from typing import Any, Protocol, cast, runtime_checkable
 
 from ..types.item import Sample
+from ._identity import SampleIdentity
 from .abc import MapStyleABC
-from .universe import SampleIdentity
 
 
 @dataclass(frozen=True)
@@ -30,7 +30,9 @@ class DatasetSegment:
             raise TypeError("segment start must be an integer.")
         if self.start < 0:
             raise ValueError("segment start must be non-negative.")
-        if isinstance(self.sample_count, bool) or not isinstance(self.sample_count, int):
+        if isinstance(self.sample_count, bool) or not isinstance(
+            self.sample_count, int
+        ):
             raise TypeError("segment sample_count must be an integer.")
         if self.sample_count <= 0:
             raise ValueError("segment sample_count must be positive.")
@@ -85,9 +87,7 @@ class SegmentedDataset(MapStyleABC):
         if universe_id is not None and (
             not isinstance(universe_id, str) or not universe_id
         ):
-            raise ValueError(
-                "segment catalog universe_id must be non-empty or None."
-            )
+            raise ValueError("segment catalog universe_id must be non-empty or None.")
         self._segments = values
         self._stops = tuple(segment.stop for segment in values)
         self._sample_count = start
@@ -198,9 +198,7 @@ def dataset_segments(
     if isinstance(dataset, SegmentPartitioned):
         segments, sample_count = _validated_segments(dataset.segments)
         if sample_count != len(dataset):
-            raise ValueError(
-                "segments do not cover the complete logical dataset."
-            )
+            raise ValueError("segments do not cover the complete logical dataset.")
         return segments
     if len(dataset) == 0:
         return ()

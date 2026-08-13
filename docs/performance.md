@@ -5,7 +5,7 @@
 
 ## 当前边界
 
-- `ViewMaterializer` 和 `FilterRule` 都依赖稳定的全局 `sample_index`，用于分片写入、
+- 内部 materialization engine 和 `FilterRule` 都依赖稳定的全局 `sample_index`，用于分片写入、
   resume fragment、filter partition 和后续 standalone store 的覆盖校验。
 - 外层 device/provider worker 继续保持 spawn-friendly。provider 可能加载 CUDA 模型，
   不应为了 DataLoader 读取性能把外层进程模型改成 fork。
@@ -20,8 +20,8 @@
   `write_workers`、`write_prefetch`、materializer 的 `fragment_samples`、filter 的
   `commit_samples` 或 `num_shards`，并把
   依赖具体数据集、存储和 GPU 的 benchmark 结论留在对应项目文档中。
-- 默认用户数据集以 map-style 为主。`StoreDataset`、`FilteredDataset` 这类默认
-  map-style shard 语义的 materializer/filter 热路径会使用 map-style indexed
+- 默认用户数据集以 map-style 为主。`StoreDataset`、`SelectionView` 这类默认
+  map-style 语义的 materializer/filter 热路径会使用 map-style indexed
   loader；`AnyDataset` 仍优先保留 source-aware `iter_shard` 路径，避免把顺序
   source 退化成随机访问。`tsv` 和 `sharded_csv` prepare 后使用按源文件生成的
   Parquet cache，因此也走 map-style indexed loader。
@@ -53,7 +53,7 @@
   并由 `MapStyleSampleIndexDataset` 返回 `(sample_index, sample)`。
 - wrapper 可以在当前进程复用已构造 dataset；spawn 序列化时丢弃该缓存，让 worker 通过
   `dataset_factory` 懒加载重建。
-- `ViewMaterializer` 和多设备 `FilterRule` 对默认 map-style shard 语义的数据集使用该
+- 内部 materialization engine 和多设备 `FilterRule` 对默认 map-style shard 语义的数据集使用该
   loader；source 显式提供全局 `iter_shard` 的 iterable dataset 继续走 runtime loader。
 - dataset 层 `iter_shard` 是 index-preserving 的 dense global modulo 分区。原生加速
   只通过 source 的 `ShardingSource` opt-in，不调用 raw dataset 的 `shard()` 或局部
@@ -94,6 +94,10 @@
 - 大量 part/fragment 的 manifest 使用固定 fan-in 的分层归并，打开的 parquet 文件数不再
   随输入数线性增长。最终发布 `.ready` 前还会核对声明的 sample 行数、view shard tar
   文件，以及 manifest 引用的全部 payload key。
+- immutable staging fragment 的完整 payload 校验按全文件集合及 device/inode/size/mtime/ctime
+  指纹持久化复用；缺失、变化或损坏的 cache 会回退完整校验。fragment 发布复制 shard 和
+  index，不使用会改变 staging inode ctime 的 hardlink；范围只覆盖 fragment 一部分时会
+  repack，避免最终 shard 保留 manifest 外 payload。这里正确性优先于 discovery 和复制成本。
 - `BackgroundWriteSink` 支持 thread 和 process backend；materializer/filter 默认使用
   thread writer，保留 provider/filter 计算和落盘重叠，同时避免把大 write job 通过
   process pipe pickle 传输。
@@ -140,7 +144,7 @@
 | `Runtime()` | reader/writer 的 `auto` 始终解析为 spawn；writer 默认 thread backend | 不让平台或 server 拓扑静默改变进程语义，避免继承设备状态 | 验证目标平台和设备边界后可显式覆盖 reader/writer start method；只有明确需要跨进程写入时才改 writer backend |
 | `DatasetWriter` | `num_shards=1`、`num_workers=0`、`prefetch_factor=None`、`max_shard_bytes=None` | 默认串行写，支持任意 iterable，避免默认要求 dataset factory 可 pickle；不猜物理容量上限 | 大数据集显式传 `dataset_factory`，按数据源和存储调 `num_shards`、`num_workers`、`prefetch_factor`、`max_shard_samples` 和 `max_shard_bytes` |
 | `FilterRule.apply` | `device="auto"`、`batch_size=1`、`num_workers=0`、`prefetch_factor=None`、`commit_samples=100_000`、`write_workers=1` | 兼容只实现逐样本 `__call__` 的 predicate，并用后台 writer 重叠 partition cache 落盘 | predicate 支持 `call_batch` 时显式增大 `batch_size`；CPU decode 或特征读取重时调 `num_workers`/`prefetch_factor`；落盘慢时调 `write_workers`/`write_prefetch` |
-| `ViewMaterializer` / `ModalityMaterializer` | `batch_size=1`、`num_workers=0`、`prefetch_factor=None`、`fragment_samples=max(batch_size, 1024)`、`write_workers=1`、`max_shard_bytes=None` | 默认单样本 provider 可运行，以有界 checkpoint 内存让 provider 执行与落盘重叠；durable fragment 完成后立即尝试推进在线稠密前缀，最终 store 仍按 sample/byte shard 上限流式 repack | GPU/provider 生产任务在 workflow/job wrapper 中显式调 `batch_size`、`num_workers`、`prefetch_factor`、`write_workers`、`write_prefetch`、`fragment_samples`、`max_shard_samples`、`max_shard_bytes` 和 `device`（可为设备序列） |
+| materialization bindings | `batch_size=1`、`num_workers=0`、`prefetch_factor=None`、`fragment_samples=max(batch_size, 1024)`、`write_workers=1`、`max_shard_bytes=None` | 默认单样本 provider 可运行，以有界 checkpoint 内存让 provider 执行与落盘重叠；durable fragment 完成后立即尝试推进在线稠密前缀，最终 store 仍按 sample/byte shard 上限流式 repack | GPU/provider 生产任务在 workflow/job wrapper 中显式调 `ViewMaterializationOptions` 的执行参数和 binding 的 `device`（可为设备序列） |
 | `AnyDataset.from_store(...)` | `views=None` 读取完整 store 语义 | 默认保留数据集语义，不猜训练只需要哪些 view | 训练、过滤或物化只需要部分 payload 时显式传 `views=...`，减少 manifest 和 payload 读取 |
 
 如果某个 workflow 已经有稳定 benchmark，例如固定 A100、固定 provider、固定 store 后端，
@@ -155,9 +159,11 @@
 PYTHONPATH=src python scripts/benchmark_hot_paths.py
 ```
 
-`scripts/benchmark_hot_paths.py` 覆盖九组热路径：
+`scripts/benchmark_hot_paths.py` 覆盖十组热路径：
 
 - `store_commit`: 多 part store 提交成本。
+- `reused_staging_commit`: 同一 immutable staging tree 的首次与重复 discovery/finalize
+  成本，并记录各 merge/publication 阶段的结构化进度。
 - `sharded_csv`: 物理 CSV 分片的 `iter_shard` 读取成本。
 - `sharded_csv_lookup`: 同一 Parquet 文件跨多个 row group 随机读取，并报告打开句柄和
   row-group cache 数量。
@@ -168,6 +174,14 @@ PYTHONPATH=src python scripts/benchmark_hot_paths.py
 - `sample_index_loader`: 当前 runtime iterable loader 和正式 map-style sample-index loader 实现。
 - `filter_parallel`: 多 device filter 扫描、partition cache 写入和提交成本。
 - `writer_pipeline`: inline、thread、spawn process 和 fork process 后台写入对比。
+
+`reused_staging_commit` 的本地 SSD 基准使用 64 个八样本 fragment、每样本两个约 4 KiB
+payload view。默认 merge fan-in 64 且 fragment 用 copy 发布时，重复 commit 比旧实现快
+24.0%-24.1%，但严格的完整文件指纹扫描把重复 discovery 从约 20 ms 增加到约 87 ms，
+因此 discovery 加 commit 的端到端收益只有 4.9%-5.0%。cold discovery 是 111 ms，cold
+finalize 是 480 ms；这不是网络文件系统或冷启动性能结论。修复 hardlink 自失效和范围
+提交完整性之前的 optimized capture 已失效，不能与最终实现混用；环境、逐阶段数据和适用范围见
+[`003_reused_staging_publication.md`](experiments/results/003_reused_staging_publication.md)。
 
 `sample_index_loader` 默认候选：
 

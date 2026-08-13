@@ -28,6 +28,10 @@ serialize Python factories and is not a dataset snapshot. Reconstructing a
 process binds the same source IDs and branches again; each materializer still
 validates its physical universe and lineage.
 
+Read-only reconstruction may omit `provider_factory`. `provider_id` remains
+required because it validates published branch provenance; only
+`TranslationBranch.produce()` requires a concrete `TranslationProviderFactory`.
+
 ## WMT19 in both directions
 
 One WMT19 factory is one source. Its Chinese and English roles become two
@@ -37,6 +41,7 @@ language branches that can be assigned to different devices:
 from anydataset import AnyDataset, Lang, machine_translation
 from anydataset.dataset import CostBatching
 from anydataset.provider import TranslationProviderFactory
+from anydataset.store import WritePermissions
 from anydataset.types import Role
 
 
@@ -55,6 +60,8 @@ translations = machine_translation(
     batch_size=32,
     cost_batching=CostBatching(oldest_pending_policy="include"),
     fragment_samples=1024,
+    permissions=WritePermissions(file=0o640, directory=0o750),
+    cache_permissions=WritePermissions(file=0o600, directory=0o700),
 )
 
 wmt = translations.add_source("wmt19-zh-en-v1", wmt19)
@@ -158,6 +165,22 @@ source generates that language. Use an explicit `branch_id` when a source has
 several branches for the same target language. Dataset, backend, provider, and
 cost factories must be picklable for process-backed execution.
 
+`permissions=` applies to the collection catalog and each branch's staging,
+fragments, locks, segment catalogs, and published stores. `cache_permissions=`
+is separate: it follows source and materialized-store reads into anydataset-owned
+validation markers, extracted `AudioView.FILE` payloads, and related cache locks.
+Both values reach branch worker processes. `None` leaves creation modes to the
+operation's default requested modes; an explicit `WritePermissions` supplies
+the requested modes to creation syscalls. Effective modes remain subject to the
+process `umask`, default ACLs, and filesystem semantics, and existing paths are
+not chmodded. Reusing a branch's materializer resume state requires the same
+requested `permissions` value that created it. Resume state does not track
+`umask`; keep the launcher `umask` stable when effective modes must be uniform.
+
+Neither setting controls provider-created files, third-party dataset/model
+caches, structured runtime logs, or provider-service sockets. Those artifacts
+remain under their owning component's policy.
+
 ## Reading and indexes
 
 `MachineTranslation.open()` follows durable source order and branch order,
@@ -188,9 +211,10 @@ Translation remains a specialization of complete-sample materialization:
 1. a branch projection retains its configured source text role and adds an
    empty generated text item with the requested language;
 2. `TranslationProvider` returns sparse generated text for the configured role;
-3. `TranslationMaterializer` fixes that branch's configured role pair;
-4. `SampleMaterializer` owns merge, lineage, cost-aware loading, fragments,
+3. `TranslationBranch` configures a write binding with that branch's role pair
+   and canonical text schema;
+4. The internal sample materialization engine owns merge, lineage, cost-aware loading, fragments,
    resume, segments, and publication.
 
-Later text-to-waveform and waveform-to-codes stages use the same execution layer
-through `ModalityMaterializer` and `ViewMaterializer`.
+Later text-to-waveform and waveform-to-codes stages use the same internal
+materialization engine through their corresponding permission-bound bindings.

@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from functools import cached_property
 from math import isfinite
+from typing import Protocol
 
 from .._immutable import Immutable
 from .._validation import positive_int
@@ -138,8 +139,14 @@ class Metrics:
         return nonspace_len(self.normalized)
 
     @cached_property
+    def control_chars(self) -> int:
+        return control_chars(self.normalized)
+
+    @cached_property
     def control_ratio(self) -> float:
-        return control_ratio(self.normalized)
+        if self.normalized == "":
+            return 0.0
+        return self.control_chars / len(self.normalized)
 
     @cached_property
     def repeated_run(self) -> int:
@@ -181,6 +188,32 @@ class Finding:
     flag: str
 
 
+class Inspection(Protocol):
+    @property
+    def lang(self) -> Lang: ...
+
+    @property
+    def expected_lang(self) -> Lang: ...
+
+    @property
+    def valid(self) -> bool: ...
+
+    @property
+    def chars(self) -> int: ...
+
+    @property
+    def control_ratio(self) -> float: ...
+
+    @property
+    def repeated_run(self) -> int: ...
+
+    @property
+    def script_ratio(self) -> float | None: ...
+
+    @property
+    def script_chars(self) -> int: ...
+
+
 def metrics(sample: Sample, role: Role, fallback_lang: Lang) -> Metrics:
     item = sample.get((role, Modality.TEXT))
     if not isinstance(item, TextItem):
@@ -213,7 +246,7 @@ def item_lang(item: TextItem, fallback: Lang) -> Lang:
     return value
 
 
-def findings(metrics: Metrics, profile: TextQualityProfile) -> tuple[Finding, ...]:
+def findings(metrics: Inspection, profile: TextQualityProfile) -> tuple[Finding, ...]:
     output: list[Finding] = []
     if metrics.lang != metrics.expected_lang:
         output.append(Finding("lang_mismatch"))
@@ -373,13 +406,17 @@ def matches_script(char: str, script: str) -> bool:
 def control_ratio(text: str) -> float:
     if text == "":
         return 0.0
+    return control_chars(text) / len(text)
+
+
+def control_chars(text: str) -> int:
     control = 0
     for char in text:
         if char in "\t\n\r":
             continue
         if unicodedata.category(char).startswith("C"):
             control += 1
-    return control / len(text)
+    return control
 
 
 def longest_run(text: str) -> int:

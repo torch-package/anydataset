@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
 from dataclasses import dataclass
@@ -10,12 +11,15 @@ from typing import Any, cast
 import pytest
 import torch
 
-from anydataset.cache import FileLock, FileLockError
+from anydataset._io.locking import FileLock, FileLockError
 from anydataset.dataset import CostBatching
 from anydataset.dataset.abc import MapStyleABC
 from anydataset.dataset.universe import DatasetUniverse
 from anydataset.dataset.view import DecisionSet, SelectionView
-from anydataset.store import DatasetWriter, MaterializationStatus, ViewMaterializer
+from anydataset.provider_service import ProviderServer, RemoteProviderFactory
+from anydataset.runtime import Runtime
+from anydataset.store import DatasetWriter, MaterializationStatus
+from anydataset.store.materialize.materializer import ViewMaterializer
 from anydataset.store.materialize.segments import (
     CATALOG_FILENAME,
     CATALOG_SCHEMA_VERSION,
@@ -33,15 +37,28 @@ from anydataset.types import (
     Role,
     Schema,
     Sample,
+    TextItem,
+    TextReq,
+    TextView,
 )
 
 
 _REF = (Role.DEFAULT, Modality.AUDIO)
+_TEXT_REF = (Role.DEFAULT, Modality.TEXT)
 _SCHEMA = cast(
     Schema,
     {
         _REF: AudioReq(
             views=frozenset({AudioView.LONGCAT}),
+            meta=frozenset(),
+        )
+    },
+)
+_TEXT_SCHEMA = cast(
+    Schema,
+    {
+        _TEXT_REF: TextReq(
+            views=frozenset({TextView.TEXT}),
             meta=frozenset(),
         )
     },
@@ -141,6 +158,59 @@ class _Provider:
             raise RuntimeError("provider state was not initialized")
         samples.append(index)
         return {"semantic_codes": waveform.to(torch.int64) + 10}
+
+
+@dataclass(frozen=True)
+class _ClosableProviderFactory:
+    close_calls: Path
+
+    def __call__(self, device: str) -> _ClosableProvider:
+        return _ClosableProvider(device, self.close_calls)
+
+
+@dataclass
+class _ClosableProvider:
+    device: str
+    close_calls: Path
+
+    output = TextView.TEXT
+
+    def __call__(self, views: dict[Any, Any]) -> str:
+        return f"remote:{views[TextView.TEXT]}"
+
+    def close(self) -> None:
+        with self.close_calls.open("a", encoding="utf-8") as stream:
+            stream.write("close\n")
+
+
+class _TextSource(MapStyleABC):
+    sealed = True
+
+    def __len__(self) -> int:
+        return 2
+
+    def __getitem__(self, index: int) -> Sample:
+        if index not in range(2):
+            raise IndexError(index)
+        return cast(
+            Sample,
+            {
+                _TEXT_REF: TextItem(
+                    views={TextView.TEXT: f"source-{index}"},
+                )
+            },
+        )
+
+    def sample_id(self, index: int) -> str:
+        if index not in range(2):
+            raise IndexError(index)
+        return f"source-{index}"
+
+
+@dataclass(frozen=True)
+class _TextSourceFactory:
+    def __call__(self) -> _TextSource:
+        return _TextSource()
 
 
 @dataclass
@@ -306,6 +376,51 @@ def test_reopened_epoch_sees_new_prefix_while_old_epoch_is_fixed(
         epoch_one.close()
     assert provider_state.factories == 3
     assert provider_state.samples == [0, 1, 2, 3, 4]
+
+
+def test_bounded_produce_does_not_close_external_provider_server(
+    tmp_path: Path,
+) -> None:
+    address = Path("/tmp") / f"anydataset-provider-{os.getpid()}-{id(tmp_path)}.sock"
+    close_calls = tmp_path / "provider-close.calls"
+    server = ProviderServer(
+        address=address,
+        provider_factory=_ClosableProviderFactory(close_calls),
+        device="cpu",
+    )
+    materializer = ViewMaterializer(
+        tmp_path / "output",
+        staging_dir=tmp_path / "staging",
+        split="train",
+        dataset_id="train",
+        input_id="source-v1",
+        provider_id="provider-v1",
+        output=TextView.TEXT,
+        schema=_TEXT_SCHEMA,
+        fragment_samples=1,
+        write_workers=0,
+        runtime=Runtime(server_start_method=server.start_method),
+    )
+    source = _TextSourceFactory()
+    remote = RemoteProviderFactory(TextView.TEXT, {"cpu": address})
+
+    with server:
+        first = materializer.produce(
+            dataset_factory=source,
+            provider_factory=remote,
+            max_new_samples=1,
+        )
+        second = materializer.produce(
+            dataset_factory=source,
+            provider_factory=remote,
+            max_new_samples=1,
+        )
+        assert first.completed_samples == 1
+        assert second.completed_samples == 2
+        assert second.sealed
+        assert not close_calls.exists()
+
+    assert close_calls.read_text(encoding="utf-8").splitlines() == ["close"]
 
 
 def test_producer_logs_shared_worker_and_run_performance(

@@ -1,14 +1,12 @@
 from __future__ import annotations
 
-from .api import FilterApplyResult, FilteredDataset, FilterRule
-from .cache.generations import cleanup_filter_generations
-from .online import RejectReplaceDataset
+from .online import MaxAudioDuration, RejectReplaceDataset, all_of
 from .decision import DecisionStatus, DecisionView
+from .pipeline import BoundFilterPipeline, FilterPipeline, FilterStage
+from .rule import FilterRule
 from .types import (
     BatchFilterPredicate,
-    DatasetFactory,
-    FilterApplyKwargs,
-    FilterApplyReport,
+    DecisionRecord,
     FilterDecision,
     FilterFactory,
     FilterLabel,
@@ -17,18 +15,18 @@ from .types import (
 
 __all__ = [
     "BatchFilterPredicate",
-    "DatasetFactory",
+    "BoundFilterPipeline",
+    "DecisionRecord",
     "DecisionStatus",
     "DecisionView",
-    "FilterApplyKwargs",
-    "FilterApplyReport",
-    "FilterApplyResult",
     "FilterDecision",
     "FilterFactory",
-    "FilteredDataset",
     "FilterLabel",
+    "FilterPipeline",
     "FilterPredicate",
     "FilterRule",
+    "FilterStage",
+    "MaxAudioDuration",
     "RejectReplaceDataset",
-    "cleanup_filter_generations",
+    "all_of",
 ]

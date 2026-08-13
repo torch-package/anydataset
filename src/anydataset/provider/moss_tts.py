@@ -7,7 +7,7 @@ from warnings import warn
 
 import torch
 
-from ..dataset.collate import Batch, FieldGroup, FieldRef
+from ..dataset.collate import FieldGroup, FieldRef, SchemaBatch
 from ..types.item import Modality, Role
 from ..types.item import AudioItem, AudioMeta, AudioView, FileBytes, TextItem, TextView
 
@@ -61,7 +61,7 @@ class MossTTSProvider:
 
     def call_batch(
         self,
-        batch: Batch,
+        batch: SchemaBatch,
     ) -> Sequence[Any] | Mapping[tuple[Role, Modality], Sequence[Any]]:
         refs = _text_refs(batch)
         outputs = {ref: self._synthesize_ref_batch(batch, ref) for ref in refs}
@@ -71,7 +71,7 @@ class MossTTSProvider:
 
     def _synthesize_ref_batch(
         self,
-        batch: Batch,
+        batch: SchemaBatch,
         ref: tuple[Role, Modality],
     ) -> Sequence[Any]:
         item = batch.sample[ref]
@@ -103,7 +103,7 @@ class MossTTSProvider:
             "AudioView.WAVEFORM."
         )
 
-    def _references(self, batch: Batch, count: int) -> Sequence[Any] | None:
+    def _references(self, batch: SchemaBatch, count: int) -> Sequence[Any] | None:
         if self.reference_role is None:
             return None
         ref = (self.reference_role, Modality.AUDIO)
@@ -149,7 +149,7 @@ class MossTTSProvider:
         )
 
 
-def _text_refs(batch: Batch) -> tuple[tuple[Role, Modality], ...]:
+def _text_refs(batch: SchemaBatch) -> tuple[tuple[Role, Modality], ...]:
     refs = tuple(
         ref
         for ref in batch.sample

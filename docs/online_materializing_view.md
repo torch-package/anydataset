@@ -2,16 +2,37 @@
 
 ## Status
 
-An online materialized view has explicit roles:
+An online materialized view has explicit permission-bound roles:
 
-- `ViewMaterializer.open()` — read-only fixed-prefix consumer.
-- `ViewMaterializer.open_live()` — read-only live consumer (growing prefix).
-- `ViewMaterializer.produce()` — the only producer entrance.
+- READ binding `open()` — read-only fixed-prefix consumer.
+- READ binding `open_live()` — read-only live consumer (growing prefix).
+- WRITE binding `produce()` — bounded producer entrance.
 
 The physical output root is their coordination address. Entrances configured
 with the same root and compatible logical identity observe the same committed
 object. They do not coordinate through a provider instance, process-local
 state, device policy, or a caller-visible update check.
+
+`MaterializedViewBinding` adds an explicit permission role above those
+entrances. `access=MaterializedViewAccess.READ` permits `open()`, `open_live()`
+and `status()` and requires `provider_factory=None`.
+`access=MaterializedViewAccess.WRITE` permits `produce()` and `status()` and
+requires a provider factory. Passing raw strings, configuring a provider on a
+read binding, omitting one on a write binding, or calling an entrance outside
+the binding role fails at the public boundary.
+
+Every binding entrance obtains its permission lease before inspecting the
+catalog, resume metadata, source, reader, writer, or provider. Read leases are
+shared and remain held until the returned dataset closes. Write leases are
+exclusive against other write bindings and cover the complete bounded
+`produce()` call. Read and write permission channels intentionally remain
+compatible: a live reader must coexist with a producer. The existing
+`<root>/.producer.lock` remains the authority that serializes actual producers.
+`access_wait_timeout=None` fails immediately on a conflicting permission lease;
+a positive value waits with `access_poll_interval` polling and raises
+`TimeoutError` on expiry. Active read leases reacquire independent ownership
+after pickle/spawn or first child access after fork; child close never unlocks
+the parent's descriptor.
 
 A consumer opens the catalog once and receives the logical prefix committed at
 that instant. Its length remains fixed for the dataset lifetime. Training code
@@ -51,9 +72,10 @@ consumer opened after revision 1 -> fixed logical dataset [0, 100k)
 consumer opened after revision 2 -> fixed logical dataset [0, 127381)
 ```
 
-An absent root or catalog is the valid empty prefix. Opening it does not create
-directories, a catalog, a provider, a writer, or a lock. A legacy compatible
-ready store remains readable as one sealed store.
+An absent root or catalog is the valid empty prefix. A READ binding creates only
+its permission-lock file before inspection; it creates no dataset state,
+provider, or writer. A legacy compatible ready store remains readable as one
+sealed store.
 
 ## Public entrances
 
@@ -68,8 +90,13 @@ side (`DecisionView.open()` / `open_live()` / `produce()`):
 | Live | Prefix grows as the producer commits; length is monotonic; readers always see every committed fragment | `open_live()` |
 
 ```python
-materializer = ViewMaterializer(
-    store_root,
+from anydataset.store import MaterializedViewAccess, MaterializedViewBinding
+
+write_binding = MaterializedViewBinding(
+    output_dir=store_root,
+    access=MaterializedViewAccess.WRITE,
+    dataset_factory=source_factory,
+    provider_factory=provider_factory,
     dataset_id=logical_dataset_id,
     staging_dir=staging_dir,
     input_id=input_id,
@@ -80,9 +107,7 @@ materializer = ViewMaterializer(
 )
 
 # Dedicated producer job.
-materializer.produce(
-    dataset_factory=source_factory,
-    provider_factory=provider_factory,
+write_binding.produce(
     device=("cuda:0", "cuda:1"),
     max_new_samples=50_000,
 )
@@ -90,7 +115,19 @@ materializer.produce(
 # Repeat explicitly when the job intends to advance the committed prefix.
 
 # Training process: reopen this at every epoch boundary.
-with materializer.open(dataset_factory=source_factory) as dataset:
+read_binding = MaterializedViewBinding(
+    output_dir=store_root,
+    access=MaterializedViewAccess.READ,
+    dataset_factory=source_factory,
+    dataset_id=logical_dataset_id,
+    staging_dir=staging_dir,
+    input_id=input_id,
+    provider_id=provider_id,
+    keep_schema=keep_schema,
+    output=AudioView.LONGCAT,
+    schema=output_schema,
+)
+with read_binding.open() as dataset:
     train_one_epoch(dataset)
 ```
 

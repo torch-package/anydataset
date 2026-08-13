@@ -52,19 +52,9 @@ def rule_cache_key(
     version: str | None = None,
     content_id: str | None = None,
 ) -> str:
-    """Return a stable cache key for a rule's declared identity.
+    """Return the stable key for a rule's declared semantic identity."""
 
-    ``rule_id``, ``version``, and ``content_id`` are optional so caches created
-    by the original name-only API keep their existing paths. Explicit identity
-    fields are included in the digest and therefore cannot reuse an older rule
-    with the same display name.
-    """
-
-    if (
-        (rule_id is None or rule_id == name)
-        and version is None
-        and content_id is None
-    ):
+    if (rule_id is None or rule_id == name) and version is None and content_id is None:
         return hashlib.sha256(name.encode("utf-8")).hexdigest()[:16]
 
     identity = {"name": name}
@@ -89,7 +79,7 @@ def rule_identity(
     version: str | None = None,
     content_id: str | None = None,
 ) -> dict[str, str]:
-    """Return the serializable identity used by filter metadata."""
+    """Return the persisted metadata identity for a rule."""
 
     normalized_id = name if rule_id is None else rule_id
     identity = {"name": name}
@@ -104,10 +94,3 @@ def rule_identity(
 
 def label_file_id(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
-
-
-def validate_string(name: str, value: str) -> None:
-    if not isinstance(value, str):
-        raise TypeError(f"{name} must be a string.")
-    if value == "":
-        raise ValueError(f"{name} must not be empty.")

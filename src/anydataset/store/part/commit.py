@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import json
 import os
 import shutil
+from hashlib import sha256
 from array import array
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -13,6 +15,13 @@ from tempfile import mkdtemp
 from typing import TypeVar
 
 from ..._io.atomic import cleanup_dir, replace_dir
+from ..._io.files import stat_fingerprint
+from ..._io.permissions import (
+    active_permissions,
+    create_file,
+    make_directory,
+    touch,
+)
 from ..._runtime.logging import write_warning
 from ..._runtime.resume import (
     CompactIndexes,
@@ -67,15 +76,20 @@ from .viewwriter import ViewWriter
 
 T = TypeVar("T")
 CommitProgress = Callable[[str, int], None]
-_MERGE_FAN_IN = 32
+_MERGE_FAN_IN = 64
 _PROGRESS_BATCH_SIZE = 1024
+_FRAGMENT_VALIDATION_VERSION = 1
+_FRAGMENT_VALIDATION_DIRNAME = ".validation-cache"
 
 
 @dataclass(frozen=True)
 class _FragmentInfo:
     path: Path
+    dataset_id: str
+    split: str | None
     indexes: tuple[int, ...]
     provenance: Mapping[str, str]
+    validation_id: str
 
 
 @dataclass(frozen=True)
@@ -235,6 +249,14 @@ def commit_store_fragments(
             for info in fragment_infos
             if any(sample_start <= index < sample_stop for index in info.indexes)
         )
+        partial_fragments = any(
+            any(index < sample_start or index >= sample_stop for index in info.indexes)
+            for info in fragment_infos
+        )
+    else:
+        partial_fragments = False
+    for info in fragment_infos:
+        _validate_fragment_payloads(info)
     fragments = tuple(info.path for info in fragment_infos)
     if not fragments:
         raise ValueError(f"No materialized fragments found: {fragments_dir}")
@@ -244,7 +266,6 @@ def commit_store_fragments(
     )
     commit_provenance = _commit_provenance(input_provenance, provenance)
     views = _store_views(fragments)
-    validate_store_payloads(fragments)
     with _bounded_store_roots(
         output_dir,
         fragments,
@@ -263,11 +284,18 @@ def commit_store_fragments(
                 expected_sample_count=expected_sample_count,
                 sample_start=sample_start,
                 views=views,
-                repack_max_shard_samples=max_shard_samples,
+                repack_max_shard_samples=(
+                    DEFAULT_MAX_SHARD_SAMPLES
+                    if partial_fragments
+                    and max_shard_samples is None
+                    and max_shard_bytes is None
+                    else max_shard_samples
+                ),
                 repack_max_shard_bytes=max_shard_bytes,
                 shard_prefix="part-00000-",
                 provenance=commit_provenance,
                 progress=progress,
+                copy_payloads=True,
             ),
         )
 
@@ -300,6 +328,7 @@ def commit_fragment_part(
         dataset_id=dataset_id,
         split=split,
         progress=progress,
+        validate_payloads=True,
     )
     input_provenance = _common_provenance(
         ((info.path, info.provenance) for info in fragment_infos),
@@ -341,6 +370,7 @@ def commit_fragment_part(
                 shard_prefix=f"part-{shard_id:05d}-",
                 provenance=commit_provenance,
                 progress=progress,
+                copy_payloads=True,
             )
             write_json(
                 _part_json_path(root),
@@ -371,7 +401,11 @@ def compact_completed_fragment_indexes(
     entries = tuple(
         (
             path.name,
-            _read_fragment_info(path, dataset_id=dataset_id, split=split).indexes,
+            _validated_fragment_info(
+                path,
+                dataset_id=dataset_id,
+                split=split,
+            ).indexes,
         )
         for path in fragment_paths
     )
@@ -439,7 +473,7 @@ def _bounded_store_roots(
         return
 
     output = Path(output_dir)
-    output.parent.mkdir(parents=True, exist_ok=True)
+    make_directory(output.parent, parents=True, exist_ok=True)
     tmpdir = Path(
         mkdtemp(
             prefix=f".{output.name}-merge-",
@@ -464,11 +498,11 @@ def _bounded_store_roots(
                         views=_store_views(batch),
                         dense=False,
                         provenance=provenance,
-                        progress=progress,
+                        progress=_merge_run_progress(progress),
+                        copy_payloads=True,
                     )
 
                 merged.append(replace_dir(path, write))
-                _put_progress(progress, "merge-runs", len(batch))
             current = tuple(merged)
             level += 1
         yield current
@@ -500,6 +534,7 @@ def _commit_roots_to_tmp(
     repack_max_shard_bytes: int | None = None,
     shard_prefix: str = "",
     progress: CommitProgress | None = None,
+    copy_payloads: bool = False,
 ) -> Path:
     selected_views = views if views is not None else _store_views(stores)
     sample_count = _write_ordered_samples_manifest(
@@ -519,6 +554,7 @@ def _commit_roots_to_tmp(
         shard_prefix=shard_prefix,
         sample_start=sample_start,
         progress=progress,
+        copy_payloads=copy_payloads,
     )
     if dense:
         write_payload_groups(root, selected_views, sample_count)
@@ -529,7 +565,7 @@ def _commit_roots_to_tmp(
         sample_count=sample_count,
         provenance=provenance,
     )
-    dataset_ready_path(root).touch()
+    touch(dataset_ready_path(root))
     return root
 
 
@@ -543,6 +579,7 @@ def _write_committed_view_manifests(
     shard_prefix: str,
     sample_start: int,
     progress: CommitProgress | None,
+    copy_payloads: bool,
 ) -> None:
     selected_views = views if views is not None else _store_views(stores)
     if not selected_views:
@@ -565,7 +602,7 @@ def _write_committed_view_manifests(
                 sample_start=sample_start,
                 progress=progress,
             )
-            shards: frozenset[str] = frozenset()
+            shards: Mapping[str, int] = {}
         else:
             repack = False
             view_count, expected_view_count, shards = _write_ordered_view_manifest(
@@ -589,9 +626,10 @@ def _write_committed_view_manifests(
                     view,
                     shards=shards,
                     progress=progress,
+                    copy_payloads=copy_payloads,
                 )
             _validate_copied_view_shards(root, view, shards)
-        view_ready_path(root, view).touch()
+        touch(view_ready_path(root, view))
 
 
 def _write_committed_dataset_manifest(
@@ -699,14 +737,14 @@ def _write_ordered_view_manifest(
     *,
     sample_start: int,
     progress: CommitProgress | None,
-) -> tuple[int, int, frozenset[str]]:
+) -> tuple[int, int, Mapping[str, int]]:
     writer = view_manifest_writer(root, view)
     entries = iter(_unique_view_entries(_merged_view_entries(stores, view)))
     current = _next_entry(entries)
     count = 0
     expected_count = 0
     pending = 0
-    shards: set[str] = set()
+    shards: dict[str, int] = {}
     try:
         for sample_index in sample_indexes:
             source_index = sample_start + sample_index
@@ -733,7 +771,7 @@ def _write_ordered_view_manifest(
                     key=current.key,
                 )
             )
-            shards.add(current.shard)
+            shards[current.shard] = shards.get(current.shard, 0) + 1
             count += 1
             pending += 1
             if pending >= _PROGRESS_BATCH_SIZE:
@@ -750,7 +788,7 @@ def _write_ordered_view_manifest(
     except Exception:
         writer.abort()
         raise
-    return count, expected_count, frozenset(shards)
+    return count, expected_count, shards
 
 
 def _write_repacked_view_manifest(
@@ -824,6 +862,7 @@ def _write_repacked_view_manifest(
             pending += 1
             if pending >= _PROGRESS_BATCH_SIZE:
                 _put_progress(progress, "merge-views", pending)
+                _put_progress(progress, "publish-payloads", pending)
                 pending = 0
             current = _next_sourced_entry(entries)
         if sample_start == 0 and expected_count == 0 and current is not None:
@@ -833,6 +872,7 @@ def _write_repacked_view_manifest(
             )
         writer.close()
         _put_progress(progress, "merge-views", pending)
+        _put_progress(progress, "publish-payloads", pending)
     except Exception:
         writer.abort()
         raise
@@ -1063,6 +1103,7 @@ def _fragment_infos(
     dataset_id: str,
     split: str | None,
     progress: CommitProgress | None = None,
+    validate_payloads: bool = False,
 ) -> tuple[_FragmentInfo, ...]:
     fragments = _fragment_paths(root)
     _put_progress(progress, "scan", len(fragments))
@@ -1071,6 +1112,7 @@ def _fragment_infos(
         dataset_id=dataset_id,
         split=split,
         progress=progress,
+        validate_payloads=validate_payloads,
     )
 
 
@@ -1110,14 +1152,16 @@ def _fragment_infos_from_paths(
     dataset_id: str,
     split: str | None,
     progress: CommitProgress | None = None,
+    validate_payloads: bool = False,
 ) -> tuple[_FragmentInfo, ...]:
     infos: list[_FragmentInfo] = []
     for fragment in fragments:
         infos.append(
-            _read_fragment_info(
+            _validated_fragment_info(
                 fragment,
                 dataset_id=dataset_id,
                 split=split,
+                validate_payloads=validate_payloads,
             )
         )
         _put_progress(progress, "validate", 1)
@@ -1130,12 +1174,14 @@ def _fragment_info_roots(
     dataset_id: str,
     split: str | None,
     progress: CommitProgress | None = None,
+    validate_payloads: bool = False,
 ) -> tuple[tuple[_FragmentInfo, ...], tuple[Path, ...]]:
     infos = _fragment_infos_from_paths(
         fragments,
         dataset_id=dataset_id,
         split=split,
         progress=progress,
+        validate_payloads=validate_payloads,
     )
     return infos, tuple(info.path for info in infos)
 
@@ -1217,6 +1263,7 @@ def _read_fragment_info(
     *,
     dataset_id: str,
     split: str | None,
+    validation_id: str,
 ) -> _FragmentInfo:
     data = _read_metadata(_fragment_json_path(path), "Fragment")
     if data.get("dataset_id") != dataset_id:
@@ -1241,9 +1288,210 @@ def _read_fragment_info(
     _validate_fragment_sample_manifest(path, indexes)
     return _FragmentInfo(
         path=path,
+        dataset_id=manifest.dataset_id,
+        split=manifest.split,
         indexes=indexes,
         provenance=manifest.provenance,
+        validation_id=validation_id,
     )
+
+
+def _validated_fragment_info(
+    path: Path,
+    *,
+    dataset_id: str,
+    split: str | None,
+    validate_payloads: bool = False,
+) -> _FragmentInfo:
+    validation_id = _fragment_validation_id(path)
+    cached = _cached_fragment_info(
+        path,
+        validation_id=validation_id,
+        dataset_id=dataset_id,
+        split=split,
+    )
+    if cached is not None:
+        if _fragment_validation_id(path) != validation_id:
+            raise ValueError(f"Fragment changed while validating: {path}")
+        return cached
+
+    info = _read_fragment_info(
+        path,
+        dataset_id=dataset_id,
+        split=split,
+        validation_id=validation_id,
+    )
+    if _fragment_validation_id(path) != validation_id:
+        raise ValueError(f"Fragment changed while validating: {path}")
+    if validate_payloads:
+        _validate_fragment_payloads(info)
+    return info
+
+
+def _validate_fragment_payloads(
+    info: _FragmentInfo,
+) -> None:
+    if _fragment_validation_cached(info.path, info.validation_id):
+        if _fragment_validation_id(info.path) != info.validation_id:
+            raise ValueError(f"Fragment changed while validating: {info.path}")
+        return
+    validate_store_payloads((info.path,))
+    if _fragment_validation_id(info.path) != info.validation_id:
+        raise ValueError(f"Fragment changed while validating: {info.path}")
+    record = _fragment_validation_record(info)
+    write_json(
+        _fragment_validation_path(info.path),
+        {**record, "record_id": _fragment_validation_record_id(record)},
+    )
+
+
+def _fragment_validation_id(path: Path) -> str:
+    digest = sha256()
+    files = sorted(
+        (candidate for candidate in path.rglob("*") if candidate.is_file()),
+        key=lambda candidate: candidate.relative_to(path).as_posix(),
+    )
+    for file in files:
+        relative = file.relative_to(path).as_posix()
+        fingerprint = stat_fingerprint(file.stat())
+        digest.update(relative.encode("utf-8"))
+        digest.update(b"\0")
+        for value in fingerprint:
+            digest.update(str(value).encode("ascii"))
+            digest.update(b"\0")
+    return digest.hexdigest()
+
+
+def _cached_fragment_info(
+    path: Path,
+    *,
+    validation_id: str,
+    dataset_id: str,
+    split: str | None,
+) -> _FragmentInfo | None:
+    try:
+        data = read_json(_fragment_validation_path(path))
+    except (OSError, TypeError, ValueError):
+        return None
+    try:
+        return _fragment_info_from_validation_record(
+            data,
+            path=path,
+            validation_id=validation_id,
+            dataset_id=dataset_id,
+            split=split,
+        )
+    except (TypeError, ValueError):
+        return None
+
+
+def _fragment_validation_cached(path: Path, validation_id: str) -> bool:
+    try:
+        data = read_json(_fragment_validation_path(path))
+        record = _fragment_validation_record_data(data)
+    except (OSError, TypeError, ValueError):
+        return False
+    return (
+        record["fragment_id"] == path.name
+        and record["validation_id"] == validation_id
+    )
+
+
+def _fragment_info_from_validation_record(
+    data: object,
+    *,
+    path: Path,
+    validation_id: str,
+    dataset_id: str,
+    split: str | None,
+) -> _FragmentInfo:
+    record = _fragment_validation_record_data(data)
+    if record["fragment_id"] != path.name:
+        raise ValueError("Cached fragment id does not match its path.")
+    if record["validation_id"] != validation_id:
+        raise ValueError("Cached fragment snapshot does not match.")
+    if record["dataset_id"] != dataset_id:
+        raise ValueError(f"Fragment {path} dataset_id does not match {dataset_id!r}.")
+    if record["split"] != split:
+        raise ValueError(f"Fragment {path} split does not match {split!r}.")
+    indexes = record["indexes"]
+    provenance = record["provenance"]
+    if not isinstance(indexes, tuple) or not isinstance(provenance, Mapping):
+        raise RuntimeError("Validated fragment cache record was not normalized.")
+    return _FragmentInfo(
+        path=path,
+        dataset_id=dataset_id,
+        split=split,
+        indexes=indexes,
+        provenance=provenance,
+        validation_id=validation_id,
+    )
+
+
+def _fragment_validation_record_data(data: object) -> Mapping[str, object]:
+    if not isinstance(data, Mapping) or set(data) != {
+        "version",
+        "fragment_id",
+        "validation_id",
+        "dataset_id",
+        "split",
+        "indexes",
+        "provenance",
+        "record_id",
+    }:
+        raise ValueError("Fragment validation cache has invalid fields.")
+    record = {key: value for key, value in data.items() if key != "record_id"}
+    if data.get("record_id") != _fragment_validation_record_id(record):
+        raise ValueError("Fragment validation cache record does not match its digest.")
+    if type(record.get("version")) is not int or record["version"] != 1:
+        raise ValueError("Fragment validation cache has an unsupported version.")
+    if not isinstance(record.get("fragment_id"), str) or not isinstance(
+        record.get("validation_id"), str
+    ):
+        raise ValueError("Fragment validation cache ids must be strings.")
+    if record.get("split") is not None and not isinstance(record["split"], str):
+        raise ValueError("Fragment validation cache split must be a string or null.")
+    if not isinstance(record.get("dataset_id"), str):
+        raise ValueError("Fragment validation cache dataset_id must be a string.")
+    indexes = record.get("indexes")
+    if not isinstance(indexes, list) or not indexes:
+        raise ValueError("Fragment validation cache indexes must be a non-empty list.")
+    if any(type(index) is not int for index in indexes):
+        raise ValueError("Fragment validation cache indexes must be integers.")
+    provenance = record.get("provenance")
+    if not isinstance(provenance, Mapping):
+        raise ValueError("Fragment validation cache provenance must be a mapping.")
+    return {
+        **record,
+        "indexes": tuple(indexes),
+        "provenance": normalize_provenance(provenance),
+    }
+
+
+def _fragment_validation_record(info: _FragmentInfo) -> dict[str, object]:
+    return {
+        "version": _FRAGMENT_VALIDATION_VERSION,
+        "fragment_id": info.path.name,
+        "validation_id": info.validation_id,
+        "dataset_id": info.dataset_id,
+        "split": info.split,
+        "indexes": list(info.indexes),
+        "provenance": dict(info.provenance),
+    }
+
+
+def _fragment_validation_record_id(record: Mapping[str, object]) -> str:
+    encoded = json.dumps(
+        record,
+        ensure_ascii=True,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return sha256(encoded).hexdigest()
+
+
+def _fragment_validation_path(path: Path) -> Path:
+    return path.parent / _FRAGMENT_VALIDATION_DIRNAME / f"{path.name}.json"
 
 
 def _validate_manifest_sample_count(path: Path, expected: int, *, kind: str) -> None:
@@ -1313,39 +1561,61 @@ def _copy_view_shards(
     target_root: Path,
     view: tuple[Role, Modality, View],
     *,
-    shards: Iterable[str],
+    shards: Mapping[str, int],
     progress: CommitProgress | None,
+    copy_payloads: bool,
 ) -> None:
     source_dir = view_shards_dir(source_root, view)
     if not source_dir.is_dir():
         return
-    for shard in sorted(shards):
-        source = view_shard_path(source_root, view, shard)
+    sources = sorted(
+        (path for path in source_dir.iterdir() if path.name in shards),
+        key=lambda path: path.name,
+    )
+    for source in sources:
         if not source.is_file():
             continue
+        shard = source.name
         target = view_shard_path(target_root, view, shard)
         if target.exists():
             raise ValueError(
                 f"Duplicate view shard {shard!r} for {view_path(view)}."
             )
-        target.parent.mkdir(parents=True, exist_ok=True)
-        _link_or_copy(source, target)
+        make_directory(target.parent, parents=True, exist_ok=True)
+        if copy_payloads:
+            _copy_file(source, target)
+        else:
+            _link_or_copy(source, target)
         if not target.is_file():
             raise FileNotFoundError(target)
         source_index = view_shard_index_path(source_root, view, shard)
         target_index = view_shard_index_path(target_root, view, shard)
         if source_index.is_file():
-            _link_or_copy(source_index, target_index)
+            if copy_payloads:
+                _copy_file(source_index, target_index)
+            else:
+                _link_or_copy(source_index, target_index)
         else:
             write_payload_index(target_root, view, shard)
-        _put_progress(progress, "link-shards", 1)
+        _put_progress(progress, "publish-payloads", shards[shard])
 
 
 def _link_or_copy(source: Path, target: Path) -> None:
+    if active_permissions() is not None:
+        _copy_file(source, target)
+        return
     try:
         os.link(source, target)
     except OSError:
+        _copy_file(source, target)
+
+
+def _copy_file(source: Path, target: Path) -> None:
+    if active_permissions() is None:
         shutil.copy2(source, target)
+    else:
+        create_file(target)
+        shutil.copyfile(source, target)
 
 
 def _put_progress(
@@ -1356,3 +1626,16 @@ def _put_progress(
     if progress is None or count <= 0:
         return
     progress(stage, count)
+
+
+def _merge_run_progress(
+    progress: CommitProgress | None,
+) -> CommitProgress | None:
+    if progress is None:
+        return None
+
+    def put(stage: str, count: int) -> None:
+        if stage == "merge-samples":
+            progress("merge-runs", count)
+
+    return put

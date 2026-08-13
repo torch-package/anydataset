@@ -9,7 +9,8 @@ from urllib.parse import quote, urlsplit, urlunsplit
 from urllib.request import Request, urlopen
 
 from ..._runtime.sharding import iter_map_style_shard
-from ...cache import FileLock
+from ..._io.files import atomic_write_text
+from ..._io.locking import FileLock
 from ...types import Spec
 from .protocol import _validate_load_options
 
@@ -381,6 +382,4 @@ def _download_file(dataset: _HuggingFaceFilesDataset, file_name: str) -> str:
 
 def _write_json(path: Path, value: Any) -> None:
     payload = json.dumps(value, ensure_ascii=False, indent=2) + "\n"
-    tmp_path = path.with_name(f".{path.name}.tmp")
-    tmp_path.write_text(payload, encoding="utf-8")
-    tmp_path.replace(path)
+    atomic_write_text(path, payload)

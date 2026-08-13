@@ -94,3 +94,21 @@ def test_resume_progress_separates_coverage_from_current_run_rate() -> None:
     assert "90 sample/100 (90.0%) [2s, 5.0 sample/s, ETA 2s]" in output
     assert "resumed=80 | run=10/20" in output
     assert "writer=10 5.0/s last=2.00s" in output
+
+
+def test_progress_can_render_indeterminate_stage_totals() -> None:
+    with patch("anydataset._runtime.progress._progress_bar") as progress_bar:
+        with ProgressDashboard(
+            desc="commit",
+            total=10,
+            count_stage="merge-samples",
+            stages=("scan", "merge-samples"),
+            stage_totals={"scan": None, "merge-samples": None},
+        ):
+            pass
+
+    assert [call.kwargs["total"] for call in progress_bar.call_args_list] == [
+        10,
+        None,
+        None,
+    ]

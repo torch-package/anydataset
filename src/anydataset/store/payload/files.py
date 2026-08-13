@@ -10,15 +10,27 @@ from pathlib import Path
 from types import TracebackType
 from typing import Any
 
+from ..._io.permissions import (
+    make_directory,
+    open_file_descriptor,
+    use_permissions,
+    validate_permissions,
+)
 from ..._io.files import stat_fingerprint
 from ...cache import anydataset_home
+from ...permissions import WritePermissions
 from ...types.item import Modality, Role, View
 from .._pickle_state import decode_pickle_state, validate_pickle_fields
 from ..manifest.schema import ViewManifestEntry
 from ..paths import view_shard_path
 
-_STORE_FILES_LEASE_PICKLE_VERSION = 1
-_STORE_FILES_LEASE_PICKLE_FIELDS = frozenset({"root", "active"})
+_STORE_FILES_LEASE_PICKLE_VERSION = 2
+_STORE_FILES_LEASE_PICKLE_FIELDS = frozenset(
+    {"root", "active", "cache_permissions"}
+)
+_STORE_FILES_LEASE_PICKLE_V1_FIELDS = _STORE_FILES_LEASE_PICKLE_FIELDS - {
+    "cache_permissions"
+}
 _STORE_FILES_LEASE_LEGACY_PICKLE_FIELDS = frozenset(
     {"root", "cache_path", "lock_path", "active"}
 )
@@ -31,8 +43,14 @@ class StoreFilesInUseError(RuntimeError):
 
 
 class StoreFilesLease:
-    def __init__(self, root: str | Path) -> None:
+    def __init__(
+        self,
+        root: str | Path,
+        *,
+        cache_permissions: WritePermissions | None = None,
+    ) -> None:
         self.root: Path = Path(root).expanduser().resolve()
+        self.cache_permissions = validate_permissions(cache_permissions)
         self.cache_path: Path = files_dir(self.root)
         self.lock_path: Path = lease_path(self.root)
         self._fd: int | None = None
@@ -70,24 +88,29 @@ class StoreFilesLease:
             "pickle_schema_version": _STORE_FILES_LEASE_PICKLE_VERSION,
             "root": self.root,
             "active": self.active,
+            "cache_permissions": self.cache_permissions,
         }
 
     def __setstate__(self, state: object) -> None:
-        legacy, values = decode_pickle_state(
-            state,
-            kind="StoreFilesLease",
-            current_version=_STORE_FILES_LEASE_PICKLE_VERSION,
-        )
-        if legacy:
+        version, values = _store_files_lease_pickle_state(state)
+        if version == 0:
             values = _migrate_store_files_lease_pickle_v0(values)
+        elif version == 1:
+            validate_pickle_fields(
+                values,
+                kind="StoreFilesLease",
+                required=_STORE_FILES_LEASE_PICKLE_V1_FIELDS,
+            )
+            values["cache_permissions"] = None
         else:
             validate_pickle_fields(
                 values,
                 kind="StoreFilesLease",
                 required=_STORE_FILES_LEASE_PICKLE_FIELDS,
             )
-        root, active = _validated_store_files_lease_pickle_state(values)
+        root, active, permissions = _validated_store_files_lease_pickle_state(values)
         self.root = root
+        self.cache_permissions = permissions
         self.cache_path = files_dir(root)
         self.lock_path = lease_path(root)
         self._fd = None
@@ -103,8 +126,7 @@ class StoreFilesLease:
 
     def _acquire(self) -> None:
         path = self.lock_path
-        path.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+        fd = _open_lock(path, self.cache_permissions)
         try:
             fcntl.flock(fd, fcntl.LOCK_SH)
         except Exception:
@@ -131,7 +153,9 @@ def _migrate_store_files_lease_pickle_v0(
         kind="StoreFilesLease",
         required=_STORE_FILES_LEASE_LEGACY_PICKLE_FIELDS,
     )
-    root, active = _validated_store_files_lease_pickle_state(state)
+    root, active, _permissions = _validated_store_files_lease_pickle_state(
+        {**state, "cache_permissions": None}
+    )
     for name, expected in (
         ("cache_path", files_dir(root)),
         ("lock_path", lease_path(root)),
@@ -145,30 +169,58 @@ def _migrate_store_files_lease_pickle_v0(
             raise ValueError(
                 f"StoreFilesLease legacy pickle {name} must match root."
             )
-    return {"root": root, "active": active}
+    return {"root": root, "active": active, "cache_permissions": None}
 
 
 def _validated_store_files_lease_pickle_state(
     state: Mapping[str, Any],
-) -> tuple[Path, bool]:
+) -> tuple[Path, bool, WritePermissions | None]:
     root = state["root"]
     if not isinstance(root, Path):
         raise TypeError("StoreFilesLease pickle field 'root' must be a Path.")
     active = state["active"]
     if type(active) is not bool:
         raise TypeError("StoreFilesLease pickle field 'active' must be a boolean.")
-    return root.expanduser().resolve(), active
+    permissions = validate_permissions(state["cache_permissions"])
+    return root.expanduser().resolve(), active, permissions
 
 
-def lease_store_files(root: str | Path) -> StoreFilesLease:
-    return StoreFilesLease(root)
+def _store_files_lease_pickle_state(
+    state: object,
+) -> tuple[int, dict[str, Any]]:
+    if (
+        isinstance(state, dict)
+        and type(state.get("pickle_schema_version")) is int
+        and state.get("pickle_schema_version") == 1
+    ):
+        values = dict(state)
+        values.pop("pickle_schema_version")
+        return 1, values
+    legacy, values = decode_pickle_state(
+        state,
+        kind="StoreFilesLease",
+        current_version=_STORE_FILES_LEASE_PICKLE_VERSION,
+    )
+    return (0 if legacy else _STORE_FILES_LEASE_PICKLE_VERSION), values
 
 
-def cleanup_store_files(root: str | Path) -> bool:
+def lease_store_files(
+    root: str | Path,
+    *,
+    cache_permissions: WritePermissions | None = None,
+) -> StoreFilesLease:
+    return StoreFilesLease(root, cache_permissions=cache_permissions)
+
+
+def cleanup_store_files(
+    root: str | Path,
+    *,
+    cache_permissions: WritePermissions | None = None,
+) -> bool:
+    permissions = validate_permissions(cache_permissions)
     resolved = Path(root).expanduser().resolve()
     lock = lease_path(resolved)
-    lock.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(lock, os.O_CREAT | os.O_RDWR, 0o600)
+    fd = _open_lock(lock, permissions)
     try:
         if _registered(lock):
             raise StoreFilesInUseError(
@@ -191,6 +243,15 @@ def cleanup_store_files(root: str | Path) -> bool:
         return True
     finally:
         os.close(fd)
+
+
+def _open_lock(
+    path: Path,
+    cache_permissions: WritePermissions | None,
+) -> int:
+    with use_permissions(cache_permissions):
+        make_directory(path.parent, parents=True, exist_ok=True)
+        return open_file_descriptor(path, default_mode=0o600)
 
 
 def payload_path(

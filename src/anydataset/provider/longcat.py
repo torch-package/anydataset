@@ -3,7 +3,7 @@ from __future__ import annotations
 import torch
 
 from ..types.item import AudioView
-from .codec import AudioTokenizerProvider
+from .audio_tokenizer import AudioTokenizerProvider
 
 
 class LongCatProvider(AudioTokenizerProvider):
@@ -17,5 +17,6 @@ class LongCatProvider(AudioTokenizerProvider):
                 "LongCatProvider requires AnyTrain with its LongCat dependencies."
             ) from exc
         super().__init__(load_audio_tokenizer("longcat", device=device), self.output)
+
 
 __all__ = ["LongCatProvider"]

@@ -6,6 +6,7 @@ from collections.abc import Mapping
 from pathlib import Path
 
 from ..._runtime.logging import write_warning
+from ..._io.permissions import make_directory
 from ..._runtime.resume import (
     cleanup_resume_dir,
     cleanup_resume_path,
@@ -35,6 +36,10 @@ def prepare_materializer_resume_dir(
         and _growing_input_metadata(stored, expected)
     )
     if path.exists() and stored != expected and not compatible_growth:
+        if stored is not None and _permissions_changed(stored, expected):
+            raise ValueError(
+                "Materializer permissions do not match the existing resume state."
+            )
         if allow_input_growth:
             raise ValueError(
                 "Materializer identity does not match the existing growing-input "
@@ -58,9 +63,27 @@ def prepare_materializer_resume_dir(
     if staging_dir is None and not allow_output_contents:
         path = prepare_resume_dir(output_dir, "fragments")
     else:
-        path.mkdir(parents=True, exist_ok=True)
+        make_directory(path, parents=True, exist_ok=True)
     write_json(path / "resume.json", expected)
     return path
+
+
+def _permissions_changed(
+    stored: Mapping[str, object],
+    expected: Mapping[str, object],
+) -> bool:
+    stored_materializer = stored.get("materializer")
+    expected_materializer = expected.get("materializer")
+    if not isinstance(stored_materializer, Mapping) or not isinstance(
+        expected_materializer,
+        Mapping,
+    ):
+        return False
+    if "permissions" not in stored_materializer:
+        return False
+    return stored_materializer.get("permissions") != expected_materializer.get(
+        "permissions"
+    )
 
 
 def _growing_input_metadata(
@@ -149,7 +172,7 @@ def _quarantine_materializer_dir(
 def _validate_output_target(output_dir: str | Path) -> None:
     output = Path(output_dir).expanduser()
     if not output.exists():
-        output.parent.mkdir(parents=True, exist_ok=True)
+        make_directory(output.parent, parents=True, exist_ok=True)
         return
     if not output.is_dir():
         raise ValueError(f"Target path exists and is not a directory: {output}")

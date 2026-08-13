@@ -1,0 +1,635 @@
+"""Private append-only decision catalog and source-window contracts."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import operator
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, cast
+
+from .._io.locking import FileLock
+from ..cache import anydataset_home
+from ..dataset._segment import DatasetSegment, GrowingSegmentPartitioned
+from ..dataset._segment import dataset_segments as owned_dataset_segments
+from ..dataset.abc import MapStyleABC
+from ..dataset.universe import SampleIdentity
+from ..store.jsonio import read_json, write_json
+from .._io.permissions import make_directory, use_permissions
+from ..permissions import WritePermissions
+from ..types.item import Sample
+from .cache.generations import (
+    FilterGeneration,
+    retain_filter_generation,
+)
+from .cache.identity import (
+    filter_identity,
+    filter_identity_key,
+    filter_path,
+    metadata,
+)
+from .cache.ready import ready_filter_generation
+from .cache.storage import read_partitions
+from ._rule import rule_cache_key, rule_identity
+from .types import _Rule
+
+
+_DECISION_CATALOG_SCHEMA_VERSION = 1
+_DECISION_CATALOG_FILENAME = "catalog.json"
+_DECISION_CATALOG_LOCK_FILENAME = ".catalog.lock"
+_CATALOG_LOCK_TIMEOUT = 3600.0
+_CATALOG_LOCK_POLL = 0.2
+
+
+@dataclass(frozen=True)
+class _DecisionCatalogEntry:
+    revision: int
+    segment_id: str
+    start: int
+    sample_count: int
+    identity_key: str
+    rule_key: str
+    generation: str
+    counts: tuple[tuple[str, int], ...]
+
+    @property
+    def stop(self) -> int:
+        return self.start + self.sample_count
+
+    def selected_count(self, labels: Sequence[str]) -> int:
+        selected = frozenset(labels)
+        return sum(count for label, count in self.counts if label in selected)
+
+
+@dataclass(frozen=True)
+class _DecisionCatalog:
+    path: Path
+    contract: Mapping[str, Any]
+    entries: tuple[_DecisionCatalogEntry, ...]
+
+
+@dataclass(frozen=True)
+class _SegmentWindow(MapStyleABC):
+    """Read one immutable local range without owning the underlying dataset."""
+
+    dataset: MapStyleABC
+    start: int
+    sample_count: int
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.dataset, MapStyleABC):
+            raise TypeError("segment window dataset must be a MapStyleABC.")
+        if not isinstance(self.dataset, SampleIdentity):
+            raise TypeError("segment window dataset must provide sample_id().")
+        if isinstance(self.start, bool) or not isinstance(self.start, int):
+            raise TypeError("segment window start must be an integer.")
+        if self.start < 0:
+            raise ValueError("segment window start must be non-negative.")
+        if isinstance(self.sample_count, bool) or not isinstance(
+            self.sample_count,
+            int,
+        ):
+            raise TypeError("segment window sample_count must be an integer.")
+        if self.sample_count <= 0:
+            raise ValueError("segment window sample_count must be positive.")
+        if self.start + self.sample_count > len(self.dataset):
+            raise ValueError("segment window exceeds the dataset length.")
+
+    def __len__(self) -> int:
+        return self.sample_count
+
+    def __getitem__(self, index: int) -> Sample:
+        return self.dataset[self.start + _position(index, len(self))]
+
+    def __getitems__(self, indexes: Sequence[int]) -> list[Sample]:
+        local = tuple(self.start + _position(index, len(self)) for index in indexes)
+        getitems = getattr(self.dataset, "__getitems__", None)
+        if callable(getitems):
+            values = getitems(local)
+            if not isinstance(values, Sequence):
+                raise TypeError("segment window batch read must return a sequence.")
+            if len(values) != len(local):
+                raise ValueError("segment window batch read returned the wrong count.")
+            return list(cast(Sequence[Sample], values))
+        return [self.dataset[index] for index in local]
+
+    def sample_id(self, index: int) -> str:
+        identity = cast(SampleIdentity, self.dataset)
+        value = identity.sample_id(self.start + _position(index, len(self)))
+        if not isinstance(value, str) or not value:
+            raise ValueError("segment window sample_id() must be non-empty.")
+        return value
+
+    def global_index(self, index: int) -> int:
+        return _position(index, len(self))
+
+    def cost_row(self, index: int) -> Any:
+        return self.dataset.cost_row(self.start + _position(index, len(self)))
+
+
+def _segments(
+    dataset: MapStyleABC,
+    *,
+    input_id: str | None,
+    max_new_samples: int,
+) -> tuple[DatasetSegment, ...]:
+    identity = _dataset_segment_id(dataset, input_id=input_id)
+    source = owned_dataset_segments(
+        dataset,
+        fallback_segment_id=identity,
+    )
+    output: list[DatasetSegment] = []
+    for segment in source:
+        if segment.sample_count <= max_new_samples:
+            output.append(segment)
+            continue
+        local_start = 0
+        while local_start < segment.sample_count:
+            count = min(max_new_samples, segment.sample_count - local_start)
+            output.append(
+                DatasetSegment(
+                    segment_id=_window_segment_id(segment, local_start, count),
+                    start=segment.start + local_start,
+                    sample_count=count,
+                    dataset=_SegmentWindow(segment.dataset, local_start, count),
+                )
+            )
+            local_start += count
+    return tuple(output)
+
+
+def _validate_segment_prefix(
+    previous: Sequence[DatasetSegment],
+    current: Sequence[DatasetSegment],
+) -> None:
+    if len(current) < len(previous):
+        raise ValueError("Decision source segment prefix changed between reads.")
+    for old, new in zip(previous, current):
+        if (
+            old.segment_id != new.segment_id
+            or old.start != new.start
+            or old.sample_count != new.sample_count
+        ):
+            raise ValueError("Decision source segment prefix changed between reads.")
+
+
+def _source_is_sealed(dataset: MapStyleABC) -> bool:
+    if not isinstance(dataset, GrowingSegmentPartitioned):
+        return True
+    follows_growth = dataset.follows_segment_growth
+    if type(follows_growth) is not bool:
+        raise TypeError("source follows_segment_growth must be a boolean.")
+    if not follows_growth:
+        return True
+    sealed = dataset.sealed
+    if type(sealed) is not bool:
+        raise TypeError("growing source sealed must be a boolean.")
+    return sealed
+
+
+def _window_segment_id(
+    segment: DatasetSegment,
+    local_start: int,
+    sample_count: int,
+) -> str:
+    payload = json.dumps(
+        {
+            "schema": "anydataset-decision-window-v2",
+            "segment_id": segment.segment_id,
+            "segment_samples": segment.sample_count,
+            "start": local_start,
+            "sample_count": sample_count,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode()
+    return f"decision-window-v2:{hashlib.sha256(payload).hexdigest()}"
+
+
+def _dataset_segment_id(dataset: MapStyleABC, *, input_id: str | None) -> str:
+    identity = getattr(dataset, "universe_id", None)
+    value = identity() if callable(identity) else None
+    if value is None:
+        value = input_id
+    if value is None:
+        payload = {
+            "type": f"{type(dataset).__module__}.{type(dataset).__qualname__}",
+            "sample_count": len(dataset),
+        }
+        encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+        value = f"logical:{hashlib.sha256(encoded).hexdigest()}"
+    if not isinstance(value, str) or not value:
+        raise ValueError("decision input universe_id must be non-empty or None.")
+    return value
+
+
+def _segment_input_id(base: str | None, segment: DatasetSegment) -> str:
+    payload = json.dumps(
+        {
+            "schema": "anydataset-decision-segment-v2",
+            "base": base,
+            "segment_id": segment.segment_id,
+            "sample_count": segment.sample_count,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode()
+    return f"decision-segment-v2:{hashlib.sha256(payload).hexdigest()}"
+
+
+def _ready_generation(
+    segment: DatasetSegment,
+    rule: _Rule,
+    *,
+    input_id: str | None,
+    metrics: bool,
+) -> FilterGeneration | None:
+    resolved_input_id = _segment_input_id(input_id, segment)
+    identity = filter_identity(segment.dataset, input_id=resolved_input_id)
+    expected = metadata(identity, segment.sample_count, rule)
+    generation, _reason = ready_filter_generation(
+        filter_path(rule, identity),
+        expected,
+        metrics=metrics,
+    )
+    return generation
+
+
+def _decision_catalog(
+    dataset: MapStyleABC,
+    rule: _Rule,
+    *,
+    input_id: str | None,
+    metrics: bool,
+    max_new_samples: int,
+    entries: Sequence[_DecisionCatalogEntry],
+) -> _DecisionCatalog:
+    contract = _decision_contract(
+        dataset,
+        rule,
+        input_id=input_id,
+        metrics=metrics,
+        max_new_samples=max_new_samples,
+    )
+    payload = json.dumps(
+        contract,
+        ensure_ascii=True,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    key = hashlib.sha256(payload).hexdigest()[:24]
+    path = anydataset_home() / "cache" / "decisions" / key / _DECISION_CATALOG_FILENAME
+    return _DecisionCatalog(path, contract, tuple(entries))
+
+
+def _load_decision_catalog(
+    dataset: MapStyleABC,
+    rule: _Rule,
+    *,
+    input_id: str | None,
+    metrics: bool,
+    max_new_samples: int,
+    missing_ok: bool,
+) -> _DecisionCatalog | None:
+    expected = _decision_catalog(
+        dataset,
+        rule,
+        input_id=input_id,
+        metrics=metrics,
+        max_new_samples=max_new_samples,
+        entries=(),
+    )
+    if not expected.path.is_file():
+        if missing_ok:
+            return None
+        raise FileNotFoundError(expected.path)
+    return _read_decision_catalog(expected.path, expected.contract)
+
+
+def _read_decision_catalog(
+    path: Path,
+    expected_contract: Mapping[str, Any],
+) -> _DecisionCatalog:
+    value = read_json(path)
+    if not isinstance(value, Mapping):
+        raise TypeError("Decision catalog must be a mapping.")
+    if set(value) != {"schema_version", "contract", "entries"}:
+        raise ValueError("Decision catalog fields do not match schema v1.")
+    if value["schema_version"] != _DECISION_CATALOG_SCHEMA_VERSION:
+        raise ValueError("Unsupported decision catalog schema_version.")
+    contract = value["contract"]
+    if not isinstance(contract, Mapping) or dict(contract) != dict(expected_contract):
+        raise ValueError("Decision catalog contract does not match this decision view.")
+    raw_entries = value["entries"]
+    if not isinstance(raw_entries, list):
+        raise TypeError("Decision catalog entries must be a list.")
+    entries: list[_DecisionCatalogEntry] = []
+    start = 0
+    segment_ids: set[str] = set()
+    for revision, raw in enumerate(raw_entries):
+        entry = _decision_catalog_entry(raw, revision=revision, start=start)
+        if entry.segment_id in segment_ids:
+            raise ValueError("Decision catalog segment ids must be unique.")
+        segment_ids.add(entry.segment_id)
+        entries.append(entry)
+        start = entry.stop
+    return _DecisionCatalog(path, dict(contract), tuple(entries))
+
+
+def _decision_catalog_entry(
+    value: object,
+    *,
+    revision: int,
+    start: int,
+) -> _DecisionCatalogEntry:
+    if not isinstance(value, Mapping) or set(value) != {
+        "revision",
+        "segment_id",
+        "start",
+        "sample_count",
+        "identity_key",
+        "rule_key",
+        "generation",
+        "counts",
+    }:
+        raise ValueError("Decision catalog entry fields are invalid.")
+    stored_revision = _catalog_integer(value["revision"], "revision", minimum=0)
+    stored_start = _catalog_integer(value["start"], "start", minimum=0)
+    sample_count = _catalog_integer(
+        value["sample_count"],
+        "sample_count",
+        minimum=1,
+    )
+    if stored_revision != revision or stored_start != start:
+        raise ValueError("Decision catalog entries must form a dense prefix.")
+    segment_id = _catalog_string(value["segment_id"], "segment_id")
+    identity_key = _catalog_digest(value["identity_key"], "identity_key", length=16)
+    rule_key = _catalog_digest(value["rule_key"], "rule_key", length=16)
+    generation = _catalog_digest(value["generation"], "generation", length=32)
+    raw_counts = value["counts"]
+    if not isinstance(raw_counts, Mapping):
+        raise TypeError("Decision catalog counts must be a mapping.")
+    counts: list[tuple[str, int]] = []
+    for label, count in raw_counts.items():
+        if not isinstance(label, str) or not label:
+            raise ValueError("Decision catalog labels must be non-empty strings.")
+        counts.append((label, _catalog_integer(count, f"count {label!r}", minimum=0)))
+    if sum(count for _label, count in counts) != sample_count:
+        raise ValueError("Decision catalog counts must cover every segment sample.")
+    return _DecisionCatalogEntry(
+        revision=revision,
+        segment_id=segment_id,
+        start=start,
+        sample_count=sample_count,
+        identity_key=identity_key,
+        rule_key=rule_key,
+        generation=generation,
+        counts=tuple(sorted(counts)),
+    )
+
+
+def _decision_contract(
+    dataset: MapStyleABC,
+    rule: _Rule,
+    *,
+    input_id: str | None,
+    metrics: bool,
+    max_new_samples: int,
+) -> dict[str, Any]:
+    return {
+        "source": {
+            "type": f"{type(dataset).__module__}.{type(dataset).__qualname__}",
+            "catalog_id": _decision_source_id(dataset, input_id=input_id),
+            "input_id": input_id,
+        },
+        "rule": rule_identity(
+            rule.name,
+            rule.rule_id,
+            rule.version,
+            rule.content_id,
+        ),
+        "rule_key": rule_cache_key(
+            rule.name,
+            rule.rule_id,
+            rule.version,
+            rule.content_id,
+        ),
+        "metrics": metrics,
+        "max_new_samples": max_new_samples,
+    }
+
+
+def _decision_source_id(dataset: MapStyleABC, *, input_id: str | None) -> str:
+    catalog_identity = getattr(dataset, "segment_catalog_id", None)
+    value = catalog_identity() if callable(catalog_identity) else None
+    if value is None:
+        value = input_id
+    if value is None:
+        universe_identity = getattr(dataset, "universe_id", None)
+        value = universe_identity() if callable(universe_identity) else None
+    if value is None:
+        value = _dataset_segment_id(dataset, input_id=input_id)
+    if not isinstance(value, str) or not value:
+        raise ValueError("decision catalog identity must be non-empty.")
+    return value
+
+
+def _catalog_entry(
+    segment: DatasetSegment,
+    generation_path: Path,
+    counts: Mapping[str, int],
+) -> _DecisionCatalogEntry:
+    path = Path(generation_path)
+    if path.parent.name != "generations":
+        raise ValueError("decision generation path is not a filter generation.")
+    generation = _catalog_digest(path.name, "generation", length=32)
+    rule_root = path.parent.parent
+    identity_root = rule_root.parent
+    normalized: list[tuple[str, int]] = []
+    for label, count in counts.items():
+        if not isinstance(label, str) or not label:
+            raise ValueError("decision labels must be non-empty strings.")
+        normalized.append(
+            (label, _catalog_integer(count, f"count {label!r}", minimum=0))
+        )
+    if sum(count for _label, count in normalized) != segment.sample_count:
+        raise ValueError("filter partition counts do not cover the decision segment.")
+    return _DecisionCatalogEntry(
+        revision=-1,
+        segment_id=segment.segment_id,
+        start=segment.start,
+        sample_count=segment.sample_count,
+        identity_key=_catalog_digest(identity_root.name, "identity_key", length=16),
+        rule_key=_catalog_digest(rule_root.name, "rule_key", length=16),
+        generation=generation,
+        counts=tuple(sorted(normalized)),
+    )
+
+
+def _publish_decision_entry(
+    catalog: _DecisionCatalog,
+    entry: _DecisionCatalogEntry,
+    *,
+    permissions: WritePermissions | None = None,
+) -> _DecisionCatalog:
+    root = catalog.path.parent
+    with (
+        use_permissions(permissions),
+        FileLock(
+            root / _DECISION_CATALOG_LOCK_FILENAME,
+            wait_timeout=_CATALOG_LOCK_TIMEOUT,
+            poll_interval=_CATALOG_LOCK_POLL,
+        ),
+    ):
+        if catalog.path.is_file():
+            current = _read_decision_catalog(catalog.path, catalog.contract)
+        else:
+            current = _DecisionCatalog(catalog.path, catalog.contract, ())
+        covered = _covered_samples(current.entries)
+        if entry.start < covered:
+            existing = next(
+                (item for item in current.entries if item.start == entry.start),
+                None,
+            )
+            if existing is not None and existing == _DecisionCatalogEntry(
+                revision=existing.revision,
+                segment_id=entry.segment_id,
+                start=entry.start,
+                sample_count=entry.sample_count,
+                identity_key=entry.identity_key,
+                rule_key=entry.rule_key,
+                generation=entry.generation,
+                counts=entry.counts,
+            ):
+                return current
+            raise ValueError("Decision catalog publication conflicts with its prefix.")
+        if entry.start != covered:
+            raise ValueError(
+                "Decision catalog publication is not the next dense segment."
+            )
+        published = _DecisionCatalogEntry(
+            revision=len(current.entries),
+            segment_id=entry.segment_id,
+            start=entry.start,
+            sample_count=entry.sample_count,
+            identity_key=entry.identity_key,
+            rule_key=entry.rule_key,
+            generation=entry.generation,
+            counts=entry.counts,
+        )
+        retain_filter_generation(
+            _generation_path(published),
+            permissions=permissions,
+        )
+        updated = _DecisionCatalog(
+            current.path,
+            current.contract,
+            current.entries + (published,),
+        )
+        make_directory(root, parents=True, exist_ok=True)
+        write_json(updated.path, _decision_catalog_dict(updated))
+        return updated
+
+
+def _decision_catalog_dict(catalog: _DecisionCatalog) -> dict[str, Any]:
+    return {
+        "schema_version": _DECISION_CATALOG_SCHEMA_VERSION,
+        "contract": dict(catalog.contract),
+        "entries": [
+            {
+                "revision": entry.revision,
+                "segment_id": entry.segment_id,
+                "start": entry.start,
+                "sample_count": entry.sample_count,
+                "identity_key": entry.identity_key,
+                "rule_key": entry.rule_key,
+                "generation": entry.generation,
+                "counts": dict(entry.counts),
+            }
+            for entry in catalog.entries
+        ],
+    }
+
+
+def _generation_path(entry: _DecisionCatalogEntry) -> Path:
+    return (
+        anydataset_home()
+        / "cache"
+        / "filters"
+        / entry.identity_key
+        / entry.rule_key
+        / "generations"
+        / entry.generation
+    )
+
+
+def _partition_counts(path: Path) -> dict[str, int]:
+    return {label: len(indices) for label, indices in read_partitions(path).items()}
+
+
+def _validate_catalog_prefix(
+    entries: Sequence[_DecisionCatalogEntry],
+    segments: Sequence[DatasetSegment],
+    *,
+    rule: _Rule,
+    input_id: str | None,
+) -> None:
+    if len(entries) > len(segments):
+        raise ValueError("Decision catalog exceeds the source segment prefix.")
+    for entry, segment in zip(entries, segments):
+        identity = filter_identity(
+            segment.dataset,
+            input_id=_segment_input_id(input_id, segment),
+        )
+        if (
+            entry.segment_id != segment.segment_id
+            or entry.start != segment.start
+            or entry.sample_count != segment.sample_count
+            or entry.identity_key != filter_identity_key(identity)
+            or entry.rule_key
+            != rule_cache_key(
+                rule.name,
+                rule.rule_id,
+                rule.version,
+                rule.content_id,
+            )
+        ):
+            raise ValueError("Decision catalog prefix changed between reads.")
+
+
+def _covered_samples(entries: Sequence[_DecisionCatalogEntry]) -> int:
+    return 0 if not entries else entries[-1].stop
+
+
+def _catalog_integer(value: object, name: str, *, minimum: int) -> int:
+    if type(value) is not int:
+        raise TypeError(f"Decision catalog {name} must be an integer.")
+    if value < minimum:
+        raise ValueError(f"Decision catalog {name} must be at least {minimum}.")
+    return value
+
+
+def _catalog_string(value: object, name: str) -> str:
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"Decision catalog {name} must be a non-empty string.")
+    return value
+
+
+def _catalog_digest(value: object, name: str, *, length: int) -> str:
+    output = _catalog_string(value, name)
+    if len(output) != length or any(
+        character not in "0123456789abcdef" for character in output
+    ):
+        raise ValueError(f"Decision catalog {name} is invalid.")
+    return output
+
+
+def _position(index: int, length: int) -> int:
+    position = operator.index(index)
+    if position < 0:
+        position += length
+    if position < 0 or position >= length:
+        raise IndexError("decision selection index out of range")
+    return position

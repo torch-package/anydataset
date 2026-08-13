@@ -2,37 +2,48 @@
 
 ## Unreleased
 
-- Add opt-in `cost_aggregation="padded_max"` dynamic batches with the hard
-  bound `len(batch) * max(sample_cost) <= max_batch_memory`, while preserving
-  additive `"sum"` aggregation by default; DDP now aligns padded-cost
-  quantiles within each bounded plan window to reduce cross-rank shape spread.
-- Add `RejectReplaceDataset` for low reject-rate online CPU safety nets that
-  replace rejects via sequential look-ahead and a worker-local accept buffer.
-- Add explicit filter apply reports via `FilterRule.apply_with_report(...)`,
-  with segmented apply-call timing and hot-cache reports that avoid creating
-  run log directories.
-- Add `dataset.morphology` audio/speech/speech_grid batch contracts and
-  `IndexSelection` for stable map-style index views.
-- Extend speech quality filtering and filter collect/type contracts used by
-  cached partitions.
-- Optimize store and source hot paths with manifest/tar handle caches, persisted
-  payload indexes and shard groups, lazy manifest reads, bounded CSV preparation,
-  and explicit resource cleanup.
-- Add integrity levels, filter rule identity/versioning, lazy filter index
-  iterators, bounded writer queues, allocation-efficient collation, and
-  large-dataset weighted sampling.
-- Harden tar and cache sidecar validation, preserve sampling across extreme
-  finite weight ranges, and retain row-map and manifest helper contracts while
-  internals use the optimized paths.
-- Change `SpeakerIdDataset` to accept explicit multi-reference
-  `SpeakerAssignment` mappings, add generic grouped speaker-audio reads, and
-  keep Qwen-specific synthesis outside the speaker dataset abstraction.
-- Remove the legacy public `Task` enum and `anydataset.dataset.write`
-  compatibility writer path; callers should use explicit schemas with
-  `collate_fn(schema)` and the public `DatasetWriter` entry point.
-- Keep schema-v2 store reads compatible, but emit a `RuntimeWarning` because
-  v2 stores lack provenance and should be rematerialized or migrated before
-  production publication or cache-sensitive derivation.
+## 2.0.0 - 2026-08-12
+
+- Replace the generic `Batch` result with `SchemaBatch`, make
+  `dataset.loading(...).build()` the only public DataLoader entrance, and rename
+  the generic locality preset from `remote_audio` to `locality_aware`.
+- Make `IndexSelection` a universe-bound selection, keep `SelectionView` as the
+  only selected dataset, and reduce speech-grid consumption to the direct
+  speaker-first `SpeechGridView` / `SpeechGridBatch` contract.
+- Rename `resolve_dataset(...)` to `resolve_spec(...)`, consolidate source
+  registration in `source.registry`, and remove concrete built-in source classes
+  from the package facade. Tighten Common Voice, FLEURS, WMT19, LibriSpeech, and
+  NSynth preset option ownership.
+- Replace the legacy `FilteredDataset` and apply-report surfaces with
+  `DecisionView`, `DecisionStatus`, `DecisionRecord`, `SelectionView`, and the
+  explicit `bind()` / `produce()` / `open()` workflow. Add composable
+  `FilterStage` and `FilterPipeline` contracts.
+- Remove the task-specific `TranslationMaterializer` and translation schema
+  helpers from store. Machine translation now configures `SampleMaterializer`
+  behind its public workflow and keeps catalog, dataset, and execution details
+  private.
+- Remove the duplicate public `QualityRule` alias and add structured text and
+  translation inspection, batched scorer contracts, and explicit final versus
+  reviewable quality transitions.
+- Add pinned audio-tokenizer bindings, reusable materialized-view bindings,
+  transactional item-metadata patches, CoVoST2 and LibriTTS presets,
+  waveform-to-file providers, and source-reference TTS composition.
+- Validate the audio-tokenizer provider against real AnyTrain structured
+  `AudioCodeSpec.streams` for frame, semantic/acoustic, semantic/global, and
+  fixed-unit layouts while preserving published v1 provider identities.
+- Add opt-in padded-max cost aggregation, `RejectReplaceDataset`, store integrity
+  levels, lazy payload indexes, bounded writer queues, allocation-efficient
+  collation, and large-dataset weighted sampling. Harden tar/cache validation and
+  improve source and store hot paths without changing public data identity.
+- Remove the legacy public `Task` enum and `anydataset.dataset.write` entrance;
+  use explicit schemas with `collate_fn(schema)` and `DatasetWriter`.
+- Preserve the canonical store schema and stable identities across the Python
+  API major-version change. Schema-v2 reads still warn because those stores lack
+  provenance; physical migrations remain explicitly versioned store operations.
+- Document all breaking replacements in
+  [`docs/v2_migration.md`](docs/v2_migration.md).
+- Pass the complete 2.0 release checker: tests, Ruff, BasedPyright, type
+  completeness, sdist/wheel build, `twine check`, and isolated wheel smoke.
 
 ## 1.0.0 - 2026-07-03
 

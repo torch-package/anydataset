@@ -16,6 +16,8 @@ from ..._runtime.resume import (
     missing_indexes,
 )
 from ..._runtime.write_pipeline import BackgroundWriteSink
+from ..._io.permissions import use_permissions
+from ...permissions import WritePermissions
 from ...runtime import Runtime
 from .collect import _FilterCollectionStats, collect_ranges, collect_ranges_parallel
 from ..cache.identity import FilterBase
@@ -27,8 +29,8 @@ from ..cache.resume import (
 )
 from ..cache.storage import MetricsWriter, PartitionWriter
 from ..types import (
-    DatasetFactory,
     FilterChunkObserver,
+    _DatasetFactory,
     _Rule,
     _FilterChunk,
     _FilterMetricsRow,
@@ -210,10 +212,16 @@ def write_partitions(
     write_prefetch: int | None,
     worker_timeout: float | None,
     runtime: Runtime,
-    dataset_factory: DatasetFactory,
+    dataset_factory: _DatasetFactory,
     chunk_observer: FilterChunkObserver | None = None,
+    permissions: WritePermissions | None = None,
 ) -> None:
-    resume_dir = prepare_filter_resume_dir(cache_path, metadata, metrics=metrics)
+    resume_dir = prepare_filter_resume_dir(
+        cache_path,
+        metadata,
+        metrics=metrics,
+        permissions=permissions,
+    )
     expected = dataset_sample_count(dataset, context="filter")
     completed = completed_filter_indexes(resume_dir, expected=expected)
     if chunk_observer is not None:
@@ -252,6 +260,7 @@ def write_partitions(
                 missing=missing,
                 worker_timeout=worker_timeout,
                 chunk_observer=chunk_observer,
+                permissions=permissions,
             )
             fragment_started = time.perf_counter()
             try:
@@ -308,11 +317,12 @@ class _FilterResumeFragmentWriter:
     prefetch_factor: int | None
     commit_samples: int
     runtime: Runtime
-    dataset_factory: DatasetFactory
+    dataset_factory: _DatasetFactory
     completed: Collection[int]
     missing: Sequence[int]
     worker_timeout: float | None
     chunk_observer: FilterChunkObserver | None = None
+    permissions: WritePermissions | None = None
 
     def write(
         self,
@@ -431,6 +441,7 @@ class _FilterResumeFragmentWriter:
             use_map_style_loader=use_map_style_loader,
             worker_timeout=self.worker_timeout,
             collection_stats=None if stats is None else stats.collection,
+            permissions=self.permissions,
         )
         for chunk in chunks:
             samples = len(filter_chunk_indexes(chunk))
@@ -452,6 +463,7 @@ class _FilterResumeFragmentWriter:
             path=self.path,
             scan_indexes=filter_chunk_indexes(chunk),
             chunk=global_filter_chunk(self.dataset, chunk),
+            permissions=self.permissions,
         )
 
 
@@ -460,10 +472,12 @@ class FilterFragmentJob:
     path: Path
     scan_indexes: tuple[int, ...]
     chunk: _FilterChunk
+    permissions: WritePermissions | None
 
 
 def write_filter_fragment_job(job: FilterFragmentJob) -> None:
-    write_filter_fragment(job.path, job.scan_indexes, job.chunk)
+    with use_permissions(job.permissions):
+        write_filter_fragment(job.path, job.scan_indexes, job.chunk)
 
 
 def replay_filter_resume_fragments(
@@ -500,8 +514,8 @@ def filter_chunk_indexes(chunk: _FilterChunk) -> tuple[int, ...]:
 
 
 def parallel_dataset_factory(
-    factory: DatasetFactory, runtime: Runtime
-) -> DatasetFactory:
+    factory: _DatasetFactory, runtime: Runtime
+) -> _DatasetFactory:
     validate_process_value(
         "dataset_factory",
         factory,

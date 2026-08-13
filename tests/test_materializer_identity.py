@@ -6,8 +6,8 @@ from pathlib import Path
 
 import torch
 
-from anydataset.store import ViewMaterializer
 from anydataset.store.materialize.identity import callable_id, metadata_value
+from anydataset.store.materialize.materializer import ViewMaterializer
 
 
 def _factory(prefix: str):
@@ -136,8 +136,9 @@ class MaterializerIdentityTest(unittest.TestCase):
             use_map_style_loader=True,
         )
 
-        self.assertEqual(metadata["schema_version"], 7)
+        self.assertEqual(metadata["schema_version"], 8)
         self.assertIsNone(metadata["materializer"]["max_shard_bytes"])
+        self.assertIsNone(metadata["materializer"]["permissions"])
         self.assertEqual(metadata["input"]["semantic_id"], "input-v2")
         self.assertEqual(metadata["provider"]["semantic_id"], "provider-v3")
         self.assertEqual(

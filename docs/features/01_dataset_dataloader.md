@@ -75,6 +75,14 @@ operation identity 只描述完整 input universe、operation 本身和输出契
 selection。同一 universe 上不同 filter label 交集应复用同一份 transform 或 decision
 物化结果。
 
+### 显式 ordered index view
+
+`IndexSelection` 表达绑定到 `DatasetUniverse` 的 membership，并按 universe 顺序返回
+选中项。需要读取 split manifest 等外部给定顺序时使用 `OrderedIndexView`：index 可以
+任意排序，但必须唯一且位于 dataset 范围内。它会转发 lightweight `cost_row()` 和
+`global_index()`；底层是 `MapStyleABC` 时，dataloader shuffle 继续使用底层 index group
+的 locality，并在完整 index view 上完成无重复、无遗漏的 DDP rank 分配。
+
 ## Preset 和 Schema
 
 Preset 应该尽量保留数据集天然提供的信息。例如语音到语音翻译数据集可以同时产出 source
@@ -82,23 +90,27 @@ audio、target audio、source text 和 target text。是否把这些字段用于
 决定。
 
 当前内置 preset 是 `MNIST`、`CIFAR10`、`FLEURS`、`LIBRISPEECH_ASR`、
-`COMMON_VOICE`、`ESC50`、`NSYNTH`、`FSD50K` 和 `WMT19`，全部为 map-style，通过
-`AnyDataset.preset()` 创建。新增 preset 时只把物理 `Spec` 和 raw row 到 canonical
-`Sample` 的映射放进 preset；过滤、模型编码、训练采样权重等业务规则留在调用方或更高层
-模块。Hugging Face `streaming=True` 被显式拒绝。
+`LIBRITTS`、`COMMON_VOICE`、`COVOST2`、`ESC50`、`NSYNTH`、`FSD50K` 和
+`WMT19`，全部为 map-style，通过 `AnyDataset.preset()` 创建。新增 preset 时只把物理
+`Spec` 和 raw row 到 canonical `Sample` 的映射放进 preset；过滤、模型编码、训练采样
+权重等业务规则留在调用方或更高层模块。Hugging Face `streaming=True` 被显式拒绝。
 
-字符串 shorthand 由 `resolve_dataset` 解析：
+数据集专属参数使用 typed preset 类：`CommonVoice` 只接收 `languages`，`Fleurs` 使用
+`locale`，`WMT19` 使用 `source_lang` / `target_lang`，其 `config_name` 由 preset 保留并
+内部派生。调用方不通过任意 loader options 绕过这些契约。
+
+字符串 shorthand 由 `resolve_spec` 解析：
 
 ```python
-from anydataset import resolve_dataset
+from anydataset import resolve_spec
 
-spec = resolve_dataset("mnist:train")
-hf = resolve_dataset("hf://ylecun/mnist:train")
-disk = resolve_dataset("hf-disk:///data/mnist_saved:validation")
-files = resolve_dataset("hf-files://org/files:train")
-store = resolve_dataset("store:///data/my_anydataset:train")
-tsv = resolve_dataset("tsv:///data/common_voice/en:train")
-csv = resolve_dataset("sharded_csv:///data/bitext:train")
+spec = resolve_spec("mnist:train")
+hf = resolve_spec("hf://ylecun/mnist:train")
+disk = resolve_spec("hf-disk:///data/mnist_saved:validation")
+files = resolve_spec("hf-files://org/files:train")
+store = resolve_spec("store:///data/my_anydataset:train")
+tsv = resolve_spec("tsv:///data/common_voice/en:train")
+csv = resolve_spec("sharded_csv:///data/bitext:train")
 ```
 
 ## Source 注册
@@ -127,13 +139,15 @@ source 注册器还可以挂载字符串 key；当前内置字符串 key 有 `ts
   其他进程等待已提交 manifest；构建进程退出时由下一个进程接管，超时则显式报错。
   `load_options.prepare_workers=0/1` 可显式禁用 process pool。
 
-新物理 source 类型可以用小工厂注册：
+新物理 source 类型可以用小工厂注册。`anydataset.dataset.source` 的公共面只包含
+`DatasetSource`、`ShardingSource` 和 `register_source`；内置 source 实现保持私有：
 
 ```python
 from pathlib import Path
-from anydataset import IterableAnyDataset, Spec, register_source
+from anydataset import IterableAnyDataset, Spec
+from anydataset.dataset.source import DatasetSource, register_source
 
-class DatabaseSource:
+class DatabaseSource(DatasetSource):
     def prepare(self, spec: Spec, cache_path: Path):
         return connect_rows(spec.path, **spec.load_options)
 
@@ -172,6 +186,18 @@ Hugging Face `streaming=True` 在 `Source.HF` 入口显式拒绝；需要可索�
 决定。每个物理 `Spec` 字段都参与 `Spec.id`：source、path、split、version 和物理
 `load_options`；operational option 被排除。
 
+`AnyDataset(...)`、`AnyDataset.preset(...)` 和 `AnyDataset.from_store(...)` 可显式传
+`cache_permissions=WritePermissions(file=0o640, directory=0o750)`。该关键字不进入 preset
+的 `load_options` 或 `Spec.id`，只控制 anydataset 自建的 source metadata/lock、转换后的
+tabular Parquet、store validation marker、`AudioView.FILE` 解包 cache 和 lease/lock。
+显式值是创建 syscall 的 requested mode，effective mode 仍受进程 `umask`、default ACL
+和文件系统语义约束；`None` 使用各操作的默认 requested mode。流程不会仅因选择该策略而
+chmod 既有路径。
+
+这个策略不会接管 `datasets` / `huggingface_hub` 内部创建的 cache，也不会约束自定义
+source 自行写出的文件。即使第三方 cache 位于同一个物理 cache root，它仍由对应第三方
+库负责权限。
+
 ## Cost-aware dataloader
 
 Map-style `AnyDataset` 可以从轻量 index-level cost 规划动态 batch，不需要解析完整训练
@@ -184,35 +210,40 @@ Map-style `AnyDataset` 可以从轻量 index-level cost 规划动态 batch，不
 
 ```python
 dataset = AnyDataset(spec, parse_fn=parse)
-dataloader = dataset.dataloader(
-    costs=lambda row: row["frames"],
-    max_batch_memory=64_000,
-    cost_aggregation="padded_max",
-    planning_window=256,
-    materialize_callable_costs=True,
-    distributed_plan_sync="epoch",
-    shuffle=True,
-    collate_fn=collate,
-    num_workers=4,
+dataloader = (
+    dataset.loading("cost_aware")
+    .costs(
+        lambda row: row["frames"],
+        max_batch_memory=64_000,
+        materialize_callable_costs=True,
+    )
+    .batching(
+        cost_aggregation="padded_max",
+        planning_window=256,
+        distributed_plan_sync="epoch",
+        shuffle=True,
+    )
+    .runtime(collate_fn=collate, num_workers=4)
+    .build()
 )
 ```
 
 对 store-backed dataset，callable cost 收到的是 manifest row 而不是物化后的 payload
 sample，因此可以在不加载音频 tensor 的情况下读取长度元数据。
 
-物化内部可给同一 planner 传入 `plan_observer`；它只在 plan 真正交给 DataLoader 时接收
-index、sample costs、按当前 aggregation 计算的 batch cost 和 budget。该 hook 用于通用
-worker telemetry，不把成本名称或领域含义硬编码到 dataloader。
+物化内部可通过 `.batching(plan_observer=...)` 给同一 planner 传入观测函数；它只在 plan
+真正交给 DataLoader 时接收 index、sample costs、按当前 aggregation 计算的 batch cost 和
+budget。该 hook 用于通用 worker telemetry，不把成本名称或领域含义硬编码到 dataloader。
 
 ### LoadingPlan 构建器
 
 可复用的训练配置用不可变 loading plan 构建。`sequential` 使用单位 cost，
-`cost_aware` 暴露通用动态 planner，`remote_audio` 要求显式 cost 并把 cost 重排限制在
+`cost_aware` 暴露通用动态 planner，`locality_aware` 要求显式 cost 并把 cost 重排限制在
 source-local window 内：
 
 ```python
 plan = (
-    dataset.loading(preset="remote_audio")
+    dataset.loading(preset="locality_aware")
     .costs(lambda row: row["frames"], max_batch_memory=64_000)
     .batching(shuffle=True)
     .runtime(collate_fn=collate, num_workers=4)
@@ -222,7 +253,7 @@ config = plan.effective_config()
 dataloader = plan.build()
 ```
 
-`remote_audio` 当前使用 2,048-sample planning 和 locality windows，物化 callable
+`locality_aware` 当前使用 2,048-sample planning 和 locality windows，物化 callable
 metadata cost 一次，并保持默认 20% padding-ratio bound；可通过 `.batching(...)`
 覆盖。
 
@@ -286,7 +317,7 @@ PyTorch 的 `batch_sampler.sampler.set_epoch(epoch)` 契约暴露该能力，让
 ### Schema 与 collate
 
 `Schema` 把每个 `(Role, Modality)` 引用映射到训练 batch 需要的 views 和 metadata。
-`collate_fn(schema)` 选择这些字段并返回 `Batch`；它不隐式补缺失字段。
+`collate_fn(schema)` 选择这些字段并返回 `SchemaBatch`；它不隐式补缺失字段。
 
 ```python
 from torch.utils.data import DataLoader
@@ -309,8 +340,8 @@ loader = DataLoader(
 batch = next(iter(loader))
 ```
 
-`Batch.sample` 与单个 `Sample` 逻辑结构相同，每个字段被 batch 化。形状匹配的通用
-tensor 直接 stack；只有最后一维变化时 padding 该维并记录在 `Batch.masks`。codec view
+`SchemaBatch.sample` 与单个 `Sample` 逻辑结构相同，每个字段被 batch 化。形状匹配的通用
+tensor 直接 stack；只有最后一维变化时 padding 该维并记录在 `SchemaBatch.masks`。codec view
 有更严格的 per-sample 形状 `[frame, codebook]`：frame 轴被 padding，产生
 `[batch, frame, codebook]` 和 `[batch, frame]` mask。mapping view 递归 collate，key 和
 sequence length 必须一致；其他值以 list 返回。

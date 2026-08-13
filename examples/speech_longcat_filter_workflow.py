@@ -21,7 +21,11 @@ from anydataset import AnyDataset
 from anydataset.filter import FilterRule
 from anydataset.provider import LongCatProvider
 from anydataset.quality.speech import SpeechQuality, SpeechQualityProfile
-from anydataset.store import ViewMaterializer
+from anydataset.store import (
+    MaterializedViewAccess,
+    MaterializedViewBinding,
+    ViewMaterializationOptions,
+)
 from anydataset.types import (
     AudioItem,
     AudioReq,
@@ -155,12 +159,20 @@ def materialize_longcat_store(path: Path, *, batch_size: int) -> dict[str, Any]:
         return store_result(path, count=count, materialized=False, seconds=None)
 
     start = time.perf_counter()
-    ViewMaterializer(
-        path,
+    MaterializedViewBinding(
+        output_dir=path,
+        access=MaterializedViewAccess.WRITE,
         split=SPLIT,
-        batch_size=batch_size,
+        dataset_factory=base_dataset,
+        provider_factory=longcat_provider,
         input_id=f"{BASE_DATASET_ID}-{SPLIT}-v1",
         provider_id="longcat-v1",
+        output=AudioView.LONGCAT,
+        schema={
+            (Role.DEFAULT, Modality.AUDIO): AudioReq(
+                views=frozenset({AudioView.LONGCAT}),
+            ),
+        },
         keep_schema={
             (Role.DEFAULT, Modality.AUDIO): AudioReq(
                 views=frozenset({AudioView.WAVEFORM}),
@@ -171,8 +183,7 @@ def materialize_longcat_store(path: Path, *, batch_size: int) -> dict[str, Any]:
             ),
         },
     ).write(
-        dataset_factory=base_dataset,
-        provider_factory=longcat_provider,
+        ViewMaterializationOptions(batch_size=batch_size),
         devices=os.environ.get(LONGCAT_DEVICES_ENV, "auto"),
     )
     return store_result(
@@ -294,12 +305,14 @@ def main() -> None:
     )
 
     views = audio_views(batched_longcat_dataset())
-    result = FilterRule(RULE_NAME, quality_factory).apply(
+    decisions = FilterRule(RULE_NAME, quality_factory).bind(
         dataset_factory=batched_longcat_dataset,
         metrics=True,
-        device=os.environ.get(QUALITY_DEVICES_ENV, "auto"),
     )
-    accepted = result.select_by("accept")
+    status = decisions.status()
+    while status.completed_samples < status.total_samples:
+        status = decisions.produce(device=os.environ.get(QUALITY_DEVICES_ENV, "auto"))
+    accepted = decisions.open()
 
     summary = {
         "root": str(root),
@@ -308,11 +321,11 @@ def main() -> None:
         "longcat_batched": batched,
         "longcat_comparison": comparison,
         "longcat_audio_views": views,
-        "filter_cache": str(result.cache_path),
-        "metrics": None if result.metrics_path is None else str(result.metrics_path),
-        "counts": dict(result.counts),
+        "decision_samples": status.completed_samples,
+        "counts": dict(status.counts),
         "accepted": len(accepted),
     }
+    accepted.close()
     print(json.dumps(summary, indent=2, sort_keys=True))
 
 

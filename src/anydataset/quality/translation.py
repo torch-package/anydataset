@@ -7,32 +7,46 @@ label transitions are provided by anydataset.quality.rules.
 
 from __future__ import annotations
 
+import importlib
+import os
 import re
 import unicodedata
 from collections import Counter
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
-from functools import cached_property
-from typing import Self
+from enum import auto
+from functools import lru_cache
+from pathlib import Path
+from typing import Any, Protocol, Self, runtime_checkable
 
 from .._immutable import Immutable
 from .._validation import positive_float, positive_int
 from ..filter import FilterDecision
 from ..filter.types import JsonValue
 from ..types import Lang, Preset, Role, Sample
+from ..types._enum import _StrEnum
 from ._text import (
-    Metrics,
     counts,
     length_ratio,
-    metrics as text_metrics,
     normalized_number,
     overlap,
     unit_ratio,
 )
 from .rules import QualityLabel
+from .text import TextInspection, ValueCounts
 
 Scorer = Callable[[str, str], float]
+
+
+@runtime_checkable
+class BatchScorer(Protocol):
+    def call_batch(
+        self,
+        source: Sequence[str],
+        target: Sequence[str],
+    ) -> Sequence[float]: ...
+
 
 _SPACE_RE = re.compile(r"\s+")
 _NUMBER_RE = re.compile(
@@ -158,68 +172,109 @@ class TranslationQualityProfile(Immutable):
         self.seal()
 
 
-@dataclass
-class _Metrics:
-    source: Metrics
-    target: Metrics
-
-    @classmethod
-    def from_sample(cls, sample: Sample, profile: TranslationQualityProfile) -> Self:
-        return cls(
-            source=text_metrics(sample, Role.SOURCE, profile.source_lang),
-            target=text_metrics(sample, Role.TARGET, profile.target_lang),
-        )
-
-    @cached_property
-    def char_ratio(self) -> float:
-        return length_ratio(self.source.chars, self.target.chars)
-
-    @cached_property
-    def numbers(self) -> _NumberPair:
-        if {
-            self.source.expected_lang,
-            self.target.expected_lang,
-        } == {Lang.ZH, Lang.EN}:
-            return _zh_en_numbers(self.source, self.target)
-        return _NumberPair(
-            source=counts(self.source.number_values),
-            target=counts(self.target.number_values),
-            unsupported_complex=(
-                self.source.complex_numbers or self.target.complex_numbers
-            ),
-        )
-
-    @cached_property
-    def number_surface_overlap(self) -> float:
-        return overlap(self.source.numbers, self.target.numbers)
-
-    @cached_property
-    def has_numbers(self) -> bool:
-        return bool(
-            self.numbers.source
-            or self.numbers.target
-            or self.source.numbers
-            or self.target.numbers
-        )
-
-    @cached_property
-    def placeholders(self) -> tuple[Counter[str], Counter[str]]:
-        source = self.source.placeholders
-        target = self.target.placeholders
-        if {
-            self.source.expected_lang,
-            self.target.expected_lang,
-        } == {Lang.ZH, Lang.EN}:
-            source = tuple(value for value in source if not _dollar_number(value))
-            target = tuple(value for value in target if not _dollar_number(value))
-        return counts(source), counts(target)
-
-
 @dataclass(frozen=True)
 class _NumberPair:
     source: Counter[str]
     target: Counter[str]
     unsupported_complex: bool
+
+
+class TranslationFinding(_StrEnum):
+    INVALID_PAIR_TEXT = auto()
+    TARGET_EXTREMELY_SHORT = auto()
+    TARGET_SHORT = auto()
+    TARGET_EXTREMELY_LONG = auto()
+    TARGET_LONG = auto()
+    IDENTICAL_TEXT = auto()
+    PLACEHOLDER_MISMATCH = auto()
+    HTML_TAG_MISMATCH = auto()
+    COMPLEX_NUMBERS = auto()
+    NUMBER_VALUE_MISMATCH = auto()
+    NUMBER_SURFACE_MISMATCH = auto()
+
+
+@dataclass(frozen=True)
+class TranslationInspection:
+    source: TextInspection
+    target: TextInspection
+    char_ratio: float
+    normalized_exact_match: bool
+    casefold_exact_match: bool
+    source_number_values: ValueCounts
+    target_number_values: ValueCounts
+    unsupported_numbers: bool
+    number_surface_overlap: float
+    has_numbers: bool
+    source_placeholders: ValueCounts
+    target_placeholders: ValueCounts
+    source_html_tags: ValueCounts
+    target_html_tags: ValueCounts
+
+    @classmethod
+    def from_sample(
+        cls,
+        sample: Sample,
+        source_lang: Lang,
+        target_lang: Lang,
+    ) -> TranslationInspection:
+        source = TextInspection.from_sample(sample, Role.SOURCE, source_lang)
+        target = TextInspection.from_sample(sample, Role.TARGET, target_lang)
+        if {source.expected_lang, target.expected_lang} == {Lang.ZH, Lang.EN}:
+            numbers = _zh_en_numbers(source, target)
+        else:
+            numbers = _NumberPair(
+                source=counts(source.number_values),
+                target=counts(target.number_values),
+                unsupported_complex=(source.complex_numbers or target.complex_numbers),
+            )
+        source_slots = source.placeholders
+        target_slots = target.placeholders
+        if {source.expected_lang, target.expected_lang} == {Lang.ZH, Lang.EN}:
+            source_slots = tuple(
+                value for value in source_slots if not _dollar_number(value)
+            )
+            target_slots = tuple(
+                value for value in target_slots if not _dollar_number(value)
+            )
+        return cls(
+            source=source,
+            target=target,
+            char_ratio=length_ratio(source.chars, target.chars),
+            normalized_exact_match=source.normalized == target.normalized,
+            casefold_exact_match=(
+                source.normalized.casefold() == target.normalized.casefold()
+            ),
+            source_number_values=_value_counts(numbers.source),
+            target_number_values=_value_counts(numbers.target),
+            unsupported_numbers=numbers.unsupported_complex,
+            number_surface_overlap=overlap(source.numbers, target.numbers),
+            has_numbers=bool(
+                numbers.source or numbers.target or source.numbers or target.numbers
+            ),
+            source_placeholders=_value_counts(counts(source_slots)),
+            target_placeholders=_value_counts(counts(target_slots)),
+            source_html_tags=_value_counts(counts(source.html_tags)),
+            target_html_tags=_value_counts(counts(target.html_tags)),
+        )
+
+    def findings(
+        self,
+        profile: TranslationQualityProfile,
+    ) -> tuple[TranslationFinding, ...]:
+        if not isinstance(profile, TranslationQualityProfile):
+            raise TypeError(
+                "translation inspection profile must be a TranslationQualityProfile."
+            )
+        if (
+            self.source.expected_lang is not profile.source_lang
+            or self.target.expected_lang is not profile.target_lang
+        ):
+            raise ValueError("translation inspection languages do not match profile.")
+        return tuple(
+            TranslationFinding(flag)
+            for flag, rule in _RULES
+            if rule(self, profile).matched
+        )
 
 
 @dataclass(frozen=True)
@@ -228,7 +283,7 @@ class _Decision:
     matched: bool
 
 
-_Rule = Callable[[_Metrics, TranslationQualityProfile], _Decision]
+_Rule = Callable[[TranslationInspection, TranslationQualityProfile], _Decision]
 
 
 @dataclass(init=False, unsafe_hash=True)
@@ -237,6 +292,8 @@ class Bicleaner(Immutable):
     source_lang: Lang
     target_lang: Lang
     min_score: float
+    scorer_source: Role
+    scorer_target: Role
 
     def __init__(
         self,
@@ -244,6 +301,9 @@ class Bicleaner(Immutable):
         source_lang: Lang,
         target_lang: Lang,
         min_score: float = 0.6,
+        *,
+        scorer_source: Role = Role.SOURCE,
+        scorer_target: Role = Role.TARGET,
     ) -> None:
         if not callable(scorer):
             raise TypeError("bicleaner scorer must be callable.")
@@ -251,6 +311,10 @@ class Bicleaner(Immutable):
         self.source_lang = _lang("source_lang", source_lang)
         self.target_lang = _lang("target_lang", target_lang)
         self.min_score = unit_ratio("bicleaner min_score", min_score)
+        self.scorer_source, self.scorer_target = _scorer_roles(
+            scorer_source,
+            scorer_target,
+        )
         self.seal()
 
     @classmethod
@@ -262,6 +326,8 @@ class Bicleaner(Immutable):
         target_lang: Lang,
         scorer: Scorer,
         min_score: float = 0.6,
+        scorer_source: Role = Role.SOURCE,
+        scorer_target: Role = Role.TARGET,
     ) -> Self:
         if preset != Preset.WMT19:
             raise ValueError("bicleaner quality profile is only defined for WMT19.")
@@ -269,44 +335,321 @@ class Bicleaner(Immutable):
         source = _lang("source_lang", source_lang)
         target = _lang("target_lang", target_lang)
         if source != Lang.ZH or target != Lang.EN:
-            raise ValueError("WMT19 bicleaner quality profile is only defined for zh-en.")
+            raise ValueError(
+                "WMT19 bicleaner quality profile is only defined for zh-en."
+            )
         return cls(
             scorer,
             min_score=min_score,
             source_lang=source,
             target_lang=target,
+            scorer_source=scorer_source,
+            scorer_target=scorer_target,
         )
 
     def __call__(self, sample: Sample) -> FilterDecision:
-        metrics = _Metrics.from_sample(
+        inspection = TranslationInspection.from_sample(
             sample,
-            TranslationQualityProfile(
-                source_lang=self.source_lang,
-                target_lang=self.target_lang,
-            ),
+            self.source_lang,
+            self.target_lang,
         )
         score = unit_ratio(
             "bicleaner scorer output",
-            self.scorer(metrics.source.text, metrics.target.text),
+            self.scorer(*_scorer_pair(self, inspection)),
         )
-        label = QualityLabel.ACCEPT if score >= self.min_score else QualityLabel.REJECT
-        flag = (
-            "bicleaner_accept"
-            if label == QualityLabel.ACCEPT
-            else "bicleaner_reject"
+        return _bicleaner_decision(self, inspection, score)
+
+    def call_batch(self, samples: Sequence[Sample]) -> tuple[FilterDecision, ...]:
+        samples = tuple(samples)
+        if not samples:
+            return ()
+        inspections = tuple(
+            TranslationInspection.from_sample(
+                sample,
+                self.source_lang,
+                self.target_lang,
+            )
+            for sample in samples
         )
-        return FilterDecision(
-            label=label,
-            metrics={
-                "decision": label.value,
-                "source": metrics.source.text,
-                "target": metrics.target.text,
-                "source_lang": metrics.source.lang.value,
-                "target_lang": metrics.target.lang.value,
-                "bicleaner_score": round(score, 6),
-                "flags": [flag],
-            },
+        pairs = tuple(_scorer_pair(self, inspection) for inspection in inspections)
+        source = tuple(pair[0] for pair in pairs)
+        target = tuple(pair[1] for pair in pairs)
+        if isinstance(self.scorer, BatchScorer):
+            output = self.scorer.call_batch(source, target)
+            if isinstance(output, (str, bytes)) or not isinstance(output, Sequence):
+                raise TypeError(
+                    "bicleaner batch scorer must return an ordered sequence."
+                )
+            if len(output) != len(inspections):
+                raise ValueError(
+                    "bicleaner batch scorer must return one score per input pair."
+                )
+            values = tuple(output)
+        else:
+            values = tuple(
+                self.scorer(source_text, target_text)
+                for source_text, target_text in zip(source, target, strict=True)
+            )
+        scores = tuple(unit_ratio("bicleaner scorer output", value) for value in values)
+        return tuple(
+            _bicleaner_decision(self, inspection, score)
+            for inspection, score in zip(inspections, scores, strict=True)
         )
+
+
+def _scorer_pair(
+    predicate: Bicleaner,
+    inspection: TranslationInspection,
+) -> tuple[str, str]:
+    values = {
+        Role.SOURCE: inspection.source.text,
+        Role.TARGET: inspection.target.text,
+    }
+    return values[predicate.scorer_source], values[predicate.scorer_target]
+
+
+def _scorer_roles(source: Role, target: Role) -> tuple[Role, Role]:
+    if not isinstance(source, Role) or not isinstance(target, Role):
+        raise TypeError("bicleaner scorer roles must be Role values.")
+    if {source, target} != {Role.SOURCE, Role.TARGET}:
+        raise ValueError("bicleaner scorer roles must order source and target.")
+    return source, target
+
+
+def _bicleaner_decision(
+    predicate: Bicleaner,
+    inspection: TranslationInspection,
+    score: float,
+) -> FilterDecision:
+    label = QualityLabel.ACCEPT if score >= predicate.min_score else QualityLabel.REJECT
+    flag = "bicleaner_accept" if label == QualityLabel.ACCEPT else "bicleaner_reject"
+    return FilterDecision(
+        label=label,
+        metrics={
+            "decision": label.value,
+            "source": inspection.source.text,
+            "target": inspection.target.text,
+            "source_lang": inspection.source.lang.value,
+            "target_lang": inspection.target.lang.value,
+            "bicleaner_score": round(score, 6),
+            "flags": [flag],
+        },
+    )
+
+
+@dataclass(init=False, unsafe_hash=True)
+class BicleanerAIScorer(Immutable):
+    model: str
+    revision: str
+    model_path: str | None = field(compare=False, hash=False)
+    package_version: str
+    source_lang: Lang
+    target_lang: Lang
+    device: str
+
+    def __init__(
+        self,
+        *,
+        model: str,
+        revision: str,
+        model_path: str | Path | None = None,
+        package_version: str,
+        source_lang: Lang,
+        target_lang: Lang,
+        device: str = "cpu",
+    ) -> None:
+        self.model = _required_string("bicleaner model", model)
+        self.revision = _required_string("bicleaner revision", revision)
+        if model_path is None:
+            self.model_path = None
+        elif isinstance(model_path, (str, Path)):
+            if not str(model_path):
+                raise ValueError("bicleaner model_path must not be empty.")
+            self.model_path = str(Path(model_path).expanduser().resolve())
+        else:
+            raise TypeError("bicleaner model_path must be a path or None.")
+        self.package_version = _required_string(
+            "bicleaner package_version",
+            package_version,
+        )
+        self.source_lang = _lang("bicleaner source_lang", source_lang)
+        self.target_lang = _lang("bicleaner target_lang", target_lang)
+        if self.source_lang is self.target_lang:
+            raise ValueError("bicleaner source and target languages must differ.")
+        self.device = _bicleaner_device(device)
+        self.seal()
+
+    def __call__(self, source: str, target: str) -> float:
+        return self.call_batch((source,), (target,))[0]
+
+    def call_batch(
+        self,
+        source: Sequence[str],
+        target: Sequence[str],
+    ) -> tuple[float, ...]:
+        source = _texts("bicleaner source", source)
+        target = _texts("bicleaner target", target)
+        if len(source) != len(target):
+            raise ValueError("bicleaner source and target batch sizes must match.")
+        if not source:
+            return ()
+        classifier = _bicleaner_classifier(
+            self.model,
+            self.revision,
+            self.model_path,
+            self.package_version,
+            self.source_lang,
+            self.target_lang,
+            self.device,
+        )
+        try:
+            output = classifier.predict(
+                list(source),
+                list(target),
+                batch_size=len(source),
+                calibrated=True,
+                raw=False,
+                verbose=0,
+            )
+        except Exception as exc:
+            if _tensorflow_oom(exc):
+                raise RuntimeError(
+                    "CUDA out of memory in Bicleaner inference."
+                ) from exc
+            raise
+        return _bicleaner_scores(output, len(source))
+
+
+@lru_cache(maxsize=4)
+def _bicleaner_classifier(
+    model: str,
+    revision: str,
+    model_path: str | None,
+    package_version: str,
+    source_lang: Lang,
+    target_lang: Lang,
+    device: str,
+) -> Any:
+    os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
+    os.environ.setdefault("TF_USE_LEGACY_KERAS", "1")
+    try:
+        tf = importlib.import_module("tensorflow")
+        yaml = importlib.import_module("yaml")
+        bicleaner = importlib.import_module("bicleaner_ai")
+        models = importlib.import_module("bicleaner_ai.models")
+    except ImportError as exc:
+        raise ImportError(
+            "BicleanerAIScorer requires bicleaner-ai, TensorFlow, and PyYAML."
+        ) from exc
+    installed = bicleaner.__version__
+    if installed != package_version:
+        raise RuntimeError(
+            f"BicleanerAIScorer requires bicleaner-ai=={package_version}, "
+            f"got {installed}."
+        )
+    _configure_tensorflow(tf, device)
+    if model_path is None:
+        try:
+            hub = importlib.import_module("huggingface_hub")
+        except ImportError as exc:
+            raise ImportError(
+                "Downloading a Bicleaner model requires huggingface_hub."
+            ) from exc
+        model_dir = Path(hub.snapshot_download(repo_id=model, revision=revision))
+    else:
+        model_dir = Path(model_path)
+        if not model_dir.is_dir():
+            raise FileNotFoundError(
+                f"Bicleaner model directory does not exist: {model_dir}"
+            )
+    metadata_path = model_dir / "metadata.yaml"
+    try:
+        metadata = yaml.safe_load(metadata_path.read_text(encoding="utf-8"))
+    except OSError as exc:
+        raise RuntimeError(
+            f"failed to read Bicleaner metadata: {metadata_path}."
+        ) from exc
+    if not isinstance(metadata, Mapping):
+        raise TypeError("Bicleaner metadata must be a mapping.")
+    if (
+        metadata.get("source_lang") != source_lang.value
+        or metadata.get("target_lang") != target_lang.value
+    ):
+        raise RuntimeError(
+            "pinned Bicleaner model languages do not match the scorer binding."
+        )
+    settings = metadata.get("classifier_settings")
+    if not isinstance(settings, Mapping):
+        raise TypeError("Bicleaner metadata classifier_settings must be a mapping.")
+    classifier = models.BCXLMRoberta(str(model_dir), dict(settings))
+    classifier.load()
+    return classifier
+
+
+def _configure_tensorflow(tf: Any, device: str) -> None:
+    physical = tuple(tf.config.list_physical_devices("GPU"))
+    if device == "cpu":
+        tf.config.set_visible_devices([], "GPU")
+        return
+    index = int(device.removeprefix("cuda:"))
+    if index >= len(physical):
+        raise RuntimeError(
+            f"BicleanerAIScorer requested {device}, but TensorFlow found "
+            f"{len(physical)} GPUs."
+        )
+    selected = physical[index]
+    tf.config.set_visible_devices([selected], "GPU")
+    tf.config.experimental.set_memory_growth(selected, True)
+
+
+def _bicleaner_scores(output: Any, count: int) -> tuple[float, ...]:
+    if not isinstance(output, Sequence):
+        try:
+            output = output.tolist()
+        except AttributeError as exc:
+            raise TypeError("Bicleaner output must be an ordered sequence.") from exc
+    if isinstance(output, (str, bytes)):
+        raise TypeError("Bicleaner output must be an ordered sequence.")
+    if len(output) != count:
+        raise ValueError(f"Bicleaner returned {len(output)} scores for {count} inputs.")
+    scores: list[float] = []
+    for row in output:
+        if not isinstance(row, Sequence):
+            try:
+                row = row.tolist()
+            except AttributeError:
+                pass
+        if not isinstance(row, (str, bytes)) and isinstance(row, Sequence):
+            if len(row) != 1:
+                raise ValueError("Bicleaner score rows must contain one value.")
+            row = row[0]
+        scores.append(unit_ratio("Bicleaner score", row))
+    return tuple(scores)
+
+
+def _tensorflow_oom(error: BaseException) -> bool:
+    name = type(error).__name__.lower()
+    message = str(error).lower()
+    return "resourceexhausted" in name or "out of memory" in message or "oom" in message
+
+
+def _bicleaner_device(value: str) -> str:
+    if not isinstance(value, str):
+        raise TypeError("bicleaner device must be a string.")
+    if value == "cpu":
+        return value
+    if value.startswith("cuda:") and value.removeprefix("cuda:").isdecimal():
+        return value
+    raise ValueError("bicleaner device must be cpu or cuda:<index>.")
+
+
+def _texts(name: str, values: Sequence[str]) -> tuple[str, ...]:
+    if isinstance(values, (str, bytes)) or not isinstance(values, Sequence):
+        raise TypeError(f"{name} must be a string sequence.")
+    output = tuple(values)
+    if not all(isinstance(value, str) for value in output):
+        raise TypeError(f"{name} must contain strings.")
+    return output
 
 
 @dataclass(frozen=True)
@@ -333,63 +676,73 @@ class TranslationQuality:
         return cls(TranslationQualityProfile(source_lang=source, target_lang=target))
 
     def __call__(self, sample: Sample) -> FilterDecision:
-        metrics = _Metrics.from_sample(sample, self.profile)
-        flags: list[str] = []
+        inspection = self.inspect(sample)
+        findings = inspection.findings(self.profile)
+        flags = [finding.value for finding in findings]
         label = QualityLabel.ACCEPT
-        for flag, rule in _RULES:
-            decision = rule(metrics, self.profile)
-            if not decision.matched:
-                continue
-            flags.append(flag)
-            if decision.label == QualityLabel.REJECT:
+        for finding in findings:
+            if finding is not TranslationFinding.NUMBER_SURFACE_MISMATCH:
                 label = QualityLabel.REJECT
 
         return FilterDecision(
             label=label,
-            metrics=_log(metrics, label, flags),
+            metrics=_log(inspection, label, flags),
+        )
+
+    def inspect(self, sample: Sample) -> TranslationInspection:
+        return TranslationInspection.from_sample(
+            sample,
+            self.profile.source_lang,
+            self.profile.target_lang,
         )
 
 
 def _invalid_pair_text(
-    metrics: _Metrics,
+    metrics: TranslationInspection,
     profile: TranslationQualityProfile,
 ) -> _Decision:
     return _reject(not metrics.source.valid or not metrics.target.valid)
 
 
 def _target_extremely_short(
-    metrics: _Metrics,
+    metrics: TranslationInspection,
     profile: TranslationQualityProfile,
 ) -> _Decision:
     return _reject(metrics.char_ratio < profile.reject_min_ratio)
 
 
-def _target_short(metrics: _Metrics, profile: TranslationQualityProfile) -> _Decision:
+def _target_short(
+    metrics: TranslationInspection,
+    profile: TranslationQualityProfile,
+) -> _Decision:
     return _reject(
         profile.reject_min_ratio <= metrics.char_ratio < profile.review_min_ratio,
     )
 
 
 def _target_extremely_long(
-    metrics: _Metrics,
+    metrics: TranslationInspection,
     profile: TranslationQualityProfile,
 ) -> _Decision:
     return _reject(metrics.char_ratio > profile.reject_max_ratio)
 
 
-def _target_long(metrics: _Metrics, profile: TranslationQualityProfile) -> _Decision:
+def _target_long(
+    metrics: TranslationInspection,
+    profile: TranslationQualityProfile,
+) -> _Decision:
     return _reject(
         profile.review_max_ratio < metrics.char_ratio <= profile.reject_max_ratio,
     )
 
 
 def _identical_text(
-    metrics: _Metrics,
+    metrics: TranslationInspection,
     profile: TranslationQualityProfile,
 ) -> _Decision:
     return _reject(
         metrics.source.lang != metrics.target.lang
-        and metrics.source.normalized.casefold() == metrics.target.normalized.casefold()
+        and metrics.casefold_exact_match
         and (
             metrics.source.script_chars >= profile.min_identical_script_chars
             or metrics.target.script_chars >= profile.min_identical_script_chars
@@ -398,52 +751,53 @@ def _identical_text(
 
 
 def _placeholder_mismatch(
-    metrics: _Metrics,
+    metrics: TranslationInspection,
     profile: TranslationQualityProfile,
 ) -> _Decision:
-    return _reject(metrics.placeholders[0] != metrics.placeholders[1])
+    return _reject(metrics.source_placeholders != metrics.target_placeholders)
 
 
 def _html_tag_mismatch(
-    metrics: _Metrics,
+    metrics: TranslationInspection,
     profile: TranslationQualityProfile,
 ) -> _Decision:
-    return _reject(
-        counts(metrics.source.html_tags) != counts(metrics.target.html_tags),
-    )
+    return _reject(metrics.source_html_tags != metrics.target_html_tags)
 
 
 def _complex_numbers(
-    metrics: _Metrics,
+    metrics: TranslationInspection,
     profile: TranslationQualityProfile,
 ) -> _Decision:
-    return _reject(metrics.numbers.unsupported_complex)
+    return _reject(metrics.unsupported_numbers)
 
 
 def _number_value_mismatch(
-    metrics: _Metrics,
+    metrics: TranslationInspection,
     profile: TranslationQualityProfile,
 ) -> _Decision:
     return _reject(
         metrics.has_numbers
-        and not metrics.numbers.unsupported_complex
-        and metrics.numbers.source != metrics.numbers.target,
+        and not metrics.unsupported_numbers
+        and metrics.source_number_values != metrics.target_number_values,
     )
 
 
 def _number_surface_mismatch(
-    metrics: _Metrics,
+    metrics: TranslationInspection,
     profile: TranslationQualityProfile,
 ) -> _Decision:
     return _accept(
         metrics.has_numbers
-        and not metrics.numbers.unsupported_complex
-        and metrics.numbers.source == metrics.numbers.target
+        and not metrics.unsupported_numbers
+        and metrics.source_number_values == metrics.target_number_values
         and metrics.number_surface_overlap < 1.0,
     )
 
 
-def _zh_en_numbers(source: Metrics, target: Metrics) -> _NumberPair:
+def _zh_en_numbers(
+    source: TextInspection,
+    target: TextInspection,
+) -> _NumberPair:
     if source.expected_lang == Lang.ZH:
         chinese_metrics, english_metrics = source, target
         source_is_chinese = True
@@ -499,9 +853,7 @@ def _zh_number_values(
     for match in _SCALED_NUMBER_RE.finditer(value):
         number = _SPACE_RE.sub("", match.group("number")).replace(",", "")
         try:
-            scaled = Decimal(number) * _SCALE_MULTIPLIERS[
-                match.group("scale").lower()
-            ]
+            scaled = Decimal(number) * _SCALE_MULTIPLIERS[match.group("scale").lower()]
         except InvalidOperation:
             continue
         values.append(_decimal(scaled))
@@ -524,9 +876,9 @@ def _zh_number_values(
     )
     remaining = _masked(value, value_spans)
     values.extend(_number(match.group(0)) for match in _NUMBER_RE.finditer(remaining))
-    unsupported = _ZH_UNSUPPORTED_COMPLEX_RE.search(
-        _masked(value, supported_spans)
-    ) is not None
+    unsupported = (
+        _ZH_UNSUPPORTED_COMPLEX_RE.search(_masked(value, supported_spans)) is not None
+    )
     return Counter(values), decades, unsupported
 
 
@@ -542,9 +894,7 @@ def _en_number_values(
     for match in _SCALED_NUMBER_RE.finditer(value):
         number = _SPACE_RE.sub("", match.group("number")).replace(",", "")
         try:
-            scaled = Decimal(number) * _SCALE_MULTIPLIERS[
-                match.group("scale").lower()
-            ]
+            scaled = Decimal(number) * _SCALE_MULTIPLIERS[match.group("scale").lower()]
         except InvalidOperation:
             continue
         values.append(_decimal(scaled))
@@ -570,9 +920,9 @@ def _en_number_values(
 
     remaining = _masked(value, value_spans)
     values.extend(_number(match.group(0)) for match in _NUMBER_RE.finditer(remaining))
-    unsupported = _EN_UNSUPPORTED_COMPLEX_RE.search(
-        _masked(value, supported_spans)
-    ) is not None
+    unsupported = (
+        _EN_UNSUPPORTED_COMPLEX_RE.search(_masked(value, supported_spans)) is not None
+    )
     return Counter(values), unsupported
 
 
@@ -628,10 +978,9 @@ def _masked(value: str, spans: list[tuple[int, int]]) -> str:
     return "".join(masked)
 
 
-def _unsupported_number_tokens(metrics: Metrics) -> bool:
+def _unsupported_number_tokens(metrics: TextInspection) -> bool:
     return any(
-        normalized_number(token) is None
-        and _ASCII_RANGE_RE.fullmatch(token) is None
+        normalized_number(token) is None and _ASCII_RANGE_RE.fullmatch(token) is None
         for token in metrics.numbers
     )
 
@@ -664,7 +1013,7 @@ _RULES: tuple[tuple[str, _Rule], ...] = (
 
 
 def _log(
-    metrics: _Metrics,
+    metrics: TranslationInspection,
     label: QualityLabel,
     flags: list[str],
 ) -> Mapping[str, JsonValue]:
@@ -686,10 +1035,26 @@ def _lang(name: str, value: Lang) -> Lang:
     return value
 
 
+def _value_counts(values: Mapping[str, int]) -> ValueCounts:
+    return tuple(sorted(values.items()))
+
+
+def _required_string(name: str, value: str) -> str:
+    if not isinstance(value, str):
+        raise TypeError(f"{name} must be a string.")
+    if value == "":
+        raise ValueError(f"{name} must not be empty.")
+    return value
+
+
 __all__ = [
+    "BatchScorer",
     "Bicleaner",
+    "BicleanerAIScorer",
     "QualityLabel",
     "Scorer",
+    "TranslationFinding",
+    "TranslationInspection",
     "TranslationQuality",
     "TranslationQualityProfile",
 ]

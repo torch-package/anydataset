@@ -6,11 +6,12 @@ from pathlib import Path
 from unittest.mock import patch
 
 import torch
-from anytrain.audio.codec import AudioCodeSpec
+from anytrain.audio.codec import AudioCodeSpec, AudioCodeStreamSpec
 
 from anydataset.dataset.collate import FieldGroup, FieldRef, collate_fn
 from anydataset.provider.glm4 import GLM4Provider
-from anydataset.store import MaterializationStatus, ViewMaterializer
+from anydataset.store import MaterializationStatus
+from anydataset.store.materialize.materializer import ViewMaterializer
 from anydataset.store.reader import read_store_dataset, read_store_views
 from anydataset.types import AudioItem, AudioReq, AudioView, Modality, Role
 
@@ -76,11 +77,7 @@ class Glm4AudioViewTest(unittest.TestCase):
                     views={AudioView.GLM4: torch.tensor([[1], [2], [3]])}
                 )
             },
-            {
-                _AUDIO_REF: AudioItem(
-                    views={AudioView.GLM4: torch.tensor([[4], [5]])}
-                )
-            },
+            {_AUDIO_REF: AudioItem(views={AudioView.GLM4: torch.tensor([[4], [5]])})},
         )
 
         batch = collate_fn(schema)(samples)
@@ -93,9 +90,7 @@ class Glm4AudioViewTest(unittest.TestCase):
         )
         self.assertTrue(
             torch.equal(
-                batch.masks[
-                    FieldRef(_AUDIO_REF, FieldGroup.VIEWS, AudioView.GLM4)
-                ],
+                batch.masks[FieldRef(_AUDIO_REF, FieldGroup.VIEWS, AudioView.GLM4)],
                 torch.tensor([[True, True, True], [True, True, False]]),
             )
         )
@@ -172,10 +167,8 @@ class _TokenizerBackend(torch.nn.Module):
 class _Tokenizer:
     def __init__(self):
         self.code_spec = AudioCodeSpec(
-            names=("rvq_0",),
-            vocab_sizes=(16_384,),
             sample_rate=16_000,
-            frame_rates=(12.5,),
+            streams=(AudioCodeStreamSpec("rvq_0", 16_384, frame_rate=12.5),),
         )
         self.backend = _TokenizerBackend().eval()
         self.calls = []

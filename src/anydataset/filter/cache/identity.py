@@ -6,23 +6,16 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from typing_extensions import TypeGuard
-
 from ...cache import anydataset_home
 from ...dataset.abc import AnyDataset, MapStyleABC
 from ...store.manifest.schema import STORE_SCHEMA_VERSION
 from ...store.reader import StoreDataset, read_store_manifest
 from ...types import Source, Spec
-from .generations import (
-    filter_cache_root,
-    filter_generation_lock_path,
-)
-from ..rules import rule_cache_key, rule_identity
-from ..types import _FilteredDatasetView, _Rule
+from .generations import filter_generation_lock_path
+from .._rule import rule_cache_key, rule_identity
+from ..types import _Rule
 
 FilterBase = MapStyleABC
-
-_FILTER_VIEW_SCHEMA_VERSION = 3
 
 
 def filter_base(
@@ -33,8 +26,6 @@ def filter_base(
 ) -> FilterBase:
     if isinstance(dataset, (AnyDataset, StoreDataset)):
         return dataset
-    if isinstance(dataset, _FilteredDatasetView) and isinstance(dataset, MapStyleABC):
-        return dataset
     if allow_logical and isinstance(dataset, MapStyleABC):
         if input_id is None and dataset_universe_id(dataset) is None:
             raise ValueError(
@@ -42,14 +33,7 @@ def filter_base(
                 "without universe_id()."
             )
         return dataset
-    raise TypeError("dataset must be an AnyDataset, StoreDataset, or FilteredDataset.")
-
-
-def filter_universe(dataset: FilterBase) -> FilterBase:
-    dataset = filter_base(dataset)
-    if _is_filtered_dataset(dataset):
-        return filter_universe(dataset.base)
-    return dataset
+    raise TypeError("dataset must be an AnyDataset or StoreDataset.")
 
 
 def filter_spec(dataset: FilterBase) -> Spec:
@@ -61,9 +45,7 @@ def filter_spec(dataset: FilterBase) -> Spec:
             path=str(dataset.root),
             split=dataset.manifest.split,
         )
-    if _is_filtered_dataset(dataset):
-        return filter_spec(dataset.base)
-    raise TypeError("dataset must be an AnyDataset, StoreDataset, or FilteredDataset.")
+    raise TypeError("dataset must be an AnyDataset or StoreDataset.")
 
 
 def filter_identity(
@@ -71,24 +53,6 @@ def filter_identity(
     *,
     input_id: str | None = None,
 ) -> dict[str, Any]:
-    if _is_filtered_dataset(dataset):
-        cache_path = Path(dataset.cache_path)
-        identity = {
-            "view_schema_version": _FILTER_VIEW_SCHEMA_VERSION,
-            "kind": "filtered",
-            "base": filter_identity(dataset.base, input_id=dataset.input_id),
-            "rule": rule_identity(
-                dataset.rule.name,
-                dataset.rule.rule_id,
-                dataset.rule.version,
-                dataset.rule.content_id,
-            ),
-            "labels": list(dataset.labels),
-            "cache_key": filter_cache_root(cache_path).name,
-            "generation": cache_path.name,
-            "sample_count": len(dataset),
-        }
-        return _with_input_id(identity, input_id)
     universe_id = dataset_universe_id(dataset)
     if universe_id is not None:
         return _with_input_id(
@@ -233,7 +197,3 @@ def _with_input_id(
     if input_id is not None:
         identity["input_id"] = input_id
     return identity
-
-
-def _is_filtered_dataset(dataset: object) -> TypeGuard[_FilteredDatasetView]:
-    return isinstance(dataset, _FilteredDatasetView)

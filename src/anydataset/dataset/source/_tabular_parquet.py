@@ -7,7 +7,7 @@ import hashlib
 import multiprocessing
 import os
 import sys
-import tempfile
+import uuid
 from bisect import bisect_right
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
@@ -27,7 +27,14 @@ from ..._runtime.logging import write_info
 from ..._runtime.parallel import multiprocessing_context
 from ..._runtime.sharding import validate_shard
 from ..._validation import validate_path_segment
-from ...cache import FileLock
+from ..._io.permissions import (
+    active_permissions,
+    create_file_descriptor,
+    make_directory,
+    use_permissions,
+)
+from ..._io.locking import FileLock
+from ...permissions import WritePermissions
 from ...store.jsonio import read_json, write_json
 
 JsonMapping = Mapping[str, Any]
@@ -222,7 +229,8 @@ def build_cache(
     progress_label: str,
     source_label: str,
 ) -> tuple[JsonMapping, ...]:
-    cache_dir.mkdir(parents=True, exist_ok=True)
+    make_directory(cache_dir, parents=True, exist_ok=True)
+    permissions = active_permissions()
     previous = previous_records(manifest_path)
     records: list[JsonMapping | None] = []
     jobs = []
@@ -243,6 +251,7 @@ def build_cache(
                 delimiter,
                 encoding,
                 source_label,
+                permissions,
             )
         )
 
@@ -396,7 +405,7 @@ def part_name(path: Path) -> str:
 
 
 def convert_files(
-    jobs: Sequence[tuple[int, Path, Path, str, str, str]],
+    jobs: Sequence[_ConvertFileJob],
     *,
     workers: int | None = None,
     progress_label: str,
@@ -427,7 +436,7 @@ def convert_files(
 
 
 def _convert_files_inline(
-    jobs: Sequence[tuple[int, Path, Path, str, str, str]],
+    jobs: Sequence[_ConvertFileJob],
     *,
     progress_label: str,
 ) -> tuple[tuple[int, JsonMapping], ...]:
@@ -457,9 +466,32 @@ def conversion_progress(
 
 
 def convert_file_job(
-    job: tuple[int, Path, Path, str, str, str],
+    job: _ConvertFileJob,
 ) -> tuple[int, JsonMapping]:
-    index, source, target, delimiter, encoding, source_label = job
+    if len(job) == 6:
+        index, source, target, delimiter, encoding, source_label = job
+        permissions = active_permissions()
+    else:
+        index, source, target, delimiter, encoding, source_label, permissions = job
+    with use_permissions(permissions):
+        return _convert_file(
+            index,
+            source,
+            target,
+            delimiter,
+            encoding,
+            source_label,
+        )
+
+
+def _convert_file(
+    index: int,
+    source: Path,
+    target: Path,
+    delimiter: str,
+    encoding: str,
+    source_label: str,
+) -> tuple[int, JsonMapping]:
     fingerprint = source_record(source)
     names = column_names(source, delimiter=delimiter, encoding=encoding)
     batches = read_csv(
@@ -477,20 +509,17 @@ def convert_file_job(
     )
     validate_unchanged_source(source, fingerprint, source_label=source_label)
     tmp = None
+    created = False
     try:
-        with tempfile.NamedTemporaryFile(
-            delete=False,
-            dir=target.parent,
-            prefix=f".{target.name}.",
-            suffix=".tmp",
-        ) as file:
-            tmp = Path(file.name)
+        tmp = target.parent / f".{target.name}.{uuid.uuid4().hex}.tmp"
+        os.close(create_file_descriptor(tmp, default_mode=0o600))
+        created = True
         with pq.ParquetWriter(tmp, batches.schema) as writer:
             write_record_batches(writer, batches, schema=batches.schema)
         validate_unchanged_source(source, fingerprint, source_label=source_label)
         os.replace(tmp, target)
     except Exception:
-        if tmp is not None and tmp.exists():
+        if created and tmp is not None and tmp.exists():
             tmp.unlink()
         raise
     parquet = pq.ParquetFile(target)
@@ -508,6 +537,12 @@ def convert_file_job(
         parquet.close()
     validate_unchanged_source(source, fingerprint, source_label=source_label)
     return index, record
+
+
+_ConvertFileJob = (
+    tuple[int, Path, Path, str, str, str]
+    | tuple[int, Path, Path, str, str, str, WritePermissions | None]
+)
 
 
 def write_record_batches(writer, batches: Iterable[Any], *, schema: Any) -> None:

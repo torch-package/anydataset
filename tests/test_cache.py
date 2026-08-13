@@ -1,6 +1,7 @@
 import io
 import json
 import os
+import stat
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -14,7 +15,9 @@ from anydataset._runtime.logging import (
     write_event,
     write_warning,
 )
-from anydataset.cache import CacheManager, FileLock, FileLockError
+from anydataset._io.locking import FileLock, FileLockError
+from anydataset.cache import CacheManager
+from anydataset.permissions import WritePermissions
 
 
 class CacheManagerTest(unittest.TestCase):
@@ -52,7 +55,7 @@ class CacheManagerTest(unittest.TestCase):
             path = Path(tmpdir) / "work.lock"
 
             with mock.patch(
-                "anydataset.cache.fcntl.flock",
+                "anydataset._io.locking.fcntl.flock",
                 side_effect=BlockingIOError,
             ):
                 with self.assertRaisesRegex(
@@ -102,6 +105,34 @@ class CacheManagerTest(unittest.TestCase):
             self.assertEqual(metadata["path"], "ylecun/mnist")
             self.assertEqual(metadata["split"], "train")
             self.assertEqual(metadata["id"], spec.id)
+
+    def test_cache_manager_permissions_respect_umask(self):
+        permissions = WritePermissions(file=0o640, directory=0o750)
+        umask = 0o077
+        with tempfile.TemporaryDirectory() as tmpdir:
+            home = Path(tmpdir) / "home"
+            previous_umask = os.umask(umask)
+            try:
+                with mock.patch.dict(os.environ, {"ANYDATASET_HOME": str(home)}):
+                    manager = CacheManager(cache_permissions=permissions)
+                    cache = manager.prepare(
+                        Spec(source=Source.HF, path="ylecun/mnist", split="train")
+                    )
+                    with manager.prepare_lock(cache):
+                        pass
+                    manager.mark_ready(cache)
+            finally:
+                os.umask(previous_umask)
+
+            for path in (manager.root, *manager.root.rglob("*")):
+                requested = (
+                    permissions.directory if path.is_dir() else permissions.file
+                )
+                self.assertEqual(
+                    stat.S_IMODE(path.stat().st_mode),
+                    requested & ~umask,
+                    str(path),
+                )
 
     def test_cache_path_uses_physical_spec_identity(self):
         with tempfile.TemporaryDirectory() as tmpdir:

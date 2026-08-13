@@ -5,6 +5,7 @@ import io
 import multiprocessing
 import os
 import pickle
+import stat
 import subprocess
 import sys
 import tarfile
@@ -18,6 +19,7 @@ from unittest import mock
 import torch
 
 from anydataset._io.files import stat_fingerprint
+from anydataset.permissions import WritePermissions
 from anydataset.store import (
     DatasetWriter,
     migrate_store,
@@ -108,6 +110,66 @@ class StoreMigrationTest(unittest.TestCase):
                     ][0],
                     torch.tensor([[1.0]]),
                 )
+            )
+
+    def test_migrate_store_applies_explicit_permissions(self):
+        permissions = WritePermissions(file=0o640, directory=0o750)
+        cache_permissions = WritePermissions(file=0o600, directory=0o700)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            source = root / "v1"
+            output = root / "v3"
+            _write_v1_store(source)
+            view = (Role.DEFAULT, Modality.AUDIO, AudioView.WAVEFORM)
+            source_shard = view_shard_path(source, view, "000000.tar")
+            source_shard.chmod(0o600)
+
+            previous_umask = os.umask(0o027)
+            try:
+                migrate_store(
+                    source,
+                    output,
+                    permissions=permissions,
+                    cache_permissions=cache_permissions,
+                )
+            finally:
+                os.umask(previous_umask)
+
+            self.assertEqual(stat.S_IMODE(output.stat().st_mode), 0o750)
+            for path in output.rglob("*"):
+                expected = 0o750 if path.is_dir() else 0o640
+                self.assertEqual(
+                    stat.S_IMODE(path.stat().st_mode),
+                    expected,
+                    path,
+                )
+            output_shard = view_shard_path(output, view, "000000.tar")
+            self.assertEqual(stat.S_IMODE(source_shard.stat().st_mode), 0o600)
+            self.assertIsNotNone(
+                _read_payload_index(
+                    output_shard,
+                    stat_fingerprint(output_shard.stat()),
+                )
+            )
+            _assert_tree_modes(
+                self,
+                Path(os.environ["ANYDATASET_HOME"]) / "cache",
+                cache_permissions,
+                umask=0o027,
+            )
+
+    def test_migrate_store_rejects_invalid_permissions_before_io(self):
+        with self.assertRaisesRegex(TypeError, "permissions must be"):
+            migrate_store(
+                "missing",
+                "output",
+                permissions=object(),  # type: ignore[arg-type]
+            )
+        with self.assertRaisesRegex(TypeError, "permissions must be"):
+            migrate_store(
+                "missing",
+                "output",
+                cache_permissions=object(),  # type: ignore[arg-type]
             )
 
     def test_reader_rejects_v1_store_without_explicit_migration(self):
@@ -358,6 +420,50 @@ class StorePayloadIndexMaintenanceTest(unittest.TestCase):
             self.assertIn("portable_fingerprint", read_json(index))
             self.assertIsNotNone(_read_payload_index(shard, stat_fingerprint(shard.stat())))
 
+    def test_rebuild_store_payload_indexes_applies_file_permissions_only(self):
+        permissions = WritePermissions(file=0o640, directory=0o750)
+        cache_permissions = WritePermissions(file=0o600, directory=0o700)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir) / "store"
+            _write_file_store(root, Path(tmpdir) / "source.wav")
+            view = (Role.DEFAULT, Modality.AUDIO, AudioView.FILE)
+            shard = view_shard_path(root, view, "000000.tar")
+            shard.parent.chmod(0o710)
+            shard.chmod(0o600)
+
+            previous_umask = os.umask(0o027)
+            try:
+                rebuilt = rebuild_store_payload_indexes(
+                    root,
+                    permissions=permissions,
+                    cache_permissions=cache_permissions,
+                )
+            finally:
+                os.umask(previous_umask)
+
+            self.assertTrue(rebuilt)
+            self.assertTrue(
+                all(stat.S_IMODE(path.stat().st_mode) == 0o640 for path in rebuilt)
+            )
+            self.assertEqual(stat.S_IMODE(shard.stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(shard.parent.stat().st_mode), 0o710)
+            cache = Path(os.environ["ANYDATASET_HOME"]) / "cache"
+            self.assertTrue((cache / "store-validation").is_dir())
+            self.assertTrue((cache / "store-file-leases").is_dir())
+            _assert_tree_modes(self, cache, cache_permissions, umask=0o027)
+
+    def test_rebuild_store_payload_indexes_rejects_invalid_permissions_before_io(self):
+        with self.assertRaisesRegex(TypeError, "permissions must be"):
+            rebuild_store_payload_indexes(
+                "missing",
+                permissions=object(),  # type: ignore[arg-type]
+            )
+        with self.assertRaisesRegex(TypeError, "permissions must be"):
+            rebuild_store_payload_indexes(
+                "missing",
+                cache_permissions=object(),  # type: ignore[arg-type]
+            )
+
     def test_reindex_payloads_command_reports_rebuilt_index_count(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir) / "store"
@@ -370,14 +476,195 @@ class StorePayloadIndexMaintenanceTest(unittest.TestCase):
             self.assertEqual(status, 0)
             self.assertEqual(output.getvalue().strip(), "2")
 
+    def test_maintenance_commands_parse_octal_permissions(self):
+        migrate_permissions = WritePermissions(file=0o640, directory=0o2750)
+        migrate_cache_permissions = WritePermissions(file=0o600, directory=0o700)
+        with mock.patch(
+            "anydataset.store.maintenance.migrate_store",
+            return_value=Path("output"),
+        ) as migrate, redirect_stdout(io.StringIO()):
+            status = maintenance_main(
+                [
+                    "migrate",
+                    "source",
+                    "output",
+                    "--file-mode",
+                    "640",
+                    "--directory-mode",
+                    "0o2750",
+                    "--cache-file-mode",
+                    "600",
+                    "--cache-directory-mode",
+                    "700",
+                ]
+            )
+        self.assertEqual(status, 0)
+        migrate.assert_called_once_with(
+            "source",
+            "output",
+            permissions=migrate_permissions,
+            cache_permissions=migrate_cache_permissions,
+        )
+
+        reindex_permissions = WritePermissions(file=0o600, directory=0o700)
+        with mock.patch(
+            "anydataset.store.maintenance.rebuild_store_payload_indexes",
+            return_value=(),
+        ) as reindex, redirect_stdout(io.StringIO()):
+            status = maintenance_main(
+                [
+                    "reindex-payloads",
+                    "store",
+                    "--file-mode",
+                    "600",
+                    "--directory-mode",
+                    "700",
+                ]
+            )
+        self.assertEqual(status, 0)
+        reindex.assert_called_once_with(
+            "store",
+            permissions=reindex_permissions,
+            cache_permissions=None,
+        )
+
+        cache_permissions = WritePermissions(file=0o640, directory=0o750)
+        with mock.patch(
+            "anydataset.store.maintenance.rebuild_store_payload_indexes",
+            return_value=(),
+        ) as reindex, redirect_stdout(io.StringIO()):
+            status = maintenance_main(
+                [
+                    "reindex-payloads",
+                    "store",
+                    "--cache-file-mode",
+                    "640",
+                    "--cache-directory-mode",
+                    "750",
+                ]
+            )
+        self.assertEqual(status, 0)
+        reindex.assert_called_once_with(
+            "store",
+            permissions=None,
+            cache_permissions=cache_permissions,
+        )
+
+        cleanup_permissions = WritePermissions(file=0o660, directory=0o770)
+        with mock.patch(
+            "anydataset.store.maintenance.cleanup_store_files",
+            return_value=False,
+        ) as cleanup, redirect_stdout(io.StringIO()):
+            status = maintenance_main(
+                [
+                    "cleanup-files",
+                    "store",
+                    "--cache-file-mode",
+                    "660",
+                    "--cache-directory-mode",
+                    "770",
+                ]
+            )
+        self.assertEqual(status, 0)
+        cleanup.assert_called_once_with(
+            "store",
+            cache_permissions=cleanup_permissions,
+        )
+
+    def test_maintenance_commands_require_valid_permission_pairs(self):
+        cases = (
+            (
+                ["migrate", "source", "output", "--file-mode", "640"],
+                "must be provided together",
+            ),
+            (
+                ["reindex-payloads", "store", "--directory-mode", "750"],
+                "must be provided together",
+            ),
+            (
+                ["cleanup-files", "store", "--cache-file-mode", "640"],
+                "must be provided together",
+            ),
+            (
+                ["migrate", "source", "output", "--cache-file-mode", "640"],
+                "must be provided together",
+            ),
+            (
+                [
+                    "migrate",
+                    "source",
+                    "output",
+                    "--file-mode",
+                    "888",
+                    "--directory-mode",
+                    "750",
+                ],
+                "must be an octal integer",
+            ),
+            (
+                [
+                    "reindex-payloads",
+                    "store",
+                    "--file-mode",
+                    "1000",
+                    "--directory-mode",
+                    "750",
+                ],
+                "must be between 0 and 0o777",
+            ),
+            (
+                [
+                    "reindex-payloads",
+                    "store",
+                    "--file-mode",
+                    "640",
+                    "--directory-mode",
+                    "10000",
+                ],
+                "must be between 0 and 0o7777",
+            ),
+            (
+                [
+                    "reindex-payloads",
+                    "store",
+                    "--file-mode",
+                    "400",
+                    "--directory-mode",
+                    "700",
+                ],
+                "must include owner permissions 0o600",
+            ),
+            (
+                [
+                    "cleanup-files",
+                    "store",
+                    "--cache-file-mode",
+                    "600",
+                    "--cache-directory-mode",
+                    "500",
+                ],
+                "must include owner permissions 0o700",
+            ),
+        )
+        for argv, message in cases:
+            with self.subTest(argv=argv), mock.patch(
+                "sys.stderr",
+                new_callable=io.StringIO,
+            ) as stderr, self.assertRaises(SystemExit) as raised:
+                maintenance_main(argv)
+            self.assertEqual(raised.exception.code, 2)
+            self.assertIn(message, stderr.getvalue())
+
+
 class StoreFilesCleanupTest(unittest.TestCase):
     def test_lease_pickle_state_is_explicit_and_versioned(self):
+        permissions = WritePermissions(file=0o640, directory=0o750)
         with tempfile.TemporaryDirectory() as tmpdir, mock.patch(
             "anydataset.store.payload.files.anydataset_home",
             return_value=Path(tmpdir) / "home",
         ):
             root = Path(tmpdir) / "store"
-            lease = lease_store_files(root)
+            lease = lease_store_files(root, cache_permissions=permissions)
             try:
                 state = lease.__getstate__()
             finally:
@@ -386,13 +673,14 @@ class StoreFilesCleanupTest(unittest.TestCase):
         self.assertEqual(
             state,
             {
-                "pickle_schema_version": 1,
+                "pickle_schema_version": 2,
                 "root": root.resolve(),
                 "active": True,
+                "cache_permissions": permissions,
             },
         )
 
-    def test_lease_pickle_state_derives_runtime_paths_from_root(self):
+    def test_lease_migrates_v1_and_derives_runtime_paths_from_root(self):
         with tempfile.TemporaryDirectory() as tmpdir, mock.patch(
             "anydataset.store.payload.files.anydataset_home",
             return_value=Path(tmpdir) / "home",
@@ -410,16 +698,43 @@ class StoreFilesCleanupTest(unittest.TestCase):
             self.assertEqual(restored.root, root)
             self.assertEqual(restored.cache_path, files_dir(root))
             self.assertEqual(restored.lock_path, lease_path(root))
+            self.assertIsNone(restored.cache_permissions)
             self.assertFalse(restored.active)
+
+    def test_existing_lease_lock_permissions_are_not_changed(self):
+        permissions = WritePermissions(file=0o640, directory=0o750)
+        with tempfile.TemporaryDirectory() as tmpdir, mock.patch(
+            "anydataset.store.payload.files.anydataset_home",
+            return_value=Path(tmpdir) / "home",
+        ):
+            root = Path(tmpdir) / "store"
+            original = lease_store_files(root)
+            lock = original.lock_path
+            original.close()
+            lock.chmod(0o600)
+
+            lease = lease_store_files(root, cache_permissions=permissions)
+            lease.close()
+            self.assertEqual(stat.S_IMODE(lock.stat().st_mode), 0o600)
+
+            self.assertFalse(
+                cleanup_store_files(root, cache_permissions=permissions)
+            )
+            self.assertEqual(stat.S_IMODE(lock.stat().st_mode), 0o600)
 
     def test_lease_rejects_invalid_current_pickle_state(self):
         root = Path("store").resolve()
         cases = (
             ([], TypeError, "Invalid StoreFilesLease pickle state"),
             (
-                {"pickle_schema_version": 2, "root": root, "active": False},
+                {
+                    "pickle_schema_version": 3,
+                    "root": root,
+                    "active": False,
+                    "cache_permissions": None,
+                },
                 ValueError,
-                "Unsupported StoreFilesLease pickle_schema_version 2",
+                "Unsupported StoreFilesLease pickle_schema_version 3",
             ),
             (
                 {"pickle_schema_version": 0, "root": root, "active": False},
@@ -432,15 +747,20 @@ class StoreFilesCleanupTest(unittest.TestCase):
                 "pickle_schema_version must be an integer",
             ),
             (
-                {"pickle_schema_version": 1, "active": False},
+                {
+                    "pickle_schema_version": 2,
+                    "active": False,
+                    "cache_permissions": None,
+                },
                 ValueError,
                 "missing required field 'root'",
             ),
             (
                 {
-                    "pickle_schema_version": 1,
+                    "pickle_schema_version": 2,
                     "root": root,
                     "active": False,
+                    "cache_permissions": None,
                     "extra": None,
                 },
                 ValueError,
@@ -448,15 +768,21 @@ class StoreFilesCleanupTest(unittest.TestCase):
             ),
             (
                 {
-                    "pickle_schema_version": 1,
+                    "pickle_schema_version": 2,
                     "root": str(root),
                     "active": False,
+                    "cache_permissions": None,
                 },
                 TypeError,
                 "field 'root' must be a Path",
             ),
             (
-                {"pickle_schema_version": 1, "root": root, "active": 1},
+                {
+                    "pickle_schema_version": 2,
+                    "root": root,
+                    "active": 1,
+                    "cache_permissions": None,
+                },
                 TypeError,
                 "field 'active' must be a boolean",
             ),
@@ -488,6 +814,7 @@ class StoreFilesCleanupTest(unittest.TestCase):
                 self.assertEqual(restored.root, root.resolve())
                 self.assertEqual(restored.cache_path, legacy["cache_path"])
                 self.assertEqual(restored.lock_path, legacy["lock_path"])
+                self.assertIsNone(restored.cache_permissions)
                 self.assertTrue(restored.active)
             finally:
                 restored.close()
@@ -819,6 +1146,20 @@ def _add_tar_member(archive: tarfile.TarFile, name: str) -> None:
     info = tarfile.TarInfo(name)
     info.size = len(data)
     archive.addfile(info, BytesIO(data))
+
+
+def _assert_tree_modes(
+    test: unittest.TestCase,
+    root: Path,
+    permissions: WritePermissions,
+    *,
+    umask: int,
+) -> None:
+    test.assertTrue(root.is_dir())
+    for path in (root, *root.rglob("*")):
+        requested = permissions.directory if path.is_dir() else permissions.file
+        expected = requested & ~umask
+        test.assertEqual(stat.S_IMODE(path.stat().st_mode), expected, str(path))
 
 
 if __name__ == "__main__":

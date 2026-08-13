@@ -38,8 +38,9 @@ def serve_provider(
     address = connection_address(config.address)
     unlink_address(config.address, config.authkey)
     provider = provider_factory(config.device)
-    listener = Listener(address, authkey=_authkey_value(config.authkey))
+    listener: Listener | None = None
     try:
+        listener = Listener(address, authkey=_authkey_value(config.authkey))
         while True:
             conn = _accept_connection(listener)
             if conn is None:
@@ -51,8 +52,20 @@ def serve_provider(
             if should_close:
                 return
     finally:
-        listener.close()
-        unlink_address(config.address, config.authkey)
+        try:
+            if listener is not None:
+                listener.close()
+        finally:
+            try:
+                _close_provider(provider)
+            finally:
+                unlink_address(config.address, config.authkey)
+
+
+def _close_provider(provider: object) -> None:
+    close = getattr(provider, "close", None)
+    if callable(close):
+        close()
 
 
 def unlink_address(

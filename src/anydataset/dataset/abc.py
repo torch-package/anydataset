@@ -18,10 +18,12 @@ from .._runtime.sharding import (
     validate_range,
     validate_shard,
 )
+from .._io.permissions import use_permissions, validate_permissions
+from ..permissions import WritePermissions
 from ..types import Preset, Source, Spec
 from ..types._sample import select as select_sample
 from ..types.item import Modality, Role, View
-from ..resolver import resolve_dataset, split_name_and_split
+from ..resolver import resolve_spec, split_name_and_split
 from ._ddp import minimum_rank_length
 from ._shuffle import index_groups, shuffle_index_groups
 from .loading import LoadingPlan
@@ -30,7 +32,6 @@ if TYPE_CHECKING:
     from ..cache import CacheManager
     from ..types.item import Sample, Schema, Transforms
     from .source.protocol import DatasetSource
-    from torch.utils.data import DataLoader, Sampler
 
 
 _DEFAULT_MAX_SHARD_SAMPLES = 100_000
@@ -82,6 +83,7 @@ class _DatasetOperations:
         num_workers: int = 0,
         prefetch_factor: int | None = None,
         dataset_factory: Callable[[], Any] | None = None,
+        permissions: WritePermissions | None = None,
     ) -> Path:
         return _write_dataset(
             self,
@@ -95,21 +97,25 @@ class _DatasetOperations:
             num_workers=num_workers,
             prefetch_factor=prefetch_factor,
             dataset_factory=dataset_factory,
+            permissions=permissions,
         )
 
 
 class _Base(_DatasetOperations, ABC):
     def __init__(
         self,
-        spec: str | Preset | Spec,
+        spec: str | Spec,
         parse_fn: Callable[[Any], Sample] | None = None,
         transforms: Transforms | None = None,
+        *,
+        cache_permissions: WritePermissions | None = None,
     ) -> None:
         _reject_preset_input(spec)
-        self.spec = resolve_dataset(spec)
+        self.spec = resolve_spec(spec)
         self._cache_manager = None
         self._dataset = None
         self._source: DatasetSource | None = None
+        self.cache_permissions = validate_permissions(cache_permissions)
         if parse_fn is not None and not callable(parse_fn):
             raise TypeError("parse_fn must be callable or None.")
         self.parse_fn = _identity_sample if parse_fn is None else parse_fn
@@ -119,8 +125,9 @@ class _Base(_DatasetOperations, ABC):
         if self._dataset is not None:
             return self._dataset
 
-        cache = self.cache_manager.prepare(self.spec)
-        self._dataset = self.source.prepare(self.spec, cache.cache_path)
+        with use_permissions(self.cache_permissions):
+            cache = self.cache_manager.prepare(self.spec)
+            self._dataset = self.source.prepare(self.spec, cache.cache_path)
         return self._dataset
 
     @property
@@ -128,7 +135,9 @@ class _Base(_DatasetOperations, ABC):
         if self._cache_manager is None:
             from ..cache import CacheManager
 
-            self._cache_manager = CacheManager()
+            self._cache_manager = CacheManager(
+                cache_permissions=self.cache_permissions
+            )
         return self._cache_manager
 
     @property
@@ -138,7 +147,7 @@ class _Base(_DatasetOperations, ABC):
     @property
     def source(self) -> DatasetSource:
         if self._source is None:
-            from .source._registry import create_source
+            from .source.registry import create_source
 
             self._source = create_source(self.spec.source)
         return self._source
@@ -152,6 +161,9 @@ class _Base(_DatasetOperations, ABC):
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         vars(self).update(state)
+        self.cache_permissions = validate_permissions(
+            state.get("cache_permissions")
+        )
         self._cache_manager = None
         self._dataset = None
 
@@ -236,53 +248,6 @@ class MapStyleABC(_DatasetOperations, Dataset, ABC):
     @abstractmethod
     def __getitem__(self, index: int) -> Sample:
         raise NotImplementedError
-
-    def dataloader(
-        self,
-        *,
-        costs: None | Iterable[int] | Callable[[Any], int],
-        max_batch_memory: int,
-        materialize_callable_costs: bool = False,
-        cost_aggregation: Literal["sum", "padded_max"] = "sum",
-        shuffle: bool = False,
-        sampler: Sampler[int] | None = None,
-        seed: int = 0,
-        epoch: int = 0,
-        planning_window: int = 256,
-        distributed_plan_window: int = 32,
-        distributed_plan_sync: Literal["epoch", "window"] = "epoch",
-        locality_window: int | None = None,
-        max_batch_samples: int | None = None,
-        max_padding_ratio: float = 0.2,
-        oldest_pending_policy: Literal["singleton", "include", "defer"] = "singleton",
-        drop_distributed_tail: bool = True,
-        plan_observer: Callable[[Sequence[int], Sequence[int], int, int], None]
-        | None = None,
-        **loader_kwargs: Any,
-    ) -> DataLoader[Any]:
-        from .batching import _DataLoader
-
-        return _DataLoader(
-            self,
-            costs=costs,
-            max_batch_memory=max_batch_memory,
-            materialize_callable_costs=materialize_callable_costs,
-            cost_aggregation=cost_aggregation,
-            shuffle=shuffle,
-            sampler=sampler,
-            seed=seed,
-            epoch=epoch,
-            planning_window=planning_window,
-            distributed_plan_window=distributed_plan_window,
-            distributed_plan_sync=distributed_plan_sync,
-            locality_window=locality_window,
-            max_batch_samples=max_batch_samples,
-            max_padding_ratio=max_padding_ratio,
-            oldest_pending_policy=oldest_pending_policy,
-            drop_distributed_tail=drop_distributed_tail,
-            plan_observer=plan_observer,
-            **loader_kwargs,
-        )
 
     def loading(self, preset: str = "sequential") -> LoadingPlan:
         """Return a configurable loading plan builder for this dataset."""
@@ -409,6 +374,29 @@ class AppendOnlyMapStyleABC(MapStyleABC, ABC):
         raise NotImplementedError
 
 
+class LiveMapStyleABC(AppendOnlyMapStyleABC, ABC):
+    """Public lifecycle contract for append-only live dataset readers."""
+
+    @property
+    @abstractmethod
+    def sealed(self) -> bool:
+        """Whether the reader can no longer publish additional samples."""
+
+        raise NotImplementedError
+
+    @abstractmethod
+    def wait_until(self, count: int, *, timeout: float | None = None) -> None:
+        """Wait until at least ``count`` samples are visible."""
+
+        raise NotImplementedError
+
+    @abstractmethod
+    def close(self) -> None:
+        """Release resources owned by the live reader."""
+
+        raise NotImplementedError
+
+
 class AnyDataset(_Base, MapStyleABC):
     @property
     def selected_store_views(
@@ -432,6 +420,7 @@ class AnyDataset(_Base, MapStyleABC):
         legacy_policy: str = "reject",
         unsafe_pickle_payloads: bool = False,
         file_mode: Literal["path", "bytes"] = "path",
+        cache_permissions: WritePermissions | None = None,
     ) -> AnyDataset:
         """Open a canonical store while loading only the selected views."""
 
@@ -443,7 +432,7 @@ class AnyDataset(_Base, MapStyleABC):
             raise TypeError("file_mode must be a string.")
         if file_mode not in {"path", "bytes"}:
             raise ValueError("file_mode must be 'path' or 'bytes'.")
-        from .source._registry import create_source
+        from .source.registry import create_source
 
         load_options: dict[str, object] = {}
         if legacy_policy != "reject":
@@ -460,6 +449,7 @@ class AnyDataset(_Base, MapStyleABC):
                 load_options=load_options,
             ),
             transforms=transforms,
+            cache_permissions=cache_permissions,
         )
         source = create_source(Source.STORE)
         if not isinstance(source, _StoreViewsSource):
@@ -475,6 +465,7 @@ class AnyDataset(_Base, MapStyleABC):
         split: str | None = None,
         *,
         transforms: Transforms | None = None,
+        cache_permissions: WritePermissions | None = None,
         **load_options: Any,
     ) -> AnyDataset:
         from ..presets.registry import _create_map_preset
@@ -483,6 +474,7 @@ class AnyDataset(_Base, MapStyleABC):
             Preset(preset),
             split=split,
             transforms=transforms,
+            cache_permissions=cache_permissions,
             **load_options,
         )
 
@@ -619,7 +611,7 @@ def _identity_sample(row: Any) -> Sample:
     return row
 
 
-def _reject_preset_input(spec: str | Preset | Spec) -> None:
+def _reject_preset_input(spec: str | Spec) -> None:
     preset: Preset | None = None
     if isinstance(spec, Preset):
         preset = spec
@@ -649,6 +641,7 @@ def _write_dataset(
     num_workers: int,
     prefetch_factor: int | None,
     dataset_factory: Callable[[], Any] | None,
+    permissions: WritePermissions | None,
 ) -> Path:
     from ..store.writer import DatasetWriter
 
@@ -662,6 +655,7 @@ def _write_dataset(
         num_shards=num_shards,
         num_workers=num_workers,
         prefetch_factor=prefetch_factor,
+        permissions=permissions,
     )
     if dataset_factory is not None:
         return writer.write(dataset_factory=dataset_factory)

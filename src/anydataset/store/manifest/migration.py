@@ -9,6 +9,8 @@ from typing_extensions import TypeGuard
 
 from ..._io.atomic import replace_dir
 from ..._io.parquet import parquet_schema, pyarrow
+from ..._io.permissions import create_file, make_directory, touch
+from ...permissions import WritePermissions
 from ..._validation import validate_path_segment
 from ...types.item import Modality, Role, View
 from .._refs import validate_entry_ref, view_path
@@ -50,7 +52,12 @@ _V1_VIEW_SCHEMA = (
 )
 
 
-def migrate_store(source: str | Path, output: str | Path) -> Path:
+def migrate_store(
+    source: str | Path,
+    output: str | Path,
+    *,
+    cache_permissions: WritePermissions | None,
+) -> Path:
     source_root = Path(source).expanduser().resolve()
     output_root = Path(output).expanduser().resolve()
     _validate_paths(source_root, output_root)
@@ -76,12 +83,16 @@ def migrate_store(source: str | Path, output: str | Path) -> Path:
                 writer.abort()
                 raise
             _copy_shards(source_root, root, view, shards)
-            view_ready_path(root, view).touch()
+            touch(view_ready_path(root, view))
 
         write_json(dataset_json_path(root), dataset_manifest_dict(manifest))
         write_payload_groups(root, views, manifest.sample_count)
-        dataset_ready_path(root).touch()
-        with read_store_dataset(root, preload=True):
+        touch(dataset_ready_path(root))
+        with read_store_dataset(
+            root,
+            preload=True,
+            cache_permissions=cache_permissions,
+        ):
             pass
         validate_store_payloads((root,))
         return root
@@ -292,8 +303,9 @@ def _copy_shards(
         if not source_path.is_file():
             raise FileNotFoundError(source_path)
         output_path = view_shard_path(output, view, shard)
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(source_path, output_path)
+        make_directory(output_path.parent, parents=True, exist_ok=True)
+        create_file(output_path)
+        shutil.copyfile(source_path, output_path)
         write_payload_index(output, view, shard)
 
 

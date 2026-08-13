@@ -5,7 +5,7 @@ from __future__ import annotations
 import torch
 
 from ..types import AudioView
-from .codec import AudioTokenizerProvider
+from .audio_tokenizer import AudioTokenizerProvider
 
 
 class BiCodecProvider(AudioTokenizerProvider):

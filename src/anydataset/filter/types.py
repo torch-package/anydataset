@@ -4,12 +4,8 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
 import math
-from pathlib import Path
-from typing import Any, NotRequired, Protocol, TypedDict, Union, runtime_checkable
+from typing import Any, Protocol, Union, runtime_checkable
 
-from .._runtime.devices import Devices
-from ..dataset.abc import MapStyleABC
-from ..runtime import Runtime
 from ..types.item import Sample
 
 # Runtime validation keeps array elements recursive without making valid
@@ -64,24 +60,19 @@ class FilterDecision:
 
 
 @dataclass(frozen=True)
-class FilterApplyReport:
-    """Wall-clock observability for one explicit filter apply call."""
+class DecisionRecord:
+    """One published decision metric row resolved to stable sample lineage."""
 
-    logs_dir: Path | None
-    elapsed_seconds: float
-    dataset_seconds: float
-    cache_lookup_seconds: float
-    cache_build_seconds: float
-    partition_read_seconds: float
-    sample_count: int
-    cache_hit: bool
-    cache_path: Path
+    sample_id: str
+    label: str
+    metrics: Mapping[str, JsonValue]
 
-    @property
-    def samples_per_second(self) -> float:
-        if self.elapsed_seconds <= 0.0:
-            return math.inf if self.sample_count > 0 else 0.0
-        return self.sample_count / self.elapsed_seconds
+    def __post_init__(self) -> None:
+        if not isinstance(self.sample_id, str) or not self.sample_id:
+            raise ValueError("decision record sample_id must be non-empty.")
+        if not isinstance(self.label, str) or not self.label:
+            raise ValueError("decision record label must be non-empty.")
+        validate_metrics(self.metrics)
 
 
 FilterOutput = Union[FilterLabel, FilterDecision]
@@ -118,66 +109,13 @@ class _RuleValue:
 
 
 @runtime_checkable
-class _FilteredDatasetView(Protocol):
-    @property
-    def base(self) -> MapStyleABC: ...
-
-    @property
-    def cache_path(self) -> Path: ...
-
-    @property
-    def input_id(self) -> str | None: ...
-
-    @property
-    def rule(self) -> _Rule: ...
-
-    @property
-    def labels(self) -> tuple[str, ...]: ...
-
-    def __len__(self) -> int: ...
-
-
-@runtime_checkable
 class BatchFilterPredicate(Protocol):
     def __call__(self, sample: Sample) -> FilterOutput: ...
 
     def call_batch(self, samples: Sequence[Sample]) -> Sequence[FilterOutput]: ...
 
 
-FilterDataset = MapStyleABC
-DatasetFactory = Callable[[], FilterDataset]
-
-
-class FilterApplyKwargs(TypedDict):
-    input_id: NotRequired[str | None]
-    metrics: NotRequired[bool]
-    device: NotRequired[Devices]
-    batch_size: NotRequired[int]
-    num_workers: NotRequired[int]
-    prefetch_factor: NotRequired[int | None]
-    commit_samples: NotRequired[int]
-    max_shard_samples: NotRequired[int | None]
-    write_workers: NotRequired[int]
-    write_prefetch: NotRequired[int | None]
-    worker_timeout: NotRequired[float | None]
-    runtime: NotRequired[Runtime]
-    rebuild: NotRequired[bool]
-
-
-class ResolvedFilterApplyOptions(TypedDict):
-    input_id: str | None
-    metrics: bool
-    device: Devices
-    batch_size: int
-    num_workers: int
-    prefetch_factor: int | None
-    commit_samples: int
-    max_shard_samples: int | None
-    write_workers: int
-    write_prefetch: int | None
-    worker_timeout: float | None
-    runtime: Runtime
-    rebuild: bool
+_DatasetFactory = Callable[[], Any]
 
 
 @dataclass(frozen=True)

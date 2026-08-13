@@ -10,10 +10,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, overload
 
-from ..._io.files import stat_fingerprint
+from ..._io.files import StatFingerprint, stat_fingerprint
 from ...types import item
 from .._refs import validate_entry_ref, view_path
-from ..paths import view_manifest_parquet_path, view_ready_path
+from ..paths import samples_parquet_path, view_manifest_parquet_path, view_ready_path
 from .io import (
     ManifestParquetCache,
     manifest_parquet_cache,
@@ -32,12 +32,14 @@ class SampleManifestSequence(Sequence[SampleManifestEntry]):
         *,
         count: int,
         row_groups: Sequence[int],
+        fingerprint: StatFingerprint,
         max_cached_groups: int = 2,
         manifest_cache: ManifestParquetCache | None = None,
     ) -> None:
         self.root = root
         self._count = count
         self._row_groups = tuple(row_groups)
+        self._fingerprint = fingerprint
         self._offsets = offsets(self._row_groups)
         self._max_cached_groups = max_cached_groups
         self._manifest_cache = (
@@ -78,6 +80,7 @@ class SampleManifestSequence(Sequence[SampleManifestEntry]):
             "root": self.root,
             "count": self._count,
             "row_groups": self._row_groups,
+            "fingerprint": self._fingerprint,
             "max_cached_groups": self._max_cached_groups,
             "manifest_cache": self._manifest_cache,
         }
@@ -87,6 +90,10 @@ class SampleManifestSequence(Sequence[SampleManifestEntry]):
             state["root"],
             count=state["count"],
             row_groups=state["row_groups"],
+            fingerprint=state.get(
+                "fingerprint",
+                stat_fingerprint(samples_parquet_path(state["root"]).stat()),
+            ),
             max_cached_groups=state["max_cached_groups"],
             manifest_cache=state.get("manifest_cache"),
         )
@@ -97,7 +104,11 @@ class SampleManifestSequence(Sequence[SampleManifestEntry]):
             self._cache.move_to_end(row_group)
             return cached
         with self._manifest_cache.activate():
-            rows = read_samples_manifest_row_group(self.root, row_group)
+            rows = read_samples_manifest_row_group(
+                self.root,
+                row_group,
+                fingerprint=self._fingerprint,
+            )
         start = self._offsets[row_group]
         for offset, sample in enumerate(rows):
             validate_sample_entry(sample, start + offset)

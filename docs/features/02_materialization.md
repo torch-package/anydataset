@@ -2,9 +2,9 @@
 
 本模块覆盖把派生结果物化成 standalone store 的两类能力：
 
-- **模态 view 转换**：`ViewMaterializer` 把 provider 输出的新 view（例如 LongCat /
-  GLM4 token）发布成 store；`SampleMaterializer` 发布完整输出 sample。
-- **模态增加**：`ModalityMaterializer` 在相同 role 下补缺失模态（例如文本 → 音频 TTS）。
+- **模态 view 转换**：view binding 把 provider 输出的新 view（例如 LongCat /
+  GLM4 token）发布成 store；sample binding 发布完整输出 sample。
+- **模态增加**：modality binding 在相同 role 下补缺失模态（例如文本 → 音频 TTS）。
 
 两类物化都支持**一边生成一边读取**，提供两种与[模块三](03_filtering.md#一边生成一边读取)
 对齐的读取视图：`open()` 读取**打开时刻所有已提交 segments** 的固定前缀；
@@ -37,7 +37,7 @@ filter 的 decision fragment 使用 Arrow IPC，但 canonical payload 不迁移�
 import torch
 
 from anydataset import AnyDataset
-from anydataset.store import DatasetWriter
+from anydataset.store import DatasetWriter, WritePermissions
 from anydataset.types import (
     AudioItem,
     AudioView,
@@ -51,7 +51,11 @@ sample = {
     )
 }
 
-DatasetWriter("/data/my_anydataset", dataset_id="toy-audio").write([sample])
+DatasetWriter(
+    "/data/my_anydataset",
+    dataset_id="toy-audio",
+    permissions=WritePermissions(file=0o640, directory=0o750),
+).write([sample])
 
 dataset = AnyDataset.from_store(
     "/data/my_anydataset",
@@ -69,6 +73,13 @@ restored = dataset[0]
 - `write(samples)` 与 `write(dataset_factory=...)` 互斥。默认（`num_shards=1`、
   `num_workers=0`）在调用进程内写，两种形式都接受；并行写时必须传可 pickle 的
   `dataset_factory`，让每个进程构造自己的 dataset。
+- 显式 `WritePermissions(file=..., directory=...)` 是创建最终 store 及可恢复 staging、
+  fragment、catalog 和 lock 时传给 syscall 的 requested mode；effective mode 仍受进程
+  `umask`、default ACL 和文件系统语义约束。`permissions=None` 使用各操作的默认 requested
+  mode。最低 owner `rw`（文件 `0o600`）和 owner `rwx`（目录 `0o700`）只校验 requested
+  值；过严的 `umask` 仍可能使后续 reopen 显式失败。流程不 chmod 既有 source、parent
+  directory 或其他既有路径。进程私有临时 part 使用内部权限，commit 时以公开 requested
+  mode 创建最终制品。
 - `max_shard_samples` 限制每个 view shard 的成员数；`max_shard_bytes` 可选限制预估
   tar 大小（含 header、padding、end blocks）。两项都适用于直接写、并行 part 写、
   可续跑 materializer、preview 和最终 repack。单个超过字节上限的 payload 保留为
@@ -88,7 +99,8 @@ reader 默认只接受 `schema_version: 3` store。v2 store 没有 provenance，
 按空值参与 identity，不能静默猜测 input/provider 语义。发布 store 或生成 cache-sensitive
 派生数据前应重新物化或迁移到 v3。
 
-离线 `migrate_store(source, output)`（CLI：`anydataset-store migrate`）只处理真实存在
+离线 `migrate_store(source, output, permissions=...)`（CLI：`anydataset-store migrate`
+配合成对的 `--file-mode` / `--directory-mode`）只处理真实存在
 过的上一版 canonical 布局：dataset manifest 没有 `schema_version`、sample manifest 含
 稠密 `sample_index`、view manifest 用稳定 `sample_id`。迁移通过 sample manifest 的唯一
 ID 映射生成 v3 view manifest，把 payload shard 复制到独立新目录，完成 v3 结构、覆盖
@@ -123,7 +135,8 @@ view 的 reader 持有共享 lease。`file_mode="bytes"` 直接返回保留 suff
 ### 底层训练读取
 
 训练时如果需要避免样本级 shuffle 频繁跨 tar shard，仍使用统一入口
-`dataset.dataloader(..., shuffle=True)`。底层 `StoreDataset` 通过私有 `_shuffle` 生成
+`dataset.loading(...).batching(shuffle=True).runtime(...).build()`。底层
+`StoreDataset` 通过私有 `_shuffle` 生成
 payload-shard-local 读取计划：先按已选择 view manifest 的 shard group 排序或 shuffle，
 再在 group 内 shuffle 样本；batch planner 只在同一个 group 内组 batch。`sharded_csv` 和
 `tsv` 使用 Parquet row group 作为同类 index group。详见
@@ -131,14 +144,18 @@ payload-shard-local 读取计划：先按已选择 view manifest 的 shard group
 
 ## View 转换物化
 
-`ViewMaterializer` 和 `ModalityMaterializer` 的正式发布结果都是 standalone store。
+view binding 和 modality binding 的正式发布结果都是 standalone store。
 provider 只声明输出 view；materializer 用输出 view 推出输出 modality（仅模态增加路径），
 并负责分片、resume、commit 和原子发布。
 
 ```python
 from anydataset import AnyDataset, Source, Spec
-from anydataset.store import ViewMaterializer
-from anydataset.types import AudioView
+from anydataset.store import (
+    MaterializedViewAccess,
+    MaterializedViewBinding,
+    ViewMaterializationOptions,
+)
+from anydataset.types import AudioReq, AudioView, Modality, Role
 
 class ToyLongCat:
     output = AudioView.LONGCAT
@@ -155,13 +172,19 @@ def provider_factory(device: str):
     return ToyLongCat()
 
 
-output = ViewMaterializer(
+output = MaterializedViewBinding(
     output_dir="/data/my_anydataset_longcat",
-    input_id="my-audio-v1",
-    provider_id="toy-longcat-v1",
-).write(
+    access=MaterializedViewAccess.WRITE,
     dataset_factory=dataset_factory,
     provider_factory=provider_factory,
+    input_id="my-audio-v1",
+    provider_id="toy-longcat-v1",
+    output=AudioView.LONGCAT,
+    schema={(Role.DEFAULT, Modality.AUDIO): AudioReq(
+        views=frozenset({AudioView.LONGCAT}),
+    )},
+).write(
+    ViewMaterializationOptions(),
     devices="cpu",
 )
 
@@ -179,8 +202,16 @@ keep_schema = {
         meta=frozenset({TextMeta.LANG}),
     )
 }
-materializer = ViewMaterializer(
-    "/data/my_anydataset_longcat",
+binding = MaterializedViewBinding(
+    output_dir="/data/my_anydataset_longcat",
+    access=MaterializedViewAccess.WRITE,
+    dataset_factory=dataset_factory,
+    provider_factory=provider_factory,
+    provider_id="toy-longcat-v1",
+    output=AudioView.LONGCAT,
+    schema={(Role.DEFAULT, Modality.AUDIO): AudioReq(
+        views=frozenset({AudioView.LONGCAT}),
+    )},
     keep_schema=keep_schema,
 )
 ```
@@ -192,7 +223,7 @@ materializer = ViewMaterializer(
 ### Provider 契约
 
 `AudioTokenizerProvider` 只依赖 AnyTrain 的 `AudioTokenizer` capability，严格保留
-`AudioCodeSpec.schema` 声明的原生输出，不要求 backend 暴露 decode：
+`AudioCodeSpec.streams` 声明的原生输出，不要求 backend 暴露 decode：
 
 - `FRAME` 的单样本值是整数 Tensor `[unit, codebook]`；
 - `SEMANTIC_ACOUSTIC` 的公开类型是 `SemanticAcousticView`，值为
@@ -200,9 +231,10 @@ materializer = ViewMaterializer(
 - `SEMANTIC_GLOBAL` 的公开类型是 `SemanticGlobalView`，值为
   `{"semantic": Tensor[time, codebook], "global": Tensor[fixed_unit, codebook]}`。
 
-provider 要求 `spec.view` 与 output view 精确一致，并校验 native result 类型、batch、
-rank、codebook 轴、structured layout / fixed unit length 和逐码本值域。每个 id 必须是
-signed integer 且满足 `0 <= id < codebook_sizes[k]`，越界时在写入前显式报错。batch
+provider 在构造时校验 stream layout 与 output view 精确一致，并在执行时校验 native
+result 类型、batch、rank、codebook 轴、structured layout / `fixed_units` 和逐码本值域。
+每个 id 必须是 signed integer 且满足 `0 <= id < stream.vocab_size`，越界时在写入前
+显式报错。batch
 provider 按真实输入 sample rate 和未 padding waveform length 分组调用 tokenizer，再
 恢复原 sample 顺序；不会用 `frame_rate` 推算或裁剪 tokenizer 的实际输出长度。
 
@@ -213,24 +245,24 @@ tokenizer。`GLM4Provider` 是 FRAME 方向性入口，输出 `AudioView.GLM4` �
 provider 级值域校验；已有 view 进入 collate 时只检查通用形状契约。
 
 provider 可选择性实现 `call_batch(batch)` 做模型侧 batching，参数是 `collate_fn`
-返回的 `Batch(sample, masks)`。`batch_size=1` 走 per-sample `__call__`；
+返回的 `SchemaBatch`。`batch_size=1` 走 per-sample `__call__`；
 `batch_size>1` 要求 `call_batch`，缺失时抛 `TypeError`。单输入引用时 `call_batch` 可
 返回一个输出 sequence；多输入引用时返回 `(role, modality)` 到该引用输出 sequence 的
 mapping。batch provider 遇到 OOM 时，materializer 清理缓存并按原顺序递归二分 batch
 重试；单样本仍 OOM 时原样抛出。
 
-### SampleMaterializer
+### 完整 sample 物化
 
-`SampleMaterializer` 把完整输出 sample 委托给 `SampleProvider`。当相关字段必须一起
+`MaterializedSampleBinding` 把完整输出 sample 委托给 `SampleProvider`。当相关字段必须一起
 生成和发布（而不是一次一个 view/modality）时使用。provider 直接返回 canonical sample
 mapping；batch sample provider 实现 `call_batch(samples)` 并返回每个输入样本一个
 canonical sample mapping。
 
 LLM 翻译使用同一边界。`translation_request()` 为调用方选择的生成 role 绑定目标语言；
 调用方注入只接收 canonical `Lang` 的 backend，`TranslationProvider` 负责配置的输入/生成
-role 文本和语言校验并返回稀疏输出 sample。`TranslationMaterializer` 在
-`SampleMaterializer` 上固定单个 branch 的 role pair schema，并继续拥有输入保留、
-`sample_id` lineage、resume 和 commit。
+role 文本和语言校验并返回稀疏输出 sample。`TranslationBranch` 用单个 branch 的 role
+pair schema 配置 sample binding；内部 materialization engine 继续拥有输入保留、`sample_id` lineage、
+resume 和 commit。
 Qwen 等 runtime 的模型侧语言名映射属于调用方的 backend adapter，不能进入 canonical
 sample 或 AnyDataset provider identity。
 
@@ -251,7 +283,7 @@ source 之间采用 append-only 状态机：当前 source 的全部 branch 完�
 
 ## 模态增加物化
 
-`ModalityMaterializer` 在相同 role 下补缺失模态。provider 声明输出 view，materializer
+`MaterializedModalityBinding` 在相同 role 下补缺失模态。provider 声明输出 view，内部 engine
 用它推出输出 modality，并在同一 role 中寻找唯一的非输出 modality 作为输入。
 
 - 输出 modality 已存在时显式报错；该路径只补缺失模态，不负责覆盖或刷新。
@@ -268,8 +300,12 @@ provider 可以声明 `reference_role` 作为唯一例外：该 role 必须已�
 报错。
 
 ```python
-from anydataset.store import ModalityMaterializer
-from anydataset.types import AudioView, Role, TextView
+from anydataset.store import (
+    MaterializedModalityBinding,
+    MaterializedViewAccess,
+    ViewMaterializationOptions,
+)
+from anydataset.types import AudioReq, AudioView, Modality, Role, TextView
 
 
 class ToyTTS:
@@ -284,12 +320,19 @@ def tts_provider_factory(_device: str):
     return ToyTTS()
 
 
-output = ModalityMaterializer(
+output = MaterializedModalityBinding(
     output_dir="/data/my_anydataset_tts",
-    roles={Role.TARGET},
-).write(
+    access=MaterializedViewAccess.WRITE,
     dataset_factory=dataset_factory,
     provider_factory=tts_provider_factory,
+    provider_id="toy-tts-v1",
+    output=AudioView.WAVEFORM,
+    schema={(Role.TARGET, Modality.AUDIO): AudioReq(
+        views=frozenset({AudioView.WAVEFORM}),
+    )},
+    roles=frozenset({Role.TARGET}),
+).write(
+    ViewMaterializationOptions(),
     devices="cpu",
 )
 ```
@@ -306,10 +349,10 @@ assignment 支持与 dataset 等长的 `aligned`、循环复用 speaker list 的
 sample index 和显式 seed 做确定性伪随机选择的 `random`。`random` 不使用进程内 RNG 状态，
 因此 DataLoader 顺序、多 worker、resume 和跨机器读取不会改变同一 index 的 speaker。
 `SpeakerCartesianDataset` 只对一个显式 text reference 做 text × speakers 展开。
-`GroupedSpeakerAudioDataset` 把 flat speaker grid 按原 text index 聚合回 speaker 轴，
-用 `AudioView.SPEAKERS` 和 `AudioView.SPEAKER_LENGTHS` 描述轴顺序和未 padding 长度。
-`SpeakerAudioGrid` 在 text-major flat store 上保留 `text × speaker` 二维语义，支持
-`select()` 惰性选择行/列/cell 并 `load(view=...)` 成 `SpeakerAudioBlock`。
+消费已生成的 text-major flat cells 时，`SpeechGridView(cells, speaker_ids, texts,
+audio_ref)` 直接按显式 `speaker_ids × texts` 轴组装 waveform-only、speaker-first 的
+`SpeechGridBatch`。`full()`、`by_speaker()`、`by_text()` 和 `cell()` 只读取所选矩形；
+role 和 source index 不构成 grid 轴，也不需要额外的 grouped/block/selection 中间类型。
 TTS provider 只消费已经存在的 `TextView.TEXT`、`TextView.SPEAKERS` 和可选语言 meta；
 speaker 分配由调用方先组合 speaker dataset 完成。
 
@@ -323,7 +366,7 @@ speaker 分配由调用方先组合 speaker dataset 完成。
 `torch.distributed` process group；需要 collective 的 provider 负责显式创建和释放自己
 的 process group。
 
-`ViewMaterializer` 和 `ModalityMaterializer` 默认使用可续跑的 fragment 流水线：
+view/modality bindings 默认使用可续跑的 fragment 流水线：
 库把完成的 provider batch 聚合到 checkpoint chunk 后写成 ready fragment，并按当前
 universe/store 内的 dense `sample_index` 跳过已完成样本；所有样本覆盖后再原子提交最终
 store 并清理 resume 目录。fragment 仍使用普通 store 校验，损坏或语义不匹配时显式报错。
@@ -338,6 +381,11 @@ store 并清理 resume 目录。fragment 仍使用普通 store 校验，损坏�
 - resume metadata 与本次运行不兼容时，旧目录会先原子重命名为相邻的
   `.<output>.resume.stale-*` 目录，避免在共享文件系统上同步递归删除大量 fragment
   阻塞新任务。
+- materialization binding 的 requested `permissions` 会写入 resume metadata；续跑必须传
+  相同值（包括 `None`），不一致会在复用 fragment 前显式报错。metadata 不记录或校验
+  `umask` 与 effective mode；需要 effective mode 一致时，调用方应在各次运行中保持 launcher
+  的 `umask` 稳定。策略覆盖 anydataset 持有的 staging、fragment、lock 和最终 store，不覆盖
+  进程私有 part、provider 在返回 payload 前自行创建的文件或 runtime logs。
 - 未提供显式 semantic ID 时，自动 factory 标识会纳入函数代码、默认参数、closure 值和
   callable 实例状态（Tensor 按真实内容生成固定长度摘要）。提供 `input_id` 或
   `provider_id` 后，对应 ID 成为权威 identity marker，execution-only factory state 可
@@ -348,6 +396,9 @@ store 并清理 resume 目录。fragment 仍使用普通 store 校验，损坏�
 - 每个 materializer rank 的 writer 完成 fragment 后，会在 rank 进程内把确定性分配给
   自己的 fragment 归并成一个 rank part。主进程最终只归并这些 part，并负责全局索引覆盖
   校验、统一 manifest 和原子 ready 标记。
+- `device="auto"` 尊重父进程的 `CUDA_VISIBLE_DEVICES`；未设置时使用 PyTorch 可见的全部
+  CUDA 设备。多卡时每张卡启动一个 spawn worker，每个 worker 只继承分配给自己的物理卡，
+  并在进程内统一以 `cuda:0` 加载 provider。
 
 ### 一次性预览
 
@@ -393,11 +444,11 @@ provider 和设备状态；materializer 进程只读 dataset、组 batch、通�
 
 | 读取视图 | 语义 | 物化侧 | 过滤侧 | 适用 |
 | --- | --- | --- | --- | --- |
-| **固定视图** | 打开时刻固定前缀，长度不变；重开/重载见新提交 | `ViewMaterializer.open()` | `DecisionView.open()` | 标准训练（epoch 边界刷新）、需要稳定长度的场景 |
-| **增长视图** | 打开后持续观察提交，长度只增不减；读取端始终看到所有已提交前缀 | `ViewMaterializer.open_live()` | `DecisionView.open_live()` | 持续消费：增量训练、在线评估、监控 |
+| **固定视图** | 打开时刻固定前缀，长度不变；重开/重载见新提交 | READ binding `.open()` | `DecisionView.open()` | 标准训练（epoch 边界刷新）、需要稳定长度的场景 |
+| **增长视图** | 打开后持续观察提交，长度只增不减；读取端始终看到所有已提交前缀 | READ binding `.open_live()` | `DecisionView.open_live()` | 持续消费：增量训练、在线评估、监控 |
 
 ```text
-                物化 ViewMaterializer         过滤 DecisionView
+                物化 binding                 过滤 DecisionView
 生产            produce()                     produce()
 固定读取        open()                        open()
 增长读取        open_live()                   open_live()
@@ -409,6 +460,15 @@ provider 和设备状态；materializer 进程只读 dataset、组 batch、通�
 `open_live()` 观察增长；`open()`/`open_live()` 都绝不构造 provider、绝不获得 producer
 lease。**方法名语义全局统一**：`open()` 表示固定视图、`open_live()` 表示增长视图，不因类
 而异（见[模块三](03_filtering.md#一边生成一边读取)）。
+
+复用这些入口时，`MaterializedViewBinding` 要求顶层显式声明
+`access=MaterializedViewAccess.READ` 或 `WRITE`。READ binding 不配置 provider，允许
+`open()` / `open_live()` / `status()`；WRITE binding 必须配置 provider，允许
+`produce()` / `status()`。访问权限与固定/增长可见性正交，错误角色在入口直接抛出。
+所有入口先取得权限 lease 再检查 catalog、resume 或构造资源；多个 READ lease 共享，
+WRITE lease 对其他 WRITE 排他，但 READ 与 WRITE 有意兼容，保证 `open_live()` 与 producer
+可以并行。实际 producer 唯一性仍由 `<root>/.producer.lock` 保证。读取 lease 由返回对象
+持有到 `close()`，并在 pickle/spawn 或 fork 子进程首次访问时重新取得独立所有权。
 
 ### 增长视图语义
 
@@ -437,7 +497,8 @@ universe，返回非阻塞动态读取视图。该参数只影响 reader，不�
 
 ### 生产方与读取方隔离
 
-`ViewMaterializer.produce()` 是唯一生产入口；`open()`/`open_live()` 是只读消费入口。
+WRITE binding 的 `produce()`/`write()` 是生产入口；READ binding 的
+`open()`/`open_live()` 是只读消费入口。
 物理输出 root 是两者的协调地址。配置相同 root 和兼容逻辑 identity 的入口观察到同一
 已提交对象；它们不通过 provider 实例、进程本地状态、设备策略或调用方可见的 update
 check 协调。
@@ -464,9 +525,17 @@ provider 或 workspace 持有。
 
 ```python
 from anydataset.dataset import CostBatching
+from anydataset.store import (
+    MaterializedViewAccess,
+    MaterializedViewBinding,
+    ViewMaterializationOptions,
+)
 
-materializer = ViewMaterializer(
-    store_root,
+write_binding = MaterializedViewBinding(
+    output_dir=store_root,
+    access=MaterializedViewAccess.WRITE,
+    dataset_factory=source_factory,
+    provider_factory=provider_factory,
     dataset_id=logical_dataset_id,
     staging_dir=staging_dir,
     input_id=input_id,
@@ -474,21 +543,31 @@ materializer = ViewMaterializer(
     keep_schema=keep_schema,
     output=AudioView.LONGCAT,
     schema=output_schema,
-    costs=costs,
-    max_batch_memory=64_000,
-    cost_batching=CostBatching(oldest_pending_policy="include"),
 )
 
 # 专职生产者 job：有界调用，最多计算 max_new_samples 行。
-materializer.produce(
-    dataset_factory=source_factory,
-    provider_factory=provider_factory,
+write_binding.produce(
+    ViewMaterializationOptions(
+        costs=costs,
+        max_batch_memory=64_000,
+        cost_batching=CostBatching(oldest_pending_policy="include"),
+    ),
     device="cuda:0",
     max_new_samples=50_000,
 )
 
 # 消费进程：每个 epoch 边界重开一次。
-with materializer.open(dataset_factory=source_factory) as dataset:
+read_binding = MaterializedViewBinding(
+    output_dir=store_root,
+    access=MaterializedViewAccess.READ,
+    dataset_factory=source_factory,
+    dataset_id=logical_dataset_id,
+    input_id=input_id,
+    provider_id=provider_id,
+    output=AudioView.LONGCAT,
+    schema=output_schema,
+)
+with read_binding.open() as dataset:
     train_one_epoch(dataset)
 ```
 

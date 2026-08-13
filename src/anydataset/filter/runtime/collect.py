@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import multiprocessing
+import logging
 import os
 import queue
 import time
@@ -26,6 +27,8 @@ from ..._runtime.performance import (
 from ..._runtime.parallel import (
     DeviceWorker,
     ProcessHandle,
+    cuda_worker_visibility,
+    isolated_worker_device,
     multiprocessing_context,
     restore_environment,
     sample_index_loader,
@@ -35,18 +38,20 @@ from ..._runtime.parallel import (
     worker_configs,
 )
 from ..._runtime.progress import write_progress_message
+from ..._io.permissions import use_permissions
+from ...permissions import WritePermissions
 from ...runtime import Runtime
 from ...types import Sample
-from ..rules import label
+from .._rule import label
 from ..cache.storage import validate_metrics
 from ..types import (
     BatchFilterPredicate,
-    DatasetFactory,
     FilterDecision,
     FilterFactory,
     FilterPredicate,
     FilterOutput,
     JsonValue,
+    _DatasetFactory,
     _FilterChunk,
     _FilterDecision,
     _FilterMetricsRow,
@@ -74,6 +79,7 @@ class _IndexedFilterChunk:
 @dataclass(frozen=True)
 class _FilterWorkerConfig:
     worker: DeviceWorker
+    device: str
     batch_size: int
     num_workers: int
     prefetch_factor: int | None
@@ -84,6 +90,7 @@ class _FilterWorkerConfig:
     sample_indexes: Sequence[int] | None
     logs_dir: Path
     worker_logs_dir: Path
+    permissions: WritePermissions | None
 
 
 class _FilterWorkerStats(PipelineWorkerStats):
@@ -174,7 +181,7 @@ def collect_ranges(
     *,
     skip_indexes: Collection[int] = frozenset(),
     sample_indexes: Sequence[int] | None = None,
-    dataset_factory: DatasetFactory,
+    dataset_factory: _DatasetFactory,
     batch_size: int,
     num_workers: int,
     prefetch_factor: int | None,
@@ -213,7 +220,7 @@ def collect_ranges_sequential(
     *,
     skip_indexes: Collection[int] = frozenset(),
     sample_indexes: Sequence[int] | None = None,
-    dataset_factory: DatasetFactory,
+    dataset_factory: _DatasetFactory,
     batch_size: int,
     num_workers: int,
     prefetch_factor: int | None,
@@ -295,7 +302,7 @@ def collect_ranges_sequential(
 
 
 def collect_ranges_parallel(
-    dataset_factory: DatasetFactory,
+    dataset_factory: _DatasetFactory,
     factory: FilterFactory,
     devices: tuple[str, ...],
     metrics: bool,
@@ -311,6 +318,7 @@ def collect_ranges_parallel(
     use_map_style_loader: bool,
     worker_timeout: float | None = None,
     collection_stats: _FilterCollectionStats | None = None,
+    permissions: WritePermissions | None = None,
 ) -> Iterable[_FilterChunk]:
     workers = min(len(devices), sample_count)
     validate_process_value(
@@ -332,6 +340,21 @@ def collect_ranges_parallel(
     )
     logs_dir = run_logs_dir()
     worker_logs_dir = logs_dir / "filter"
+    assigned_workers = worker_configs(devices[:workers])
+    execution_workers = tuple(
+        DeviceWorker(
+            device=(
+                isolated_worker_device(worker.device, runtime.process_start_method)
+                if runtime.uses_local_device
+                else worker.device
+            ),
+            rank=worker.rank,
+            world_size=worker.world_size,
+            master_addr=worker.master_addr,
+            master_port=worker.master_port,
+        )
+        for worker in assigned_workers
+    )
     processes = [
         context.Process(
             target=_filter_worker,
@@ -341,7 +364,8 @@ def collect_ranges_parallel(
                 metrics,
                 worker_commit_samples,
                 _FilterWorkerConfig(
-                    worker=worker,
+                    worker=execution_worker,
+                    device=assigned_worker.device,
                     batch_size=batch_size,
                     num_workers=num_workers,
                     prefetch_factor=prefetch_factor,
@@ -352,19 +376,26 @@ def collect_ranges_parallel(
                     sample_indexes=sample_indexes,
                     logs_dir=logs_dir,
                     worker_logs_dir=worker_logs_dir,
+                    permissions=permissions,
                 ),
                 outputs[rank],
             ),
             name=f"anydataset-filter-{rank}",
         )
-        for rank, worker in enumerate(worker_configs(devices[:workers]))
+        for rank, (assigned_worker, execution_worker) in enumerate(
+            zip(assigned_workers, execution_workers, strict=True)
+        )
     ]
     started: list[ProcessHandle] = []
     completed = False
     forced: tuple[ProcessHandle, ...] = ()
     try:
-        for process in processes:
-            process.start()
+        for process, worker in zip(processes, assigned_workers, strict=True):
+            if runtime.uses_local_device:
+                with cuda_worker_visibility(worker.device):
+                    process.start()
+            else:
+                process.start()
             started.append(process)
         yield from _ordered_worker_chunks(
             outputs,
@@ -445,7 +476,7 @@ def decision(value: FilterOutput, *, metrics: bool) -> _FilterDecision:
 
 
 def _filter_worker(
-    dataset_factory: DatasetFactory,
+    dataset_factory: _DatasetFactory,
     factory: FilterFactory,
     metrics: bool,
     commit_samples: int,
@@ -459,67 +490,87 @@ def _filter_worker(
             "starting shard %s/%s on %s map_style=%s",
             worker.rank,
             worker.world_size,
-            worker.device,
+            config.device,
             config.use_map_style_loader,
         )
-        env = set_worker_environment(worker, device_env="ANYDATASET_FILTER_DEVICE")
-        processed = 0
-        stats: _FilterWorkerStats | None = None
-        status = "complete"
-        error_type: str | None = None
-        error: str | None = None
-        try:
-            setup_started = time.perf_counter()
-            predicate = factory()
-            stats = _FilterWorkerStats(
-                worker=worker.rank,
-                predicate=type(predicate).__name__,
-                requested_batch_size=config.batch_size,
-                num_workers=config.num_workers,
-                prefetch_factor=config.prefetch_factor,
-                predicate_setup_seconds=time.perf_counter() - setup_started,
-            )
-            for chunk in collect_shard(
+        with use_permissions(config.permissions):
+            _run_filter_worker(
                 dataset_factory,
-                predicate,
+                factory,
                 metrics,
                 commit_samples,
-                batch_size=config.batch_size,
-                num_workers=config.num_workers,
-                prefetch_factor=config.prefetch_factor,
-                runtime=config.runtime,
-                sample_count=config.sample_count,
-                use_map_style_loader=config.use_map_style_loader,
-                skip_indexes=config.skip_indexes,
-                sample_indexes=config.sample_indexes,
-                stats=stats,
-            ):
-                processed += len(chunk.rows)
-                blocked_started = time.perf_counter()
-                output.put(chunk)
-                stats.output_queue_blocked_seconds += (
-                    time.perf_counter() - blocked_started
-                )
-            logger.info("finished shard %s processed=%s", worker.rank, processed)
-        except Exception as exc:
-            status = "failed"
-            error_type = type(exc).__name__
-            error = traceback.format_exc()
-            logger.error("worker failed processed=%s\n%s", processed, error)
-        finally:
-            summary: Mapping[str, object] | None = None
-            if stats is not None:
-                summary = _log_filter_worker_summary(
-                    stats,
-                    status=status,
-                    error_type=error_type,
-                )
-            restore_environment(env)
-        output.put((_DONE, worker.rank, error, summary))
+                config,
+                output,
+                logger,
+            )
+
+
+def _run_filter_worker(
+    dataset_factory: _DatasetFactory,
+    factory: FilterFactory,
+    metrics: bool,
+    commit_samples: int,
+    config: _FilterWorkerConfig,
+    output: multiprocessing.Queue,
+    logger: logging.Logger,
+) -> None:
+    worker = config.worker
+    env = set_worker_environment(worker, device_env="ANYDATASET_FILTER_DEVICE")
+    processed = 0
+    stats: _FilterWorkerStats | None = None
+    status = "complete"
+    error_type: str | None = None
+    error: str | None = None
+    try:
+        setup_started = time.perf_counter()
+        predicate = factory()
+        stats = _FilterWorkerStats(
+            worker=worker.rank,
+            predicate=type(predicate).__name__,
+            requested_batch_size=config.batch_size,
+            num_workers=config.num_workers,
+            prefetch_factor=config.prefetch_factor,
+            predicate_setup_seconds=time.perf_counter() - setup_started,
+        )
+        for chunk in collect_shard(
+            dataset_factory,
+            predicate,
+            metrics,
+            commit_samples,
+            batch_size=config.batch_size,
+            num_workers=config.num_workers,
+            prefetch_factor=config.prefetch_factor,
+            runtime=config.runtime,
+            sample_count=config.sample_count,
+            use_map_style_loader=config.use_map_style_loader,
+            skip_indexes=config.skip_indexes,
+            sample_indexes=config.sample_indexes,
+            stats=stats,
+        ):
+            processed += len(chunk.rows)
+            blocked_started = time.perf_counter()
+            output.put(chunk)
+            stats.output_queue_blocked_seconds += time.perf_counter() - blocked_started
+        logger.info("finished shard %s processed=%s", worker.rank, processed)
+    except Exception as exc:
+        status = "failed"
+        error_type = type(exc).__name__
+        error = traceback.format_exc()
+        logger.error("worker failed processed=%s\n%s", processed, error)
+    finally:
+        summary: Mapping[str, object] | None = None
+        if stats is not None:
+            summary = _log_filter_worker_summary(
+                stats,
+                status=status,
+                error_type=error_type,
+            )
+        restore_environment(env)
+    output.put((_DONE, worker.rank, error, summary))
 
 
 def collect_shard(
-    dataset_factory: DatasetFactory,
+    dataset_factory: _DatasetFactory,
     predicate: FilterPredicate,
     write_metrics: bool,
     commit_samples: int,
@@ -725,7 +776,7 @@ def _worker_commit_samples(commit_samples: int) -> int:
 def _filter_loader(
     dataset,
     *,
-    dataset_factory: DatasetFactory,
+    dataset_factory: _DatasetFactory,
     sample_count: int | None = None,
     use_map_style_loader: bool | None = None,
     batch_size: int,

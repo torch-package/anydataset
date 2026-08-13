@@ -5,11 +5,11 @@ import threading
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from time import perf_counter
 from typing import Any
 
-from ..._runtime.logging import run_logs_dir
 from ..._runtime.devices import Devices, resolve_devices
+from ..._io.permissions import create_file, use_permissions, validate_permissions
+from ..._runtime.logging import write_info
 from ..._runtime.resume import dataset_sample_count
 from ..._validation import (
     non_negative_int,
@@ -17,34 +17,37 @@ from ..._validation import (
     optional_positive_int,
     positive_int,
 )
-from ...cache import FileLock
+from ..._io.locking import FileLock
 from ...runtime import Runtime
-from ..cache.ready import (
-    log_filter_cache_miss,
-    metrics_path,
-    ready_filter_generation,
-    write_cache,
+from ...permissions import WritePermissions
+from ...store.jsonio import write_json
+from ..cache.generations import (
+    FilterGeneration,
+    cleanup_filter_generations_locked,
+    create_filter_generation,
 )
-from ..cache.generations import FilterGeneration
 from ..cache.identity import (
     FilterBase,
     filter_base,
     filter_identity,
+    filter_identity_key,
     filter_lock_path,
     filter_path as filter_path,
     metadata,
 )
+from ..cache.ready import ready_filter_generation
+from ..cache.resume import cleanup_filter_resume_dir
 from ..cache.storage import read_partitions
 from ..types import (
-    DatasetFactory,
-    FilterApplyReport,
     FilterChunkObserver,
     FilterFactory,
     FilterPredicate,
+    _DatasetFactory,
     _Index,
     _Rule,
     _RuleValue,
 )
+from .writer import write_partitions
 
 _CACHE_LOCK_TIMEOUT = 3600.0
 _CACHE_LOCK_POLL = 0.2
@@ -119,21 +122,13 @@ class FilterExecutionSession:
 
 @dataclass(frozen=True)
 class _AppliedFilter:
-    base: FilterBase
     partitions: Mapping[str, _Index]
     generation: FilterGeneration
-    metrics_path: Path | None
-    report: FilterApplyReport | None
 
 
 @dataclass(frozen=True)
 class _EnsuredFilter:
     generation: FilterGeneration
-    sample_count: int
-    cache_hit: bool
-    logs_dir: Path | None
-    cache_lookup_seconds: float
-    cache_build_seconds: float
 
 
 def apply_filter(
@@ -152,68 +147,48 @@ def apply_filter(
     worker_timeout: float | None,
     runtime: Runtime,
     rebuild: bool,
-    dataset_factory: DatasetFactory,
-    with_report: bool = False,
+    dataset_factory: _DatasetFactory,
     chunk_observer: FilterChunkObserver | None = None,
     allow_logical: bool = False,
+    permissions: WritePermissions | None = None,
 ) -> _AppliedFilter:
-    started_at = perf_counter()
-    dataset_started_at = perf_counter()
-    dataset = filter_base(
-        dataset_factory(),
-        input_id=input_id,
-        allow_logical=allow_logical,
-    )
-    dataset_seconds = perf_counter() - dataset_started_at
-    ensured = ensure_filter(
-        dataset,
-        rule,
-        input_id=input_id,
-        metrics=metrics,
-        device=device,
-        batch_size=batch_size,
-        num_workers=num_workers,
-        prefetch_factor=prefetch_factor,
-        commit_samples=commit_samples,
-        max_shard_samples=max_shard_samples,
-        write_workers=write_workers,
-        write_prefetch=write_prefetch,
-        worker_timeout=worker_timeout,
-        runtime=runtime,
-        rebuild=rebuild,
-        dataset_factory=dataset_factory,
-        chunk_observer=chunk_observer,
-        allow_logical=allow_logical,
-    )
-    try:
-        partition_started_at = perf_counter()
-        partitions = read_partitions(ensured.generation.path)
-        partition_read_seconds = perf_counter() - partition_started_at
-        report = None
-        if with_report:
-            report = FilterApplyReport(
-                logs_dir=ensured.logs_dir,
-                elapsed_seconds=perf_counter() - started_at,
-                dataset_seconds=dataset_seconds,
-                cache_lookup_seconds=ensured.cache_lookup_seconds,
-                cache_build_seconds=ensured.cache_build_seconds,
-                partition_read_seconds=partition_read_seconds,
-                sample_count=ensured.sample_count,
-                cache_hit=ensured.cache_hit,
-                cache_path=ensured.generation.path,
-            )
-        return _AppliedFilter(
-            base=dataset,
-            partitions=partitions,
-            generation=ensured.generation,
-            metrics_path=(
-                metrics_path(ensured.generation.path) if metrics else None
-            ),
-            report=report,
+    validated = validate_permissions(permissions)
+    with use_permissions(validated):
+        dataset = filter_base(
+            dataset_factory(),
+            input_id=input_id,
+            allow_logical=allow_logical,
         )
-    except Exception:
-        ensured.generation.lease.close()
-        raise
+        ensured = ensure_filter(
+            dataset,
+            rule,
+            input_id=input_id,
+            metrics=metrics,
+            device=device,
+            batch_size=batch_size,
+            num_workers=num_workers,
+            prefetch_factor=prefetch_factor,
+            commit_samples=commit_samples,
+            max_shard_samples=max_shard_samples,
+            write_workers=write_workers,
+            write_prefetch=write_prefetch,
+            worker_timeout=worker_timeout,
+            runtime=runtime,
+            rebuild=rebuild,
+            dataset_factory=dataset_factory,
+            chunk_observer=chunk_observer,
+            allow_logical=allow_logical,
+            permissions=validated,
+        )
+        try:
+            partitions = read_partitions(ensured.generation.path)
+            return _AppliedFilter(
+                partitions=partitions,
+                generation=ensured.generation,
+            )
+        except Exception:
+            ensured.generation.lease.close()
+            raise
 
 
 def ensure_filter(
@@ -233,12 +208,11 @@ def ensure_filter(
     worker_timeout: float | None,
     runtime: Runtime,
     rebuild: bool,
-    dataset_factory: DatasetFactory,
+    dataset_factory: _DatasetFactory,
     chunk_observer: FilterChunkObserver | None = None,
     allow_logical: bool = False,
+    permissions: WritePermissions | None = None,
 ) -> _EnsuredFilter:
-    from ..cache.resume import cleanup_filter_resume_dir
-
     dataset = filter_base(
         dataset,
         input_id=input_id,
@@ -250,6 +224,8 @@ def ensure_filter(
         raise TypeError("metrics must be a bool.")
     if not isinstance(rebuild, bool):
         raise TypeError("rebuild must be a bool.")
+    if not isinstance(runtime, Runtime):
+        raise TypeError("runtime must be a Runtime.")
     devices = resolve_devices(device)
     batch_size = positive_int("batch_size", batch_size)
     num_workers = non_negative_int("num_workers", num_workers)
@@ -263,7 +239,6 @@ def ensure_filter(
     write_prefetch = optional_positive_int("write_prefetch", write_prefetch)
     worker_timeout = optional_positive_float("worker_timeout", worker_timeout)
 
-    lookup_started_at = perf_counter()
     identity = filter_identity(dataset, input_id=input_id)
     base_count = dataset_sample_count(dataset, context="filter")
     expected = metadata(identity, base_count, rule)
@@ -276,14 +251,7 @@ def ensure_filter(
             metrics=metrics,
         )
         if generation is not None:
-            return _EnsuredFilter(
-                generation=generation,
-                sample_count=base_count,
-                cache_hit=True,
-                logs_dir=None,
-                cache_lookup_seconds=perf_counter() - lookup_started_at,
-                cache_build_seconds=0.0,
-            )
+            return _EnsuredFilter(generation=generation)
 
     lock_path = filter_lock_path(rule, identity)
     with FileLock(
@@ -304,18 +272,9 @@ def ensure_filter(
                 metrics=metrics,
             )
             if generation is not None:
-                return _EnsuredFilter(
-                    generation=generation,
-                    sample_count=base_count,
-                    cache_hit=True,
-                    logs_dir=None,
-                    cache_lookup_seconds=perf_counter() - lookup_started_at,
-                    cache_build_seconds=0.0,
-                )
+                return _EnsuredFilter(generation=generation)
             if reason is None:
                 raise RuntimeError("filter cache miss must include a reason.")
-        build_started_at = perf_counter()
-        logs_dir = run_logs_dir()
         log_filter_cache_miss(
             cache_path,
             rule,
@@ -342,12 +301,159 @@ def ensure_filter(
             runtime=runtime,
             dataset_factory=dataset_factory,
             chunk_observer=chunk_observer,
+            permissions=permissions,
         )
-        return _EnsuredFilter(
-            generation=generation,
-            sample_count=base_count,
-            cache_hit=False,
-            logs_dir=logs_dir,
-            cache_lookup_seconds=build_started_at - lookup_started_at,
-            cache_build_seconds=perf_counter() - build_started_at,
+        return _EnsuredFilter(generation=generation)
+
+
+def log_filter_cache_miss(
+    path: Path,
+    rule: _Rule,
+    identity: Mapping[str, Any],
+    *,
+    base_count: int,
+    metrics: bool,
+    reason: str,
+) -> None:
+    fields = {
+        "rule": rule.name,
+        "cache_path": str(path),
+        "identity_id": filter_identity_key(identity),
+        "identity_kind": identity.get("kind"),
+        "sample_count": base_count,
+        "metrics": metrics,
+        "reason": reason,
+    }
+    spec_id = identity.get("spec_id")
+    if spec_id is not None:
+        fields["spec_id"] = spec_id
+    write_info(
+        "filter",
+        "building filter cache: "
+        + " ".join(f"{key}={value!r}" for key, value in fields.items()),
+        event="filter_cache_miss",
+        fields=fields,
+    )
+
+
+def write_cache(
+    path: Path,
+    expected: Mapping[str, Any],
+    dataset: FilterBase,
+    rule: _Rule,
+    *,
+    metrics: bool,
+    devices: tuple[str, ...],
+    batch_size: int,
+    num_workers: int,
+    prefetch_factor: int | None,
+    commit_samples: int,
+    max_shard_samples: int | None,
+    write_workers: int,
+    write_prefetch: int | None,
+    worker_timeout: float | None,
+    runtime: Runtime,
+    dataset_factory: _DatasetFactory,
+    chunk_observer: FilterChunkObserver | None = None,
+    permissions: WritePermissions | None = None,
+) -> FilterGeneration:
+    sample_count = int(expected["base"]["sample_count"])
+    generation = create_filter_generation(
+        path,
+        lambda tmp: _write_cache_tmp(
+            tmp,
+            path,
+            expected,
+            dataset,
+            rule,
+            metrics=metrics,
+            devices=devices,
+            batch_size=batch_size,
+            num_workers=num_workers,
+            prefetch_factor=prefetch_factor,
+            commit_samples=commit_samples,
+            max_shard_samples=max_shard_samples,
+            write_workers=write_workers,
+            write_prefetch=write_prefetch,
+            worker_timeout=worker_timeout,
+            runtime=runtime,
+            dataset_factory=dataset_factory,
+            chunk_observer=chunk_observer,
+            permissions=permissions,
+        ),
+        permissions=permissions,
+    )
+    try:
+        cleanup_filter_resume_dir(path)
+        cleanup_filter_generations_locked(path)
+        write_info(
+            "filter",
+            "published filter cache: "
+            f"cache_path={path!s} generation={generation.path.name!r} "
+            f"rule={rule.name!r} sample_count={sample_count} metrics={metrics}",
+            event="filter_cache_published",
+            fields={
+                "cache_path": path,
+                "generation_path": generation.path,
+                "generation": generation.path.name,
+                "rule": rule.name,
+                "sample_count": sample_count,
+                "metrics": metrics,
+                "devices": devices,
+                "batch_size": batch_size,
+                "num_workers": num_workers,
+                "commit_samples": commit_samples,
+                "write_workers": write_workers,
+            },
         )
+        return generation
+    except Exception:
+        generation.lease.close()
+        raise
+
+
+def _write_cache_tmp(
+    tmp: Path,
+    cache_path: Path,
+    expected: Mapping[str, Any],
+    dataset: FilterBase,
+    rule: _Rule,
+    *,
+    metrics: bool,
+    devices: tuple[str, ...],
+    batch_size: int,
+    num_workers: int,
+    prefetch_factor: int | None,
+    commit_samples: int,
+    max_shard_samples: int | None,
+    write_workers: int,
+    write_prefetch: int | None,
+    worker_timeout: float | None,
+    runtime: Runtime,
+    dataset_factory: _DatasetFactory,
+    chunk_observer: FilterChunkObserver | None,
+    permissions: WritePermissions | None,
+) -> None:
+    write_json(tmp / "rule.json", dict(expected))
+    write_partitions(
+        tmp,
+        dataset,
+        rule,
+        cache_path=cache_path,
+        metadata=expected,
+        metrics=metrics,
+        devices=devices,
+        batch_size=batch_size,
+        num_workers=num_workers,
+        prefetch_factor=prefetch_factor,
+        commit_samples=commit_samples,
+        max_shard_samples=max_shard_samples,
+        write_workers=write_workers,
+        write_prefetch=write_prefetch,
+        worker_timeout=worker_timeout,
+        runtime=runtime,
+        dataset_factory=dataset_factory,
+        chunk_observer=chunk_observer,
+        permissions=permissions,
+    )
+    create_file(tmp / ".ready", "ready\n")

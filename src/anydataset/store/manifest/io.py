@@ -56,18 +56,39 @@ class ManifestParquetCache:
         ] = OrderedDict()
         self._lock = threading.RLock()
 
-    def get(self, path: str | Path) -> Any:
+    def get(
+        self,
+        path: str | Path,
+        *,
+        fingerprint: _StatFingerprint | None = None,
+    ) -> Any:
         self._reset_after_fork()
         resolved = Path(path).expanduser().resolve()
-        fingerprint = _stat_fingerprint(resolved.stat())
         pid = os.getpid()
-        key = (pid, resolved, fingerprint)
         with self._lock:
+            if fingerprint is None:
+                fingerprint = _stat_fingerprint(resolved.stat())
+            key = (pid, resolved, fingerprint)
             cached = self._files.get(key)
             if cached is not None:
+                try:
+                    current = _stat_fingerprint(resolved.stat())
+                except FileNotFoundError:
+                    current = None
+                if (
+                    current is not None
+                    and current[:2] == fingerprint[:2]
+                    and current != fingerprint
+                ):
+                    raise ValueError(f"Manifest changed in place: {resolved}")
                 self._files.move_to_end(key)
                 return cached
 
+            current = _stat_fingerprint(resolved.stat())
+            if current != fingerprint:
+                raise ValueError(
+                    f"Manifest snapshot is no longer available; reopen the store: {resolved}"
+                )
             self._drop_path(resolved)
             _, pq = pyarrow()
             parquet = pq.ParquetFile(resolved)
@@ -197,6 +218,7 @@ def read_samples_manifest_row_group(
     row_group: int,
     *,
     cache: ManifestParquetCache | None = None,
+    fingerprint: _StatFingerprint | None = None,
 ) -> tuple[SampleManifestEntry, ...]:
     return tuple(
         _sample_entry(row)
@@ -206,6 +228,7 @@ def read_samples_manifest_row_group(
             kind="sample",
             row_group=row_group,
             cache=cache,
+            fingerprint=fingerprint,
         )
     )
 
@@ -492,9 +515,10 @@ def _validated_parquet(
     *,
     kind: str,
     cache: ManifestParquetCache | None = None,
+    fingerprint: _StatFingerprint | None = None,
 ):
     pa, _ = pyarrow()
-    parquet = _active_cache(cache).get(path)
+    parquet = _active_cache(cache).get(path, fingerprint=fingerprint)
     actual = parquet.schema_arrow
     expected = parquet_schema(pa, fields)
     if not actual.equals(expected, check_metadata=False):
@@ -512,8 +536,15 @@ def _read_manifest_rows(
     kind: str,
     row_group: int | None = None,
     cache: ManifestParquetCache | None = None,
+    fingerprint: _StatFingerprint | None = None,
 ) -> Iterator[dict[str, Any]]:
-    parquet = _validated_parquet(path, fields, kind=kind, cache=cache)
+    parquet = _validated_parquet(
+        path,
+        fields,
+        kind=kind,
+        cache=cache,
+        fingerprint=fingerprint,
+    )
     if row_group is None:
         rows = (
             row

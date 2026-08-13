@@ -17,7 +17,7 @@ from typing import Any, Callable
 import torch
 import torchaudio
 
-from anydataset.dataset.collate import Batch, FieldGroup, FieldRef
+from anydataset.dataset.collate import FieldGroup, FieldRef, SchemaBatch
 from anydataset.provider.longcat import LongCatProvider
 from anydataset.provider_service import (
     ProviderServer,
@@ -160,7 +160,7 @@ def audio_batch(
     sample_rate: int,
     *,
     size: int,
-) -> Batch | None:
+) -> SchemaBatch | None:
     if size == 1:
         return None
     ref = (Role.DEFAULT, Modality.AUDIO)
@@ -171,7 +171,7 @@ def audio_batch(
         (size, waveform.shape[-1]),
         dtype=torch.bool,
     )
-    return Batch(
+    return SchemaBatch(
         sample={
             ref: AudioItem(
                 views={AudioView.WAVEFORM: (waveforms, rates)},
@@ -184,7 +184,7 @@ def audio_batch(
 def request(
     provider: Any,
     views: dict[AudioView, Any],
-    batch: Batch | None,
+    batch: SchemaBatch | None,
 ) -> Callable[[], Any]:
     if batch is None:
         return partial(provider, views)

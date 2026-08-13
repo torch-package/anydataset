@@ -120,12 +120,69 @@ placeholder 和简单数字行为。
 `anydataset.Lang`。外部数据集标签例如 `en_us`、`zh-CN` 必须在 preset、parser
 或 CLI 入口用 `anydataset.remap_lang(...)` 显式映射后再进入 quality 规则。
 
-`FilterRule.apply(..., metrics=True)` 会把这些 audit row 缓存在 filter cache 下。
-后续可以从 `FilteredDataset.iter_metrics()` 抽样查看，也可以按 flags 做人工复核。
+用 `FilterRule.bind(..., metrics=True)` 生成 decisions 后，这些 audit row 会进入内部
+filter cache。后续从 `DecisionView.iter_metrics()` 读取 `DecisionRecord` 抽样，也可以按
+flags 做人工复核；payload dataset 本身不暴露 metrics。
 规则内部用单文本 `quality._text.Metrics` 和文本对 `_Metrics` 分层；具体指标用
 `cached_property` 按需计算并在子规则之间共享，但默认不写入日志。
 规则层不输出泛化的 `quality_score`。如果接入 Bicleaner 或其他模型，分数应按来源
 命名，例如 `bicleaner_score`、`semantic_score` 或 `qe_score`。
+
+## Structured Inspection
+
+需要组合项目 policy 时，不要从 `FilterDecision.metrics["flags"]` 反向推断事实。
+`TextInspection` 和 `TranslationInspection` 是冻结、可 pickle 的只读 inspection：
+
+- `TextInspection.from_sample(...)` 暴露 canonical role、原文、空白归一化文本、实际/预期
+  `Lang`、valid、字符数、control/replacement 数、script 比例、number、placeholder 和 HTML
+  tag counts；counts 是排序后的不可变 `(value, count)` tuple。
+- `TranslationInspection.from_sample(...)` 在两端 text inspection 上补 char ratio、normalized
+  exact match、pair placeholder/HTML counts，以及方向无关的 zh-en number value counts 和
+  unsupported 状态。
+- `TextInspection.findings(profile)` 和 `TranslationInspection.findings(profile)` 返回稳定的
+  `TextFinding` / `TranslationFinding` enum，不返回带 role 前缀的日志字符串。
+- `TextQuality.inspect(sample)` / `TranslationQuality.inspect(sample)` 使用规则已绑定的 role、
+  language 和 profile。规则自己的 label、flag 名称和 metrics 仍由原路径生成，因此新增
+  inspection 不改变已发布 decision identity。
+
+`replacement_chars` 是事实，不自动增加旧 `TextQuality` flag；是否 final reject、review 或
+只做抽样由调用方 policy 明确决定。
+
+## Batched Text Models
+
+`ChineseGEC` 和 `TextAcceptability` 同时实现 scalar `__call__()` 与
+`call_batch(samples)`。batch 入口先 inspection 全部样本，仅把 valid 且语言匹配的文本送入一次
+Transformers pipeline，再按原 index 恢复 decision；invalid/lang-mismatch 样本不占模型 batch，
+也不会改变输出顺序。
+
+生产 binding 应显式固定模型语义参数：
+
+```python
+gec = ChineseGEC(
+    role=Role.SOURCE,
+    revision=GEC_REVISION,
+    max_length=256,
+    max_new_tokens=256,
+    do_sample=False,
+    num_beams=1,
+    dtype="bfloat16",
+    device=device,
+)
+acceptability = TextAcceptability(
+    role=Role.TARGET,
+    lang=Lang.EN,
+    min_score=0.7,
+    revision=COLA_REVISION,
+    max_length=256,
+    dtype="bfloat16",
+    device=device,
+)
+```
+
+`revision` 会写入对应 item metrics；省略时保留旧 metrics 形状。model、revision、token limits、
+generation options 和阈值属于规则语义，调用方必须把它们纳入 `FilterRule.rule_id` /
+`version` / `content_id`。device、dtype 和 runtime batch size 是运行参数，不进入 semantic
+identity；调用方仍须用 parity/threshold-margin 测试证明不同目标 runtime 不改变发布决策。
 
 ## 神经网络后端
 
@@ -158,6 +215,35 @@ placeholder 和简单数字行为。
 负责。可判定的数值不同默认 `reject`；表面形式不同默认 `accept` 加 flag。链式入口里，
 后续规则返回 `accept` 时可以把此前的 `reject` 升成 `review`，但不能直接升回
 `accept`；后续规则返回 `reject` 会把当前 `review` 再打回 `reject`。
+
+`Bicleaner` 是 score-to-decision adapter。标量 scorer 仍受支持；实现 `call_batch(source,
+target)` 的 scorer 会由 `Bicleaner.call_batch()` 每批调用一次。内置 `BicleanerAIScorer` 延迟
+加载 pinned Hugging Face snapshot，校验 `bicleaner-ai` package version、metadata 语言方向、
+输出数量/范围，并把 TensorFlow OOM 转成带上下文的 `RuntimeError`。默认由 scorer 按固定的
+`model` 和 `revision` 下载 snapshot；调用方已经物化模型时可以传 `model_path`，此时 scorer
+只加载该本地目录，不导入 Hugging Face Hub，也不发起下载。`model_path` 是运行时物理位置，
+不参与 scorer equality/hash；`model` 和 `revision` 仍定义语义 identity：
+
+```python
+scorer = BicleanerAIScorer(
+    model=BICLEANER_MODEL,
+    revision=BICLEANER_REVISION,
+    package_version="3.6",
+    source_lang=Lang.EN,
+    target_lang=Lang.ZH,
+    device=device,
+)
+bicleaner = Bicleaner(
+    scorer,
+    source_lang=Lang.ZH,
+    target_lang=Lang.EN,
+    scorer_source=Role.TARGET,
+    scorer_target=Role.SOURCE,
+)
+```
+
+最后两个 role 参数明确表达 canonical zh-en pair 需要反向送入 en-zh checkpoint；共享层不会
+根据语言名称静默交换两端。
 
 ## Implementation Shape
 
@@ -224,8 +310,16 @@ def factory():
 rule = FilterRule("mt_quality_rules_v1_wmt19_zh_en", factory)
 ```
 
-链式组合器负责 label 转移：`accept -> reject` 变成 `reject`，`reject -> accept`
-变成 `review`，`review -> reject` 变成 `reject`。每条规则自己的 label、flags 和
+链式组合器负责 label 转移。旧的两参数 `Rule(name, predicate)` 保持原语义：
+`accept -> reject` 变成 `reject`，`reject -> accept` 变成 `review`，
+`review -> reject` 变成 `reject`。需要区分硬错误和可复核错误时，规则可以静态声明
+`reject=RejectDisposition.FINAL`，或按 sample 返回
+`QualityOutcome(output, RejectDisposition.FINAL/REVIEWABLE)`；后置规则通过
+`review=ReviewAuthority.NONE/ACCEPT/ACCEPT_OR_REVIEW` 声明提升权限。final reject 永不提升，
+reviewable reject 最多提升成 `review`，不存在 reject 直接变 accept 的路径。
+
+batch chain 不再把 final row 送给后续 predicate；后续 rule audit row 记录
+`{"rule": ..., "skipped": "final"}`。每条已执行规则自己的 label、flags 和
 metrics 都会写入最终 audit row 的 `rules` 字段；顶层 `flags` 使用
 `rule_name:flag` 形式保留具体来源。Bicleaner 只按 `min_score` 输出
 `bicleaner_accept` 或 `bicleaner_reject`。

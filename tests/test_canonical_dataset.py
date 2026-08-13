@@ -1,3 +1,4 @@
+import inspect
 import pickle
 import unittest
 from dataclasses import FrozenInstanceError
@@ -14,11 +15,25 @@ from anydataset import (
     Preset,
     Source,
     Spec,
-    resolve_dataset,
+    resolve_spec,
 )
 from anydataset._runtime.sharding import runtime_shard
 from anydataset.dataset import MapStyleABC
 from anydataset.dataset.collate import FieldGroup, FieldRef, collate_fn
+from anydataset.permissions import WritePermissions
+from anydataset.presets import (
+    CIFAR10,
+    CommonVoice,
+    CoVoST2,
+    ESC50,
+    FSD50K,
+    Fleurs,
+    LibriSpeechASR,
+    LibriTTS,
+    MNIST,
+    NSynth,
+    WMT19,
+)
 from anydataset.types import (
     AudioItem,
     AudioMeta,
@@ -34,9 +49,6 @@ from anydataset.types import (
     TextMeta,
     TextReq,
 )
-from anydataset.presets import WMT19
-
-
 def _audio_codec_schema():
     return {
         (Role.DEFAULT, Modality.AUDIO): AudioReq(
@@ -221,7 +233,7 @@ class CanonicalDatasetTest(unittest.TestCase):
         self.assertEqual(explicit_split, "validation")
 
     def test_resolves_preset_to_spec(self):
-        spec = resolve_dataset("fleurs:validation")
+        spec = resolve_spec("fleurs:validation")
 
         self.assertEqual(spec.source, Source.HF)
         self.assertEqual(spec.path, "google/fleurs")
@@ -420,7 +432,7 @@ class CanonicalDatasetTest(unittest.TestCase):
         self.assertEqual(target.views, frozenset({TextView.TEXT}))
 
     def test_wmt19_preset_resolves_to_hf_spec(self):
-        spec = resolve_dataset("wmt19:validation")
+        spec = resolve_spec("wmt19:validation")
 
         self.assertEqual(spec.source, Source.HF)
         self.assertEqual(spec.path, "wmt/wmt19")
@@ -443,8 +455,8 @@ class CanonicalDatasetTest(unittest.TestCase):
         self.assertEqual(source.views[TextView.TEXT], "Caj je horky.")
         self.assertEqual(target.views[TextView.TEXT], "The tea is hot.")
 
-    def test_wmt19_preset_uses_config_language_pair(self):
-        dataset = WMT19(config_name="DE-EN")
+    def test_wmt19_preset_uses_explicit_language_pair(self):
+        dataset = WMT19(source_lang="DE", target_lang="EN")
         sample = dataset.parse_fn(
             {
                 "translation": {
@@ -506,9 +518,6 @@ class CanonicalDatasetTest(unittest.TestCase):
             ({"source_lang": 1}, TypeError, "source_lang"),
             ({"source_lang": "Lang.ZH"}, ValueError, "source_lang"),
             ({"source_lang": "zh-CN"}, ValueError, "source_lang"),
-            ({"config_name": 1}, TypeError, "config_name"),
-            ({"config_name": "Lang.ZH-en"}, ValueError, "config_name source"),
-            ({"config_name": "zh-CN-en"}, ValueError, "<source>-<target>"),
         )
 
         for kwargs, error, message in cases:
@@ -516,8 +525,8 @@ class CanonicalDatasetTest(unittest.TestCase):
                 with self.assertRaisesRegex(error, message):
                     WMT19(**kwargs)
 
-    def test_wmt19_preset_rejects_conflicting_config_and_languages(self):
-        with self.assertRaises(ValueError):
+    def test_wmt19_preset_reserves_physical_config_name(self):
+        with self.assertRaisesRegex(ValueError, "reserve config_name"):
             WMT19(config_name="cs-en", source_lang="de", target_lang="en")
 
     def test_resolve_sample_trims_to_schema(self):
@@ -599,6 +608,42 @@ class CanonicalDatasetTest(unittest.TestCase):
             torch.equal(image.views[ImageView.PIXEL], torch.tensor([[2, 3]]))
         )
         self.assertNotIn("transforms", dataset.spec.load_options)
+
+    def test_builtin_presets_declare_cache_permissions(self):
+        preset_types = (
+            MNIST,
+            CIFAR10,
+            CoVoST2,
+            Fleurs,
+            LibriSpeechASR,
+            LibriTTS,
+            CommonVoice,
+            ESC50,
+            NSynth,
+            FSD50K,
+            WMT19,
+        )
+
+        for preset_type in preset_types:
+            with self.subTest(preset_type=preset_type):
+                parameter = inspect.signature(preset_type).parameters[
+                    "cache_permissions"
+                ]
+                self.assertEqual(parameter.kind, inspect.Parameter.KEYWORD_ONLY)
+
+    def test_preset_cache_permissions_do_not_change_dataset_identity(self):
+        permissions = WritePermissions(file=0o640, directory=0o2750)
+
+        baseline = AnyDataset.preset(Preset.MNIST)
+        dataset = AnyDataset.preset(
+            Preset.MNIST,
+            cache_permissions=permissions,
+        )
+
+        self.assertEqual(dataset.cache_permissions, permissions)
+        self.assertEqual(dataset.spec.id, baseline.spec.id)
+        self.assertEqual(dataset.spec.load_options, baseline.spec.load_options)
+        self.assertNotIn("cache_permissions", dataset.spec.load_options)
 
     def test_presets_are_map_style_only(self):
         self.assertFalse(hasattr(IterableAnyDataset, "preset"))

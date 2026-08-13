@@ -13,10 +13,10 @@ from anydataset import (
     Source,
     Spec,
     register_source,
-    resolve_dataset,
+    resolve_spec,
 )
 import anydataset.dataset.source as source_module
-from anydataset.dataset.source._registry import create_source, source_exists
+from anydataset.dataset.source.registry import create_source, source_exists
 from anydataset.dataset.source.store import StoreSource
 
 
@@ -41,7 +41,7 @@ class SourceRegistryTest(unittest.TestCase):
     def test_resolves_registered_source_shorthand(self):
         register_source("unit_test_shorthand", ListSource)
 
-        spec = resolve_dataset("unit_test_shorthand:///tmp/custom:train")
+        spec = resolve_spec("unit_test_shorthand:///tmp/custom:train")
 
         self.assertEqual((spec.source, spec.path, spec.split), (
             "unit_test_shorthand",
@@ -201,23 +201,25 @@ print("ok")
         with self.assertRaises(KeyError):
             create_source("unit_test_missing")
 
-    def test_source_exports_physical_categories_not_concrete_datasets(self):
+    def test_source_exports_only_extension_contracts(self):
         self.assertEqual(
             source_module.__all__,
             [
                 "DatasetSource",
-                "HuggingFaceDiskSource",
-                "HuggingFaceFilesSource",
-                "HuggingFaceSource",
-                "ShardedCsvSource",
                 "ShardingSource",
-                "StoreSource",
-                "TsvSource",
                 "register_source",
             ],
         )
-        self.assertIn("HuggingFaceFilesSource", source_module.__all__)
         self.assertIn("ShardingSource", source_module.__all__)
+        for name in (
+            "HuggingFaceDiskSource",
+            "HuggingFaceFilesSource",
+            "HuggingFaceSource",
+            "ShardedCsvSource",
+            "StoreSource",
+            "TsvSource",
+        ):
+            self.assertFalse(hasattr(source_module, name))
         self.assertNotIn("FSD50KSource", source_module.__all__)
         self.assertNotIn("FSD50KDataset", source_module.__all__)
         self.assertNotIn("ShardedCsvDataset", source_module.__all__)

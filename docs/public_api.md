@@ -29,30 +29,35 @@ Use these paths for application code:
   mapping contracts.
 - `anydataset.presets`: built-in dataset preset classes.
 - `anydataset.dataset`: dataset base classes including `AppendOnlyMapStyleABC`
-  and `DatasetGrowth`, the `LoadingPlan` builder and immutable `CostBatching`
-  planner configuration, index selection, generic
-  collate helpers, fixed `SelectionView`, and morphology
+  and `LiveMapStyleABC`, plus `DatasetGrowth`, the `LoadingPlan` builder and immutable `CostBatching`
+  planner configuration, index selection, explicit-order `OrderedIndexView`,
+  generic collate helpers, fixed `SelectionView`, and morphology
   collate/view contracts, plus `SegmentedDataset` / `DatasetSegment` for
   composing immutable dense segment prefixes. Focused universe and selection
   extension contracts are listed below.
 - `anydataset.filter`: cached filter rules, published-prefix `DecisionView` /
-  `DecisionStatus`, scalar and batch filter predicate contracts, explicit
-  blocking apply reports, online reject / replace filtering, filter decisions,
-  and cleanup entry points.
-- `anydataset.store`: canonical store writing; view, modality, and complete-sample
-  materializers and provider protocols; scalar and batch transform types;
+  `DecisionStatus`, typed `DecisionRecord` metrics, scalar and batch predicate
+  contracts, blocking selection, and online reject / replace filtering.
+- `anydataset.store`: canonical store writing; permission-bound view, modality,
+  and complete-sample materialization bindings and provider protocols; scalar and batch transform types;
+  transactional item-metadata patches bound to sample identity;
   materialization status and the fixed-prefix segment-backed map-style datasets
-  returned by `ViewMaterializer.open()`;
+  returned by a READ binding's `open()`;
   explicit store migration; payload integrity checks; and retained-file leasing
   and cleanup. A selected input may return a `SelectionView` projected onto the
   committed prefix rather than the bare concatenated segment dataset.
-- `anydataset.runtime`: process/device runtime configuration.
+- `anydataset.runtime`: process/device runtime configuration and the
+  `resolve_devices(...)` boundary for freezing `"auto"` to concrete visible
+  device names before process or location-specific routing.
 - `anydataset.provider`: built-in model/provider classes, including canonical
   translation request/provider helpers, the device-aware
-  `TranslationProviderFactory`, named audio-tokenizer providers, and the
+  `TranslationProviderFactory`, named audio-tokenizer providers, pinned
+  structured audio-tokenizer descriptors/factories, and the
+  `audio_view_for_tokenizer(...)` built-in output binding lookup, plus the
   `CosyVoiceTTSProvider` / `PairedCosyVoiceTTSProvider` waveform providers,
   plus the model-neutral `SourceReferenceTTSBackend` /
-  `SourceReferenceTTSProvider` complete-sample composition contract.
+  `SourceReferenceTTSProvider` complete-sample composition contract, and
+  waveform-to-file provider composition with the optional Ogg/Opus encoder.
 - `anydataset.provider_service`: provider process server and remote provider /
   filter client factories.
 - `anydataset.quality`: quality rule-building utilities for text,
@@ -61,6 +66,100 @@ Use these paths for application code:
 Built-in presets are map-style and are constructed through
 `AnyDataset.preset()`. `IterableAnyDataset` is constructed directly for custom
 streaming sources; it does not expose a preset constructor.
+
+## POSIX write permissions
+
+`WritePermissions` is stable from `anydataset.store`:
+
+```python
+from anydataset.store import WritePermissions
+
+permissions = WritePermissions(file=0o640, directory=0o750)
+```
+
+The two public keywords have distinct ownership boundaries:
+
+- `permissions=` controls workflow output. It is accepted by `DatasetWriter`,
+  `AnyDataset.write()`, materialization bindings/materializers,
+  `FilterRule.apply()` / `bind()`, `machine_translation()`, and write-producing
+  store maintenance functions (`migrate_store()`, `patch_item_metadata()`, and
+  `rebuild_store_payload_indexes()`).
+- `cache_permissions=` controls persistent support files created while reading
+  or preparing data. It is accepted by dataset constructors, materialization
+  bindings/materializers, `machine_translation()`, read-backed maintenance
+  functions, `lease_store_files()`, and `cleanup_store_files()`.
+
+`file` accepts requested modes through `0o777` that include owner read and
+write (`mode & 0o600 == 0o600`). `directory` accepts requested modes through
+`0o7777` that include owner read, write, and search
+(`mode & 0o700 == 0o700`). These checks apply to the requested values because
+AnyDataset-owned outputs may be reopened for atomic publication, lock reuse,
+recovery, or cleanup. An explicit value is passed as the mode of each creation
+syscall; the effective mode remains subject to the process `umask`, default
+ACLs, and filesystem semantics. An overly restrictive `umask` can therefore
+remove required owner access and make a later workflow step fail explicitly.
+`None` uses each operation's default requested mode under the same controls.
+The `anydataset-store` CLI exposes paired
+`--file-mode` / `--directory-mode` flags for workflow output and paired
+`--cache-file-mode` / `--cache-directory-mode` flags where a command also reads
+a store.
+
+Materializer and filter resume metadata record the selected requested value,
+including `None`. Reusing staging state with a different value fails explicitly
+before mixing requested modes in one resumable output. Resume metadata does not
+record or compare `umask` or effective modes; callers that require uniform
+effective modes must keep the launcher `umask` stable across runs. Existing
+paths, including source stores and parent directories, are not chmodded merely
+because an operation selects a permission policy.
+
+`cache_permissions` is an operational setting and does not enter preset load
+options, `Spec.id`, provenance, or cache identity. Its scope is limited to files
+anydataset creates while preparing or reading a source: source metadata and
+locks, converted tabular Parquet, store-validation markers, extracted
+`AudioView.FILE` payloads, and their leases/locks. It does not control caches
+managed internally by `datasets` or `huggingface_hub`, writes performed
+independently by a custom source or provider, or structured runtime logs.
+
+Process-private writer parts and temporary SQLite databases use private runtime
+permissions because they are not durable output and may cross worker-process
+boundaries before publication. Final stores and recoverable staging, fragments,
+catalogs, and locks are created with the public requested mode.
+
+Automatic SQLite spill files used for large validation scans live in a system
+temporary directory and are removed when the scan ends. Provider-service Unix
+sockets are runtime IPC endpoints. Neither is a persistent dataset/cache
+artifact, so neither permission keyword governs them.
+
+`WritePermissions` supplies requested POSIX mode bits only. It does not manage
+the process `umask`, default or access ACLs, filesystem-specific mode handling,
+ownership, UID, GID, or third-party files. Applications that need those policies
+must configure the filesystem, parent directory, launcher, or third-party
+library that owns them.
+
+Freeze automatic device selection at the owning process boundary when later
+routing must be deterministic:
+
+```python
+from anydataset.runtime import resolve_devices
+
+devices = resolve_devices("auto")
+```
+
+The result is a non-empty tuple such as `("cuda:0", "cuda:1")` or `("cpu",)`.
+It records the currently visible devices; it does not reserve them, start a
+worker, or move a model.
+
+Canonical item payloads remain passive mappings so dataset construction and
+field selection do not scan unused tensors. Consumers that cross a payload
+boundary should use the typed, validated accessors on `AudioItem` and
+`TextItem`: `waveform()`, `tokenizer_codes(view)`, `frame_codes(view)`,
+`semantic_acoustic()`, `semantic_global()`, `duration()`, `text()`, and
+`language()`. `tokenizer_codes(view)` is the discriminated entrance for views
+that have both legacy packed and structured payload variants. Structured code
+accessors require exact field sets and non-empty non-negative integer matrices.
+`semantic_acoustic(frame_aligned=True)` additionally requires a shared frame
+axis; the default also supports a fixed-unit acoustic axis. BiCodec semantic and
+global axes are intentionally independent.
 
 `anydataset.provider` and `anydataset.provider_service` are intentionally
 separate public surfaces. Provider modules define model/data transformation
@@ -115,33 +214,68 @@ source is sealed and all committed segments have decisions.
 The live selection view returned by incremental readers composes multiple
 selections without blocking `len()` and publishes only their common resolved
 universe prefix, so returned indexes are append-only.
-`ViewMaterializer.open_live(selection_factory=...)` projects an upstream fixed
+A READ binding's `open_live()` projects an upstream fixed
 or live selection onto a growing one-to-one materialized universe with
 incremental `sample_id` validation. A downstream `DecisionView` unwraps that
 view for full-universe decision production and reapplies the upstream selection
 only when opening the final reader.
 
+`DecisionStatus` reports one catalog observation as `total_samples`,
+`completed_samples`, and immutable all-label `counts`. It intentionally has no
+`complete` or `pending_samples` aliases because a growing source may append
+after the observation.
+
+`FilterPipeline.append(rule, labels=None, metrics=False)` records an ordered
+stage. `metrics` is part of that stage's decision-catalog contract. Bind or open
+the pipeline with the shared `input_id` and `max_new_samples` used by every
+stage's producer:
+
+```python
+pipeline = FilterPipeline().append(quality_rule, metrics=True)
+with pipeline.open(
+    dataset_factory=dataset_factory,
+    input_id="published-source-v1",
+    max_new_samples=4096,
+) as selected:
+    consume(selected)
+```
+
+`bind()`, `selection_factory()`, and `open()` validate these values before
+opening the source and only read committed decisions. They never run a filter
+predicate or choose device, batching, worker, or writer execution options.
+
 `FilterRule.bind()` returns a `DecisionView`; `FilterRule.apply()` is the
-blocking compatibility surface. Incremental resources should use `bind()` and
+blocking convenience and returns `SelectionView`. Incremental resources use `bind()` and
 explicit producer calls, then read through
 `DecisionView.open()` (fixed prefix) or `DecisionView.open_live()` (growing prefix).
 
-`ViewMaterializer.open()` is a read-only fixed-prefix consumer entrance. It opens a
+`MaterializedViewBinding.open()` under READ access is a fixed-prefix consumer entrance. It opens a
 legacy ready store or a fixed committed prefix without
 constructing a provider, writer, or lease. Reopen at an epoch boundary to see
 later publications; an opened dataset has stable length. With `input_id_factory`,
 only the input identity object is constructed to validate provenance, and a
 selection is projected by stable `sample_id` onto the published subset.
-`ViewMaterializer.open_live()` is the growing consumer entrance: `len()` returns
+The READ binding's `open_live()` is the growing consumer entrance: `len()` returns
 the current committed length and grows as the producer commits new segments;
 indexing past the committed watermark emits a `RuntimeWarning` and blocks until
 the producer commits that position (optional `timeout`), and `wait_until(count,
-timeout=None)` waits explicitly. `ViewMaterializer.produce()` is the separate
+timeout=None)` waits explicitly. The WRITE binding's `produce()` is the separate
 producer entrance: it owns the
 provider/device for one bounded call and atomically appends a durable dense
 sample prefix. Repeated explicit calls advance coverage. An optional logical
 `dataset_id` decouples catalog and universe identity from the physical
 `output_dir` basename.
+
+Application and workspace descriptors use `MaterializedViewBinding`,
+`MaterializedSampleBinding`, or `MaterializedModalityBinding` and declare their permission role explicitly with
+`MaterializedViewAccess.READ` or `MaterializedViewAccess.WRITE`. Read bindings
+have no provider factory and expose fixed/live readers; write bindings require
+one and expose production. Both may inspect `status()` under their own lease.
+The access role is independent of fixed versus growing visibility. Read leases
+are shared for the returned reader lifetime, write leases serialize write-role
+sessions, and the two permission channels remain compatible so
+`open_live()` can consume while a producer commits. `access_wait_timeout` and
+`access_poll_interval` make contention behavior explicit.
 
 Both fixed and live committed-prefix readers route catalog entries through lazy
 segment datasets. Physical stores open only when a sample, lineage ID, or cost
@@ -203,13 +337,13 @@ Do not depend on these paths from user code:
   `anydataset._runtime.*`, and `anydataset._validation`.
 - `anydataset.dataset._shuffle` and source-specific prepare helpers or
   prepared-row implementation details.
-- `anydataset.dataset.source._registry`; this is source registry plumbing used by
+- `anydataset.dataset.source.registry`; this is source registry plumbing used by
   resolver/dataset internals, not an application extension point.
 - Concrete dataset helpers embedded in presets, such as FSD50K parser/load
   helpers, unless they are explicitly exported from `anydataset.presets`.
-- `anydataset.filter.cache.*`, `anydataset.filter.runtime.*`, and the concrete
-  `anydataset.filter.live` implementation module are internal filter plumbing
-  and are not public API.
+- `anydataset.filter._catalog`, `anydataset.filter._selection`,
+  `anydataset.filter.cache.*`, and `anydataset.filter.runtime.*` are internal
+  filter plumbing and are not public API.
 - `anydataset.store.config`, `anydataset.store.jsonio`,
   `anydataset.store.paths`, `anydataset.store.reader`,
   `anydataset.store.manifest.*`, `anydataset.store.materialize.*`,
@@ -234,8 +368,11 @@ readers use an explicit `legacy_policy` when a legacy format is still readable:
 the default is `reject`, while deliberate audits may opt in with `allow` or
 `warn`. Strict publishing and cache-sensitive paths must continue to reject
 legacy inputs. Upgrade a schema-v1 store with
-`anydataset.store.migrate_store(source, output)` or
-`anydataset-store migrate source output`. Schema-v2 stores lack provenance and
+`anydataset.store.migrate_store(source, output, permissions=permissions,
+cache_permissions=cache_permissions)` or `anydataset-store migrate source
+output --file-mode 640 --directory-mode 750 --cache-file-mode 600
+--cache-directory-mode 700`. Each CLI file/directory mode pair is optional but
+must be provided together. Schema-v2 stores lack provenance and
 must be rematerialized to schema-v3; `migrate_store` does not upgrade them.
 Store internals such as manifest readers, payload index writers, part commit
 helpers, and JSON path helpers remain private implementation details.

@@ -3,14 +3,14 @@ from __future__ import annotations
 from .types import Preset, Source, SourceKey, Spec, source_key
 
 
-def resolve_dataset(dataset: str | Preset | Spec) -> Spec:
-    if isinstance(dataset, Spec):
-        return dataset
-    if isinstance(dataset, Preset):
-        return dataset.spec()
-    if isinstance(dataset, str):
-        return resolve_shorthand(dataset)
-    raise TypeError("dataset must be a string, Preset or Spec.")
+def resolve_spec(value: str | Preset | Spec) -> Spec:
+    if isinstance(value, Spec):
+        return value
+    if isinstance(value, Preset):
+        return value.spec()
+    if isinstance(value, str):
+        return resolve_shorthand(value)
+    raise TypeError("value must be a string, Preset or Spec.")
 
 
 def resolve_shorthand(shorthand: str) -> Spec:
@@ -36,16 +36,16 @@ def resolve_shorthand(shorthand: str) -> Spec:
 
 
 def split_source_prefix(shorthand: str) -> tuple[SourceKey | None, str]:
-    if shorthand.startswith("hf://"):
-        return Source.HF, shorthand[len("hf://") :]
-    if shorthand.startswith("store://"):
-        return Source.STORE, shorthand[len("store://") :]
     if "://" in shorthand:
-        from .dataset.source._registry import source_exists
+        from .dataset.source.registry import source_exists
 
-        source, body = shorthand.split("://", 1)
+        key, body = shorthand.split("://", 1)
+        try:
+            source: SourceKey = Source(key)
+        except ValueError:
+            source = key
         if not source_exists(source):
-            raise KeyError(f"Unknown dataset source: {source!r}.")
+            raise KeyError(f"Unknown dataset source: {key!r}.")
         return source, body
     return None, shorthand
 

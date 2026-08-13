@@ -5,6 +5,7 @@ from functools import partial
 from typing import Any
 
 from ..dataset.abc import AnyDataset
+from ..permissions import WritePermissions
 from ..rowmap import sample_from_row, text_map
 from ..types import Lang, Modality, Role, Source, Spec, TextMeta, TextView
 from ..types.item import Transforms
@@ -18,6 +19,7 @@ class WMT19(AnyDataset):
         source_lang: Lang | str | None = None,
         target_lang: Lang | str | None = None,
         transforms: Transforms | None = None,
+        cache_permissions: WritePermissions | None = None,
         **load_options: Any,
     ) -> None:
         options, source, target = _options(
@@ -41,6 +43,7 @@ class WMT19(AnyDataset):
                 },
             ),
             transforms=transforms,
+            cache_permissions=cache_permissions,
         )
 
 
@@ -75,33 +78,21 @@ def _options(
     target_lang: Lang | str | None,
 ) -> tuple[dict[str, Any], str, str]:
     options = dict(load_options)
-    config_name = options.pop("config_name", None)
-    source, target = _langs(
-        config_name,
-        source_lang=source_lang,
-        target_lang=target_lang,
-    )
+    if "config_name" in options:
+        raise ValueError("WMT19 load options reserve config_name.")
+    source, target = _langs(source_lang=source_lang, target_lang=target_lang)
     options["config_name"] = f"{source}-{target}"
     return options, source, target
 
 
 def _langs(
-    config_name: object | None,
     *,
     source_lang: Lang | str | None,
     target_lang: Lang | str | None,
 ) -> tuple[str, str]:
     source = _optional_lang("source_lang", source_lang)
     target = _optional_lang("target_lang", target_lang)
-    if config_name is None:
-        return source or "cs", target or "en"
-
-    config_source, config_target = _split_config(config_name)
-    if source is not None and source != config_source:
-        raise ValueError("source_lang must match config_name.")
-    if target is not None and target != config_target:
-        raise ValueError("target_lang must match config_name.")
-    return source or config_source, target or config_target
+    return source or "cs", target or "en"
 
 
 def _optional_lang(name: str, value: Lang | str | None) -> str | None:
@@ -121,17 +112,3 @@ def _language_code(name: str, value: str) -> str:
     if re.fullmatch(r"[a-z][a-z0-9_]*", normalized) is None:
         raise ValueError(f"{name} must contain one unambiguous ASCII language code.")
     return normalized
-
-
-def _split_config(config_name: object) -> tuple[str, str]:
-    if not isinstance(config_name, str):
-        raise TypeError("WMT19 config_name must be a string.")
-    if not config_name or config_name.strip() != config_name:
-        raise ValueError("WMT19 config_name must be a non-empty string.")
-    parts = config_name.split("-")
-    if len(parts) != 2 or not parts[0] or not parts[1]:
-        raise ValueError("WMT19 config_name must use `<source>-<target>`.")
-    return (
-        _language_code("WMT19 config_name source", parts[0]),
-        _language_code("WMT19 config_name target", parts[1]),
-    )

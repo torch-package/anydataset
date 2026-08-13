@@ -2,10 +2,12 @@ from __future__ import annotations
 
 from collections.abc import Iterator, Sequence
 from pathlib import Path
+from typing import cast
 
 from anydataset import AnyDataset, FilterRule, Spec, register_source
-from anydataset.dataset import MapStyleABC
-from anydataset.dataset.source._registry import source_exists
+from anydataset.dataset import MapStyleABC, SelectionView
+from anydataset.dataset.source.registry import source_exists
+from anydataset.filter import FilterPipeline
 from anydataset.types import AudioItem, AudioView, Modality, Role, Sample
 
 
@@ -69,7 +71,8 @@ def _dataset() -> AnyDataset:
 
 
 def _value(sample: Sample) -> int:
-    return sample[Role.DEFAULT, Modality.AUDIO].views[AudioView.WAVEFORM]
+    item = cast(AudioItem, sample[Role.DEFAULT, Modality.AUDIO])
+    return item.views[AudioView.WAVEFORM]
 
 
 def _selection_factory():
@@ -81,13 +84,9 @@ def _edge_factory():
 
 
 def _filtered(dataset: AnyDataset):
-    return (
-        FilterRule("planning-selection", _selection_factory)
-        .apply(
-            dataset_factory=lambda: dataset,
-            device="cpu",
-        )
-        .select_by("accept")
+    return FilterRule("planning-selection", _selection_factory).apply(
+        dataset_factory=lambda: dataset,
+        device="cpu",
     )
 
 
@@ -149,14 +148,23 @@ def test_chained_filter_shuffle_uses_physical_index_space(
     monkeypatch,
 ) -> None:
     monkeypatch.setenv("ANYDATASET_HOME", str(tmp_path / "home"))
-    upstream = _filtered(_dataset())
-    filtered = (
-        FilterRule("planning-edge", _edge_factory)
-        .apply(
-            dataset_factory=upstream.dataset_factory,
-            device="cpu",
-        )
-        .select_by("accept")
+    dataset = _dataset()
+    selection = FilterRule("planning-selection", _selection_factory)
+    edge = FilterRule("planning-edge", _edge_factory)
+    selection.bind(dataset_factory=lambda: dataset).produce(
+        device="cpu",
+        write_workers=0,
+    )
+    edge.bind(dataset_factory=lambda: dataset).produce(
+        device="cpu",
+        write_workers=0,
+    )
+    filtered = cast(
+        SelectionView,
+        FilterPipeline()
+        .append(selection)
+        .append(edge)
+        .open(dataset_factory=lambda: dataset),
     )
 
     first = _groups(filtered, rank=0)

@@ -27,10 +27,13 @@ from ...dataset._segment import (
     SegmentedDataset,
     _batch_segment_read,
 )
+from ..._io.permissions import make_directory
 from ...dataset.abc import MapStyleABC
 from ...dataset.universe import SampleIdentity
+from ...permissions import WritePermissions
 from ...types.item import Modality, Role, Sample, Schema, View
 from .._identity import materialized_catalog_id, materialized_universe_id
+from .._lifecycle import ResourceStack
 from ..jsonio import read_json, write_json
 from ..manifest.schema import normalize_provenance
 from ..part.commit import commit_store_fragments
@@ -87,12 +90,14 @@ class _SegmentStorePool:
         provenance: Mapping[str, str],
         views: tuple[tuple[Role, Modality, View], ...],
         max_open_stores: int = _MAX_OPEN_SEGMENT_STORES,
+        cache_permissions: WritePermissions | None = None,
     ) -> None:
         self.dataset_id = dataset_id
         self.split = split
         self.provenance = normalize_provenance(provenance)
         self.views = views
         self.max_open_stores = max_open_stores
+        self.cache_permissions = cache_permissions
         self._pid = os.getpid()
         self._stores: OrderedDict[Path, _PooledStore] = OrderedDict()
         self._closed = False
@@ -113,6 +118,7 @@ class _SegmentStorePool:
                         provenance=self.provenance,
                         sample_count=sample_count,
                         views=self.views,
+                        cache_permissions=self.cache_permissions,
                     ),
                     sample_count=sample_count,
                 )
@@ -157,6 +163,7 @@ class _SegmentStorePool:
             "provenance": self.provenance,
             "views": self.views,
             "max_open_stores": self.max_open_stores,
+            "cache_permissions": self.cache_permissions,
         }
 
     def __setstate__(self, state: Mapping[str, Any]) -> None:
@@ -166,6 +173,7 @@ class _SegmentStorePool:
             provenance=state["provenance"],
             views=state["views"],
             max_open_stores=state["max_open_stores"],
+            cache_permissions=state.get("cache_permissions"),
         )
 
     def __del__(self) -> None:
@@ -249,12 +257,14 @@ class FixedSegmentDataset(SegmentedDataset):
         root: Path,
         catalog: SegmentCatalog,
         views: tuple[tuple[Role, Modality, View], ...],
+        cache_permissions: WritePermissions | None = None,
     ) -> None:
         pool = _SegmentStorePool(
             dataset_id=catalog.dataset_id,
             split=catalog.split,
             provenance=catalog.provenance,
             views=views,
+            cache_permissions=cache_permissions,
         )
         segments = tuple(
             _dataset_segment(root, entry, pool) for entry in catalog.entries
@@ -264,6 +274,7 @@ class FixedSegmentDataset(SegmentedDataset):
         self.catalog = catalog
         self._views = views
         self._pool = pool
+        self._resources = ResourceStack()
 
     def universe_id(self) -> str | None:
         self._ensure_open()
@@ -284,11 +295,30 @@ class FixedSegmentDataset(SegmentedDataset):
             self._views,
         )
 
+    def _ensure_open(self) -> None:
+        super()._ensure_open()
+        self._resources.ensure_active()
+
     def close(self) -> None:
         if self._closed:
             return
-        super().close()
-        self._pool.close()
+        error: BaseException | None = None
+        try:
+            super().close()
+        except BaseException as exc:
+            error = exc
+        try:
+            self._pool.close()
+        except BaseException as exc:
+            if error is None:
+                error = exc
+        try:
+            self._resources.close()
+        except BaseException as exc:
+            if error is None:
+                error = exc
+        if error is not None:
+            raise error
 
 
 class LiveSegmentDataset(MapStyleABC):
@@ -313,6 +343,7 @@ class LiveSegmentDataset(MapStyleABC):
         schema: Schema,
         timeout: float | None = None,
         poll_interval: float = 0.1,
+        cache_permissions: WritePermissions | None = None,
     ) -> None:
         self._root = Path(root).expanduser()
         self._dataset_id = dataset_id
@@ -321,19 +352,89 @@ class LiveSegmentDataset(MapStyleABC):
         self._views = _schema_views(schema)
         self._timeout = timeout
         self._poll_interval = poll_interval
+        self._cache_permissions = cache_permissions
         self._segments: list[DatasetSegment] = []
         self._stops: list[int] = []
         self._sample_count = 0
         self._sealed = False
         self._closed = False
+        self._resources = ResourceStack()
+        self._pid = os.getpid()
         self._lock = Lock()
         self._pool = _SegmentStorePool(
             dataset_id=dataset_id,
             split=split,
             provenance=self._provenance,
             views=self._views,
+            cache_permissions=self._cache_permissions,
         )
         self._refresh()
+
+    def __getstate__(self) -> dict[str, Any]:
+        self._reset_after_fork()
+        return {
+            "root": self._root,
+            "dataset_id": self._dataset_id,
+            "split": self._split,
+            "provenance": self._provenance,
+            "views": self._views,
+            "timeout": self._timeout,
+            "poll_interval": self._poll_interval,
+            "cache_permissions": self._cache_permissions,
+            "resources": self._resources,
+            "closed": self._closed,
+        }
+
+    def __setstate__(self, state: object) -> None:
+        expected = {
+            "root",
+            "dataset_id",
+            "split",
+            "provenance",
+            "views",
+            "timeout",
+            "poll_interval",
+            "cache_permissions",
+            "resources",
+            "closed",
+        }
+        if not isinstance(state, dict) or set(state) != expected:
+            raise TypeError("Invalid LiveSegmentDataset pickle state.")
+        resources = state["resources"]
+        closed = state["closed"]
+        if not isinstance(resources, ResourceStack):
+            raise TypeError(
+                "LiveSegmentDataset pickle resources must be a ResourceStack."
+            )
+        if type(closed) is not bool:
+            raise TypeError("LiveSegmentDataset pickle closed state must be a boolean.")
+        self._root = state["root"]
+        self._dataset_id = state["dataset_id"]
+        self._split = state["split"]
+        self._provenance = state["provenance"]
+        self._views = state["views"]
+        self._timeout = state["timeout"]
+        self._poll_interval = state["poll_interval"]
+        self._cache_permissions = state["cache_permissions"]
+        self._segments = []
+        self._stops = []
+        self._sample_count = 0
+        self._sealed = False
+        self._closed = closed
+        self._resources = resources
+        self._pid = os.getpid()
+        self._lock = Lock()
+        self._pool = _SegmentStorePool(
+            dataset_id=self._dataset_id,
+            split=self._split,
+            provenance=self._provenance,
+            views=self._views,
+            cache_permissions=self._cache_permissions,
+        )
+        if not self._closed:
+            self._refresh()
+        else:
+            self._pool.close()
 
     @property
     def follows_segment_growth(self) -> bool:
@@ -346,6 +447,7 @@ class LiveSegmentDataset(MapStyleABC):
         return tuple(self._segments)
 
     def _refresh(self) -> None:
+        self._reset_after_fork()
         if self._sealed or self._closed:
             return
         with self._lock:
@@ -539,7 +641,18 @@ class LiveSegmentDataset(MapStyleABC):
         if self._closed:
             return
         self._closed = True
-        self._pool.close()
+        error: BaseException | None = None
+        try:
+            self._pool.close()
+        except BaseException as exc:
+            error = exc
+        try:
+            self._resources.close()
+        except BaseException as exc:
+            if error is None:
+                error = exc
+        if error is not None:
+            raise error
 
     def __enter__(self) -> LiveSegmentDataset:
         self._ensure_open()
@@ -568,8 +681,17 @@ class LiveSegmentDataset(MapStyleABC):
         return segment, position - segment.start
 
     def _ensure_open(self) -> None:
+        self._reset_after_fork()
         if self._closed:
             raise RuntimeError("LiveSegmentDataset is closed.")
+        self._resources.ensure_active()
+
+    def _reset_after_fork(self) -> None:
+        pid = os.getpid()
+        if pid == self._pid:
+            return
+        self._pid = pid
+        self._lock = Lock()
 
 
 class SegmentPublisher:
@@ -587,6 +709,7 @@ class SegmentPublisher:
         max_shard_samples: int | None,
         max_shard_bytes: int | None,
         completed: Collection[int],
+        cache_permissions: WritePermissions | None = None,
     ) -> None:
         self.root = Path(root).expanduser()
         self.fragments_dir = Path(fragments_dir).expanduser()
@@ -596,6 +719,7 @@ class SegmentPublisher:
         self.views = _schema_views(schema)
         self.max_shard_samples = max_shard_samples
         self.max_shard_bytes = max_shard_bytes
+        self.cache_permissions = cache_permissions
         catalog = load_catalog(
             self.root,
             dataset_id=dataset_id,
@@ -618,6 +742,7 @@ class SegmentPublisher:
                 split=split,
                 provenance=self.provenance,
                 schema=schema,
+                cache_permissions=self.cache_permissions,
             )
             validated.close()
         self.catalog: SegmentCatalog = catalog
@@ -666,6 +791,7 @@ class SegmentPublisher:
                     provenance=self.provenance,
                     sample_count=count,
                     views=self.views,
+                    cache_permissions=self.cache_permissions,
                 ).close()
             else:
                 commit_store_fragments(
@@ -720,6 +846,7 @@ def open_live_segmented_dataset(
     schema: Schema,
     timeout: float | None = None,
     poll_interval: float = 0.1,
+    cache_permissions: WritePermissions | None = None,
 ) -> LiveSegmentDataset:
     """Open a growing materialized prefix backed by the append-only catalog."""
 
@@ -731,6 +858,7 @@ def open_live_segmented_dataset(
         schema=schema,
         timeout=timeout,
         poll_interval=poll_interval,
+        cache_permissions=cache_permissions,
     )
 
 
@@ -741,6 +869,7 @@ def open_segmented_dataset(
     split: str | None,
     provenance: Mapping[str, str],
     schema: Schema,
+    cache_permissions: WritePermissions | None = None,
 ) -> FixedSegmentDataset:
     path = Path(root).expanduser()
     views = _schema_views(schema)
@@ -773,6 +902,7 @@ def open_segmented_dataset(
         root=path,
         catalog=catalog,
         views=views,
+        cache_permissions=cache_permissions,
     )
 
 
@@ -801,7 +931,7 @@ def load_catalog(
 
 def write_catalog(root: str | Path, catalog: SegmentCatalog) -> Path:
     path = Path(root).expanduser()
-    path.mkdir(parents=True, exist_ok=True)
+    make_directory(path, parents=True, exist_ok=True)
     write_json(path / CATALOG_FILENAME, _catalog_dict(catalog))
     return path / CATALOG_FILENAME
 
@@ -888,8 +1018,14 @@ def _validate_segment_store(
     provenance: Mapping[str, str],
     sample_count: int,
     views: tuple[tuple[Role, Modality, View], ...],
+    cache_permissions: WritePermissions | None = None,
 ) -> StoreDataset:
-    dataset = read_store_dataset(path, views=views, legacy_policy="reject")
+    dataset = read_store_dataset(
+        path,
+        views=views,
+        legacy_policy="reject",
+        cache_permissions=cache_permissions,
+    )
     manifest = dataset.manifest
     try:
         if manifest.dataset_id != dataset_id or manifest.split != split:
@@ -933,6 +1069,21 @@ def _close_stores(stores: Sequence[StoreDataset]) -> None:
         raise error
 
 
+def _close_resources(resources: Sequence[object]) -> None:
+    error: BaseException | None = None
+    for resource in reversed(resources):
+        close = getattr(resource, "close", None)
+        if not callable(close):
+            continue
+        try:
+            close()
+        except BaseException as exc:
+            if error is None:
+                error = exc
+    if error is not None:
+        raise error
+
+
 def _entry_path(root: Path, entry: SegmentEntry) -> Path:
     path = (root / entry.store_path).resolve()
     segments = (root / SEGMENTS_DIRNAME).resolve()
@@ -955,7 +1106,7 @@ def _relative_store_path(value: object) -> str:
 def _initialize_catalog_root(root: Path) -> None:
     if dataset_ready_path(root).is_file():
         raise ValueError("A sealed canonical store cannot become a live catalog.")
-    root.mkdir(parents=True, exist_ok=True)
+    make_directory(root, parents=True, exist_ok=True)
     unexpected = {
         item.name
         for item in root.iterdir()

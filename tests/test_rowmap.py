@@ -1,5 +1,7 @@
 import unittest
 
+import torch
+
 from anydataset.types import (
     AudioMeta,
     AudioView,
@@ -48,6 +50,7 @@ class RowMapTest(unittest.TestCase):
         audio = sample[Role.DEFAULT, Modality.AUDIO]
         text = sample[Role.DEFAULT, Modality.TEXT]
         self.assertEqual(audio.views[AudioView.WAVEFORM], ([0.1, 0.2], 16000))
+        self.assertEqual(audio.meta[AudioMeta.DURATION], 2 / 16000)
         self.assertEqual(audio.meta[AudioMeta.LABEL], "speech")
         self.assertEqual(audio.meta[AudioMeta.LABELS], {"target": 3})
         self.assertEqual(text.views[TextView.TEXT], "hello")
@@ -96,6 +99,32 @@ class RowMapTest(unittest.TestCase):
                         },
                         audio={"audio": AudioView.WAVEFORM},
                     )
+
+    def test_waveform_duration_uses_last_tensor_axis(self):
+        sample = sample_from_row(
+            {
+                "audio": {
+                    "array": torch.zeros((2, 800)),
+                    "sampling_rate": 16_000,
+                }
+            },
+            audio={"audio": AudioView.WAVEFORM},
+        )
+
+        audio = sample[Role.DEFAULT, Modality.AUDIO]
+        self.assertEqual(audio.meta[AudioMeta.DURATION], 0.05)
+
+    def test_waveform_duration_must_be_positive(self):
+        with self.assertRaisesRegex(ValueError, "duration"):
+            sample_from_row(
+                {
+                    "audio": {
+                        "array": [],
+                        "sampling_rate": 16_000,
+                    }
+                },
+                audio={"audio": AudioView.WAVEFORM},
+            )
 
     def test_sample_from_row_rejects_duplicate_field_targets(self):
         with self.assertRaisesRegex(ValueError, "Duplicate text view target"):

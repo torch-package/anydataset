@@ -3,7 +3,10 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import threading
+import time
 import unittest
+from dataclasses import dataclass
 from multiprocessing import AuthenticationError, current_process
 from multiprocessing.connection import Client
 from pathlib import Path
@@ -51,6 +54,27 @@ class _UnpicklableResultProvider:
 
 def _unpicklable_result_provider(_device: str):
     return _UnpicklableResultProvider()
+
+
+@dataclass(frozen=True)
+class _BlockingProviderFactory:
+    started: Path
+    release: Path
+
+    def __call__(self, _device: str) -> _BlockingProvider:
+        return _BlockingProvider(self.started, self.release)
+
+
+@dataclass(frozen=True)
+class _BlockingProvider:
+    started: Path
+    release: Path
+
+    def __call__(self, value: object) -> object:
+        self.started.touch()
+        while not self.release.exists():
+            time.sleep(0.01)
+        return value
 
 
 class _BrokenPipeConnection:
@@ -115,6 +139,37 @@ class ProviderServerTest(unittest.TestCase):
 
             self.assertIsNone(server._process)
             self.assertFalse(address.exists())
+
+    def test_cuda_server_starts_with_one_local_visible_device(self):
+        context = mock.Mock()
+        process = mock.Mock()
+        visibility: list[str | None] = []
+
+        def start() -> None:
+            visibility.append(os.environ.get("CUDA_VISIBLE_DEVICES"))
+
+        process.start.side_effect = start
+        context.Process.return_value = process
+        server = ProviderServer(
+            address="unused.sock",
+            provider_factory=_echo_provider,
+            device="cuda:1",
+        )
+
+        with (
+            mock.patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "6,7"}),
+            mock.patch(
+                "anydataset.provider.service.multiprocessing_context",
+                return_value=context,
+            ),
+            mock.patch.object(server, "_wait_ready"),
+        ):
+            server.start()
+            self.assertEqual(os.environ["CUDA_VISIBLE_DEVICES"], "6,7")
+
+        self.assertEqual(visibility, ["7"])
+        config = context.Process.call_args.kwargs["args"][0]
+        self.assertEqual(config.device, "cuda:0")
 
     def test_socket_probe_matches_default_authkey(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -282,6 +337,52 @@ class ProviderServerTest(unittest.TestCase):
                 with self.assertRaisesRegex(RemoteProviderError, "cannot be pickled"):
                     predicate("unpicklable")
                 self.assertEqual(predicate("still-running"), "still-running")
+
+    def test_stop_timeout_applies_while_provider_call_is_blocked(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            address = root / "provider.sock"
+            started = root / "started"
+            release = root / "release"
+            server = ProviderServer(
+                address=address,
+                provider_factory=_BlockingProviderFactory(started, release),
+                device="cpu",
+                shutdown_timeout=0.1,
+            )
+            errors: list[BaseException] = []
+
+            server.start()
+            predicate = RemoteFilterPredicate(address)
+
+            def call() -> None:
+                try:
+                    predicate("blocked")
+                except (ConnectionError, EOFError, FileNotFoundError, OSError):
+                    pass
+                except BaseException as exc:
+                    errors.append(exc)
+
+            client = threading.Thread(target=call)
+            client.start()
+            deadline = time.monotonic() + 5.0
+            while not started.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(started.exists())
+
+            before = time.monotonic()
+            try:
+                server.stop()
+            finally:
+                release.touch()
+                server.stop()
+            elapsed = time.monotonic() - before
+            client.join(timeout=2.0)
+
+            self.assertLess(elapsed, 2.0)
+            self.assertFalse(client.is_alive())
+            self.assertEqual(errors, [])
+            self.assertIsNone(server._process)
 
     def test_provider_server_writes_lifecycle_events(self):
         with tempfile.TemporaryDirectory() as tmpdir:

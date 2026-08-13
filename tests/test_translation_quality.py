@@ -1,24 +1,47 @@
 from __future__ import annotations
 
 import pickle
+import tempfile
 import unittest
 from dataclasses import FrozenInstanceError
+from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 from anydataset.filter import FilterDecision
-from anydataset.quality.rules import QualityChain, QualityLabel, Rule
+from anydataset.quality.rules import (
+    QualityChain,
+    QualityLabel,
+    QualityOutcome,
+    RejectDisposition,
+    ReviewAuthority,
+    Rule,
+)
 from anydataset.quality.text import (
     ChineseGEC,
     TextAcceptability,
+    TextFinding,
+    TextInspection,
     TextQuality,
     TextQualityProfile,
 )
 from anydataset.quality.translation import (
     Bicleaner,
+    BicleanerAIScorer,
+    TranslationFinding,
+    TranslationInspection,
     TranslationQuality,
     TranslationQualityProfile,
 )
-from anydataset.types import Lang, Modality, Preset, Role, TextItem, TextView
+from anydataset.types import (
+    Lang,
+    Modality,
+    Preset,
+    Role,
+    TextItem,
+    TextMeta,
+    TextView,
+)
 
 
 class TranslationQualityTest(unittest.TestCase):
@@ -74,6 +97,261 @@ class TranslationQualityTest(unittest.TestCase):
         predicate = Bicleaner(lambda _source, _target: float("nan"), Lang.EN, Lang.FR)
         with self.assertRaisesRegex(ValueError, "scorer output must be finite"):
             predicate(_text_pair("hello", "bonjour"))
+
+    def test_bicleaner_adapter_uses_one_batch_scorer_call(self):
+        class Batch:
+            def __init__(self):
+                self.calls = []
+
+            def __call__(self, _source, _target):
+                raise AssertionError("batch execution must use call_batch()")
+
+            def call_batch(self, source, target):
+                self.calls.append((source, target))
+                return (0.9, 0.1)
+
+        scorer = Batch()
+        predicate = Bicleaner(
+            scorer,
+            Lang.EN,
+            Lang.FR,
+            min_score=0.6,
+            scorer_source=Role.TARGET,
+            scorer_target=Role.SOURCE,
+        )
+        samples = (
+            _text_pair("hello", "bonjour"),
+            _text_pair("world", "monde"),
+        )
+
+        decisions = predicate.call_batch(samples)
+
+        self.assertEqual(
+            scorer.calls,
+            [(("bonjour", "monde"), ("hello", "world"))],
+        )
+        self.assertEqual(
+            [decision.label for decision in decisions],
+            [QualityLabel.ACCEPT, QualityLabel.REJECT],
+        )
+
+    def test_bicleaner_ai_scorer_pins_batch_options_and_validates_shape(self):
+        class Classifier:
+            def __init__(self):
+                self.calls = []
+
+            def predict(self, source, target, **kwargs):
+                self.calls.append((source, target, kwargs))
+                return [[0.9], [0.1]]
+
+        classifier = Classifier()
+        scorer = BicleanerAIScorer(
+            model="org/model",
+            revision="model-revision",
+            package_version="3.6",
+            source_lang=Lang.EN,
+            target_lang=Lang.ZH,
+            device="cuda:0",
+        )
+        self.assertEqual(pickle.loads(pickle.dumps(scorer)), scorer)
+
+        with mock.patch(
+            "anydataset.quality.translation._bicleaner_classifier",
+            return_value=classifier,
+        ) as load:
+            scores = scorer.call_batch(("one", "two"), ("一", "二"))
+
+        load.assert_called_once_with(
+            "org/model",
+            "model-revision",
+            None,
+            "3.6",
+            Lang.EN,
+            Lang.ZH,
+            "cuda:0",
+        )
+        self.assertEqual(scores, (0.9, 0.1))
+        self.assertEqual(
+            classifier.calls,
+            [
+                (
+                    ["one", "two"],
+                    ["一", "二"],
+                    {
+                        "batch_size": 2,
+                        "calibrated": True,
+                        "raw": False,
+                        "verbose": 0,
+                    },
+                )
+            ],
+        )
+
+        classifier.predict = lambda *_args, **_kwargs: [[0.1, 0.2]]
+        with mock.patch(
+            "anydataset.quality.translation._bicleaner_classifier",
+            return_value=classifier,
+        ):
+            with self.assertRaisesRegex(ValueError, "rows must contain one value"):
+                scorer.call_batch(("one",), ("一",))
+
+    def test_bicleaner_ai_scorer_loads_pinned_snapshot_and_metadata(self):
+        class Config:
+            def __init__(self):
+                self.calls = []
+                self.experimental = SimpleNamespace(
+                    set_memory_growth=lambda device, enabled: self.calls.append(
+                        ("growth", device, enabled)
+                    )
+                )
+
+            def list_physical_devices(self, kind):
+                self.calls.append(("list", kind))
+                return ("gpu-0",)
+
+            def set_visible_devices(self, devices, kind):
+                self.calls.append(("visible", devices, kind))
+
+        classifier = mock.Mock()
+        classifier.predict.return_value = [[0.8]]
+        config = Config()
+        tf = SimpleNamespace(config=config)
+        yaml = SimpleNamespace(
+            safe_load=lambda _text: {
+                "source_lang": "en",
+                "target_lang": "zh",
+                "classifier_settings": {"layers": 2},
+            }
+        )
+        bicleaner = SimpleNamespace(__version__="3.6")
+        models = SimpleNamespace(BCXLMRoberta=mock.Mock(return_value=classifier))
+        hub = SimpleNamespace(snapshot_download=mock.Mock())
+
+        with tempfile.TemporaryDirectory() as directory:
+            Path(directory, "metadata.yaml").write_text("metadata", encoding="utf-8")
+            hub.snapshot_download.return_value = directory
+            modules = {
+                "tensorflow": tf,
+                "yaml": yaml,
+                "bicleaner_ai": bicleaner,
+                "bicleaner_ai.models": models,
+                "huggingface_hub": hub,
+            }
+            scorer = BicleanerAIScorer(
+                model="org/pinned-loader-test",
+                revision="loader-revision",
+                package_version="3.6",
+                source_lang=Lang.EN,
+                target_lang=Lang.ZH,
+                device="cuda:0",
+            )
+            with mock.patch(
+                "anydataset.quality.translation.importlib.import_module",
+                side_effect=modules.__getitem__,
+            ):
+                scores = scorer.call_batch(("one",), ("一",))
+
+        self.assertEqual(scores, (0.8,))
+        hub.snapshot_download.assert_called_once_with(
+            repo_id="org/pinned-loader-test",
+            revision="loader-revision",
+        )
+        models.BCXLMRoberta.assert_called_once_with(
+            directory,
+            {"layers": 2},
+        )
+        classifier.load.assert_called_once_with()
+        self.assertIn(("visible", ["gpu-0"], "GPU"), config.calls)
+        self.assertIn(("growth", "gpu-0", True), config.calls)
+
+    def test_bicleaner_ai_scorer_uses_explicit_local_model_path(self):
+        classifier = mock.Mock()
+        classifier.predict.return_value = [[0.8]]
+        tf = SimpleNamespace(
+            config=SimpleNamespace(
+                list_physical_devices=lambda _kind: (),
+                set_visible_devices=lambda _devices, _kind: None,
+                experimental=SimpleNamespace(set_memory_growth=mock.Mock()),
+            )
+        )
+        yaml = SimpleNamespace(
+            safe_load=lambda _text: {
+                "source_lang": "en",
+                "target_lang": "zh",
+                "classifier_settings": {"layers": 2},
+            }
+        )
+        bicleaner = SimpleNamespace(__version__="3.6")
+        models = SimpleNamespace(BCXLMRoberta=mock.Mock(return_value=classifier))
+
+        with tempfile.TemporaryDirectory() as directory:
+            Path(directory, "metadata.yaml").write_text("metadata", encoding="utf-8")
+            modules = {
+                "tensorflow": tf,
+                "yaml": yaml,
+                "bicleaner_ai": bicleaner,
+                "bicleaner_ai.models": models,
+            }
+            scorer = BicleanerAIScorer(
+                model="org/pinned-loader-test",
+                revision="loader-revision",
+                model_path=directory,
+                package_version="3.6",
+                source_lang=Lang.EN,
+                target_lang=Lang.ZH,
+            )
+            with mock.patch(
+                "anydataset.quality.translation.importlib.import_module",
+                side_effect=modules.__getitem__,
+            ) as import_module:
+                self.assertEqual(scorer.call_batch(("one",), ("一",)), (0.8,))
+
+        self.assertNotIn(
+            "huggingface_hub",
+            (call.args[0] for call in import_module.call_args_list),
+        )
+        models.BCXLMRoberta.assert_called_once_with(
+            str(Path(directory).resolve()),
+            {"layers": 2},
+        )
+
+    def test_bicleaner_ai_scorer_model_path_is_not_semantic_identity(self):
+        values = {
+            "model": "org/pinned-loader-test",
+            "revision": "loader-revision",
+            "package_version": "3.6",
+            "source_lang": Lang.EN,
+            "target_lang": Lang.ZH,
+        }
+
+        with tempfile.TemporaryDirectory() as first, tempfile.TemporaryDirectory() as second:
+            first_scorer = BicleanerAIScorer(model_path=first, **values)
+            second_scorer = BicleanerAIScorer(model_path=second, **values)
+
+        self.assertNotEqual(first_scorer.model_path, second_scorer.model_path)
+        self.assertEqual(first_scorer, second_scorer)
+        self.assertEqual(hash(first_scorer), hash(second_scorer))
+
+    def test_bicleaner_ai_scorer_converts_tensorflow_oom(self):
+        class ResourceExhaustedError(RuntimeError):
+            pass
+
+        classifier = mock.Mock()
+        classifier.predict.side_effect = ResourceExhaustedError("OOM")
+        scorer = BicleanerAIScorer(
+            model="org/model",
+            revision="revision",
+            package_version="3.6",
+            source_lang=Lang.EN,
+            target_lang=Lang.ZH,
+        )
+
+        with mock.patch(
+            "anydataset.quality.translation._bicleaner_classifier",
+            return_value=classifier,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "out of memory"):
+                scorer.call_batch(("one",), ("一",))
 
     def test_wmt19_translation_profile_accepts_both_zh_en_directions(self):
         for source_lang, target_lang in (
@@ -311,6 +589,45 @@ class TranslationQualityTest(unittest.TestCase):
         self.assertIn("source_script_low", decision.metrics["flags"])
         self.assertEqual(decision.metrics["items"][0]["role"], "source")
 
+    def test_text_and_pair_inspection_expose_immutable_structured_facts(self):
+        sample = {
+            (Role.SOURCE, Modality.TEXT): TextItem(
+                views={TextView.TEXT: " 人口达到6.8亿。\u200b�{name} "},
+                meta={TextMeta.LANG: Lang.ZH},
+            ),
+            (Role.TARGET, Modality.TEXT): TextItem(
+                views={TextView.TEXT: "The population reached 680 million. {name}"},
+                meta={TextMeta.LANG: Lang.EN},
+            ),
+        }
+
+        text = TextInspection.from_sample(sample, Role.SOURCE, Lang.ZH)
+        pair = TranslationInspection.from_sample(sample, Lang.ZH, Lang.EN)
+
+        self.assertEqual(text.role, Role.SOURCE)
+        self.assertEqual(text.control_chars, 1)
+        self.assertEqual(text.replacement_chars, 1)
+        self.assertEqual(text.placeholder_counts, (("{name}", 1),))
+        self.assertIn(TextFinding.CONTROL_CHARS, text.findings())
+        self.assertEqual(pair.source_number_values, (("680000000", 1),))
+        self.assertEqual(pair.source_number_values, pair.target_number_values)
+        self.assertEqual(pair.source_placeholders, (("{name}", 1),))
+        self.assertEqual(pair.source_placeholders, pair.target_placeholders)
+        self.assertFalse(pair.normalized_exact_match)
+        self.assertNotIn(
+            TranslationFinding.NUMBER_VALUE_MISMATCH,
+            pair.findings(
+                TranslationQualityProfile(
+                    source_lang=Lang.ZH,
+                    target_lang=Lang.EN,
+                )
+            ),
+        )
+        self.assertEqual(pickle.loads(pickle.dumps(text)), text)
+        self.assertEqual(pickle.loads(pickle.dumps(pair)), pair)
+        with self.assertRaises(FrozenInstanceError):
+            text.chars = 0
+
     def test_acceptability_rule_scores_single_role_language(self):
         classifier = _Classifier(
             [
@@ -436,6 +753,144 @@ class TranslationQualityTest(unittest.TestCase):
         self.assertEqual(decision.label, QualityLabel.ACCEPT)
         self.assertEqual(decision.metrics["flags"], [])
         self.assertEqual(decision.metrics["items"][0]["gec_edit_count"], 0)
+
+    def test_acceptability_batches_valid_rows_and_preserves_positions(self):
+        class BatchClassifier:
+            def __init__(self):
+                self.calls = []
+
+            def __call__(self, texts, **kwargs):
+                self.calls.append((texts, kwargs))
+                return [
+                    [
+                        {"label": "LABEL_0", "score": 0.1},
+                        {"label": "LABEL_1", "score": 0.9},
+                    ],
+                    [
+                        {"label": "LABEL_0", "score": 0.8},
+                        {"label": "LABEL_1", "score": 0.2},
+                    ],
+                ]
+
+        classifier = BatchClassifier()
+        predicate = TextAcceptability(
+            role=Role.TARGET,
+            lang=Lang.EN,
+            min_score=0.7,
+            revision="acceptability-revision",
+            device="cuda:0",
+            max_length=256,
+            dtype="bfloat16",
+        )
+        samples = (
+            _text_pair("source one", "Target one."),
+            _text_pair_with_target_lang("source two", "Cible deux.", Lang.FR),
+            _text_pair("source three", "Target three."),
+        )
+
+        with mock.patch(
+            "anydataset.quality.text._classifier",
+            return_value=classifier,
+        ) as load:
+            decisions = predicate.call_batch(samples)
+
+        load.assert_called_once_with(
+            "textattack/roberta-base-CoLA",
+            "acceptability-revision",
+            "cuda:0",
+            256,
+            "bfloat16",
+        )
+        self.assertEqual(
+            classifier.calls,
+            [
+                (
+                    ["Target one.", "Target three."],
+                    {
+                        "batch_size": 2,
+                        "truncation": True,
+                        "top_k": None,
+                        "max_length": 256,
+                    },
+                )
+            ],
+        )
+        self.assertEqual(
+            [decision.label for decision in decisions],
+            [QualityLabel.ACCEPT, QualityLabel.REJECT, QualityLabel.REJECT],
+        )
+        self.assertIn("target_lang_mismatch", decisions[1].metrics["flags"])
+        self.assertEqual(
+            decisions[0].metrics["items"][0]["acceptability_model_revision"],
+            "acceptability-revision",
+        )
+
+    def test_chinese_gec_batches_valid_rows_with_pinned_generation_options(self):
+        class BatchCorrector:
+            def __init__(self):
+                self.calls = []
+
+            def __call__(self, texts, **kwargs):
+                self.calls.append((texts, kwargs))
+                return [
+                    {"generated_text": "今天天气很好"},
+                    {"generated_text": "完全不同"},
+                ]
+
+        corrector = BatchCorrector()
+        predicate = ChineseGEC(
+            role=Role.SOURCE,
+            revision="gec-revision",
+            device="cuda:0",
+            max_length=256,
+            max_new_tokens=256,
+            do_sample=False,
+            num_beams=1,
+            dtype="bfloat16",
+        )
+        samples = (
+            _text_pair_with_source_lang("今天天气很好", "target", Lang.ZH),
+            _text_pair_with_source_lang("texte", "target", Lang.FR),
+            _text_pair_with_source_lang("错误很多", "target", Lang.ZH),
+        )
+
+        with mock.patch(
+            "anydataset.quality.text._corrector",
+            return_value=corrector,
+        ) as load:
+            decisions = predicate.call_batch(samples)
+
+        load.assert_called_once_with(
+            "shibing624/mengzi-t5-base-chinese-correction",
+            "gec-revision",
+            "cuda:0",
+            256,
+            "bfloat16",
+        )
+        self.assertEqual(
+            corrector.calls,
+            [
+                (
+                    ["今天天气很好", "错误很多"],
+                    {
+                        "truncation": True,
+                        "max_new_tokens": 256,
+                        "do_sample": False,
+                        "num_beams": 1,
+                        "batch_size": 2,
+                    },
+                )
+            ],
+        )
+        self.assertEqual(
+            [decision.label for decision in decisions],
+            [QualityLabel.ACCEPT, QualityLabel.REJECT, QualityLabel.REJECT],
+        )
+        self.assertIn("source_lang_mismatch", decisions[1].metrics["flags"])
+        self.assertEqual(
+            decisions[0].metrics["items"][0]["gec_model_revision"],
+            "gec-revision",
+        )
 
     def test_chain_accept_lifts_previous_reject_to_review(self):
         predicate = QualityChain(
@@ -569,6 +1024,100 @@ class TranslationQualityTest(unittest.TestCase):
                 )
             )
 
+    def test_chain_final_outcome_skips_later_batch_work_per_row(self):
+        class First:
+            def __call__(self, _sample):
+                raise AssertionError("batch rule should use call_batch()")
+
+            def call_batch(self, _samples):
+                return (
+                    QualityOutcome(
+                        FilterDecision(
+                            label=QualityLabel.REJECT,
+                            metrics={"flags": ["hard_failure"]},
+                        ),
+                        RejectDisposition.FINAL,
+                    ),
+                    QualityLabel.ACCEPT,
+                )
+
+        class Model:
+            def __init__(self):
+                self.calls = []
+
+            def __call__(self, _sample):
+                raise AssertionError("batch rule should use call_batch()")
+
+            def call_batch(self, samples):
+                self.calls.append(samples)
+                return tuple(QualityLabel.ACCEPT for _sample in samples)
+
+        samples = (
+            _text_pair("hard", "dur"),
+            _text_pair("clean", "propre"),
+        )
+        model = Model()
+        predicate = QualityChain(
+            (
+                Rule("inspection", First()),
+                Rule("model", model),
+            )
+        )
+
+        decisions = predicate.call_batch(samples)
+
+        self.assertEqual(model.calls, [(samples[1],)])
+        self.assertEqual(
+            [decision.label for decision in decisions],
+            [QualityLabel.REJECT, QualityLabel.ACCEPT],
+        )
+        self.assertEqual(
+            decisions[0].metrics["rules"][0]["reject"],
+            "final",
+        )
+        self.assertEqual(
+            decisions[0].metrics["rules"][1],
+            {"rule": "model", "skipped": "final"},
+        )
+
+    def test_chain_requires_declared_authority_to_review_reviewable_reject(self):
+        reviewable = Rule(
+            "inspection",
+            lambda _sample: QualityLabel.REJECT,
+            review=ReviewAuthority.NONE,
+        )
+        no_authority = QualityChain(
+            (
+                reviewable,
+                Rule(
+                    "model",
+                    lambda _sample: QualityLabel.REVIEW,
+                    review=ReviewAuthority.NONE,
+                ),
+            )
+        )
+        reviewer = QualityChain(
+            (
+                reviewable,
+                Rule(
+                    "model",
+                    lambda _sample: QualityLabel.REVIEW,
+                    review=ReviewAuthority.ACCEPT_OR_REVIEW,
+                ),
+            )
+        )
+
+        self.assertEqual(
+            no_authority(_text_pair("hello", "bonjour")).label,
+            QualityLabel.REJECT,
+        )
+        decision = reviewer(_text_pair("hello", "bonjour"))
+        self.assertEqual(decision.label, QualityLabel.REVIEW)
+        self.assertEqual(
+            decision.metrics["rules"][1]["review"],
+            "accept_or_review",
+        )
+
     def test_chain_rejects_invalid_rule_flags(self):
         for flags in ("not-a-list", ["valid", 1]):
             with self.subTest(flags=flags):
@@ -616,6 +1165,24 @@ def _text_pair(source: str, target: str):
             views={TextView.TEXT: target},
         ),
     }
+
+
+def _text_pair_with_source_lang(source: str, target: str, lang: Lang):
+    sample = _text_pair(source, target)
+    sample[(Role.SOURCE, Modality.TEXT)] = TextItem(
+        views={TextView.TEXT: source},
+        meta={TextMeta.LANG: lang},
+    )
+    return sample
+
+
+def _text_pair_with_target_lang(source: str, target: str, lang: Lang):
+    sample = _text_pair(source, target)
+    sample[(Role.TARGET, Modality.TEXT)] = TextItem(
+        views={TextView.TEXT: target},
+        meta={TextMeta.LANG: lang},
+    )
+    return sample
 
 
 class _Classifier:

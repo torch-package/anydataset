@@ -10,7 +10,6 @@ from anydataset.provider import (
     TranslationProviderFactory,
     translation_request,
 )
-from anydataset.store import TranslationMaterializer, translation_schema
 from anydataset.types import Lang, Modality, Role, Sample, TextItem, TextMeta, TextView
 
 
@@ -112,16 +111,6 @@ def test_translation_provider_requires_explicit_target_language() -> None:
 
     with pytest.raises(ValueError, match="target text requires a declared language"):
         TranslationProvider(_Translator(("bonjour",)))(sample)
-
-
-def test_translation_materializer_owns_default_canonical_contract() -> None:
-    materializer = TranslationMaterializer("translations")
-
-    assert materializer.output is TextView.TEXT
-    assert materializer.keep_schema == {
-        (Role.SOURCE, Modality.TEXT): translation_schema()[Role.SOURCE, Modality.TEXT]
-    }
-    assert materializer.schema == translation_schema()
 
 
 def _source(text: str, language: Lang) -> Sample:

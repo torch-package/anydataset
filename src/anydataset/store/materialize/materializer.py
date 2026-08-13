@@ -53,13 +53,19 @@ from ..._validation import (
     optional_positive_int,
     positive_int,
 )
-from ...cache import FileLock
+from ..._io.locking import FileLock
+from ..._io.permissions import (
+    permissions_value,
+    use_permissions,
+    validate_permissions,
+)
 from ...dataset.abc import MapStyleABC
 from ...dataset.batching import CostBatching
 from ...dataset.coverage import CoverageCoordinator, CoverageLease
 from ...dataset.universe import DatasetUniverse
 from ...dataset.view import SelectionView, _LiveSelectionView, live_selection
 from ...runtime import Runtime
+from ...permissions import WritePermissions
 from ...types._sample import combine as combine_samples
 from ...types._sample import select as select_sample
 from ...types.item import (
@@ -67,9 +73,6 @@ from ...types.item import (
     Role,
     Sample,
     Schema,
-    TextMeta,
-    TextReq,
-    TextView,
     View,
 )
 from ...view import BatchSampleProvider, Provider, SampleProvider
@@ -131,6 +134,7 @@ ProviderFactory = Callable[[str], MaterializerProvider]
 InputIdFactory = Callable[[Any], str]
 _MaterializerMode = Literal["view", "modality", "sample"]
 
+
 _PROGRESS_STAGES = ("reader", "provider", "writer")
 _COMMIT_PROGRESS_STAGES = (
     "scan",
@@ -138,7 +142,7 @@ _COMMIT_PROGRESS_STAGES = (
     "merge-runs",
     "merge-samples",
     "merge-views",
-    "link-shards",
+    "publish-payloads",
 )
 DEFAULT_FRAGMENT_SAMPLES = 1024
 
@@ -191,6 +195,17 @@ class MaterializationStatus:
             return None
         return self.expected_samples - self.completed_samples
 
+    def to_dict(self) -> dict[str, str | int | bool | None]:
+        """Return the stable JSON-compatible status representation."""
+
+        return {
+            "output_dir": str(self.output_dir),
+            "expected_samples": self.expected_samples,
+            "completed_samples": self.completed_samples,
+            "pending_samples": self.pending_samples,
+            "sealed": self.sealed,
+        }
+
 
 @dataclass
 class ViewMaterializer:
@@ -220,6 +235,8 @@ class ViewMaterializer:
     schema: Schema | None = None
     staging_dir: str | Path | None = None
     dataset_id: str | None = None
+    permissions: WritePermissions | None = None
+    cache_permissions: WritePermissions | None = None
 
     def __post_init__(self) -> None:
         self.max_shard_samples = positive_int(
@@ -280,6 +297,8 @@ class ViewMaterializer:
             raise ValueError("input_id and input_id_factory are mutually exclusive.")
         self.provider_id = optional_semantic_id("provider_id", self.provider_id)
         self.dataset_id = optional_semantic_id("dataset_id", self.dataset_id)
+        self.permissions = validate_permissions(self.permissions)
+        self.cache_permissions = validate_permissions(self.cache_permissions)
         self.staging_dir = _staging_dir(self.output_dir, self.staging_dir)
         self.output, self.schema = _output_contract(self.output, self.schema)
 
@@ -432,6 +451,7 @@ class ViewMaterializer:
                     schema=schema,
                     timeout=timeout,
                     poll_interval=poll_interval,
+                    cache_permissions=self.cache_permissions,
                 )
 
             # The result helper owns both objects after this call.  Clear the
@@ -456,11 +476,9 @@ class ViewMaterializer:
         self,
         *,
         dataset_factory: DatasetFactory | None = None,
-        provider_factory: ProviderFactory | None = None,
     ) -> MaterializationStatus:
         """Inspect the currently committed consumer prefix without a provider."""
 
-        del provider_factory
         self._validate_online_contract()
         expected: int | None = None
         source: Any | None = None
@@ -600,6 +618,7 @@ class ViewMaterializer:
                 root,
                 views=_schema_views(cast(Schema, self.schema)),
                 legacy_policy="reject",
+                cache_permissions=self.cache_permissions,
             )
             manifest = dataset.manifest
             if manifest.dataset_id != self._dataset_id:
@@ -652,6 +671,7 @@ class ViewMaterializer:
             split=self.split,
             provenance=self._provenance,
             schema=schema,
+            cache_permissions=self.cache_permissions,
         )
 
     def produce(
@@ -680,13 +700,14 @@ class ViewMaterializer:
             )
         if len(devices) == 1 and self.runtime.uses_local_device:
             set_torch_device(devices[0])
-        with FileLock(producer_lock_path(self.output_dir)):
-            return self._produce_locked(
-                dataset_factory=dataset_factory,
-                provider_factory=provider_factory,
-                devices=devices,
-                max_new_samples=max_new_samples,
-            )
+        with use_permissions(self.permissions):
+            with FileLock(producer_lock_path(self.output_dir)):
+                return self._produce_locked(
+                    dataset_factory=dataset_factory,
+                    provider_factory=provider_factory,
+                    devices=devices,
+                    max_new_samples=max_new_samples,
+                )
 
     def _produce_locked(
         self,
@@ -758,6 +779,7 @@ class ViewMaterializer:
                 max_shard_samples=self.max_shard_samples,
                 max_shard_bytes=self.max_shard_bytes,
                 completed=completed,
+                cache_permissions=self.cache_permissions,
             )
             committed_before = publisher.sample_count
             publisher.publish()
@@ -980,15 +1002,16 @@ class ViewMaterializer:
                     f"{type(self).__name__} with multiple devices or DataLoader workers"
                 )
             )
-        with FileLock(materializer_lock_path(self.output_dir)):
-            return self._write_resumable(
-                dataset_factory=dataset_factory,
-                provider_factory=provider_factory,
-                devices=resolved,
-                sample_indexes=sample_indexes,
-                max_new_samples=max_new_samples,
-                finalize=finalize,
-            )
+        with use_permissions(self.permissions):
+            with FileLock(materializer_lock_path(self.output_dir)):
+                return self._write_resumable(
+                    dataset_factory=dataset_factory,
+                    provider_factory=provider_factory,
+                    devices=resolved,
+                    sample_indexes=sample_indexes,
+                    max_new_samples=max_new_samples,
+                    finalize=finalize,
+                )
 
     def preview(
         self,
@@ -1005,53 +1028,69 @@ class ViewMaterializer:
             raise ValueError(
                 "preview output_dir must differ from materializer output_dir."
             )
-        with FileLock(materializer_lock_path(source)):
-            fragments_dir = materializer_fragments_dir(
-                source,
-                staging_dir=self.staging_dir,
-            )
-            dataset, source_view = _materialization_input(dataset_factory())
-            try:
-                _validate_materializable_input(dataset)
-                self._resolve_input_id(_materialization_identity_input(dataset))
-                expected = dataset_sample_count(dataset, context="preview")
-                expected_metadata = self._resume_metadata(
-                    dataset,
+        with use_permissions(self.permissions):
+            with FileLock(materializer_lock_path(source)):
+                return self._preview_locked(
+                    target,
+                    source,
                     dataset_factory=dataset_factory,
                     provider_factory=provider_factory,
-                    expected=expected,
-                    use_map_style_loader=can_select_indexes(dataset),
-                    selection_agnostic=source_view is not None,
                 )
-                if stored_resume_metadata(fragments_dir) != expected_metadata:
-                    raise ValueError(
-                        "Segment materializer identity does not match the resume state."
-                    )
-                completed = compact_completed_fragment_indexes(
-                    fragments_dir,
-                    dataset_id=self._dataset_id,
-                    split=self.split,
-                    expected=expected,
+
+    def _preview_locked(
+        self,
+        target: Path,
+        source: Path,
+        *,
+        dataset_factory: DatasetFactory,
+        provider_factory: ProviderFactory,
+    ) -> Path:
+        fragments_dir = materializer_fragments_dir(
+            source,
+            staging_dir=self.staging_dir,
+        )
+        dataset, source_view = _materialization_input(dataset_factory())
+        try:
+            _validate_materializable_input(dataset)
+            self._resolve_input_id(_materialization_identity_input(dataset))
+            expected = dataset_sample_count(dataset, context="preview")
+            expected_metadata = self._resume_metadata(
+                dataset,
+                dataset_factory=dataset_factory,
+                provider_factory=provider_factory,
+                expected=expected,
+                use_map_style_loader=can_select_indexes(dataset),
+                selection_agnostic=source_view is not None,
+            )
+            if stored_resume_metadata(fragments_dir) != expected_metadata:
+                raise ValueError(
+                    "Segment materializer identity does not match the resume state."
                 )
-                if not completed:
-                    raise ValueError("No completed materialization samples to preview.")
-                if completed[0] != 0 or completed[-1] != len(completed) - 1:
-                    raise ValueError(
-                        "A materialization preview requires a dense completed prefix "
-                        "starting at sample index 0."
-                    )
-                return commit_store_fragments(
-                    target,
-                    fragments_dir,
-                    dataset_id=self._dataset_id,
-                    split=self.split,
-                    expected_sample_count=len(completed),
-                    max_shard_samples=self.max_shard_samples,
-                    max_shard_bytes=self.max_shard_bytes,
-                    provenance=self._provenance,
+            completed = compact_completed_fragment_indexes(
+                fragments_dir,
+                dataset_id=self._dataset_id,
+                split=self.split,
+                expected=expected,
+            )
+            if not completed:
+                raise ValueError("No completed materialization samples to preview.")
+            if completed[0] != 0 or completed[-1] != len(completed) - 1:
+                raise ValueError(
+                    "A materialization preview requires a dense completed prefix "
+                    "starting at sample index 0."
                 )
-            finally:
-                _close_resource(dataset)
+            return commit_store_fragments(
+                target,
+                fragments_dir,
+                dataset_id=self._dataset_id,
+                split=self.split,
+                expected_sample_count=len(completed),
+                max_shard_samples=self.max_shard_samples,
+                max_shard_bytes=self.max_shard_bytes,
+                provenance=self._provenance,
+            )
+        finally:
+            _close_resource(dataset)
 
     def _write_resumable(
         self,
@@ -1655,6 +1694,7 @@ class ViewMaterializer:
                 max_shard_samples=self.max_shard_samples,
                 max_shard_bytes=self.max_shard_bytes,
                 provenance=self._provenance,
+                permissions=self.permissions,
             ).write(())
             cleanup_materializer_resume_dir(
                 self.output_dir,
@@ -1666,6 +1706,7 @@ class ViewMaterializer:
             total=expected,
             count_stage="merge-samples",
             stages=_COMMIT_PROGRESS_STAGES,
+            stage_totals=dict.fromkeys(_COMMIT_PROGRESS_STAGES),
         ) as progress:
             path = commit_store_fragments(
                 self.output_dir,
@@ -1690,6 +1731,7 @@ class ViewMaterializer:
             total=None,
             count_stage="merge-samples",
             stages=_COMMIT_PROGRESS_STAGES,
+            stage_totals=dict.fromkeys(_COMMIT_PROGRESS_STAGES),
         ) as progress:
             path = commit_store_parts(
                 self.output_dir,
@@ -1861,6 +1903,7 @@ class ViewMaterializer:
                         prefetch_factor=self.prefetch_factor,
                         write_workers=self.write_workers,
                         write_prefetch=self.write_prefetch,
+                        permissions=self.permissions,
                         runtime=self.runtime,
                         use_map_style_loader=use_map_style_loader,
                         completed_indexes=worker_completed_indexes,
@@ -1963,7 +2006,7 @@ class ViewMaterializer:
             )
         identity_input = _materialization_identity_input(dataset)
         return {
-            "schema_version": 7,
+            "schema_version": 8,
             "materializer": {
                 "mode": self._materializer_mode,
                 "dataset_id": self._dataset_id,
@@ -1975,6 +2018,7 @@ class ViewMaterializer:
                 "schema": metadata_value(self.schema),
                 "output_id": self._output_id,
                 "roles": metadata_value(self._materializer_roles),
+                "permissions": permissions_value(self.permissions),
             },
             "input": {
                 "type": (
@@ -2056,6 +2100,7 @@ class ViewMaterializer:
             write_workers=self.write_workers,
             write_prefetch=self.write_prefetch,
             writer_start_method=self.runtime.writer_worker_start_method,
+            permissions=self.permissions,
         )
 
     def _samples_with_batch_provider(
@@ -2580,74 +2625,6 @@ class SampleMaterializer(ViewMaterializer):
         )
         validate_batch_outputs(outputs, len(samples))
         yield from self._output_samples(samples, iter(outputs))
-
-
-@dataclass
-class TranslationMaterializer(SampleMaterializer):
-    """Materialize canonical source/target text translation samples.
-
-    The provider is still supplied by the caller, so model loading and
-    language-name adaptation remain outside anydataset. This class only fixes
-    the canonical translation output contract and its default text schemas.
-    """
-
-    source_role: Role = Role.SOURCE
-    target_role: Role = Role.TARGET
-
-    def __post_init__(self) -> None:
-        if not isinstance(self.source_role, Role) or not isinstance(
-            self.target_role,
-            Role,
-        ):
-            raise TypeError("translation roles must be Role values.")
-        if self.source_role is self.target_role:
-            raise ValueError("translation source_role and target_role must differ.")
-        if self.output is None:
-            self.output = TextView.TEXT
-        if self.output is not TextView.TEXT:
-            raise ValueError("TranslationMaterializer output must be TextView.TEXT.")
-        if self.keep_schema is None:
-            self.keep_schema = translation_source_schema(self.source_role)
-        if self.schema is None:
-            self.schema = translation_schema(
-                source_role=self.source_role,
-                target_role=self.target_role,
-            )
-        super().__post_init__()
-
-
-def translation_source_schema(source_role: Role = Role.SOURCE) -> Schema:
-    """Return the retained canonical source-text contract for translation."""
-
-    if not isinstance(source_role, Role):
-        raise TypeError("translation source_role must be a Role.")
-    return {
-        (source_role, Modality.TEXT): TextReq(
-            views=frozenset({TextView.TEXT}),
-            meta=frozenset({TextMeta.LANG}),
-        )
-    }
-
-
-def translation_schema(
-    *,
-    source_role: Role = Role.SOURCE,
-    target_role: Role = Role.TARGET,
-) -> Schema:
-    """Return the complete canonical source/target translation contract."""
-
-    if not isinstance(target_role, Role):
-        raise TypeError("translation target_role must be a Role.")
-    if source_role is target_role:
-        raise ValueError("translation source_role and target_role must differ.")
-    requirement = TextReq(
-        views=frozenset({TextView.TEXT}),
-        meta=frozenset({TextMeta.LANG}),
-    )
-    return {
-        **translation_source_schema(source_role),
-        (target_role, Modality.TEXT): requirement,
-    }
 
 
 @dataclass

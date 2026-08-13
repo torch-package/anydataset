@@ -1,22 +1,24 @@
 """Lightweight online reject-and-replace for map-style datasets.
 
 This is a low reject-rate CPU safety net, not a substitute for
-``FilteredDataset`` cached partitions. Heavy or GPU predicates belong on the
+offline ``DecisionView.open()`` selection. Heavy or GPU predicates belong on the
 offline ``FilterRule.apply`` path.
 """
 
 from __future__ import annotations
 
 import logging
+import math
 import random
 import time
 from collections import deque
 from collections.abc import Callable, Iterator, Sequence
+from dataclasses import dataclass
 from typing import cast
 
 from ..dataset.abc import MapStyleABC
-from ..types.item import Sample
-from .rules import label
+from ..types.item import AudioItem, AudioMeta, Modality, Role, Sample
+from ._rule import label
 from .types import FilterDecision, FilterOutput, FilterPredicate
 
 _LOGGER = logging.getLogger(__name__)
@@ -30,6 +32,100 @@ _DEFAULT_MAX_REJECT_RATIO = 0.20
 _DEFAULT_STATS_WINDOW = 200
 _DEFAULT_WARN_COOLDOWN_S = 30.0
 _ACCEPT = "accept"
+
+
+@dataclass(frozen=True)
+class MaxAudioDuration:
+    """Accept samples whose selected canonical audio durations fit a limit."""
+
+    seconds: float
+    roles: tuple[Role, ...] | None = None
+
+    def __post_init__(self) -> None:
+        if isinstance(self.seconds, bool) or not isinstance(self.seconds, (int, float)):
+            raise TypeError("seconds must be a number.")
+        seconds = float(self.seconds)
+        if not math.isfinite(seconds) or seconds <= 0.0:
+            raise ValueError("seconds must be finite and positive.")
+        if self.roles is None:
+            return
+        if not isinstance(self.roles, tuple):
+            raise TypeError("roles must be a tuple of Role values or None.")
+        if not self.roles:
+            raise ValueError("roles must not be empty.")
+        if any(not isinstance(role, Role) for role in self.roles):
+            raise TypeError("roles must contain Role values.")
+        if len(set(self.roles)) != len(self.roles):
+            raise ValueError("roles must contain unique values.")
+
+    def __call__(self, sample: Sample) -> bool:
+        items = self._items(sample)
+        for role, item in items:
+            if AudioMeta.DURATION not in item.meta:
+                raise KeyError(
+                    f"sample audio for role {role.value!r} is missing "
+                    f"{AudioMeta.DURATION.value!r}."
+                )
+            duration = item.meta[AudioMeta.DURATION]
+            if isinstance(duration, bool) or not isinstance(duration, (int, float)):
+                raise TypeError(
+                    f"sample audio duration for role {role.value!r} must be a number."
+                )
+            seconds = float(duration)
+            if not math.isfinite(seconds) or seconds <= 0.0:
+                raise ValueError(
+                    f"sample audio duration for role {role.value!r} must be finite "
+                    "and positive."
+                )
+            if seconds > float(self.seconds):
+                return False
+        return True
+
+    def _items(self, sample: Sample) -> tuple[tuple[Role, AudioItem], ...]:
+        if self.roles is None:
+            audio_items = tuple(
+                (role, item)
+                for (role, modality), item in sample.items()
+                if modality is Modality.AUDIO and isinstance(item, AudioItem)
+            )
+            if not audio_items:
+                raise KeyError("sample does not contain an audio item.")
+            return audio_items
+        selected: list[tuple[Role, AudioItem]] = []
+        for role in self.roles:
+            try:
+                item = sample[role, Modality.AUDIO]
+            except KeyError as exc:
+                raise KeyError(
+                    f"sample is missing audio for role {role.value!r}."
+                ) from exc
+            if not isinstance(item, AudioItem):
+                raise TypeError(
+                    f"sample audio for role {role.value!r} must be AudioItem."
+                )
+            selected.append((role, item))
+        return tuple(selected)
+
+
+@dataclass(frozen=True)
+class _AllOf:
+    predicates: tuple[FilterPredicate, ...]
+
+    def __call__(self, sample: Sample) -> bool:
+        return all(
+            _decision_label(predicate(sample)) == _ACCEPT
+            for predicate in self.predicates
+        )
+
+
+def all_of(*predicates: FilterPredicate) -> FilterPredicate:
+    """Return a picklable predicate that accepts only if every input accepts."""
+
+    if not predicates:
+        raise ValueError("all_of requires at least one predicate.")
+    if any(not callable(predicate) for predicate in predicates):
+        raise TypeError("all_of predicates must be callable.")
+    return _AllOf(tuple(predicates))
 
 
 class RejectReplaceDataset(MapStyleABC):
@@ -104,9 +200,7 @@ class RejectReplaceDataset(MapStyleABC):
         warn_ratio = float(warn_reject_ratio)
         max_ratio = float(max_reject_ratio)
         if not 0.0 <= warn_ratio <= max_ratio <= 1.0:
-            raise ValueError(
-                "require 0 <= warn_reject_ratio <= max_reject_ratio <= 1."
-            )
+            raise ValueError("require 0 <= warn_reject_ratio <= max_reject_ratio <= 1.")
         if type(stats_window) is not int or stats_window < 1:
             raise ValueError("stats_window must be an integer >= 1.")
         if not isinstance(warn_cooldown_s, (int, float)) or isinstance(
@@ -205,7 +299,7 @@ class RejectReplaceDataset(MapStyleABC):
             f"online filter {self._name!r} could not find an accept sample "
             f"for index {index}: probed {self._max_probe} neighbors and "
             f"buffer has {len(self._buffer)}/{self._min_buffer} accepts. "
-            "Use FilteredDataset for high reject rates."
+            "Use DecisionView.open() for high reject rates."
         )
 
     def global_index(self, index: int) -> int:
@@ -263,7 +357,7 @@ class RejectReplaceDataset(MapStyleABC):
                 f"{ratio:.1%} over the last {len(self._stats)} primary reads "
                 f"(reject={rejects}, accept={accepts}) exceeds "
                 f"max_reject_ratio={self._max_reject_ratio:.1%} at index "
-                f"{primary_index}. Use FilteredDataset for high reject rates."
+                f"{primary_index}. Use DecisionView.open() for high reject rates."
             )
         if ratio < self._warn_reject_ratio:
             return
@@ -273,7 +367,7 @@ class RejectReplaceDataset(MapStyleABC):
         self._warned_at = now
         _LOGGER.warning(
             "online filter %r reject ratio %.1f%% over the last %d primary "
-            "reads (reject=%d, accept=%d) at index %d; prefer FilteredDataset "
+            "reads (reject=%d, accept=%d) at index %d; prefer DecisionView.open() "
             "when rejects are common",
             self._name,
             ratio * 100.0,
@@ -290,4 +384,4 @@ def _decision_label(value: FilterOutput) -> str:
     return label(value)
 
 
-__all__ = ["RejectReplaceDataset"]
+__all__ = ["MaxAudioDuration", "RejectReplaceDataset", "all_of"]

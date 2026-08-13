@@ -8,6 +8,8 @@ from pathlib import Path
 from typing import Any
 
 from .._io.atomic import replace_dir
+from .._io.permissions import touch, use_permissions, validate_permissions
+from ..permissions import WritePermissions
 from .._validation import non_negative_int, optional_positive_int, positive_int
 from ._pickle_state import decode_pickle_state, validate_pickle_fields
 from .part.dispatch import DatasetFactory, ordered_sample_records, write_dataset_parts
@@ -19,7 +21,7 @@ from .part.sample_write import explicit_views
 from .manifest.schema import normalize_provenance
 from .paths import dataset_ready_path
 
-DATASET_WRITER_PICKLE_VERSION = 2
+DATASET_WRITER_PICKLE_VERSION = 3
 
 _DATASET_WRITER_PICKLE_FIELDS = frozenset(
     {
@@ -33,9 +35,13 @@ _DATASET_WRITER_PICKLE_FIELDS = frozenset(
         "num_shards",
         "num_workers",
         "prefetch_factor",
+        "permissions",
     }
 )
-_DATASET_WRITER_PICKLE_V1_FIELDS = _DATASET_WRITER_PICKLE_FIELDS - {
+_DATASET_WRITER_PICKLE_V2_FIELDS = _DATASET_WRITER_PICKLE_FIELDS - {
+    "permissions"
+}
+_DATASET_WRITER_PICKLE_V1_FIELDS = _DATASET_WRITER_PICKLE_V2_FIELDS - {
     "max_shard_bytes"
 }
 _DATASET_WRITER_LEGACY_REQUIRED_FIELDS = frozenset(
@@ -58,6 +64,7 @@ class DatasetWriter:
     num_shards: int = 1
     num_workers: int = 0
     prefetch_factor: int | None = None
+    permissions: WritePermissions | None = None
 
     def __post_init__(self) -> None:
         self.output_dir = Path(self.output_dir)
@@ -79,6 +86,7 @@ class DatasetWriter:
             "prefetch_factor",
             self.prefetch_factor,
         )
+        self.permissions = validate_permissions(self.permissions)
 
     def __getstate__(self) -> dict[str, Any]:
         return {
@@ -93,6 +101,7 @@ class DatasetWriter:
             "num_shards": self.num_shards,
             "num_workers": self.num_workers,
             "prefetch_factor": self.prefetch_factor,
+            "permissions": self.permissions,
         }
 
     def __setstate__(self, state: object) -> None:
@@ -101,6 +110,8 @@ class DatasetWriter:
             values = _migrate_dataset_writer_pickle_v0(values)
         elif version == 1:
             values = _migrate_dataset_writer_pickle_v1(values)
+        elif version == 2:
+            values = _migrate_dataset_writer_pickle_v2(values)
         else:
             validate_pickle_fields(
                 values,
@@ -119,6 +130,7 @@ class DatasetWriter:
             num_shards=values["num_shards"],
             num_workers=values["num_workers"],
             prefetch_factor=values["prefetch_factor"],
+            permissions=values["permissions"],
         )
         self.__dict__.clear()
         self.__dict__.update(restored.__dict__)
@@ -128,6 +140,15 @@ class DatasetWriter:
         samples: Iterable[Sample] | None = None,
         *,
         dataset_factory: DatasetFactory | None = None,
+    ) -> Path:
+        with use_permissions(self.permissions):
+            return self._write(samples, dataset_factory=dataset_factory)
+
+    def _write(
+        self,
+        samples: Iterable[Sample] | None,
+        *,
+        dataset_factory: DatasetFactory | None,
     ) -> Path:
         if dataset_factory is None:
             if samples is None:
@@ -158,6 +179,7 @@ class DatasetWriter:
             prefetch_factor=self.prefetch_factor,
             provenance=provenance,
             dataset_factory=dataset_factory,
+            permissions=self.permissions,
         )
 
     def _write_single(self, samples: Any) -> Path:
@@ -179,7 +201,7 @@ class DatasetWriter:
             provenance=provenance,
         )
         write_payload_groups(root, written_views, sample_count)
-        dataset_ready_path(root).touch()
+        touch(dataset_ready_path(root))
         return root
 
     def _metadata(self) -> tuple[str, Mapping[str, str]]:
@@ -203,6 +225,7 @@ def _migrate_dataset_writer_pickle_v0(
     values.setdefault("num_workers", 0)
     values.setdefault("prefetch_factor", None)
     values.setdefault("max_shard_bytes", None)
+    values.setdefault("permissions", None)
     return values
 
 
@@ -214,18 +237,29 @@ def _migrate_dataset_writer_pickle_v1(
         kind="DatasetWriter",
         required=_DATASET_WRITER_PICKLE_V1_FIELDS,
     )
-    return {**state, "max_shard_bytes": None}
+    return {**state, "max_shard_bytes": None, "permissions": None}
+
+
+def _migrate_dataset_writer_pickle_v2(
+    state: dict[str, Any],
+) -> dict[str, Any]:
+    validate_pickle_fields(
+        state,
+        kind="DatasetWriter",
+        required=_DATASET_WRITER_PICKLE_V2_FIELDS,
+    )
+    return {**state, "permissions": None}
 
 
 def _dataset_writer_pickle_state(state: object) -> tuple[int, dict[str, Any]]:
     if (
         isinstance(state, dict)
         and type(state.get("pickle_schema_version")) is int
-        and state.get("pickle_schema_version") == 1
+        and state.get("pickle_schema_version") in {1, 2}
     ):
         values = dict(state)
-        values.pop("pickle_schema_version")
-        return 1, values
+        version = values.pop("pickle_schema_version")
+        return version, values
     legacy, values = decode_pickle_state(
         state,
         kind="DatasetWriter",

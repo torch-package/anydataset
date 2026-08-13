@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import pickle
 import shutil
+import stat
 import tempfile
 import unittest
 from dataclasses import dataclass, replace
@@ -15,6 +16,7 @@ import anydataset.store.payload.groups as payload_groups_module
 import torch
 
 from anydataset import AnyDataset, Source, Spec
+from anydataset.permissions import WritePermissions
 from anydataset.types import (
     AudioItem,
     AudioMeta,
@@ -582,6 +584,62 @@ class StoreSourceTest(unittest.TestCase):
             self.assertEqual(file_view.read_bytes(), b"RIFF-data")
             self.assertEqual(cached, file_view)
 
+    def test_file_view_cache_permissions_survive_store_dataset_pickle(self):
+        permissions = WritePermissions(file=0o640, directory=0o750)
+        umask = 0o077
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            source = root / "source.wav"
+            source.write_bytes(b"RIFF-data")
+            output = root / "dataset"
+            DatasetWriter(output, dataset_id="file-audio").write(
+                [_audio_sample(file=str(source), sample_rate=16000)]
+            )
+            previous_umask = os.umask(umask)
+            dataset = restored = None
+            try:
+                wrapper = AnyDataset.from_store(
+                    output,
+                    cache_permissions=permissions,
+                )
+                dataset = wrapper.prepare()
+                restored = pickle.loads(pickle.dumps(dataset))
+                cached = Path(
+                    restored[0][Role.DEFAULT, Modality.AUDIO].views[AudioView.FILE]
+                )
+
+                self.assertEqual(dataset._cache_permissions, permissions)
+                self.assertEqual(restored._cache_permissions, permissions)
+                self.assertEqual(cached.read_bytes(), b"RIFF-data")
+                self.assertEqual(
+                    stat.S_IMODE(cached.stat().st_mode), permissions.file & ~umask
+                )
+                lease = restored._file_lease
+                self.assertIsNotNone(lease)
+                assert lease is not None
+                self.assertEqual(lease.cache_permissions, permissions)
+                self.assertEqual(
+                    stat.S_IMODE(lease.lock_path.stat().st_mode),
+                    permissions.file & ~umask,
+                )
+                self.assertEqual(
+                    stat.S_IMODE(lease.lock_path.parent.stat().st_mode),
+                    permissions.directory & ~umask,
+                )
+                for path in (lease.cache_path, *lease.cache_path.rglob("*")):
+                    if not path.is_dir():
+                        continue
+                    self.assertEqual(
+                        stat.S_IMODE(path.stat().st_mode),
+                        permissions.directory & ~umask,
+                    )
+            finally:
+                if restored is not None:
+                    restored.close()
+                if dataset is not None:
+                    dataset.close()
+                os.umask(previous_umask)
+
     def test_file_view_bytes_mode_avoids_cache_and_lease(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
@@ -849,6 +907,7 @@ class StoreSourceTest(unittest.TestCase):
             dataset_state.pop("_resource_state")
             dataset_state.pop("_unsafe_pickle_payloads")
             dataset_state.pop("_file_mode")
+            dataset_state.pop("_cache_permissions")
             dataset_state["samples"] = samples
             dataset_state["views"] = views
             restored = StoreDataset.__new__(StoreDataset)
@@ -878,7 +937,7 @@ class StoreSourceTest(unittest.TestCase):
 
             state = dataset.__getstate__()
 
-            self.assertEqual(state["pickle_schema_version"], 2)
+            self.assertEqual(state["pickle_schema_version"], 4)
             self.assertEqual(
                 set(state),
                 {
@@ -894,6 +953,8 @@ class StoreSourceTest(unittest.TestCase):
                     "_payload_group_cache",
                     "_manifest_cache",
                     "_resource_state",
+                    "_resources",
+                    "_cache_permissions",
                 },
             )
             dataset.close()
@@ -931,6 +992,7 @@ class StoreSourceTest(unittest.TestCase):
             state = dataset.__getstate__()
             state["pickle_schema_version"] = 1
             state.pop("_file_mode")
+            state.pop("_cache_permissions")
             restored = StoreDataset.__new__(StoreDataset)
 
             restored.__setstate__(state)
@@ -979,7 +1041,7 @@ class StoreSourceTest(unittest.TestCase):
             state = dataset.__getstate__()
             restored = StoreDataset.__new__(StoreDataset)
 
-            for version in (0, 3):
+            for version in (0, 5):
                 with self.subTest(version=version):
                     state["pickle_schema_version"] = version
                     with self.assertRaisesRegex(
@@ -1109,11 +1171,11 @@ class StoreSourceTest(unittest.TestCase):
             )
             dataset = AnyDataset(Spec(source=Source.STORE, path=str(output)))
 
-            loader = dataset.dataloader(
-                costs=None,
-                max_batch_memory=3,
-                max_batch_samples=3,
-                collate_fn=_sample_indexes,
+            loader = (
+                dataset.loading()
+                .batching(batch_size=3, max_batch_samples=3)
+                .runtime(collate_fn=_sample_indexes)
+                .build()
             )
 
             self.assertEqual(list(loader), [[0, 1], [2, 3], [4]])
@@ -1132,13 +1194,16 @@ class StoreSourceTest(unittest.TestCase):
                 ]
             )
             dataset = AnyDataset(Spec(source=Source.STORE, path=str(output)))
-            loader = dataset.dataloader(
-                costs=None,
-                max_batch_memory=2,
-                max_batch_samples=2,
-                shuffle=True,
-                seed=13,
-                collate_fn=_sample_indexes,
+            loader = (
+                dataset.loading()
+                .batching(
+                    batch_size=2,
+                    max_batch_samples=2,
+                    shuffle=True,
+                    seed=13,
+                )
+                .runtime(collate_fn=_sample_indexes)
+                .build()
             )
             store = dataset.dataset
             view = (Role.DEFAULT, Modality.AUDIO, AudioView.WAVEFORM)
@@ -1535,10 +1600,11 @@ class StoreSourceTest(unittest.TestCase):
             dataset = read_store_dataset(output)
 
             with self.assertRaisesRegex(ValueError, "owns loader kwargs"):
-                dataset.dataloader(
-                    costs=None,
-                    max_batch_memory=1,
-                    batch_size=1,
+                (
+                    dataset.loading()
+                    .batching(batch_size=1)
+                    .runtime(batch_size=1)
+                    .build()
                 )
 
     def test_reader_discovers_all_views_without_preloading_indexes(self):
@@ -1875,6 +1941,42 @@ class StoreSourceTest(unittest.TestCase):
 
             self.assertEqual(read_index.call_count, 1)
 
+    def test_reader_applies_cache_permissions_to_validation_files(self):
+        permissions = WritePermissions(file=0o640, directory=0o750)
+        umask = 0o077
+        with tempfile.TemporaryDirectory() as tmpdir:
+            output = Path(tmpdir) / "dataset"
+            DatasetWriter(output, dataset_id="toy-audio").write(
+                [_audio_sample(waveform=torch.tensor([[1.0]]))]
+            )
+            previous_umask = os.umask(umask)
+            try:
+                dataset = read_store_dataset(
+                    output,
+                    cache_permissions=permissions,
+                )
+                dataset.close()
+            finally:
+                os.umask(previous_umask)
+
+            validation = (
+                Path(os.environ["ANYDATASET_HOME"])
+                / "cache"
+                / "store-validation"
+            )
+            paths = (validation, *validation.rglob("*"))
+            self.assertTrue(any(path.suffix == ".ready" for path in paths))
+            self.assertTrue(any(path.name.endswith(".ready.lock") for path in paths))
+            for path in paths:
+                requested = (
+                    permissions.directory if path.is_dir() else permissions.file
+                )
+                self.assertEqual(
+                    stat.S_IMODE(path.stat().st_mode),
+                    requested & ~umask,
+                    str(path),
+                )
+
     def test_reader_revalidates_rewritten_sample_manifest(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             output = Path(tmpdir) / "dataset"
@@ -2044,6 +2146,7 @@ def _empty_pickle_state(_instance):
 def _legacy_store_dataset_pickle_state(instance):
     state = dict(instance.__dict__)
     state.pop("_file_mode")
+    state.pop("_cache_permissions")
     return state
 
 

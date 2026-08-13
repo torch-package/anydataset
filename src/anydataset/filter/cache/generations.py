@@ -17,7 +17,9 @@ from pathlib import Path
 from typing import IO, Any, TypeVar
 
 from ..._io.atomic import replace_dir
-from ...cache import FileLock
+from ..._io.files import atomic_write_text
+from ..._io.permissions import create_file, use_permissions
+from ...permissions import WritePermissions
 from ...store.jsonio import read_json, write_json
 
 ValueT = TypeVar("ValueT")
@@ -27,8 +29,6 @@ _GENERATIONS_DIR = "generations"
 _LEASE_FILE = ".lease"
 _RETAIN_FILE = ".retained"
 _POINTER_SCHEMA_VERSION = 1
-_LOCK_TIMEOUT = 3600.0
-_LOCK_POLL = 0.2
 
 
 class GenerationUnavailable(RuntimeError):
@@ -69,24 +69,27 @@ class FilterGeneration:
 def create_filter_generation(
     path: Path,
     write: Callable[[Path], ValueT],
+    *,
+    permissions: WritePermissions | None,
 ) -> FilterGeneration:
     root = filter_cache_root(path)
     generation = root / _GENERATIONS_DIR / uuid.uuid4().hex
 
     def write_generation(tmp: Path) -> ValueT:
         result = write(tmp)
-        (tmp / _LEASE_FILE).write_text("filter generation lease\n", encoding="utf-8")
+        create_file(tmp / _LEASE_FILE, "filter generation lease\n")
         return result
 
-    replace_dir(generation, write_generation)
-    write_json(
-        root / _CURRENT_FILE,
-        {
-            "schema_version": _POINTER_SCHEMA_VERSION,
-            "generation": generation.name,
-        },
-    )
-    return lease_filter_generation(generation)
+    with use_permissions(permissions):
+        replace_dir(generation, write_generation)
+        write_json(
+            root / _CURRENT_FILE,
+            {
+                "schema_version": _POINTER_SCHEMA_VERSION,
+                "generation": generation.name,
+            },
+        )
+        return lease_filter_generation(generation)
 
 
 def current_filter_generation(path: Path) -> Path:
@@ -151,7 +154,11 @@ def lease_filter_generation(path: Path) -> FilterGeneration:
     return FilterGeneration(path=generation, lease=lease)
 
 
-def retain_filter_generation(path: Path) -> None:
+def retain_filter_generation(
+    path: Path,
+    *,
+    permissions: WritePermissions | None,
+) -> None:
     """Keep an immutable generation referenced by an append-only decision catalog."""
 
     generation = Path(path)
@@ -159,21 +166,11 @@ def retain_filter_generation(path: Path) -> None:
         raise GenerationUnavailable(
             f"Filter cache generation is no longer available: {generation}."
         )
-    (generation / _RETAIN_FILE).write_text(
-        "retained by decision catalog\n",
-        encoding="utf-8",
-    )
-
-
-def cleanup_filter_generations(path: str | Path) -> tuple[Path, ...]:
-    """Remove unleased non-current generations and return their paths."""
-    root = filter_cache_root(Path(path))
-    with FileLock(
-        filter_generation_lock_path(root),
-        wait_timeout=_LOCK_TIMEOUT,
-        poll_interval=_LOCK_POLL,
-    ):
-        return cleanup_filter_generations_locked(root)
+    with use_permissions(permissions):
+        atomic_write_text(
+            generation / _RETAIN_FILE,
+            "retained by decision catalog\n",
+        )
 
 
 def cleanup_filter_generations_locked(path: Path) -> tuple[Path, ...]:

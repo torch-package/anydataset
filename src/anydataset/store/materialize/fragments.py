@@ -12,6 +12,8 @@ from ..._runtime.progress import Progress, ProgressWriter, put_progress
 from ..._runtime.resume import index_batch_id
 from ..._runtime.write_pipeline import BackgroundWriteSink
 from ..._validation import non_negative_int
+from ..._io.permissions import use_permissions
+from ...permissions import WritePermissions
 from ...types.item import Sample
 from .batch import validate_batch_outputs
 from .types import MaterializerProvider
@@ -51,6 +53,7 @@ class FragmentBatchConfig:
     write_workers: int
     write_prefetch: int | None
     writer_start_method: StartMethod
+    permissions: WritePermissions | None = None
 
 
 @dataclass
@@ -188,6 +191,7 @@ class FragmentOutputSink:
             max_shard_bytes=self.config.max_shard_bytes,
             indexes=indexes,
             samples=samples,
+            permissions=self.config.permissions,
         )
         self._background.submit(job)
         del self._pending_outputs[:count]
@@ -366,19 +370,21 @@ class FragmentWriteJob:
     max_shard_bytes: int | None
     indexes: tuple[int, ...]
     samples: tuple[SampleRecord, ...]
+    permissions: WritePermissions | None
 
 
 def write_fragment(job: FragmentWriteJob) -> None:
-    fragment_id = index_batch_id(job.indexes)
-    DatasetFragmentWriter(
-        job.fragments_dir / fragment_id,
-        dataset_id=job.dataset_id,
-        split=job.split,
-        fragment_id=fragment_id,
-        provenance=job.provenance,
-        max_shard_samples=job.max_shard_samples,
-        max_shard_bytes=job.max_shard_bytes,
-    ).write(job.samples)
+    with use_permissions(job.permissions):
+        fragment_id = index_batch_id(job.indexes)
+        DatasetFragmentWriter(
+            job.fragments_dir / fragment_id,
+            dataset_id=job.dataset_id,
+            split=job.split,
+            fragment_id=fragment_id,
+            provenance=job.provenance,
+            max_shard_samples=job.max_shard_samples,
+            max_shard_bytes=job.max_shard_bytes,
+        ).write(job.samples)
 
 
 def put_stage_progress(
