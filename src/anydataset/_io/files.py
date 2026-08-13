@@ -25,7 +25,7 @@ def atomic_write_bytes(
     tmp = target.parent / f".{target.name}.{uuid.uuid4().hex}.tmp"
     created = False
     try:
-        fd = create_file_descriptor(tmp, default_mode=0o600)
+        fd = create_file_descriptor(tmp, default_mode=file_mode)
         created = True
         with os.fdopen(fd, "wb") as file:
             file.write(data)
