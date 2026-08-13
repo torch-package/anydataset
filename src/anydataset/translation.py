@@ -220,6 +220,7 @@ class _MachineTranslationConfig:
     dataset_id: str
     provider_factory: TranslationProviderFactory = field(repr=False)
     provider_id: str
+    output_file_mode: int
     options: _MaterializerOptions
 
 
@@ -802,6 +803,7 @@ class MachineTranslation:
         write_json(
             self._config.output_dir / _CATALOG_FILENAME,
             _catalog_value(catalog),
+            file_mode=self._config.output_file_mode,
         )
 
 
@@ -822,6 +824,7 @@ def machine_translation(
     prefetch_factor: int | None = None,
     write_workers: int = 1,
     write_prefetch: int | None = None,
+    output_file_mode: int = 0o666,
     runtime: Runtime | None = None,
 ) -> MachineTranslation:
     """Configure an append-only collection of translation sources."""
@@ -830,6 +833,10 @@ def machine_translation(
         raise TypeError("provider_factory must be a TranslationProviderFactory.")
     if cost_batching is not None and not isinstance(cost_batching, CostBatching):
         raise TypeError("cost_batching must be CostBatching or None.")
+    if type(output_file_mode) is not int:
+        raise TypeError("output_file_mode must be an integer.")
+    if output_file_mode < 0 or output_file_mode > 0o7777:
+        raise ValueError("output_file_mode must be between 0 and 0o7777.")
     output = Path(output_dir).expanduser()
     logical_id = output.name or "machine-translation"
     if dataset_id is not None:
@@ -840,6 +847,7 @@ def machine_translation(
         dataset_id=logical_id,
         provider_factory=provider_factory,
         provider_id=_semantic_id("provider_id", provider_id),
+        output_file_mode=output_file_mode,
         options=_MaterializerOptions(
             split=split,
             max_shard_samples=max_shard_samples,

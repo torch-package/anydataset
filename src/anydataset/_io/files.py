@@ -15,19 +15,24 @@ def atomic_write_bytes(
     data: bytes,
     *,
     durable: bool = True,
+    file_mode: int = 0o666,
 ) -> None:
+    _validate_file_mode(file_mode)
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
+    fd = -1
     tmp: Path | None = None
     try:
-        with tempfile.NamedTemporaryFile(
-            "wb",
-            delete=False,
+        fd, temporary = tempfile.mkstemp(
             dir=target.parent,
             prefix=f".{target.name}.",
             suffix=".tmp",
-        ) as file:
-            tmp = Path(file.name)
+        )
+        tmp = Path(temporary)
+        os.fchmod(fd, file_mode)
+        file = os.fdopen(fd, "wb")
+        fd = -1
+        with file:
             file.write(data)
             if durable:
                 file.flush()
@@ -36,13 +41,30 @@ def atomic_write_bytes(
         if durable:
             fsync_directory(target.parent)
     except Exception:
-        if tmp is not None and tmp.exists():
-            tmp.unlink()
+        if fd != -1:
+            os.close(fd)
+        if tmp is not None:
+            try:
+                tmp.unlink()
+            except FileNotFoundError:
+                pass
         raise
 
 
-def atomic_write_text(path: str | Path, text: str) -> None:
-    atomic_write_bytes(path, text.encode("utf-8"))
+def atomic_write_text(
+    path: str | Path,
+    text: str,
+    *,
+    file_mode: int = 0o666,
+) -> None:
+    atomic_write_bytes(path, text.encode("utf-8"), file_mode=file_mode)
+
+
+def _validate_file_mode(value: int) -> None:
+    if type(value) is not int:
+        raise TypeError("file_mode must be an integer.")
+    if value < 0 or value > 0o7777:
+        raise ValueError("file_mode must be between 0 and 0o7777.")
 
 
 def stat_fingerprint(stat: os.stat_result) -> StatFingerprint:
