@@ -299,6 +299,11 @@ These paths are intended for users extending anydataset:
   fixed dense prefix from immutable map-style datasets. Dataset-specific
   catalog schemas, generation stages and publication policies remain in the
   owning workspace or downstream project.
+- `anydataset.dataset.NamespacedConcatDataset` composes fixed logical branches
+  while qualifying each `sample_id()` with its branch namespace.
+  `AudioWaveformView` lazily decodes selected canonical `AudioView.FILE` items
+  and preserves the underlying identity, ordering, cost, and lifecycle
+  contracts.
 - `anydataset.dataset.view` exports the `Selection` protocol, `DecisionSet`,
   `StaticSelection`, `SelectionView`, and `UnknownDecisionError`. These types
   describe membership and ordered return-boundary intersection; they do not
