@@ -217,14 +217,14 @@ class StoreSourceTest(unittest.TestCase):
 
     def test_store_file_mode_is_operational_spec_state(self):
         base = Spec(source=Source.STORE, path="/data/store")
-        in_memory = Spec(
+        extracted = Spec(
             source=Source.STORE,
             path="/data/store",
-            load_options={"file_mode": "bytes"},
+            load_options={"file_mode": "path"},
         )
 
-        self.assertEqual(base.id, in_memory.id)
-        self.assertNotIn("file_mode", in_memory.to_dict()["load_options"])
+        self.assertEqual(base.id, extracted.id)
+        self.assertNotIn("file_mode", extracted.to_dict()["load_options"])
 
     def test_store_dataset_cost_row_is_manifest_entry(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -545,7 +545,11 @@ class StoreSourceTest(unittest.TestCase):
                 [_audio_sample(file=str(source), sample_rate=16000)]
             )
             dataset = AnyDataset(
-                Spec(source=Source.STORE, path=str(output)),
+                Spec(
+                    source=Source.STORE,
+                    path=str(output),
+                    load_options={"file_mode": "path"},
+                ),
             )
             dataset.prepare()
 
@@ -561,7 +565,11 @@ class StoreSourceTest(unittest.TestCase):
                     dataset[0][Role.DEFAULT, Modality.AUDIO].views[AudioView.FILE]
                 )
             cached_dataset = AnyDataset(
-                Spec(source=Source.STORE, path=str(output)),
+                Spec(
+                    source=Source.STORE,
+                    path=str(output),
+                    load_options={"file_mode": "path"},
+                ),
             )
             with mock.patch(
                 "anydataset.store.reader.read_payload_bytes",
@@ -600,6 +608,7 @@ class StoreSourceTest(unittest.TestCase):
             try:
                 wrapper = AnyDataset.from_store(
                     output,
+                    file_mode="path",
                     cache_permissions=permissions,
                 )
                 dataset = wrapper.prepare()
@@ -640,7 +649,7 @@ class StoreSourceTest(unittest.TestCase):
                     dataset.close()
                 os.umask(previous_umask)
 
-    def test_file_view_bytes_mode_avoids_cache_and_lease(self):
+    def test_file_view_defaults_to_bytes_without_cache_or_lease(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
             source = root / "source.flac"
@@ -655,7 +664,7 @@ class StoreSourceTest(unittest.TestCase):
                 "lease_store_files",
                 side_effect=AssertionError("bytes mode acquired a file lease"),
             ):
-                dataset = read_store_dataset(output, file_mode="bytes")
+                dataset = read_store_dataset(output)
                 value = dataset[0][Role.DEFAULT, Modality.AUDIO].views[
                     AudioView.FILE
                 ]
@@ -665,7 +674,7 @@ class StoreSourceTest(unittest.TestCase):
             self.assertFalse(files_dir(output).exists())
             dataset.close()
 
-    def test_store_source_and_from_store_support_file_bytes(self):
+    def test_store_source_and_from_store_default_to_file_bytes(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
             source = root / "source.ogg"
@@ -676,13 +685,9 @@ class StoreSourceTest(unittest.TestCase):
             )
 
             direct = AnyDataset(
-                Spec(
-                    source=Source.STORE,
-                    path=str(output),
-                    load_options={"file_mode": "bytes"},
-                )
+                Spec(source=Source.STORE, path=str(output))
             )
-            from_store = AnyDataset.from_store(output, file_mode="bytes")
+            from_store = AnyDataset.from_store(output)
 
             self.assertEqual(
                 direct[0][Role.DEFAULT, Modality.AUDIO].views[AudioView.FILE],
@@ -692,7 +697,51 @@ class StoreSourceTest(unittest.TestCase):
                 from_store[0][Role.DEFAULT, Modality.AUDIO].views[AudioView.FILE],
                 FileBytes(b"OggS-data", ".ogg"),
             )
-            self.assertEqual(from_store.spec.load_options["file_mode"], "bytes")
+            self.assertNotIn("file_mode", from_store.spec.load_options)
+
+    def test_default_file_bytes_read_works_with_read_only_cache_home(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            source = root / "source.flac"
+            source.write_bytes(b"fLaC-data")
+            output = root / "dataset"
+            DatasetWriter(output, dataset_id="file-audio").write(
+                [_audio_sample(file=str(source), sample_rate=16000)]
+            )
+            home = root / "read-only-home"
+            home.mkdir()
+            home.chmod(0o500)
+            try:
+                with mock.patch.dict(
+                    "os.environ",
+                    {"ANYDATASET_HOME": str(home)},
+                ):
+                    dataset = AnyDataset.from_store(output)
+                    value = dataset[0][Role.DEFAULT, Modality.AUDIO].views[
+                        AudioView.FILE
+                    ]
+            finally:
+                home.chmod(0o700)
+
+            self.assertEqual(value, FileBytes(b"fLaC-data", ".flac"))
+            self.assertEqual(tuple(home.iterdir()), ())
+
+    def test_explicit_file_path_mode_does_not_fall_back_to_bytes(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            source = root / "source.wav"
+            source.write_bytes(b"RIFF-data")
+            output = root / "dataset"
+            DatasetWriter(output, dataset_id="file-audio").write(
+                [_audio_sample(file=str(source), sample_rate=16000)]
+            )
+
+            with mock.patch.object(
+                store_reader,
+                "lease_store_files",
+                side_effect=PermissionError("read-only extraction cache"),
+            ), self.assertRaisesRegex(PermissionError, "read-only extraction cache"):
+                read_store_dataset(output, file_mode="path")
 
     def test_read_store_dataset_validates_file_mode(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -713,7 +762,7 @@ class StoreSourceTest(unittest.TestCase):
             DatasetWriter(output, dataset_id="file-audio").write(
                 [_audio_sample(file=str(source), sample_rate=16000)]
             )
-            dataset = read_store_dataset(output)
+            dataset = read_store_dataset(output, file_mode="path")
             ref = (Role.DEFAULT, Modality.AUDIO)
             cached = Path(dataset[0][ref].views[AudioView.FILE])
             cached.unlink()
@@ -746,7 +795,7 @@ class StoreSourceTest(unittest.TestCase):
 
             output.chmod(0o555)
             try:
-                sample = read_store_dataset(output)[0]
+                sample = read_store_dataset(output, file_mode="path")[0]
             finally:
                 output.chmod(0o755)
 
@@ -771,7 +820,7 @@ class StoreSourceTest(unittest.TestCase):
                 [_audio_sample(file=str(source), sample_rate=16000)]
             )
             first = Path(
-                read_store_dataset(output)[0][Role.DEFAULT, Modality.AUDIO].views[
+                read_store_dataset(output, file_mode="path")[0][Role.DEFAULT, Modality.AUDIO].views[
                     AudioView.FILE
                 ]
             )
@@ -782,7 +831,7 @@ class StoreSourceTest(unittest.TestCase):
                 [_audio_sample(file=str(source), sample_rate=16000)]
             )
             second = Path(
-                read_store_dataset(output)[0][Role.DEFAULT, Modality.AUDIO].views[
+                read_store_dataset(output, file_mode="path")[0][Role.DEFAULT, Modality.AUDIO].views[
                     AudioView.FILE
                 ]
             )
@@ -800,7 +849,7 @@ class StoreSourceTest(unittest.TestCase):
             DatasetWriter(output, dataset_id="rebuilt-file").write(
                 [_audio_sample(file=str(source), sample_rate=16000)]
             )
-            old_dataset = read_store_dataset(output)
+            old_dataset = read_store_dataset(output, file_mode="path")
             ref = (Role.DEFAULT, Modality.AUDIO)
             old_cache = Path(old_dataset[0][ref].views[AudioView.FILE])
 
@@ -811,7 +860,7 @@ class StoreSourceTest(unittest.TestCase):
             )
             old_cache.unlink()
             refreshed = Path(old_dataset[0][ref].views[AudioView.FILE])
-            new_dataset = read_store_dataset(output)
+            new_dataset = read_store_dataset(output, file_mode="path")
             reused = Path(new_dataset[0][ref].views[AudioView.FILE])
 
             self.assertEqual(refreshed.read_bytes(), b"NEW-CONTENT")
@@ -968,7 +1017,7 @@ class StoreSourceTest(unittest.TestCase):
             DatasetWriter(output, dataset_id="file-audio").write(
                 [_audio_sample(file=str(source), sample_rate=16000)]
             )
-            dataset = read_store_dataset(output, file_mode="bytes")
+            dataset = read_store_dataset(output)
 
             restored = pickle.loads(pickle.dumps(dataset))
             try:
@@ -1940,6 +1989,25 @@ class StoreSourceTest(unittest.TestCase):
                     read_store_dataset(output)
 
             self.assertEqual(read_index.call_count, 1)
+
+    def test_default_reader_does_not_create_anydataset_home(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            output = root / "dataset"
+            DatasetWriter(output, dataset_id="toy-audio").write(
+                [_audio_sample(waveform=torch.tensor([[1.0]]))]
+            )
+            home = root / "missing-anydataset-home"
+
+            with mock.patch.dict(
+                "os.environ",
+                {"ANYDATASET_HOME": str(home)},
+            ):
+                dataset = read_store_dataset(output)
+                self.assertEqual(len(dataset), 1)
+                dataset.close()
+
+            self.assertFalse(home.exists())
 
     def test_reader_applies_cache_permissions_to_validation_files(self):
         permissions = WritePermissions(file=0o640, directory=0o750)

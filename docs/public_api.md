@@ -40,6 +40,8 @@ Use these paths for application code:
   contracts, blocking selection, and online reject / replace filtering.
 - `anydataset.store`: canonical store writing; permission-bound view, modality,
   and complete-sample materialization bindings and provider protocols; scalar and batch transform types;
+  read-only `inspect_store(...)` / `StoreInfo` metadata inspection without
+  exposing private manifest readers;
   transactional item-metadata patches bound to sample identity;
   materialization status and the fixed-prefix segment-backed map-style datasets
   returned by a READ binding's `open()`;
@@ -63,6 +65,19 @@ Use these paths for application code:
 - `anydataset.quality`: quality rule-building utilities for text,
   translation, and speech filters.
 
+Inspect a published canonical store without opening its sample payloads:
+
+```python
+from anydataset.store import inspect_store
+
+info = inspect_store("/data/canonical-store")
+print(info.dataset_id, info.sample_count, info.views)
+```
+
+`inspect_store(...)` accepts only sealed canonical stores. Legacy stores are
+rejected by default and require an explicit `legacy_policy="warn"` or
+`legacy_policy="allow"` opt-in.
+
 Built-in presets are map-style and are constructed through
 `AnyDataset.preset()`. `IterableAnyDataset` is constructed directly for custom
 streaming sources; it does not expose a preset constructor.
@@ -84,8 +99,8 @@ The two public keywords have distinct ownership boundaries:
   `FilterRule.apply()` / `bind()`, `machine_translation()`, and write-producing
   store maintenance functions (`migrate_store()`, `patch_item_metadata()`, and
   `rebuild_store_payload_indexes()`).
-- `cache_permissions=` controls persistent support files created while reading
-  or preparing data. It is accepted by dataset constructors, materialization
+- `cache_permissions=` explicitly enables and controls persistent support files
+  created while reading or preparing data. It is accepted by dataset constructors, materialization
   bindings/materializers, `machine_translation()`, read-backed maintenance
   functions, `lease_store_files()`, and `cleanup_store_files()`.
 
@@ -113,10 +128,18 @@ paths, including source stores and parent directories, are not chmodded merely
 because an operation selects a permission policy.
 
 `cache_permissions` is an operational setting and does not enter preset load
-options, `Spec.id`, provenance, or cache identity. Its scope is limited to files
-anydataset creates while preparing or reading a source: source metadata and
-locks, converted tabular Parquet, store-validation markers, extracted
-`AudioView.FILE` payloads, and their leases/locks. It does not control caches
+options, `Spec.id`, provenance, or cache identity. Canonical store readers with
+`cache_permissions=None` validate the sample manifest in process memory and do
+not create a persistent marker or lock. Supplying `cache_permissions` opts into
+the persistent validation marker. Source preparation still uses source metadata,
+locks, and converted tabular Parquet as required by that source.
+
+Canonical store `AudioView.FILE` values default to `FileBytes`, which reads the
+archive without an extraction cache or lease. `file_mode="path"` explicitly
+requests a filesystem path and therefore creates an extracted payload cache and
+lease under `ANYDATASET_HOME`; cache write or permission failures are exposed
+rather than falling back to bytes. `cache_permissions` controls those explicitly
+requested artifacts. It does not control caches
 managed internally by `datasets` or `huggingface_hub`, writes performed
 independently by a custom source or provider, or structured runtime logs.
 
@@ -270,12 +293,11 @@ Application and workspace descriptors use `MaterializedViewBinding`,
 `MaterializedSampleBinding`, or `MaterializedModalityBinding` and declare their permission role explicitly with
 `MaterializedViewAccess.READ` or `MaterializedViewAccess.WRITE`. Read bindings
 have no provider factory and expose fixed/live readers; write bindings require
-one and expose production. Both may inspect `status()` under their own lease.
-The access role is independent of fixed versus growing visibility. Read leases
-are shared for the returned reader lifetime, write leases serialize write-role
-sessions, and the two permission channels remain compatible so
-`open_live()` can consume while a producer commits. `access_wait_timeout` and
-`access_poll_interval` make contention behavior explicit.
+one and expose production. READ `open()`, `open_live()`, and `status()` inspect
+published state without creating an access lock. Write leases serialize
+write-role sessions; `access_wait_timeout` and `access_poll_interval` make write
+contention behavior explicit. The producer lock remains the authority that
+serializes physical publication, while readers can consume concurrently.
 
 Both fixed and live committed-prefix readers route catalog entries through lazy
 segment datasets. Physical stores open only when a sample, lineage ID, or cost
@@ -309,8 +331,9 @@ These paths are intended for users extending anydataset:
   describe membership and ordered return-boundary intersection; they do not
   authorize transforms to scan only selected rows.
 
-- `anydataset.dataset.source.DatasetSource` and
-  `anydataset.dataset.source.ShardingSource` define source contracts.
+- `anydataset.dataset.source.DatasetSource`, `DirectDatasetSource`, and
+  `ShardingSource` define source contracts. `DirectDatasetSource.open()` opts an
+  existing-resource source out of the AnyDataset prepare-cache directory.
 - `anydataset.register_source(...)` / `anydataset.dataset.source.register_source(...)`
   register custom physical sources. Their optional `operational_load_options`
   names source-specific load options that do not participate in `Spec.id`.

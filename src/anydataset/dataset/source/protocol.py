@@ -24,6 +24,14 @@ class DatasetSource(Protocol):
 
 
 @runtime_checkable
+class DirectDatasetSource(Protocol):
+    """Source that opens an existing resource without preparation state."""
+
+    def open(self, spec: Spec) -> Any:
+        raise NotImplementedError
+
+
+@runtime_checkable
 class ShardingSource(DatasetSource, Protocol):
     """Source that selects the dense global modulo shard of prepared rows.
 
@@ -46,7 +54,7 @@ class ShardingSource(DatasetSource, Protocol):
 
 
 def _native_shard(
-    source: DatasetSource,
+    source: DatasetSource | DirectDatasetSource,
     dataset: object,
     *,
     num_shards: int,

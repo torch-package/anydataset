@@ -24,6 +24,7 @@ from .binding import (
     ViewMaterializationOptions,
 )
 from .indexes import rebuild_store_payload_indexes
+from .inspection import StoreInfo, inspect_store
 from .metadata import (
     ItemMetadataPatch,
     MetadataMismatch,
@@ -54,8 +55,10 @@ __all__ = [
     "MetadataMismatch",
     "MetadataPatchSummary",
     "StoreFilesInUseError",
+    "StoreInfo",
     "cleanup_store_files",
     "lease_store_files",
+    "inspect_store",
     "migrate_store",
     "patch_item_metadata",
     "ModalityProvider",

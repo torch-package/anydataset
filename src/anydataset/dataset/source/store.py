@@ -21,6 +21,9 @@ class StoreSource:
 
     def prepare(self, spec: Spec, cache_path: Path) -> StoreDataset:
         _ = cache_path
+        return self.open(spec)
+
+    def open(self, spec: Spec) -> StoreDataset:
         _validate_load_options(
             spec,
             ("legacy_policy", "unsafe_pickle_payloads", "file_mode"),
@@ -28,7 +31,7 @@ class StoreSource:
         )
         legacy_policy = spec.load_options.get("legacy_policy", "reject")
         unsafe_pickle_payloads = spec.load_options.get("unsafe_pickle_payloads", False)
-        file_mode = spec.load_options.get("file_mode", "path")
+        file_mode = spec.load_options.get("file_mode", "bytes")
         if type(unsafe_pickle_payloads) is not bool:
             raise TypeError("store unsafe_pickle_payloads load option must be a boolean.")
         dataset = read_store_dataset(

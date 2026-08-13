@@ -126,8 +126,12 @@ must include owner read, write, and search (`0o700`). Materializer and filter
 resumes require the same requested value that created their staging state but
 do not track `umask`; keep the launcher `umask` stable when effective modes
 must remain uniform. Dataset construction uses the separate
-`cache_permissions=` keyword for AnyDataset-owned source metadata, converted
-Parquet, store validation, `AudioView.FILE` extraction, and related locks.
+`cache_permissions=` keyword to opt into persistent AnyDataset-owned support
+files such as source metadata, converted Parquet, and store-validation markers.
+Canonical store reads otherwise keep validation state in process memory and
+default `AudioView.FILE` to `FileBytes`. Filesystem extraction is an explicit
+`file_mode="path"` operation and creates its cache and lease under
+`ANYDATASET_HOME`.
 
 Neither option chmods an existing path merely because a workflow selects it, or
 controls `datasets` / `huggingface_hub` managed caches, files created by custom

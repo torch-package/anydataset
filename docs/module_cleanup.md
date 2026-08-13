@@ -934,13 +934,13 @@ class CustomSource:
 register_source("custom", CustomSource)
 ```
 
-`DatasetSource`, `ShardingSource`, and `register_source` are sufficient to
-define and register third-party physical sources. Exporting every built-in
+`DatasetSource`, `DirectDatasetSource`, `ShardingSource`, and `register_source`
+are sufficient to define and register third-party physical sources. Exporting every built-in
 implementation adds compatibility promises around constructor details and
 module layout without providing a different dataset capability.
 
 The decision is to reduce `anydataset.dataset.source.__all__` to those
-three extension contracts. Built-in implementations remain private registry
+four extension contracts. Built-in implementations remain private registry
 targets in their focused modules and remain independently testable. Built-in
 selection continues through `Source`, `Spec`, and shorthand, so this does not
 remove any physical source category.
@@ -1327,7 +1327,7 @@ coverage. Fixed `open()` results remain ordinary fixed map-style datasets.
 
 ### Public filter support types
 
-Implemented for 2.0: keep the three extension contracts and two
+Implemented for 2.0: keep the three filter extension contracts and two
 predicate value contracts below; remove public `DatasetFactory` and
 `FilterApplyKwargs`.
 

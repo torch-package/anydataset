@@ -76,6 +76,7 @@ def test_source_public_api_boundary() -> None:
         source,
         [
             "DatasetSource",
+            "DirectDatasetSource",
             "ShardingSource",
             "register_source",
         ],
@@ -348,8 +349,10 @@ def test_store_public_api_boundary() -> None:
             "MetadataMismatch",
             "MetadataPatchSummary",
             "StoreFilesInUseError",
+            "StoreInfo",
             "cleanup_store_files",
             "lease_store_files",
+            "inspect_store",
             "migrate_store",
             "patch_item_metadata",
             "ModalityProvider",

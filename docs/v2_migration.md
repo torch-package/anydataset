@@ -22,6 +22,7 @@ public workflow that owns them rather than retaining private paths or handles.
 | --- | --- | --- |
 | `resolve_dataset(...)` | `resolve_spec(...)` | The function returns a physical `Spec`, not a parsed dataset. |
 | Concrete classes from `anydataset.dataset.source` | `Source`, `Spec`, source shorthands, or `register_source(...)` | Concrete built-in source implementations are registry details. |
+| Store `AudioView.FILE` implicitly extracted to a path | Store `AudioView.FILE` returns `FileBytes` by default | Pass `file_mode="path"` only when a downstream API strictly requires a filesystem path and provide a writable `ANYDATASET_HOME`. |
 | `Batch` | `SchemaBatch` | `collate_fn(schema)` still constructs the generic schema-driven batch. |
 | `batch.field_lengths(...)` or public `field_lengths(...)` | `batch.lengths(field)` | Length derivation belongs to `SchemaBatch`. |
 | `dataset.dataloader(...)` | `dataset.loading(...).costs(...).batching(...).runtime(...).build()` | `LoadingPlan` is the only public DataLoader configuration entrance. |
@@ -118,13 +119,31 @@ Import only the source extension contracts:
 
 ```python
 from anydataset import Source, Spec, register_source, resolve_spec
-from anydataset.dataset.source import DatasetSource, ShardingSource
+from anydataset.dataset.source import (
+    DatasetSource,
+    DirectDatasetSource,
+    ShardingSource,
+)
 ```
 
 Use `CommonVoice(languages=...)`; the `language` and `langs` aliases are removed.
 Use `WMT19(source_lang=..., target_lang=...)` and `Fleurs(locale=...)`. Preset-owned
 physical options such as `config_name` cannot be overridden through untyped load
 options; construct a raw `Spec` when intentionally bypassing a preset contract.
+Custom sources that only open an existing resource may implement
+`DirectDatasetSource.open(spec)` to avoid creating a source prepare cache.
+
+## Canonical store read migration
+
+`read_store_dataset(...)`, `AnyDataset.from_store(...)`, and `Source.STORE` now
+default `AudioView.FILE` to `FileBytes`. Default canonical-store reads validate
+the sample manifest in process memory and do not create persistent validation
+markers, extraction caches, or access locks. Supplying `cache_permissions=`
+opts into a reusable persistent validation marker. Supplying
+`file_mode="path"` explicitly requests extraction plus a retained-file lease;
+failure to create that cache is reported and never silently changes the payload
+type. Existing serialized `StoreDataset` readers retain the file mode recorded
+in their pickle state.
 
 ## Release checklist
 

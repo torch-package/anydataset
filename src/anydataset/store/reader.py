@@ -55,6 +55,8 @@ from ._discovery import (
 from ._discovery import read_store_views as read_store_views
 from .payload.archive import PayloadCache, payload_value, read_payload_bytes
 
+
+_VALIDATED_SAMPLE_INDEXES: set[tuple[str, int, _StatFingerprint]] = set()
 _SAMPLE_INDEX_VALIDATION_VERSION = 2
 _SAMPLE_ID_SET_LIMIT = 1_000_000
 STORE_DATASET_PICKLE_VERSION = 4
@@ -123,7 +125,7 @@ class StoreDataset(MapStyleABC):
         repr=False,
     )
     _unsafe_pickle_payloads: bool = field(default=False, compare=False, repr=False)
-    _file_mode: FileMode = field(default="path", compare=False, repr=False)
+    _file_mode: FileMode = field(default="bytes", compare=False, repr=False)
     _cache_permissions: WritePermissions | None = field(
         default=None,
         compare=False,
@@ -465,7 +467,7 @@ def read_store_dataset(
     preload: bool = False,
     legacy_policy: str = "reject",
     unsafe_pickle_payloads: bool = False,
-    file_mode: FileMode = "path",
+    file_mode: FileMode = "bytes",
     cache_permissions: WritePermissions | None = None,
 ) -> StoreDataset:
     permissions = validate_permissions(cache_permissions)
@@ -514,6 +516,7 @@ def _read_store_dataset(
             manifest.sample_count,
             fingerprint,
             cache=manifest_cache,
+            persistent=cache_permissions is not None,
         )
         if stat_fingerprint(samples_path.stat()) != fingerprint:
             raise ValueError("Sample manifest changed while opening store.")
@@ -584,7 +587,21 @@ def _validate_sample_manifest_index(
     fingerprint: _StatFingerprint,
     *,
     cache: ManifestParquetCache | None = None,
+    persistent: bool = False,
 ) -> None:
+    if not persistent:
+        key = (str(root), sample_count, fingerprint)
+        if key in _VALIDATED_SAMPLE_INDEXES:
+            return
+        _validate_sample_manifest_index_locked(
+            root,
+            sample_count,
+            fingerprint,
+            cache=cache,
+            marker=None,
+        )
+        _VALIDATED_SAMPLE_INDEXES.add(key)
+        return
     marker = _sample_index_validation_path(root, sample_count, fingerprint)
     with FileLock(
         marker.with_name(f".{marker.name}.lock"),
@@ -605,10 +622,10 @@ def _validate_sample_manifest_index_locked(
     fingerprint: _StatFingerprint,
     *,
     cache: ManifestParquetCache | None,
-    marker: Path,
+    marker: Path | None,
 ) -> None:
     path = samples_parquet_path(root)
-    if marker.is_file():
+    if marker is not None and marker.is_file():
         return
 
     sample_ids: set[str] | None = (
@@ -662,7 +679,8 @@ def _validate_sample_manifest_index_locked(
         )
     if stat_fingerprint(path.stat()) != fingerprint:
         raise ValueError("Sample manifest changed while validating index.")
-    atomic_write_bytes(marker, b"valid\n")
+    if marker is not None:
+        atomic_write_bytes(marker, b"valid\n")
 
 
 def _sample_index_validation_path(

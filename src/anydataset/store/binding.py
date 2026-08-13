@@ -17,7 +17,6 @@ from ..runtime import Runtime
 from ..permissions import WritePermissions
 from ..types import Role, Schema, View
 from ..types._enum import _StrEnum
-from ._resources import own_materialization_resource
 from .config import DEFAULT_MAX_SHARD_BYTES, DEFAULT_MAX_SHARD_SAMPLES
 from .materialize.materializer import (
     MaterializationStatus,
@@ -175,17 +174,10 @@ class _MaterializedBinding:
         options: ViewMaterializationOptions | None = None,
     ) -> Any:
         self._require(MaterializedViewAccess.READ, "open")
-        lease = self._lease()
-        lease.acquire()
-        try:
-            dataset = self._materializer(options).open(
-                dataset_factory=self.dataset_factory,
-                selection_factory=self.selection_factory,
-            )
-            return own_materialization_resource(dataset, lease)
-        except BaseException:
-            lease.close()
-            raise
+        return self._materializer(options).open(
+            dataset_factory=self.dataset_factory,
+            selection_factory=self.selection_factory,
+        )
 
     def open_live(
         self,
@@ -195,24 +187,21 @@ class _MaterializedBinding:
         poll_interval: float = 0.1,
     ) -> Any:
         self._require(MaterializedViewAccess.READ, "open_live")
-        lease = self._lease()
-        lease.acquire()
-        try:
-            dataset = self._materializer(options).open_live(
-                dataset_factory=self.dataset_factory,
-                selection_factory=self.selection_factory,
-                timeout=timeout,
-                poll_interval=poll_interval,
-            )
-            return own_materialization_resource(dataset, lease)
-        except BaseException:
-            lease.close()
-            raise
+        return self._materializer(options).open_live(
+            dataset_factory=self.dataset_factory,
+            selection_factory=self.selection_factory,
+            timeout=timeout,
+            poll_interval=poll_interval,
+        )
 
     def status(
         self,
         options: ViewMaterializationOptions | None = None,
     ) -> MaterializationStatus:
+        if self.access is MaterializedViewAccess.READ:
+            return self._materializer(options).status(
+                dataset_factory=self.dataset_factory
+            )
         with self._lease():
             return self._materializer(options).status(
                 dataset_factory=self.dataset_factory

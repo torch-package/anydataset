@@ -24,6 +24,10 @@ class HuggingFaceSource:
 
 class HuggingFaceDiskSource:
     def prepare(self, spec: Spec, cache_path: Path) -> Any:
+        _ = cache_path
+        return self.open(spec)
+
+    def open(self, spec: Spec) -> Any:
         return _prepare_hf_disk(spec)
 
     def iter_shard(

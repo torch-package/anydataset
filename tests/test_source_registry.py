@@ -7,6 +7,7 @@ import tempfile
 import subprocess
 import sys
 import unittest
+from unittest import mock
 
 from anydataset import (
     AnyDataset,
@@ -18,11 +19,17 @@ from anydataset import (
 import anydataset.dataset.source as source_module
 from anydataset.dataset.source.registry import create_source, source_exists
 from anydataset.dataset.source.store import StoreSource
+from anydataset.dataset.source import DirectDatasetSource
 
 
 class ListSource:
     def prepare(self, spec: Spec, cache_path: Path):
         return [{"path": spec.path, "cache_path": str(cache_path)}]
+
+
+class DirectListSource:
+    def open(self, spec: Spec):
+        return [{"path": spec.path}]
 
 
 class SourceRegistryTest(unittest.TestCase):
@@ -37,6 +44,22 @@ class SourceRegistryTest(unittest.TestCase):
             metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
 
         self.assertEqual(metadata["source"], "unit_test_list")
+
+    def test_direct_source_opens_without_creating_prepare_cache(self):
+        register_source("unit_test_direct_list", DirectListSource)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            home = Path(tmpdir) / "missing-anydataset-home"
+            with mock.patch.dict(
+                "os.environ",
+                {"ANYDATASET_HOME": str(home)},
+            ):
+                dataset = AnyDataset(
+                    Spec(source="unit_test_direct_list", path="/tmp/custom")
+                )
+
+                self.assertEqual(dataset[0], {"path": "/tmp/custom"})
+            self.assertFalse(home.exists())
+            self.assertIsInstance(dataset.source, DirectDatasetSource)
 
     def test_resolves_registered_source_shorthand(self):
         register_source("unit_test_shorthand", ListSource)
@@ -180,7 +203,10 @@ print("ok")
         source = "unit_test_invalid_factory_result"
         register_source(source, lambda: object())
 
-        with self.assertRaisesRegex(TypeError, "must return a DatasetSource"):
+        with self.assertRaisesRegex(
+            TypeError,
+            "must return a DatasetSource or DirectDatasetSource",
+        ):
             create_source(source)
 
     def test_rejects_invalid_operational_identity_options(self):
@@ -206,11 +232,13 @@ print("ok")
             source_module.__all__,
             [
                 "DatasetSource",
+                "DirectDatasetSource",
                 "ShardingSource",
                 "register_source",
             ],
         )
         self.assertIn("ShardingSource", source_module.__all__)
+        self.assertIn("DirectDatasetSource", source_module.__all__)
         for name in (
             "HuggingFaceDiskSource",
             "HuggingFaceFilesSource",

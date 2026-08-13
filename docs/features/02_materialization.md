@@ -126,9 +126,10 @@ store 默认用 PyTorch safe weights-only 反序列化读 payload，支持 tenso
 字符串。包含自定义 Python 对象的旧 store 必须显式传
 `unsafe_pickle_payloads=True`，且只应从可信来源读取。
 
-`AudioView.FILE` 默认在 path mode 解包到 `$ANYDATASET_HOME/cache/store-files`；读取该
-view 的 reader 持有共享 lease。`file_mode="bytes"` 直接返回保留 suffix 的 `FileBytes`，
-不建解包 cache 也不持 lease。path mode 下需要路径跨 reader 存活时显式
+`AudioView.FILE` 默认直接返回保留 suffix 的 `FileBytes`，不建解包 cache 也不持
+lease。只有显式 `file_mode="path"` 才解包到
+`$ANYDATASET_HOME/cache/store-files`，此时 reader 持有共享 lease；cache 不可写会直接
+报错，不会静默退回 bytes。path mode 下需要路径跨 reader 存活时显式
 `lease_store_files(...)`，再用 `cleanup_store_files(...)` 清理（存在活动 reader 时
 报错）。缓存不做自动容量淘汰。
 
@@ -465,10 +466,9 @@ lease。**方法名语义全局统一**：`open()` 表示固定视图、`open_li
 `access=MaterializedViewAccess.READ` 或 `WRITE`。READ binding 不配置 provider，允许
 `open()` / `open_live()` / `status()`；WRITE binding 必须配置 provider，允许
 `produce()` / `status()`。访问权限与固定/增长可见性正交，错误角色在入口直接抛出。
-所有入口先取得权限 lease 再检查 catalog、resume 或构造资源；多个 READ lease 共享，
-WRITE lease 对其他 WRITE 排他，但 READ 与 WRITE 有意兼容，保证 `open_live()` 与 producer
-可以并行。实际 producer 唯一性仍由 `<root>/.producer.lock` 保证。读取 lease 由返回对象
-持有到 `close()`，并在 pickle/spawn 或 fork 子进程首次访问时重新取得独立所有权。
+READ 入口直接检查已发布状态，不创建 access lock 或父目录，因此可从只读文件系统消费；
+WRITE lease 对其他 WRITE 排他，但不阻塞 `open_live()` 与 producer 并行。实际 producer
+唯一性仍由 `<root>/.producer.lock` 保证。
 
 ### 增长视图语义
 

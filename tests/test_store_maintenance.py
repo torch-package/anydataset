@@ -449,7 +449,7 @@ class StorePayloadIndexMaintenanceTest(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(shard.parent.stat().st_mode), 0o710)
             cache = Path(os.environ["ANYDATASET_HOME"]) / "cache"
             self.assertTrue((cache / "store-validation").is_dir())
-            self.assertTrue((cache / "store-file-leases").is_dir())
+            self.assertFalse((cache / "store-file-leases").exists())
             _assert_tree_modes(self, cache, cache_permissions, umask=0o027)
 
     def test_rebuild_store_payload_indexes_rejects_invalid_permissions_before_io(self):
@@ -891,7 +891,7 @@ class StoreFilesCleanupTest(unittest.TestCase):
                     }
                 ]
             )
-            dataset = read_store_dataset(store)
+            dataset = read_store_dataset(store, file_mode="path")
             retained = Path(
                 dataset[0][Role.DEFAULT, Modality.AUDIO].views[AudioView.FILE]
             )
@@ -914,7 +914,7 @@ class StoreFilesCleanupTest(unittest.TestCase):
             self.assertFalse(retained.exists())
             self.assertFalse(cleanup_store_files(store))
 
-            restored_dataset = read_store_dataset(store)
+            restored_dataset = read_store_dataset(store, file_mode="path")
             restored = Path(
                 restored_dataset[0][Role.DEFAULT, Modality.AUDIO].views[AudioView.FILE]
             )
@@ -936,7 +936,7 @@ class StoreFilesCleanupTest(unittest.TestCase):
                     }
                 ]
             )
-            dataset = read_store_dataset(store)
+            dataset = read_store_dataset(store, file_mode="path")
 
             restored = pickle.loads(pickle.dumps(dataset))
             del dataset
@@ -955,7 +955,7 @@ class StoreFilesCleanupTest(unittest.TestCase):
             root = Path(tmpdir)
             store = root / "store"
             _write_file_store(store, root / "source.wav")
-            dataset = read_store_dataset(store)
+            dataset = read_store_dataset(store, file_mode="path")
             context = multiprocessing.get_context("fork")
             closed = context.Event()
             process = context.Process(
@@ -980,7 +980,7 @@ class StoreFilesCleanupTest(unittest.TestCase):
             root = Path(tmpdir)
             store = root / "store"
             _write_file_store(store, root / "source.wav")
-            dataset = read_store_dataset(store)
+            dataset = read_store_dataset(store, file_mode="path")
             context = multiprocessing.get_context("fork")
             ready = context.Event()
             release = context.Event()
