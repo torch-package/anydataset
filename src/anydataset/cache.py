@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import os
-import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -10,6 +9,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from ._io import locking
+from ._io.files import atomic_write_text
+from ._io.permissions import make_directory, use_permissions, validate_permissions
+from .permissions import WritePermissions
 
 if TYPE_CHECKING:
     from .types import Spec
@@ -34,12 +36,20 @@ class CacheManifest:
 
 
 class CacheManager:
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        cache_permissions: WritePermissions | None = None,
+    ) -> None:
         self.root: Path = _cache_dir()
+        self.cache_permissions = validate_permissions(cache_permissions)
 
     def prepare(self, spec: Spec) -> CacheManifest:
+        with use_permissions(self.cache_permissions):
+            return self._prepare(spec)
+
+    def _prepare(self, spec: Spec) -> CacheManifest:
         cache_path = self._cache_path(spec)
-        cache_path.mkdir(parents=True, exist_ok=True)
+        make_directory(cache_path, parents=True, exist_ok=True)
         metadata_path = cache_path / "metadata.json"
         lock_path = cache_path / ".prepare.lock"
         ready_path = cache_path / ".ready"
@@ -56,18 +66,21 @@ class CacheManager:
         return cache.ready_path.exists()
 
     def mark_ready(self, cache: CacheManifest) -> None:
-        cache.ready_path.write_text("ready\n", encoding="utf-8")
+        with use_permissions(self.cache_permissions):
+            atomic_write_text(cache.ready_path, "ready\n")
 
     @contextmanager
     def prepare_lock(self, cache: CacheManifest) -> Iterator[None]:
-        with locking.FileLock(cache.lock_path):
+        with (
+            use_permissions(self.cache_permissions),
+            locking.FileLock(cache.lock_path),
+        ):
             yield
 
     def _cache_path(self, spec: Spec) -> Path:
         return self.root / "sources" / spec.cache_relpath
 
+
 def _write_json(path: Path, value: Any) -> None:
     payload = json.dumps(value, ensure_ascii=False, indent=2, default=str) + "\n"
-    tmp_path = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-    tmp_path.write_text(payload, encoding="utf-8")
-    tmp_path.replace(path)
+    atomic_write_text(path, payload)

@@ -3,6 +3,7 @@ from __future__ import annotations
 from functools import partial
 
 from ..dataset.abc import AnyDataset
+from ..permissions import WritePermissions
 from ..rowmap import sample_from_row
 from ..types import AudioMeta, AudioView, Lang, Source, Spec, TextMeta, TextView
 from ..types.item import Transforms
@@ -28,6 +29,7 @@ class LibriTTS(AnyDataset):
         repository: str = _DEFAULT_REPOSITORY,
         revision: str | None = None,
         transforms: Transforms | None = None,
+        cache_permissions: WritePermissions | None = None,
     ) -> None:
         super().__init__(
             spec=create_spec(
@@ -45,6 +47,7 @@ class LibriTTS(AnyDataset):
                 text_values={TextMeta.LANG: Lang.EN},
             ),
             transforms=transforms,
+            cache_permissions=cache_permissions,
         )
 
 

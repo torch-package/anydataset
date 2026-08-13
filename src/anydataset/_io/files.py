@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import os
-import tempfile
+import uuid
 from pathlib import Path
+
+from .permissions import create_file_descriptor, make_directory
 
 StatFingerprint = tuple[int, int, int, int, int]
 PortableStatFingerprint = tuple[int, int]
@@ -17,17 +19,13 @@ def atomic_write_bytes(
     durable: bool = True,
 ) -> None:
     target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    tmp: Path | None = None
+    make_directory(target.parent, parents=True, exist_ok=True)
+    tmp = target.parent / f".{target.name}.{uuid.uuid4().hex}.tmp"
+    created = False
     try:
-        with tempfile.NamedTemporaryFile(
-            "wb",
-            delete=False,
-            dir=target.parent,
-            prefix=f".{target.name}.",
-            suffix=".tmp",
-        ) as file:
-            tmp = Path(file.name)
+        fd = create_file_descriptor(tmp, default_mode=0o600)
+        created = True
+        with os.fdopen(fd, "wb") as file:
             file.write(data)
             if durable:
                 file.flush()
@@ -36,7 +34,7 @@ def atomic_write_bytes(
         if durable:
             fsync_directory(target.parent)
     except Exception:
-        if tmp is not None and tmp.exists():
+        if created and tmp.exists():
             tmp.unlink()
         raise
 

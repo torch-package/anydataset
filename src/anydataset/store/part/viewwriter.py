@@ -4,6 +4,7 @@ import tarfile
 from pathlib import Path
 from typing import Any
 
+from ..._io.permissions import create_file, make_directory, touch
 from ...types.item import Modality, Role, View
 from ..manifest.schema import (
     ViewManifestEntry,
@@ -65,7 +66,7 @@ class ViewWriter:
     def close(self) -> None:
         self.close_payload()
         self.manifest.close()
-        view_ready_path(self.root, self.view).touch()
+        touch(view_ready_path(self.root, self.view))
 
     def close_payload(self) -> None:
         if not self.closed:
@@ -106,7 +107,8 @@ class ViewWriter:
 
     def _open_shard(self, shard: str) -> tarfile.TarFile:
         path = view_shard_path(self.root, self.view, shard)
-        path.parent.mkdir(parents=True, exist_ok=True)
+        make_directory(path.parent, parents=True, exist_ok=True)
+        create_file(path)
         return tarfile.open(path, "w")
 
 

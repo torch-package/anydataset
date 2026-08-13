@@ -15,6 +15,7 @@ import anydataset.presets as presets
 import anydataset.runtime as runtime
 import anydataset.store as store
 import anydataset.types as any_types
+import pytest
 
 
 def _assert_public_all(
@@ -359,6 +360,7 @@ def test_store_public_api_boundary() -> None:
             "ViewMaterializationOptions",
             "ViewProvider",
             "ViewTransform",
+            "WritePermissions",
         ],
     )
     _assert_not_exported(
@@ -381,6 +383,31 @@ def test_store_public_api_boundary() -> None:
             "ViewMaterializer",
         ],
     )
+
+
+def test_store_write_permissions_contract() -> None:
+    permissions = store.WritePermissions(file=0o640, directory=0o2750)
+
+    assert permissions.file == 0o640
+    assert permissions.directory == 0o2750
+    assert permissions.to_dict() == {"file": 0o640, "directory": 0o2750}
+
+
+@pytest.mark.parametrize("file_mode", (0o000, 0o200, 0o400, 0o500))
+def test_store_write_permissions_require_owner_read_write(file_mode: int) -> None:
+    with pytest.raises(ValueError, match="file must include owner permissions 0o600"):
+        store.WritePermissions(file=file_mode, directory=0o700)
+
+
+@pytest.mark.parametrize("directory_mode", (0o000, 0o100, 0o300, 0o500, 0o600))
+def test_store_write_permissions_require_owner_directory_access(
+    directory_mode: int,
+) -> None:
+    with pytest.raises(
+        ValueError,
+        match="directory must include owner permissions 0o700",
+    ):
+        store.WritePermissions(file=0o600, directory=directory_mode)
 
 
 def test_provider_public_api_boundary() -> None:

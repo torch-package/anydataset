@@ -6,6 +6,8 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
+from .permissions import create_file, make_directory
+
 
 ParquetSchema = tuple[tuple[str, str], ...]
 
@@ -19,11 +21,12 @@ class ParquetRowWriter:
     ) -> None:
         pa, pq = pyarrow()
         path = Path(path)
-        path.parent.mkdir(parents=True, exist_ok=True)
+        make_directory(path.parent, parents=True, exist_ok=True)
         self.pa = pa
         self.pq = pq
         self.path = path
         self.tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+        create_file(self.tmp)
         self.schema = parquet_schema(pa, schema)
         self.encode = encode
         self.writer = pq.ParquetWriter(self.tmp, self.schema)
@@ -78,7 +81,7 @@ def write_columns(
 ) -> None:
     pa, pq = pyarrow()
     path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    make_directory(path.parent, parents=True, exist_ok=True)
     fields = parquet_schema(pa, schema)
     arrays = [
         pa.array(columns[name], type=field_type(pa, type_name))
@@ -87,6 +90,7 @@ def write_columns(
     table = pa.Table.from_arrays(arrays, schema=fields)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     try:
+        create_file(tmp)
         pq.write_table(table, tmp)
         os.replace(tmp, path)
     finally:

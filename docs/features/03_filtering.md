@@ -152,6 +152,16 @@ lease。catalog schema、generation identity 和现有 Parquet schema 不因 Pyt
 引用的 generation 是已提交 decision 数据，不属于普通 cleanup 候选。公共 API 不暴露
 cache path、metrics path 或基于路径的 generation cleanup。
 
+`FilterRule.apply(..., permissions=...)` 与 `FilterRule.bind(..., permissions=...)` 接受
+`WritePermissions(file=..., directory=...)`；绑定后的 `DecisionView` 在 `produce()`、多进程
+fragment 写入和 catalog 发布中复用该 requested 值。显式值作为创建 syscall 的 mode，
+effective mode 仍受进程 `umask`、default ACL 和文件系统语义约束；`None` 使用各操作的默认
+requested mode。文件至少包含 owner `rw`（`0o600`）、目录至少包含 owner `rwx`（`0o700`）
+的要求只校验 requested 值。resume metadata 会记录该值，续跑传入不同值时在复用 fragment
+前显式报错，但不记录或校验 `umask`；需要 effective mode 一致时应保持 launcher 的 `umask`
+稳定。它不 chmod 既有路径，只覆盖 anydataset 创建的 decision cache、resume、generation 和
+lock，不控制 predicate/provider 自行创建的文件或 structured runtime logs。
+
 完整 universe identity 与 rule identity 一起决定 cache。application-owned logical dataset
 没有 `universe_id()` 时必须传非空 `input_id`，且在内容、顺序或 `sample_id` 集合变化时更新。
 selection labels、选中数量与上游 filter generation 不进入 identity。

@@ -1,3 +1,4 @@
+import inspect
 import pickle
 import unittest
 from dataclasses import FrozenInstanceError
@@ -19,6 +20,20 @@ from anydataset import (
 from anydataset._runtime.sharding import runtime_shard
 from anydataset.dataset import MapStyleABC
 from anydataset.dataset.collate import FieldGroup, FieldRef, collate_fn
+from anydataset.permissions import WritePermissions
+from anydataset.presets import (
+    CIFAR10,
+    CommonVoice,
+    CoVoST2,
+    ESC50,
+    FSD50K,
+    Fleurs,
+    LibriSpeechASR,
+    LibriTTS,
+    MNIST,
+    NSynth,
+    WMT19,
+)
 from anydataset.types import (
     AudioItem,
     AudioMeta,
@@ -34,9 +49,6 @@ from anydataset.types import (
     TextMeta,
     TextReq,
 )
-from anydataset.presets import WMT19
-
-
 def _audio_codec_schema():
     return {
         (Role.DEFAULT, Modality.AUDIO): AudioReq(
@@ -596,6 +608,42 @@ class CanonicalDatasetTest(unittest.TestCase):
             torch.equal(image.views[ImageView.PIXEL], torch.tensor([[2, 3]]))
         )
         self.assertNotIn("transforms", dataset.spec.load_options)
+
+    def test_builtin_presets_declare_cache_permissions(self):
+        preset_types = (
+            MNIST,
+            CIFAR10,
+            CoVoST2,
+            Fleurs,
+            LibriSpeechASR,
+            LibriTTS,
+            CommonVoice,
+            ESC50,
+            NSynth,
+            FSD50K,
+            WMT19,
+        )
+
+        for preset_type in preset_types:
+            with self.subTest(preset_type=preset_type):
+                parameter = inspect.signature(preset_type).parameters[
+                    "cache_permissions"
+                ]
+                self.assertEqual(parameter.kind, inspect.Parameter.KEYWORD_ONLY)
+
+    def test_preset_cache_permissions_do_not_change_dataset_identity(self):
+        permissions = WritePermissions(file=0o640, directory=0o2750)
+
+        baseline = AnyDataset.preset(Preset.MNIST)
+        dataset = AnyDataset.preset(
+            Preset.MNIST,
+            cache_permissions=permissions,
+        )
+
+        self.assertEqual(dataset.cache_permissions, permissions)
+        self.assertEqual(dataset.spec.id, baseline.spec.id)
+        self.assertEqual(dataset.spec.load_options, baseline.spec.load_options)
+        self.assertNotIn("cache_permissions", dataset.spec.load_options)
 
     def test_presets_are_map_style_only(self):
         self.assertFalse(hasattr(IterableAnyDataset, "preset"))

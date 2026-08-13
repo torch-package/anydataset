@@ -16,6 +16,12 @@ from typing import TypeVar
 
 from ..._io.atomic import cleanup_dir, replace_dir
 from ..._io.files import stat_fingerprint
+from ..._io.permissions import (
+    active_permissions,
+    create_file,
+    make_directory,
+    touch,
+)
 from ..._runtime.logging import write_warning
 from ..._runtime.resume import (
     CompactIndexes,
@@ -467,7 +473,7 @@ def _bounded_store_roots(
         return
 
     output = Path(output_dir)
-    output.parent.mkdir(parents=True, exist_ok=True)
+    make_directory(output.parent, parents=True, exist_ok=True)
     tmpdir = Path(
         mkdtemp(
             prefix=f".{output.name}-merge-",
@@ -559,7 +565,7 @@ def _commit_roots_to_tmp(
         sample_count=sample_count,
         provenance=provenance,
     )
-    dataset_ready_path(root).touch()
+    touch(dataset_ready_path(root))
     return root
 
 
@@ -623,7 +629,7 @@ def _write_committed_view_manifests(
                     copy_payloads=copy_payloads,
                 )
             _validate_copied_view_shards(root, view, shards)
-        view_ready_path(root, view).touch()
+        touch(view_ready_path(root, view))
 
 
 def _write_committed_dataset_manifest(
@@ -1575,9 +1581,9 @@ def _copy_view_shards(
             raise ValueError(
                 f"Duplicate view shard {shard!r} for {view_path(view)}."
             )
-        target.parent.mkdir(parents=True, exist_ok=True)
+        make_directory(target.parent, parents=True, exist_ok=True)
         if copy_payloads:
-            shutil.copy2(source, target)
+            _copy_file(source, target)
         else:
             _link_or_copy(source, target)
         if not target.is_file():
@@ -1586,7 +1592,7 @@ def _copy_view_shards(
         target_index = view_shard_index_path(target_root, view, shard)
         if source_index.is_file():
             if copy_payloads:
-                shutil.copy2(source_index, target_index)
+                _copy_file(source_index, target_index)
             else:
                 _link_or_copy(source_index, target_index)
         else:
@@ -1595,10 +1601,21 @@ def _copy_view_shards(
 
 
 def _link_or_copy(source: Path, target: Path) -> None:
+    if active_permissions() is not None:
+        _copy_file(source, target)
+        return
     try:
         os.link(source, target)
     except OSError:
+        _copy_file(source, target)
+
+
+def _copy_file(source: Path, target: Path) -> None:
+    if active_permissions() is None:
         shutil.copy2(source, target)
+    else:
+        create_file(target)
+        shutil.copyfile(source, target)
 
 
 def _put_progress(

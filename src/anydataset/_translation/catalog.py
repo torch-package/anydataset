@@ -8,6 +8,8 @@ from pathlib import Path
 from typing import Any, cast
 
 from .._io.locking import FileLock
+from .._io.permissions import use_permissions, validate_permissions
+from ..permissions import WritePermissions
 from ..store.jsonio import read_json, write_json
 from ..types import Lang, Role, remap_lang
 
@@ -40,12 +42,18 @@ class SourceCatalog:
 class CatalogStore:
     """Serialize all catalog mutation under one collection-scoped lock."""
 
-    def __init__(self, output_dir: Path, dataset_id: str) -> None:
+    def __init__(
+        self,
+        output_dir: Path,
+        dataset_id: str,
+        permissions: WritePermissions | None = None,
+    ) -> None:
         self.output_dir = output_dir
         self.dataset_id = semantic_id("dataset_id", dataset_id)
+        self.permissions = validate_permissions(permissions)
 
     def add_source(self, source_id: str) -> CatalogSource:
-        with self._lock():
+        with use_permissions(self.permissions), self._lock():
             catalog = self._load(missing_ok=True)
             match = next(
                 (source for source in catalog.sources if source.source_id == source_id),
@@ -68,7 +76,7 @@ class CatalogStore:
             return match
 
     def register_branch(self, source_id: str, branch: CatalogBranch) -> None:
-        with self._lock():
+        with use_permissions(self.permissions), self._lock():
             catalog = self._load(missing_ok=False)
             position, source = find_source(catalog, source_id)
             existing = next(
@@ -103,7 +111,7 @@ class CatalogStore:
             self._publish(SourceCatalog(catalog.dataset_id, tuple(sources)))
 
     def seal_source(self, source_id: str, branch_ids: tuple[str, ...]) -> None:
-        with self._lock():
+        with use_permissions(self.permissions), self._lock():
             catalog = self._load(missing_ok=False)
             position, source = find_source(catalog, source_id)
             if source.sealed:

@@ -9,10 +9,12 @@ from pathlib import Path
 from typing import Any, TypeVar
 
 from .._io.locking import FileLease
+from .._io.permissions import validate_permissions
 from .._runtime.devices import Devices
 from .._validation import optional_positive_float, positive_float
 from ..dataset.batching import CostBatching
 from ..runtime import Runtime
+from ..permissions import WritePermissions
 from ..types import Role, Schema, View
 from ..types._enum import _StrEnum
 from ._resources import own_materialization_resource
@@ -94,6 +96,8 @@ class _MaterializedBinding:
     staging_dir: str | Path | None = None
     access_wait_timeout: float | None = None
     access_poll_interval: float = 0.2
+    permissions: WritePermissions | None = None
+    cache_permissions: WritePermissions | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.access, MaterializedViewAccess):
@@ -117,6 +121,8 @@ class _MaterializedBinding:
             )
         optional_positive_float("access_wait_timeout", self.access_wait_timeout)
         positive_float("access_poll_interval", self.access_poll_interval)
+        validate_permissions(self.permissions)
+        validate_permissions(self.cache_permissions)
         self._materializer()
 
     def _materializer(
@@ -159,6 +165,8 @@ class _MaterializedBinding:
             schema=self.schema,
             staging_dir=self.staging_dir,
             dataset_id=self.dataset_id,
+            permissions=self.permissions,
+            cache_permissions=self.cache_permissions,
             **kwargs,
         )
 
@@ -272,6 +280,7 @@ class _MaterializedBinding:
             ),
             wait_timeout=self.access_wait_timeout,
             poll_interval=self.access_poll_interval,
+            permissions=self.permissions,
         )
 
 

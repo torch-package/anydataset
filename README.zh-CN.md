@@ -83,6 +83,35 @@ batch: SchemaBatch = next(iter(dataloader))
 应用需要在交给子进程或机器特定路由前，把 `"auto"` 冻结为当前进程可见的具体设备时，
 使用 `anydataset.runtime.resolve_devices(...)`。该函数只解析设备名称，不占用设备，也不加载模型。
 
+## POSIX 写入权限
+
+anydataset 自己持有的写入流程统一接受一个权限值：
+
+```python
+from anydataset.store import DatasetWriter, WritePermissions
+
+permissions = WritePermissions(file=0o640, directory=0o750)
+DatasetWriter(
+    "/data/my_anydataset",
+    dataset_id="shared-store",
+    permissions=permissions,
+).write(samples)
+```
+
+显式值是流程创建文件或目录时传给创建 syscall 的 requested mode；effective mode 仍受进程
+`umask`、default ACL 和文件系统语义约束。`permissions=None` 使用各操作的默认 requested
+mode，同样受这些机制约束。requested 文件 mode 必须至少包含 owner 读写权限（`0o600`），
+requested 目录 mode 必须至少包含 owner 读写与 search 权限（`0o700`）。materializer 和
+filter 续跑必须使用创建 staging 状态时相同的 requested 值，但不记录或校验 `umask`；需要
+effective mode 保持一致时，调用方应保持 launcher 的 `umask` 稳定。构造 dataset 时另用
+`cache_permissions=`，它只覆盖 anydataset 自建的 source metadata、转换后的 Parquet、
+store validation、`AudioView.FILE` 解包 cache 及相关锁。
+
+两个参数都不会仅因流程选择该策略而 chmod 既有路径，也不控制 `datasets` /
+`huggingface_hub` 自管 cache、自定义 source 或 provider 创建的文件、进程私有 scratch、
+runtime logs、ACL、owner、UID 或 GID。完整所有权边界见
+[公共 API 边界](docs/public_api.md#posix-write-permissions)。
+
 ## 功能文档
 
 功能按三个模块组织，各模块在适用处说明"一边生成一边读取"的语义。

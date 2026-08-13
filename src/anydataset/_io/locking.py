@@ -9,6 +9,13 @@ from types import TracebackType
 from typing import Any, Literal, TextIO
 
 from .._validation import optional_positive_float, positive_float
+from ..permissions import WritePermissions
+from .permissions import (
+    make_directory,
+    open_file_descriptor,
+    use_permissions,
+    validate_permissions,
+)
 
 
 _LOCKS: dict[str, threading.Lock] = {}
@@ -38,6 +45,7 @@ class FileLease:
         mode: FileLeaseMode,
         wait_timeout: float | None = None,
         poll_interval: float = 0.2,
+        permissions: WritePermissions | None = None,
     ) -> None:
         self.path = Path(path).expanduser().resolve()
         if mode not in {"shared", "exclusive"}:
@@ -45,6 +53,7 @@ class FileLease:
         self.mode: FileLeaseMode = mode
         self.wait_timeout = optional_positive_float("wait_timeout", wait_timeout)
         self.poll_interval = positive_float("poll_interval", poll_interval)
+        self.permissions = validate_permissions(permissions)
         self._fd: int | None = None
         self._pid = os.getpid()
 
@@ -118,16 +127,22 @@ class FileLease:
             "mode": self.mode,
             "wait_timeout": self.wait_timeout,
             "poll_interval": self.poll_interval,
+            "permissions": self.permissions,
             "active": self.active,
         }
 
     def __setstate__(self, state: object) -> None:
-        if not isinstance(state, dict) or set(state) != {
+        legacy_fields = {
             "path",
             "mode",
             "wait_timeout",
             "poll_interval",
             "active",
+        }
+        current_fields = legacy_fields | {"permissions"}
+        if not isinstance(state, dict) or frozenset(state) not in {
+            frozenset(legacy_fields),
+            frozenset(current_fields),
         }:
             raise TypeError("Invalid FileLease pickle state.")
         active = state["active"]
@@ -138,6 +153,7 @@ class FileLease:
             mode=state["mode"],
             wait_timeout=state["wait_timeout"],
             poll_interval=state["poll_interval"],
+            permissions=state.get("permissions"),
         )
         if active:
             self.acquire()
@@ -149,8 +165,9 @@ class FileLease:
             pass
 
     def _acquire(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600)
+        with use_permissions(self.permissions):
+            make_directory(self.path.parent, parents=True, exist_ok=True)
+            fd = open_file_descriptor(self.path, default_mode=0o600)
         operation = fcntl.LOCK_SH if self.mode == "shared" else fcntl.LOCK_EX
         try:
             fcntl.flock(fd, operation | fcntl.LOCK_NB)
@@ -201,8 +218,9 @@ class FileLock:
         if not lock.acquire(blocking=False):
             raise FileLockError(f"File lock is already held: {self.path}")
         try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            self.file = self.path.open("a+", encoding="utf-8")
+            make_directory(self.path.parent, parents=True, exist_ok=True)
+            fd = open_file_descriptor(self.path)
+            self.file = os.fdopen(fd, "a+", encoding="utf-8")
             try:
                 fcntl.flock(
                     self.file.fileno(),

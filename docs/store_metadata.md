@@ -17,6 +17,20 @@ original sample manifest unchanged. `MetadataPatchSummary` reports patch-level
 `updated`, `skipped`, and `mismatched` counts and has a JSON-compatible
 `to_dict()` representation.
 
+Pass `permissions=WritePermissions(file=0o640, directory=0o750)` to supply the
+requested modes when creating the temporary manifest, replacement manifest,
+and metadata-patch lock. Effective modes remain subject to the process `umask`,
+default ACLs, and filesystem semantics; `None` uses each operation's default
+requested mode. The owner `rw` (`0o600`) file and owner `rwx` (`0o700`)
+directory requirements apply to requested values only. The operation does not
+chmod the existing store root or unrelated files. The same `permissions=`
+contract is available on `migrate_store()` and
+`rebuild_store_payload_indexes()` for the artifacts those maintenance
+operations create. These three read-backed maintenance functions also accept
+`cache_permissions=` for any store-validation marker or retained-file
+lease/lock created while opening their input; it does not select modes for
+existing input or output artifacts.
+
 An already-open `StoreDataset` remains pinned to the sample-manifest snapshot
 it opened. After an atomic metadata patch, cached row groups continue to read
 that same snapshot and never mix old and new rows. If its pinned Parquet handle

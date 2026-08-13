@@ -4,6 +4,7 @@ from functools import partial
 from typing import Any
 
 from ..dataset.abc import AnyDataset
+from ..permissions import WritePermissions
 from ..rowmap import sample_from_row
 from ..types import AudioView, Source, Spec, TextMeta, TextView
 from ..types.item import Transforms
@@ -16,6 +17,7 @@ class Fleurs(AnyDataset):
         *,
         locale: str = "en_us",
         transforms: Transforms | None = None,
+        cache_permissions: WritePermissions | None = None,
         **load_options: Any,
     ) -> None:
         options, lang = _options(locale, load_options)
@@ -28,6 +30,7 @@ class Fleurs(AnyDataset):
                 text_values={TextMeta.LANG: lang},
             ),
             transforms=transforms,
+            cache_permissions=cache_permissions,
         )
 
 

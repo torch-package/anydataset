@@ -8,6 +8,7 @@ from typing import Any, Union
 
 from ..dataset.abc import AnyDataset
 from ..dataset.morphology import load_audio_file, prepare_audio
+from ..permissions import WritePermissions
 from ..rowmap import labels, sample_from_row
 from ..types import AudioMeta, AudioView, TextMeta, TextView
 from ..types import Spec
@@ -52,6 +53,7 @@ class CommonVoice(AnyDataset):
         version: str | None = None,
         sample_rate: int | None = None,
         transforms: Transforms | None = None,
+        cache_permissions: WritePermissions | None = None,
         **load_options: Any,
     ) -> None:
         resolved_sample_rate = _sample_rate(sample_rate)
@@ -69,6 +71,7 @@ class CommonVoice(AnyDataset):
                 sample_rate=resolved_sample_rate,
             ),
             transforms=transforms,
+            cache_permissions=cache_permissions,
         )
 
 

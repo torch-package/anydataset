@@ -4,6 +4,7 @@ from functools import partial
 from typing import Any
 
 from ..dataset.abc import AnyDataset
+from ..permissions import WritePermissions
 from ..rowmap import labels, sample_from_row
 from ..types import AudioView, Source, Spec
 from ..types.item import Transforms
@@ -15,6 +16,7 @@ class NSynth(AnyDataset):
         split: str | None = None,
         *,
         transforms: Transforms | None = None,
+        cache_permissions: WritePermissions | None = None,
         **load_options: Any,
     ) -> None:
         super().__init__(
@@ -30,6 +32,7 @@ class NSynth(AnyDataset):
                 },
             ),
             transforms=transforms,
+            cache_permissions=cache_permissions,
         )
 
 

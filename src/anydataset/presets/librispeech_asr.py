@@ -4,6 +4,7 @@ from functools import partial
 from typing import Any
 
 from ..dataset.abc import AnyDataset
+from ..permissions import WritePermissions
 from ..rowmap import sample_from_row
 from ..types import AudioView, Lang, Source, Spec, TextMeta, TextView
 from ..types.item import Transforms
@@ -15,6 +16,7 @@ class LibriSpeechASR(AnyDataset):
         split: str | None = None,
         *,
         transforms: Transforms | None = None,
+        cache_permissions: WritePermissions | None = None,
         **load_options: Any,
     ) -> None:
         super().__init__(
@@ -26,6 +28,7 @@ class LibriSpeechASR(AnyDataset):
                 text_values={TextMeta.LANG: Lang.EN},
             ),
             transforms=transforms,
+            cache_permissions=cache_permissions,
         )
 
 

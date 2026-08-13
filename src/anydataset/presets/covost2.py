@@ -3,6 +3,7 @@ from __future__ import annotations
 from functools import partial
 
 from ..dataset.abc import AnyDataset
+from ..permissions import WritePermissions
 from ..rowmap import audio_map, sample_from_row, text_map
 from ..types import (
     AudioMeta,
@@ -81,6 +82,7 @@ class CoVoST2(AnyDataset):
         repository: str = _DEFAULT_REPOSITORY,
         revision: str | None = None,
         transforms: Transforms | None = None,
+        cache_permissions: WritePermissions | None = None,
     ) -> None:
         source, target, config_name = _language_pair(source_lang, target_lang)
         super().__init__(
@@ -110,6 +112,7 @@ class CoVoST2(AnyDataset):
                 },
             ),
             transforms=transforms,
+            cache_permissions=cache_permissions,
         )
 
 

@@ -4,8 +4,10 @@ from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING
 
 from .._runtime.devices import Devices
+from .._io.permissions import validate_permissions
 from ..dataset.abc import MapStyleABC
 from ..dataset.view import SelectionView
+from ..permissions import WritePermissions
 from ..runtime import Runtime
 from ._rule import normalized_labels
 from .types import FilterFactory, FilterLabel
@@ -127,6 +129,7 @@ class FilterRule:
         write_prefetch: int | None = None,
         worker_timeout: float | None = None,
         runtime: Runtime = _DEFAULT_RUNTIME,
+        permissions: WritePermissions | None = None,
     ) -> SelectionView:
         """Produce the current universe completely and open its selection."""
 
@@ -136,6 +139,7 @@ class FilterRule:
             input_id=input_id,
             metrics=metrics,
             max_new_samples=max_new_samples,
+            permissions=permissions,
         )
         status = decisions.status()
         while status.completed_samples < status.total_samples:
@@ -167,6 +171,7 @@ class FilterRule:
         input_id: str | None = None,
         metrics: bool = False,
         max_new_samples: int = 100_000,
+        permissions: WritePermissions | None = None,
     ) -> DecisionView:
         """Bind this rule to one complete decision universe."""
 
@@ -180,6 +185,7 @@ class FilterRule:
             input_id=input_id,
             metrics=metrics,
             max_new_samples=max_new_samples,
+            permissions=validate_permissions(permissions),
         )
 
 

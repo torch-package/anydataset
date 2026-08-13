@@ -18,6 +18,8 @@ from .._runtime.sharding import (
     validate_range,
     validate_shard,
 )
+from .._io.permissions import use_permissions, validate_permissions
+from ..permissions import WritePermissions
 from ..types import Preset, Source, Spec
 from ..types._sample import select as select_sample
 from ..types.item import Modality, Role, View
@@ -81,6 +83,7 @@ class _DatasetOperations:
         num_workers: int = 0,
         prefetch_factor: int | None = None,
         dataset_factory: Callable[[], Any] | None = None,
+        permissions: WritePermissions | None = None,
     ) -> Path:
         return _write_dataset(
             self,
@@ -94,6 +97,7 @@ class _DatasetOperations:
             num_workers=num_workers,
             prefetch_factor=prefetch_factor,
             dataset_factory=dataset_factory,
+            permissions=permissions,
         )
 
 
@@ -103,12 +107,15 @@ class _Base(_DatasetOperations, ABC):
         spec: str | Spec,
         parse_fn: Callable[[Any], Sample] | None = None,
         transforms: Transforms | None = None,
+        *,
+        cache_permissions: WritePermissions | None = None,
     ) -> None:
         _reject_preset_input(spec)
         self.spec = resolve_spec(spec)
         self._cache_manager = None
         self._dataset = None
         self._source: DatasetSource | None = None
+        self.cache_permissions = validate_permissions(cache_permissions)
         if parse_fn is not None and not callable(parse_fn):
             raise TypeError("parse_fn must be callable or None.")
         self.parse_fn = _identity_sample if parse_fn is None else parse_fn
@@ -118,8 +125,9 @@ class _Base(_DatasetOperations, ABC):
         if self._dataset is not None:
             return self._dataset
 
-        cache = self.cache_manager.prepare(self.spec)
-        self._dataset = self.source.prepare(self.spec, cache.cache_path)
+        with use_permissions(self.cache_permissions):
+            cache = self.cache_manager.prepare(self.spec)
+            self._dataset = self.source.prepare(self.spec, cache.cache_path)
         return self._dataset
 
     @property
@@ -127,7 +135,9 @@ class _Base(_DatasetOperations, ABC):
         if self._cache_manager is None:
             from ..cache import CacheManager
 
-            self._cache_manager = CacheManager()
+            self._cache_manager = CacheManager(
+                cache_permissions=self.cache_permissions
+            )
         return self._cache_manager
 
     @property
@@ -151,6 +161,9 @@ class _Base(_DatasetOperations, ABC):
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         vars(self).update(state)
+        self.cache_permissions = validate_permissions(
+            state.get("cache_permissions")
+        )
         self._cache_manager = None
         self._dataset = None
 
@@ -407,6 +420,7 @@ class AnyDataset(_Base, MapStyleABC):
         legacy_policy: str = "reject",
         unsafe_pickle_payloads: bool = False,
         file_mode: Literal["path", "bytes"] = "path",
+        cache_permissions: WritePermissions | None = None,
     ) -> AnyDataset:
         """Open a canonical store while loading only the selected views."""
 
@@ -435,6 +449,7 @@ class AnyDataset(_Base, MapStyleABC):
                 load_options=load_options,
             ),
             transforms=transforms,
+            cache_permissions=cache_permissions,
         )
         source = create_source(Source.STORE)
         if not isinstance(source, _StoreViewsSource):
@@ -450,6 +465,7 @@ class AnyDataset(_Base, MapStyleABC):
         split: str | None = None,
         *,
         transforms: Transforms | None = None,
+        cache_permissions: WritePermissions | None = None,
         **load_options: Any,
     ) -> AnyDataset:
         from ..presets.registry import _create_map_preset
@@ -458,6 +474,7 @@ class AnyDataset(_Base, MapStyleABC):
             Preset(preset),
             split=split,
             transforms=transforms,
+            cache_permissions=cache_permissions,
             **load_options,
         )
 
@@ -624,6 +641,7 @@ def _write_dataset(
     num_workers: int,
     prefetch_factor: int | None,
     dataset_factory: Callable[[], Any] | None,
+    permissions: WritePermissions | None,
 ) -> Path:
     from ..store.writer import DatasetWriter
 
@@ -637,6 +655,7 @@ def _write_dataset(
         num_shards=num_shards,
         num_workers=num_workers,
         prefetch_factor=prefetch_factor,
+        permissions=permissions,
     )
     if dataset_factory is not None:
         return writer.write(dataset_factory=dataset_factory)

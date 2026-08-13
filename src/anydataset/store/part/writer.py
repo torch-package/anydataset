@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Union
 
 from ..._io.atomic import replace_dir
+from ..._io.permissions import touch
 from ..._runtime.sharding import validate_shard
 from ..._validation import optional_positive_int, positive_int, validate_path_segment
 from ...types.item import Modality, Role, Sample, View
@@ -209,7 +210,7 @@ class DatasetPartWriter:
             num_shards=self.num_shards,
             shard_prefix=self._shard_prefix(),
         )
-        dataset_ready_path(root).touch()
+        touch(dataset_ready_path(root))
         return root
 
     def _shard_prefix(self) -> str:
@@ -285,7 +286,7 @@ class DatasetFragmentWriter:
                 "sample_indexes": list(indexes),
             },
         )
-        dataset_ready_path(root).touch()
+        touch(dataset_ready_path(root))
         return root
 
 

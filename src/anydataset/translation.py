@@ -6,6 +6,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
+from ._io.permissions import validate_permissions
 from ._runtime.devices import Devices
 from ._translation.catalog import (
     CatalogBranch,
@@ -32,6 +33,7 @@ from .dataset import (
     SegmentedDataset,
 )
 from .dataset.abc import MapStyleABC
+from .permissions import WritePermissions
 from .provider import TranslationProviderFactory
 from .runtime import Runtime
 from .store import (
@@ -62,6 +64,8 @@ class _MachineTranslationConfig:
     provider_factory: TranslationProviderFactory | None = field(repr=False)
     provider_id: str
     options: ViewMaterializationOptions
+    permissions: WritePermissions | None
+    cache_permissions: WritePermissions | None
 
 
 @dataclass(frozen=True)
@@ -171,6 +175,8 @@ class TranslationBranch:
                 if staging is None
                 else staging / "sources" / self.source_id / "branches" / self.branch_id
             ),
+            permissions=self._config.permissions,
+            cache_permissions=self._config.cache_permissions,
         )
 
     def produce(
@@ -357,7 +363,11 @@ class MachineTranslation:
 
     def __init__(self, config: _MachineTranslationConfig) -> None:
         self._config = config
-        self._catalog = CatalogStore(config.output_dir, config.dataset_id)
+        self._catalog = CatalogStore(
+            config.output_dir,
+            config.dataset_id,
+            config.permissions,
+        )
         self._sources: dict[str, SourceConfig] = {}
         self._branches: dict[tuple[str, str], BranchConfig] = {}
 
@@ -537,6 +547,8 @@ def machine_translation(
     write_workers: int = 1,
     write_prefetch: int | None = None,
     runtime: Runtime | None = None,
+    permissions: WritePermissions | None = None,
+    cache_permissions: WritePermissions | None = None,
 ) -> MachineTranslation:
     """Configure an append-only collection of translation sources."""
 
@@ -572,6 +584,8 @@ def machine_translation(
             write_prefetch=write_prefetch,
             runtime=Runtime() if runtime is None else runtime,
         ),
+        permissions=validate_permissions(permissions),
+        cache_permissions=validate_permissions(cache_permissions),
     )
     return MachineTranslation(config)
 

@@ -21,6 +21,8 @@ from ..._runtime.resume import (
     resume_dir,
 )
 from ..._io.atomic import replace_dir
+from ..._io.permissions import make_directory, permissions_value, use_permissions
+from ...permissions import WritePermissions
 from ...store.jsonio import read_json, write_json
 from .storage import (
     read_index_rows,
@@ -33,7 +35,8 @@ from ..types import JsonValue, _FilterChunk, _FilterMetricsRow
 _INDEXES_FILE = "indexes.parquet"
 _METRICS_FILE = "metrics.parquet"
 _RESUME_DIR = "filter"
-_SCHEMA_VERSION = 1
+_FRAGMENT_SCHEMA_VERSION = 1
+_RESUME_SCHEMA_VERSION = 2
 
 
 def prepare_filter_resume_dir(
@@ -41,13 +44,24 @@ def prepare_filter_resume_dir(
     metadata: Mapping[str, object],
     *,
     metrics: bool,
+    permissions: WritePermissions | None = None,
 ) -> Path:
     path = resume_dir(cache_path, _RESUME_DIR)
-    expected = _resume_metadata(metadata, metrics=metrics)
-    if path.exists() and _stored_resume_metadata(path) != expected:
+    expected = _resume_metadata(
+        metadata,
+        metrics=metrics,
+        permissions=permissions,
+    )
+    stored = _stored_resume_metadata(path) if path.exists() else None
+    if stored is not None and stored.get("permissions") != expected["permissions"]:
+        raise ValueError(
+            "Filter resume permissions do not match the requested write permissions."
+        )
+    if path.exists() and stored != expected:
         cleanup_resume_dir(cache_path)
-    path.mkdir(parents=True, exist_ok=True)
-    write_json(path / "resume.json", expected)
+    with use_permissions(permissions):
+        make_directory(path, parents=True, exist_ok=True)
+        write_json(path / "resume.json", expected)
     return path
 
 
@@ -131,7 +145,7 @@ def _write_fragment(
     write_json(
         path / "fragment.json",
         {
-            "schema_version": _SCHEMA_VERSION,
+            "schema_version": _FRAGMENT_SCHEMA_VERSION,
             "pid": os.getpid(),
             "fragment_id": fragment_id,
             "scan_count": len(scan_indexes),
@@ -150,10 +164,12 @@ def _resume_metadata(
     metadata: Mapping[str, object],
     *,
     metrics: bool,
+    permissions: WritePermissions | None,
 ) -> dict[str, object]:
     return {
-        "schema_version": _SCHEMA_VERSION,
+        "schema_version": _RESUME_SCHEMA_VERSION,
         "metrics": metrics,
+        "permissions": permissions_value(permissions),
         "cache_metadata": dict(metadata),
     }
 
@@ -166,7 +182,7 @@ def _stored_resume_metadata(path: Path) -> Mapping[str, object] | None:
     if not isinstance(data, Mapping):
         return None
     version = data.get("schema_version")
-    if type(version) is not int or version != _SCHEMA_VERSION:
+    if type(version) is not int or version != _RESUME_SCHEMA_VERSION:
         return None
     return data
 
@@ -291,7 +307,7 @@ def _fragment_scan_count(data: Mapping[str, object]) -> int:
 def _read_fragment_manifest(path: Path) -> Mapping[str, object]:
     data = read_json(path / "fragment.json")
     version = data.get("schema_version")
-    if type(version) is not int or version != _SCHEMA_VERSION:
+    if type(version) is not int or version != _FRAGMENT_SCHEMA_VERSION:
         raise ValueError("Filter resume fragment schema_version mismatch.")
     if data.get("fragment_id") != path.name:
         raise ValueError(f"Filter resume fragment {path} id mismatch.")

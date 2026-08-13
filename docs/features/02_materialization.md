@@ -37,7 +37,7 @@ filter 的 decision fragment 使用 Arrow IPC，但 canonical payload 不迁移�
 import torch
 
 from anydataset import AnyDataset
-from anydataset.store import DatasetWriter
+from anydataset.store import DatasetWriter, WritePermissions
 from anydataset.types import (
     AudioItem,
     AudioView,
@@ -51,7 +51,11 @@ sample = {
     )
 }
 
-DatasetWriter("/data/my_anydataset", dataset_id="toy-audio").write([sample])
+DatasetWriter(
+    "/data/my_anydataset",
+    dataset_id="toy-audio",
+    permissions=WritePermissions(file=0o640, directory=0o750),
+).write([sample])
 
 dataset = AnyDataset.from_store(
     "/data/my_anydataset",
@@ -69,6 +73,13 @@ restored = dataset[0]
 - `write(samples)` 与 `write(dataset_factory=...)` 互斥。默认（`num_shards=1`、
   `num_workers=0`）在调用进程内写，两种形式都接受；并行写时必须传可 pickle 的
   `dataset_factory`，让每个进程构造自己的 dataset。
+- 显式 `WritePermissions(file=..., directory=...)` 是创建最终 store 及可恢复 staging、
+  fragment、catalog 和 lock 时传给 syscall 的 requested mode；effective mode 仍受进程
+  `umask`、default ACL 和文件系统语义约束。`permissions=None` 使用各操作的默认 requested
+  mode。最低 owner `rw`（文件 `0o600`）和 owner `rwx`（目录 `0o700`）只校验 requested
+  值；过严的 `umask` 仍可能使后续 reopen 显式失败。流程不 chmod 既有 source、parent
+  directory 或其他既有路径。进程私有临时 part 使用内部权限，commit 时以公开 requested
+  mode 创建最终制品。
 - `max_shard_samples` 限制每个 view shard 的成员数；`max_shard_bytes` 可选限制预估
   tar 大小（含 header、padding、end blocks）。两项都适用于直接写、并行 part 写、
   可续跑 materializer、preview 和最终 repack。单个超过字节上限的 payload 保留为
@@ -88,7 +99,8 @@ reader 默认只接受 `schema_version: 3` store。v2 store 没有 provenance，
 按空值参与 identity，不能静默猜测 input/provider 语义。发布 store 或生成 cache-sensitive
 派生数据前应重新物化或迁移到 v3。
 
-离线 `migrate_store(source, output)`（CLI：`anydataset-store migrate`）只处理真实存在
+离线 `migrate_store(source, output, permissions=...)`（CLI：`anydataset-store migrate`
+配合成对的 `--file-mode` / `--directory-mode`）只处理真实存在
 过的上一版 canonical 布局：dataset manifest 没有 `schema_version`、sample manifest 含
 稠密 `sample_index`、view manifest 用稳定 `sample_id`。迁移通过 sample manifest 的唯一
 ID 映射生成 v3 view manifest，把 payload shard 复制到独立新目录，完成 v3 结构、覆盖
@@ -369,6 +381,11 @@ store 并清理 resume 目录。fragment 仍使用普通 store 校验，损坏�
 - resume metadata 与本次运行不兼容时，旧目录会先原子重命名为相邻的
   `.<output>.resume.stale-*` 目录，避免在共享文件系统上同步递归删除大量 fragment
   阻塞新任务。
+- materialization binding 的 requested `permissions` 会写入 resume metadata；续跑必须传
+  相同值（包括 `None`），不一致会在复用 fragment 前显式报错。metadata 不记录或校验
+  `umask` 与 effective mode；需要 effective mode 一致时，调用方应在各次运行中保持 launcher
+  的 `umask` 稳定。策略覆盖 anydataset 持有的 staging、fragment、lock 和最终 store，不覆盖
+  进程私有 part、provider 在返回 payload 前自行创建的文件或 runtime logs。
 - 未提供显式 semantic ID 时，自动 factory 标识会纳入函数代码、默认参数、closure 值和
   callable 实例状态（Tensor 按真实内容生成固定长度摘要）。提供 `input_id` 或
   `provider_id` 后，对应 ID 成为权威 identity marker，execution-only factory state 可

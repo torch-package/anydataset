@@ -8,6 +8,7 @@ from typing import Any, Callable, cast
 from ..types._spec import Spec
 from ..types.item import Transforms
 from ..types.preset import Preset
+from ..permissions import WritePermissions
 
 
 @dataclass(frozen=True)
@@ -48,6 +49,7 @@ def _create_map_preset(
     preset: Preset,
     split: str | None = None,
     transforms: Transforms | None = None,
+    cache_permissions: WritePermissions | None = None,
     **load_options: Any,
 ) -> Any:
     registration, module = _load(preset)
@@ -55,7 +57,12 @@ def _create_map_preset(
         Callable[..., Any],
         getattr(module, registration.dataset_type),
     )
-    return dataset_type(split=split, transforms=transforms, **load_options)
+    return dataset_type(
+        split=split,
+        transforms=transforms,
+        cache_permissions=cache_permissions,
+        **load_options,
+    )
 
 
 def _load(preset: Preset) -> tuple[_PresetRegistration, ModuleType]:

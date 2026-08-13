@@ -41,6 +41,7 @@ language branches that can be assigned to different devices:
 from anydataset import AnyDataset, Lang, machine_translation
 from anydataset.dataset import CostBatching
 from anydataset.provider import TranslationProviderFactory
+from anydataset.store import WritePermissions
 from anydataset.types import Role
 
 
@@ -59,6 +60,8 @@ translations = machine_translation(
     batch_size=32,
     cost_batching=CostBatching(oldest_pending_policy="include"),
     fragment_samples=1024,
+    permissions=WritePermissions(file=0o640, directory=0o750),
+    cache_permissions=WritePermissions(file=0o600, directory=0o700),
 )
 
 wmt = translations.add_source("wmt19-zh-en-v1", wmt19)
@@ -161,6 +164,22 @@ Language assignment keys are accepted only when exactly one branch in the
 source generates that language. Use an explicit `branch_id` when a source has
 several branches for the same target language. Dataset, backend, provider, and
 cost factories must be picklable for process-backed execution.
+
+`permissions=` applies to the collection catalog and each branch's staging,
+fragments, locks, segment catalogs, and published stores. `cache_permissions=`
+is separate: it follows source and materialized-store reads into anydataset-owned
+validation markers, extracted `AudioView.FILE` payloads, and related cache locks.
+Both values reach branch worker processes. `None` leaves creation modes to the
+operation's default requested modes; an explicit `WritePermissions` supplies
+the requested modes to creation syscalls. Effective modes remain subject to the
+process `umask`, default ACLs, and filesystem semantics, and existing paths are
+not chmodded. Reusing a branch's materializer resume state requires the same
+requested `permissions` value that created it. Resume state does not track
+`umask`; keep the launcher `umask` stable when effective modes must be uniform.
+
+Neither setting controls provider-created files, third-party dataset/model
+caches, structured runtime logs, or provider-service sockets. Those artifacts
+remain under their owning component's policy.
 
 ## Reading and indexes
 

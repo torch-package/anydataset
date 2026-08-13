@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import errno
 import os
+import stat
 import tarfile
 import tempfile
 import unittest
@@ -11,6 +12,7 @@ from unittest import mock
 
 import torch
 
+from anydataset.permissions import WritePermissions
 from anydataset.types import (
     AudioItem,
     AudioMeta,
@@ -61,6 +63,52 @@ from anydataset.store.reader import read_store_dataset, read_store_manifest
 
 
 class DatasetWriterTest(unittest.TestCase):
+    def test_writer_permissions_respect_umask_for_single_and_parallel_writes(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            permissions = WritePermissions(file=0o664, directory=0o775)
+            umask = 0o027
+            previous_umask = os.umask(umask)
+            try:
+                for num_shards in (1, 2):
+                    output = root / f"dataset-{num_shards}"
+                    writer = DatasetWriter(
+                        output,
+                        dataset_id="permission-test",
+                        num_shards=num_shards,
+                        permissions=permissions,
+                    )
+                    if num_shards == 1:
+                        writer.write(_permission_dataset_factory())
+                    else:
+                        writer.write(dataset_factory=_permission_dataset_factory)
+                    _assert_tree_modes(self, output, permissions, umask=umask)
+            finally:
+                os.umask(previous_umask)
+
+    def test_writer_minimum_owner_permissions_support_single_and_parallel_writes(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            permissions = WritePermissions(file=0o600, directory=0o700)
+            umask = 0o077
+            previous_umask = os.umask(umask)
+            try:
+                for num_shards in (1, 2):
+                    output = root / f"private-dataset-{num_shards}"
+                    writer = DatasetWriter(
+                        output,
+                        dataset_id="private-dataset",
+                        num_shards=num_shards,
+                        permissions=permissions,
+                    )
+                    if num_shards == 1:
+                        writer.write(_permission_dataset_factory())
+                    else:
+                        writer.write(dataset_factory=_permission_dataset_factory)
+                    _assert_tree_modes(self, output, permissions, umask=umask)
+            finally:
+                os.umask(previous_umask)
+
     def test_fragment_id_rejects_platform_path_separators(self):
         for fragment_id in ("parent/child", "parent\\child"):
             with self.subTest(fragment_id=fragment_id):
@@ -2248,6 +2296,34 @@ def audio_sample(
             views={TextView.TEXT: text}
         )
     return sample
+
+
+def _permission_dataset_factory():
+    return (
+        audio_sample(
+            waveform=torch.tensor([[1.0]]),
+            sample_rate=4,
+            text="permission test",
+        ),
+    )
+
+
+def _assert_tree_modes(
+    test: unittest.TestCase,
+    root: Path,
+    permissions: WritePermissions,
+    *,
+    umask: int,
+) -> None:
+    for path in (root, *root.rglob("*")):
+        if path.is_symlink():
+            continue
+        requested = permissions.directory if path.is_dir() else permissions.file
+        test.assertEqual(
+            stat.S_IMODE(path.stat().st_mode),
+            requested & ~umask,
+            str(path),
+        )
 
 
 if __name__ == "__main__":

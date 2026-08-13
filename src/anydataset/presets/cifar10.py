@@ -6,6 +6,7 @@ from typing import Any
 import torch
 
 from ..dataset.abc import AnyDataset
+from ..permissions import WritePermissions
 from ..types import ImageItem, ImageMeta, ImageView, Modality, Role, Source, Spec
 from ..types.item import Sample, Transforms
 
@@ -16,12 +17,14 @@ class CIFAR10(AnyDataset):
         split: str | None = None,
         *,
         transforms: Transforms | None = None,
+        cache_permissions: WritePermissions | None = None,
         **load_options: Any,
     ) -> None:
         super().__init__(
             spec=create_spec(split=split, **load_options),
             parse_fn=_parse,
             transforms=transforms,
+            cache_permissions=cache_permissions,
         )
 
 

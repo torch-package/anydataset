@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+import os
+import stat
 from pathlib import Path
 
 import pytest
 
+from anydataset.permissions import WritePermissions
+from anydataset.store import metadata as store_metadata
 from anydataset.store import (
     DatasetWriter,
     ItemMetadataPatch,
@@ -75,6 +79,71 @@ def test_patch_item_metadata_updates_skips_and_serializes_summary(
     )
     assert audio is not None
     assert audio[1][AudioMeta.DURATION.value] == 0.25
+
+
+def test_patch_item_metadata_applies_explicit_permissions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = _store(tmp_path)
+    store.chmod(0o711)
+    permissions = WritePermissions(file=0o640, directory=0o750)
+    cache_permissions = WritePermissions(file=0o600, directory=0o700)
+    temporary_modes: list[int] = []
+    write_samples_manifest = store_metadata.write_samples_manifest
+
+    def write_with_mode_check(*args: object, **kwargs: object) -> None:
+        temporary_modes.append(stat.S_IMODE(Path(args[0]).stat().st_mode))
+        write_samples_manifest(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(store_metadata, "write_samples_manifest", write_with_mode_check)
+    patch = ItemMetadataPatch(
+        sample_id=_sample_id(store, 0),
+        sample_index=0,
+        ref=(Role.DEFAULT, Modality.AUDIO),
+        values={AudioMeta.DURATION.value: 0.25},
+    )
+
+    previous_umask = os.umask(0o027)
+    try:
+        patch_item_metadata(
+            store,
+            (patch,),
+            permissions=permissions,
+            cache_permissions=cache_permissions,
+        )
+    finally:
+        os.umask(previous_umask)
+
+    assert temporary_modes == [0o700]
+    assert stat.S_IMODE(store.stat().st_mode) == 0o711
+    assert stat.S_IMODE(samples_parquet_path(store).stat().st_mode) == permissions.file
+    assert (
+        stat.S_IMODE((store / ".metadata-patch.lock").stat().st_mode)
+        == permissions.file
+    )
+    _assert_tree_modes(
+        tmp_path / "anydataset-home" / "cache",
+        cache_permissions,
+        umask=0o027,
+    )
+
+
+def test_patch_item_metadata_rejects_invalid_permissions_before_io(
+    tmp_path: Path,
+) -> None:
+    with pytest.raises(TypeError, match="permissions must be"):
+        patch_item_metadata(
+            tmp_path / "missing",
+            (),
+            permissions=object(),  # type: ignore[arg-type]
+        )
+    with pytest.raises(TypeError, match="permissions must be"):
+        patch_item_metadata(
+            tmp_path / "missing",
+            (),
+            cache_permissions=object(),  # type: ignore[arg-type]
+        )
 
 
 def test_patch_item_metadata_conflict_is_atomic_by_default(tmp_path: Path) -> None:
@@ -257,3 +326,16 @@ def _sample(index: int, *, lang: Lang | None) -> dict[tuple[Role, Modality], obj
 
 def _sample_id(store: Path, index: int) -> str:
     return tuple(read_samples_manifest(store))[index].sample_id
+
+
+def _assert_tree_modes(
+    root: Path,
+    permissions: WritePermissions,
+    *,
+    umask: int,
+) -> None:
+    assert root.is_dir()
+    for path in (root, *root.rglob("*")):
+        requested = permissions.directory if path.is_dir() else permissions.file
+        expected = requested & ~umask
+        assert stat.S_IMODE(path.stat().st_mode) == expected, path

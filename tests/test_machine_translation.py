@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+import stat
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -10,6 +12,7 @@ from typing import Any
 import pytest
 
 from anydataset import Lang, machine_translation
+from anydataset.permissions import WritePermissions
 from anydataset._translation.execution import produce_branches
 from anydataset.dataset import (
     CostBatching,
@@ -388,6 +391,44 @@ def test_branch_passes_named_cost_and_work_metrics_to_binding_options(
     assert kwargs["cost_name"] == "prompt_tokens"
     assert kwargs["cost_batching"] is batching
     assert tuple(kwargs["work_metrics"]) == ("target_text_units",)
+
+
+def test_collection_and_branch_propagate_write_permissions(tmp_path: Path) -> None:
+    permissions = WritePermissions(file=0o664, directory=0o775)
+    cache_permissions = WritePermissions(file=0o640, directory=0o750)
+    umask = 0o077
+    output = tmp_path / "translations"
+    previous_umask = os.umask(umask)
+    try:
+        translations = machine_translation(
+            output_dir=output,
+            provider_id="translator-v1",
+            permissions=permissions,
+            cache_permissions=cache_permissions,
+            write_workers=0,
+        )
+        source = translations.add_source(
+            "mono",
+            _UnsupervisedFactory(("hello",)),
+        )
+        source.lang(Lang.EN)
+
+        expected = MaterializationStatus(
+            output_dir=output / "sources" / "mono" / "branches" / "en",
+            expected_samples=1,
+            completed_samples=0,
+        )
+        with patch("anydataset.translation.MaterializedSampleBinding") as binding:
+            binding.return_value.status.return_value = expected
+            assert source.branch(Lang.EN).status() is expected
+
+        assert binding.call_args.kwargs["permissions"] is permissions
+        assert binding.call_args.kwargs["cache_permissions"] is cache_permissions
+        assert stat.S_IMODE(output.stat().st_mode) == permissions.directory & ~umask
+        for path in (output / ".sources.lock", output / "sources.json"):
+            assert stat.S_IMODE(path.stat().st_mode) == permissions.file & ~umask
+    finally:
+        os.umask(previous_umask)
 
 
 def test_sources_must_be_finished_before_append_and_remain_frozen(

@@ -186,6 +186,18 @@ Hugging Face `streaming=True` 在 `Source.HF` 入口显式拒绝；需要可索�
 决定。每个物理 `Spec` 字段都参与 `Spec.id`：source、path、split、version 和物理
 `load_options`；operational option 被排除。
 
+`AnyDataset(...)`、`AnyDataset.preset(...)` 和 `AnyDataset.from_store(...)` 可显式传
+`cache_permissions=WritePermissions(file=0o640, directory=0o750)`。该关键字不进入 preset
+的 `load_options` 或 `Spec.id`，只控制 anydataset 自建的 source metadata/lock、转换后的
+tabular Parquet、store validation marker、`AudioView.FILE` 解包 cache 和 lease/lock。
+显式值是创建 syscall 的 requested mode，effective mode 仍受进程 `umask`、default ACL
+和文件系统语义约束；`None` 使用各操作的默认 requested mode。流程不会仅因选择该策略而
+chmod 既有路径。
+
+这个策略不会接管 `datasets` / `huggingface_hub` 内部创建的 cache，也不会约束自定义
+source 自行写出的文件。即使第三方 cache 位于同一个物理 cache root，它仍由对应第三方
+库负责权限。
+
 ## Cost-aware dataloader
 
 Map-style `AnyDataset` 可以从轻量 index-level cost 规划动态 batch，不需要解析完整训练

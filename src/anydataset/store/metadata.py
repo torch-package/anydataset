@@ -13,6 +13,8 @@ from typing import Literal
 
 from .._io.files import fsync_directory, stat_fingerprint
 from .._io.locking import FileLock
+from .._io.permissions import use_permissions, validate_permissions
+from ..permissions import WritePermissions
 from ..types import Modality, Role
 from .manifest.io import (
     ManifestParquetCache,
@@ -78,6 +80,8 @@ def patch_item_metadata(
     patches: Iterable[ItemMetadataPatch],
     *,
     on_mismatch: MetadataMismatch = "error",
+    permissions: WritePermissions | None = None,
+    cache_permissions: WritePermissions | None = None,
 ) -> MetadataPatchSummary:
     """Atomically merge an ordered item-metadata patch stream into a store.
 
@@ -86,6 +90,24 @@ def patch_item_metadata(
     Structural, JSON, or mismatch errors leave the original manifest unchanged.
     """
 
+    selected = validate_permissions(permissions)
+    selected_cache = validate_permissions(cache_permissions)
+    with use_permissions(selected):
+        return _patch_item_metadata(
+            root,
+            patches,
+            on_mismatch=on_mismatch,
+            cache_permissions=selected_cache,
+        )
+
+
+def _patch_item_metadata(
+    root: str | Path,
+    patches: Iterable[ItemMetadataPatch],
+    *,
+    on_mismatch: MetadataMismatch,
+    cache_permissions: WritePermissions | None,
+) -> MetadataPatchSummary:
     if on_mismatch not in {"error", "skip", "overwrite"}:
         raise ValueError("on_mismatch must be 'error', 'skip', or 'overwrite'.")
     store = Path(root).expanduser().resolve()
@@ -95,7 +117,11 @@ def patch_item_metadata(
 
     lock = store / ".metadata-patch.lock"
     with FileLock(lock, wait_timeout=3600.0):
-        with read_store_dataset(store, views=()) as dataset:
+        with read_store_dataset(
+            store,
+            views=(),
+            cache_permissions=cache_permissions,
+        ) as dataset:
             sample_count = len(dataset)
         fingerprint = stat_fingerprint(path.stat())
         state = _PatchState()

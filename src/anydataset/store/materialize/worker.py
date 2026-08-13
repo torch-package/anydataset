@@ -21,7 +21,9 @@ from ..._runtime.parallel import (
     set_worker_environment,
 )
 from ..._runtime.progress import Progress, ProgressWriter, put_progress
+from ..._io.permissions import use_permissions
 from ...dataset.batching import CostBatching
+from ...permissions import WritePermissions
 from ...runtime import Runtime
 from .types import MaterializerProvider
 from ..part.commit import commit_fragment_part, store_fragments
@@ -85,6 +87,7 @@ class WorkerConfig:
     master_port: str
     finalize: bool
     report_fragments: bool
+    permissions: WritePermissions | None
 
 
 @dataclass(frozen=True)
@@ -103,6 +106,25 @@ class _FragmentReporter:
 
 
 def materialize_worker(
+    config: WorkerConfig,
+    materializer: WorkerMaterializer,
+    dataset_factory: DatasetFactory,
+    provider_factory: ProviderFactory,
+    progress: ProgressWriter[object],
+    barrier: Any,
+) -> None:
+    with use_permissions(config.permissions):
+        _materialize_worker(
+            config,
+            materializer,
+            dataset_factory,
+            provider_factory,
+            progress,
+            barrier,
+        )
+
+
+def _materialize_worker(
     config: WorkerConfig,
     materializer: WorkerMaterializer,
     dataset_factory: DatasetFactory,

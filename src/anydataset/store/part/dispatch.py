@@ -11,6 +11,12 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
+from ..._io.permissions import (
+    make_directory,
+    use_permissions,
+    validate_permissions,
+)
+from ...permissions import WritePermissions
 from ..._runtime.progress import Progress, iter_with_progress, put_progress, watch_workers
 from ..._io.atomic import validate_empty_target
 from ..._runtime.parallel import (
@@ -29,6 +35,7 @@ from .writer import DatasetPartWriter, SampleRecord, sample_record
 from ...types.item import Modality, Role, View
 
 DatasetFactory = Callable[[], Any]
+_PRIVATE_PERMISSIONS = WritePermissions(file=0o600, directory=0o700)
 
 
 def write_dataset_parts(
@@ -44,6 +51,40 @@ def write_dataset_parts(
     prefetch_factor: int | None,
     provenance: Mapping[str, str],
     dataset_factory: DatasetFactory,
+    permissions: WritePermissions | None = None,
+) -> Path:
+    permissions = validate_permissions(permissions)
+    with use_permissions(permissions):
+        return _write_dataset_parts(
+            output_dir,
+            dataset_id=dataset_id,
+            split=split,
+            views=views,
+            max_shard_samples=max_shard_samples,
+            max_shard_bytes=max_shard_bytes,
+            num_shards=num_shards,
+            num_workers=num_workers,
+            prefetch_factor=prefetch_factor,
+            provenance=provenance,
+            dataset_factory=dataset_factory,
+            permissions=permissions,
+        )
+
+
+def _write_dataset_parts(
+    output_dir: str | Path,
+    *,
+    dataset_id: str,
+    split: str | None,
+    views: tuple[tuple[Role, Modality, View], ...] | None,
+    max_shard_samples: int,
+    max_shard_bytes: int | None,
+    num_shards: int,
+    num_workers: int,
+    prefetch_factor: int | None,
+    provenance: Mapping[str, str],
+    dataset_factory: DatasetFactory,
+    permissions: WritePermissions | None,
 ) -> Path:
     validate_spawn_value(
         "dataset_factory",
@@ -52,7 +93,7 @@ def write_dataset_parts(
     )
     output = Path(output_dir).expanduser()
     validate_empty_target(output)
-    output.mkdir(exist_ok=True)
+    make_directory(output, exist_ok=True)
     if num_workers > 0:
         _prepare_loader_dataset(dataset_factory)
     with TemporaryDirectory(
@@ -72,6 +113,7 @@ def write_dataset_parts(
             prefetch_factor=prefetch_factor,
             provenance=provenance,
             dataset_factory=dataset_factory,
+            permissions=_PRIVATE_PERMISSIONS,
         )
         return commit_store_parts(
             output,
@@ -95,6 +137,7 @@ def _run_parts(
     prefetch_factor: int | None,
     provenance: Mapping[str, str],
     dataset_factory: DatasetFactory,
+    permissions: WritePermissions | None = None,
 ) -> None:
     context = multiprocessing_context()
     progress = context.Queue()
@@ -119,6 +162,7 @@ def _run_parts(
                         parts_dir=parts_dir,
                         master_addr=master_addr,
                         master_port=master_port,
+                        permissions=permissions,
                     ),
                     dataset_factory,
                     progress,
@@ -193,6 +237,7 @@ class _WorkerConfig:
     parts_dir: Path
     master_addr: str
     master_port: str
+    permissions: WritePermissions | None
 
 
 def _write_worker(
@@ -211,28 +256,29 @@ def _write_worker(
         device_env="ANYDATASET_WRITE_SHARD",
     )
     try:
-        writer = DatasetPartWriter(
-            config.parts_dir / f"part-{config.shard_id:05d}",
-            dataset_id=config.dataset_id,
-            split=config.split,
-            shard_id=config.shard_id,
-            num_shards=config.num_shards,
-            views=config.views,
-            max_shard_samples=config.max_shard_samples,
-            max_shard_bytes=config.max_shard_bytes,
-            provenance=config.provenance,
-        )
-        writer.write(
-            iter_with_progress(
-                _sample_records(
-                    dataset_factory,
-                    num_workers=config.num_workers,
-                    prefetch_factor=config.prefetch_factor,
-                ),
-                worker_id=config.shard_id,
-                progress=progress,
+        with use_permissions(config.permissions):
+            writer = DatasetPartWriter(
+                config.parts_dir / f"part-{config.shard_id:05d}",
+                dataset_id=config.dataset_id,
+                split=config.split,
+                shard_id=config.shard_id,
+                num_shards=config.num_shards,
+                views=config.views,
+                max_shard_samples=config.max_shard_samples,
+                max_shard_bytes=config.max_shard_bytes,
+                provenance=config.provenance,
             )
-        )
+            writer.write(
+                iter_with_progress(
+                    _sample_records(
+                        dataset_factory,
+                        num_workers=config.num_workers,
+                        prefetch_factor=config.prefetch_factor,
+                    ),
+                    worker_id=config.shard_id,
+                    progress=progress,
+                )
+            )
     except Exception:
         put_progress(
             progress,

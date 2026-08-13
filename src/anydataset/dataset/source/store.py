@@ -4,6 +4,7 @@ from collections.abc import Iterator
 from pathlib import Path
 
 from ...store.reader import StoreDataset, read_store_dataset
+from ..._io.permissions import active_permissions
 from ...types import Spec
 from ...types.item import Modality, Role, Sample, View
 from .protocol import _validate_load_options
@@ -36,6 +37,7 @@ class StoreSource:
             legacy_policy=legacy_policy,
             unsafe_pickle_payloads=unsafe_pickle_payloads,
             file_mode=file_mode,
+            cache_permissions=active_permissions(),
         )
         if spec.split is not None and dataset.manifest.split != spec.split:
             dataset.close()

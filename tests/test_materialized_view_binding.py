@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import multiprocessing
+import os
 import pickle
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
@@ -22,6 +24,7 @@ from anydataset.store import (
     MaterializedViewBinding,
     ViewMaterializationOptions,
 )
+from anydataset.permissions import WritePermissions
 from anydataset.store.binding import _access_lock_path
 from anydataset.store.materialize.materializer import ViewMaterializer
 from anydataset.store.materialize.segments import (
@@ -314,6 +317,65 @@ def test_binding_constructs_without_opening_dependencies(
     assert binding.output_dir == tmp_path / "tokens"
     assert binding.staging_dir == tmp_path / "staging"
     assert binding.provider_id == "binding-provider-v1"
+
+
+@pytest.mark.parametrize(
+    "binding_type",
+    [MaterializedViewBinding, MaterializedSampleBinding, MaterializedModalityBinding],
+)
+def test_all_bindings_propagate_permissions(
+    tmp_path: Path,
+    binding_type: type[MaterializedViewBinding],
+) -> None:
+    permissions = WritePermissions(file=0o640, directory=0o750)
+    binding = binding_type(
+        output_dir=tmp_path / binding_type.__name__,
+        access=MaterializedViewAccess.WRITE,
+        dataset_factory=_dataset_factory,
+        provider_factory=_provider_factory,
+        provider_id="binding-provider-v1",
+        output=AudioView.DAC,
+        schema={
+            (Role.DEFAULT, Modality.AUDIO): AudioReq(
+                views=frozenset({AudioView.DAC})
+            )
+        },
+        input_id="binding-input-v1",
+        permissions=permissions,
+    )
+
+    assert binding.permissions == permissions
+    assert binding._materializer().permissions == permissions
+
+
+def test_binding_access_lease_uses_permissions(tmp_path: Path) -> None:
+    permissions = WritePermissions(file=0o640, directory=0o750)
+    umask = 0o077
+    binding = MaterializedViewBinding(
+        output_dir=tmp_path / "nested" / "tokens",
+        access=MaterializedViewAccess.WRITE,
+        dataset_factory=_dataset_factory,
+        provider_factory=_provider_factory,
+        provider_id="binding-provider-v1",
+        output=AudioView.DAC,
+        schema={
+            (Role.DEFAULT, Modality.AUDIO): AudioReq(
+                views=frozenset({AudioView.DAC})
+            )
+        },
+        input_id="binding-input-v1",
+        permissions=permissions,
+    )
+    previous_umask = os.umask(umask)
+    try:
+        with binding._lease():
+            pass
+    finally:
+        os.umask(previous_umask)
+
+    path = _access_lock_path(binding.output_dir, MaterializedViewAccess.WRITE)
+    assert stat.S_IMODE(path.stat().st_mode) == permissions.file & ~umask
+    assert stat.S_IMODE(path.parent.stat().st_mode) == permissions.directory & ~umask
 
 
 def test_binding_validates_factories_and_options(tmp_path: Path) -> None:

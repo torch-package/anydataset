@@ -12,11 +12,13 @@ from typing import Any, Literal, cast
 from .._io.files import StatFingerprint as _StatFingerprint
 from .._io.files import atomic_write_bytes, stat_fingerprint
 from .._io.locking import FileLock
+from .._io.permissions import use_permissions, validate_permissions
 from ..cache import anydataset_home
 from ..dataset.abc import MapStyleABC
 from ..dataset._shuffle import shuffle_index_groups
 from ..types import item
 from ..types.language import remap_lang
+from ..permissions import WritePermissions
 from ._identity import materialized_universe_id
 from ._lifecycle import ResourceStack
 from ._pickle_state import decode_pickle_state, validate_pickle_fields
@@ -55,7 +57,7 @@ from .payload.archive import PayloadCache, payload_value, read_payload_bytes
 
 _SAMPLE_INDEX_VALIDATION_VERSION = 2
 _SAMPLE_ID_SET_LIMIT = 1_000_000
-STORE_DATASET_PICKLE_VERSION = 3
+STORE_DATASET_PICKLE_VERSION = 4
 FileMode = Literal["path", "bytes"]
 
 _STORE_DATASET_PICKLE_FIELDS = frozenset(
@@ -72,9 +74,13 @@ _STORE_DATASET_PICKLE_FIELDS = frozenset(
         "_manifest_cache",
         "_resource_state",
         "_resources",
+        "_cache_permissions",
     }
 )
-_STORE_DATASET_PICKLE_V2_FIELDS = _STORE_DATASET_PICKLE_FIELDS - {"_resources"}
+_STORE_DATASET_PICKLE_V3_FIELDS = _STORE_DATASET_PICKLE_FIELDS - {
+    "_cache_permissions"
+}
+_STORE_DATASET_PICKLE_V2_FIELDS = _STORE_DATASET_PICKLE_V3_FIELDS - {"_resources"}
 _STORE_DATASET_PICKLE_V1_FIELDS = _STORE_DATASET_PICKLE_V2_FIELDS - {"_file_mode"}
 _STORE_DATASET_LEGACY_OPTIONAL_FIELDS = frozenset(
     {
@@ -118,6 +124,11 @@ class StoreDataset(MapStyleABC):
     )
     _unsafe_pickle_payloads: bool = field(default=False, compare=False, repr=False)
     _file_mode: FileMode = field(default="path", compare=False, repr=False)
+    _cache_permissions: WritePermissions | None = field(
+        default=None,
+        compare=False,
+        repr=False,
+    )
     _payload_group_cache: PayloadGroupCache = field(
         default_factory=PayloadGroupCache,
         compare=False,
@@ -272,6 +283,7 @@ class StoreDataset(MapStyleABC):
             "_manifest_cache": self._manifest_cache,
             "_resource_state": self._resource_state,
             "_resources": self._resources,
+            "_cache_permissions": self._cache_permissions,
         }
 
     def __setstate__(self, state: object) -> None:
@@ -282,6 +294,8 @@ class StoreDataset(MapStyleABC):
             values = _migrate_store_dataset_pickle_v1(values)
         elif version == 2:
             values = _migrate_store_dataset_pickle_v2(values)
+        elif version == 3:
+            values = _migrate_store_dataset_pickle_v3(values)
         else:
             validate_pickle_fields(
                 values,
@@ -320,6 +334,7 @@ def _migrate_store_dataset_pickle_v0(
     values.setdefault("_manifest_cache", ManifestParquetCache())
     values.setdefault("_resource_state", _DatasetResourceState())
     values.setdefault("_resources", ResourceStack())
+    values.setdefault("_cache_permissions", None)
     return values
 
 
@@ -336,6 +351,7 @@ def _migrate_store_dataset_pickle_v1(
         **state,
         "_file_mode": "path",
         "_resources": ResourceStack(),
+        "_cache_permissions": None,
     }
 
 
@@ -348,14 +364,29 @@ def _migrate_store_dataset_pickle_v2(
         required=_STORE_DATASET_PICKLE_V2_FIELDS - {"_resources"},
         optional={"_resources"},
     )
-    return {**state, "_resources": ResourceStack()}
+    return {
+        **state,
+        "_resources": ResourceStack(),
+        "_cache_permissions": None,
+    }
+
+
+def _migrate_store_dataset_pickle_v3(
+    state: dict[str, Any],
+) -> dict[str, Any]:
+    validate_pickle_fields(
+        state,
+        kind="StoreDataset",
+        required=_STORE_DATASET_PICKLE_V3_FIELDS,
+    )
+    return {**state, "_cache_permissions": None}
 
 
 def _store_dataset_pickle_state(state: object) -> tuple[int, dict[str, Any]]:
     if (
         isinstance(state, dict)
         and type(state.get("pickle_schema_version")) is int
-        and state.get("pickle_schema_version") in {1, 2}
+        and state.get("pickle_schema_version") in {1, 2, 3}
     ):
         version = cast(int, state["pickle_schema_version"])
         values = dict(state)
@@ -398,6 +429,7 @@ def _validate_store_dataset_pickle_state(state: Mapping[str, Any]) -> None:
             "StoreDataset pickle field '_unsafe_pickle_payloads' must be a boolean."
         )
     _validate_file_mode(state["_file_mode"])
+    cache_permissions = validate_permissions(state["_cache_permissions"])
     if type(state["_resource_state"].closed) is not bool:
         raise TypeError(
             "StoreDataset pickle resource closed state must be a boolean."
@@ -417,6 +449,13 @@ def _validate_store_dataset_pickle_state(state: Mapping[str, Any]) -> None:
         )
     if file_lease is not None and file_lease.root != root:
         raise ValueError("StoreDataset pickle file lease root must match.")
+    if (
+        file_lease is not None
+        and file_lease.cache_permissions != cache_permissions
+    ):
+        raise ValueError(
+            "StoreDataset pickle file lease cache permissions must match."
+        )
 
 
 def read_store_dataset(
@@ -427,6 +466,30 @@ def read_store_dataset(
     legacy_policy: str = "reject",
     unsafe_pickle_payloads: bool = False,
     file_mode: FileMode = "path",
+    cache_permissions: WritePermissions | None = None,
+) -> StoreDataset:
+    permissions = validate_permissions(cache_permissions)
+    with use_permissions(permissions):
+        return _read_store_dataset(
+            root,
+            views,
+            preload=preload,
+            legacy_policy=legacy_policy,
+            unsafe_pickle_payloads=unsafe_pickle_payloads,
+            file_mode=file_mode,
+            cache_permissions=permissions,
+        )
+
+
+def _read_store_dataset(
+    root: str | Path,
+    views: Iterable[tuple[item.Role, item.Modality, item.View]] | None,
+    *,
+    preload: bool,
+    legacy_policy: str,
+    unsafe_pickle_payloads: bool,
+    file_mode: FileMode,
+    cache_permissions: WritePermissions | None,
 ) -> StoreDataset:
     if type(unsafe_pickle_payloads) is not bool:
         raise TypeError("unsafe_pickle_payloads must be a boolean.")
@@ -472,7 +535,7 @@ def read_store_dataset(
         if preload:
             store_views.preload()
         file_lease = (
-            lease_store_files(root)
+            lease_store_files(root, cache_permissions=cache_permissions)
             if file_mode == "path"
             and any(
                 modality is item.Modality.AUDIO and key == item.AudioView.FILE
@@ -489,6 +552,7 @@ def read_store_dataset(
             _manifest_cache=manifest_cache,
             _unsafe_pickle_payloads=unsafe_pickle_payloads,
             _file_mode=file_mode,
+            _cache_permissions=cache_permissions,
         )
     except Exception:
         manifest_cache.close()
@@ -718,23 +782,24 @@ def _cached_file_payload(
         entry,
         cache_path=lease.cache_path,
     )
-    if not target.is_file():
-        data = read_payload_bytes(
-            dataset.root, view.view, entry, cache=dataset._payloads
-        )
-        if (
-            payload_path(
-                dataset.root,
-                view.view,
-                entry,
-                cache_path=lease.cache_path,
+    with use_permissions(dataset._cache_permissions):
+        if not target.is_file():
+            data = read_payload_bytes(
+                dataset.root, view.view, entry, cache=dataset._payloads
             )
-            != target
-        ):
-            raise ValueError("View shard changed while caching file payload.")
-        # Extracted FILE payloads are disposable cache entries. Atomic rename
-        # prevents torn reads; syncing every sample only adds storage latency.
-        atomic_write_bytes(target, data, durable=False)
+            if (
+                payload_path(
+                    dataset.root,
+                    view.view,
+                    entry,
+                    cache_path=lease.cache_path,
+                )
+                != target
+            ):
+                raise ValueError("View shard changed while caching file payload.")
+            # Extracted FILE payloads are disposable cache entries. Atomic rename
+            # prevents torn reads; syncing every sample only adds storage latency.
+            atomic_write_bytes(target, data, durable=False)
     return target
 
 

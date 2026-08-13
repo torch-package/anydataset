@@ -14,6 +14,7 @@ from ..view import (
     ViewProvider,
     ViewTransform,
 )
+from ..permissions import WritePermissions
 from .materialize.materializer import MaterializationStatus
 from .binding import (
     MaterializedViewAccess,
@@ -67,4 +68,5 @@ __all__ = [
     "ViewMaterializationOptions",
     "ViewProvider",
     "ViewTransform",
+    "WritePermissions",
 ]

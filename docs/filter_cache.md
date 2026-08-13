@@ -171,6 +171,20 @@ committed data and are retained. There is no public path-based generation
 cleanup function; destructive whole-cache maintenance belongs to a separate
 future maintenance facade.
 
+`FilterRule.apply(..., permissions=...)` and `bind(..., permissions=...)`
+accept `WritePermissions(file=..., directory=...)`. The bound `DecisionView`
+uses the value for AnyDataset-owned resume fragments, generations, catalogs,
+and locks. An explicit value is the requested mode passed to creation syscalls;
+the effective mode remains subject to the process `umask`, default ACLs, and
+filesystem semantics. `None` uses each operation's default requested mode.
+Requested file modes must include owner `rw` (`0o600`) and requested directory
+modes owner `rwx` (`0o700`); an overly restrictive `umask` can still remove that
+access and make a later step fail. Resume metadata includes the requested value
+and rejects a different value before reusing fragments, but does not record or
+compare `umask`; keep the launcher `umask` stable when effective modes must be
+uniform. Existing paths are not chmodded. Predicate/provider-created files and
+structured runtime logs remain outside this policy.
+
 Catalog schema, generation identity, decision partitions, and physical metrics
 schema are versioned independently of the Python 2.0 API cleanup. Unsupported
 catalog versions and malformed manifests fail explicitly.

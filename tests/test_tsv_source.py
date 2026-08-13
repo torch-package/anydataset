@@ -1,6 +1,7 @@
 from pathlib import Path
 import json
 import os
+import stat
 import tempfile
 import unittest
 from unittest import mock
@@ -13,6 +14,7 @@ from anydataset import (
     resolve_spec,
 )
 from anydataset.dataset.source.registry import source_exists
+from anydataset.permissions import WritePermissions
 
 
 class TsvSourceTest(unittest.TestCase):
@@ -215,6 +217,47 @@ class TsvSourceTest(unittest.TestCase):
                 ) as convert:
                     self.assertEqual(list(second), ["hello", "tea"])
                 convert.assert_not_called()
+
+    def test_prepared_cache_permissions_respect_umask(self):
+        permissions = WritePermissions(file=0o640, directory=0o750)
+        umask = 0o077
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            data = root / "data"
+            home = root / "home"
+            data.mkdir()
+            (data / "train.tsv").write_text(
+                "sentence\nhello\n",
+                encoding="utf-8",
+            )
+            previous_umask = os.umask(umask)
+            try:
+                with mock.patch.dict(os.environ, {"ANYDATASET_HOME": str(home)}):
+                    dataset = AnyDataset(
+                        Spec(
+                            source="tsv",
+                            path=str(data),
+                            split="train",
+                            load_options={"prepare_workers": 0},
+                        ),
+                        cache_permissions=permissions,
+                    )
+                    self.assertEqual(len(dataset), 1)
+            finally:
+                os.umask(previous_umask)
+
+            for path in (
+                dataset.cache_manager.root,
+                *dataset.cache_manager.root.rglob("*"),
+            ):
+                requested = (
+                    permissions.directory if path.is_dir() else permissions.file
+                )
+                self.assertEqual(
+                    stat.S_IMODE(path.stat().st_mode),
+                    requested & ~umask,
+                    str(path),
+                )
 
     def test_root_field_does_not_change_physical_cache_identity(self):
         base = Spec(source="tsv", path="/data/common_voice", split="train")

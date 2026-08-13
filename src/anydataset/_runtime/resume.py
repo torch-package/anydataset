@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator, TypeVar, overload
 
+from .._io.permissions import make_directory
 from .logging import write_info, write_warning
 from .._validation import validate_path_segment
 
@@ -53,9 +54,9 @@ def prepare_resume_dir(output_dir: str | Path, name: str) -> Path:
             raise ValueError(f"Target path exists and is not a directory: {output_dir}")
         if any(output_dir.iterdir()):
             raise ValueError(f"Target directory must be empty: {output_dir}")
-    output_dir.parent.mkdir(parents=True, exist_ok=True)
+    make_directory(output_dir.parent, parents=True, exist_ok=True)
     path = resume_dir(output_dir, name)
-    path.mkdir(parents=True, exist_ok=True)
+    make_directory(path, parents=True, exist_ok=True)
     return path
 
 

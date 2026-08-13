@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import TypeVar
 
 from .files import fsync_directory
+from .permissions import make_directory
 
 ValueT = TypeVar("ValueT")
 _CLEANUP_ATTEMPTS = 5
@@ -23,7 +24,7 @@ def replace_dir(target: str | Path, write: Callable[[Path], ValueT]) -> Path:
     target = Path(target)
     validate_empty_target(target)
     tmp = tmp_dir(target)
-    tmp.mkdir(parents=True)
+    make_directory(tmp, parents=True)
     try:
         write(tmp)
         os.replace(tmp, target)
@@ -40,7 +41,7 @@ def validate_empty_target(path: Path) -> None:
             raise ValueError(f"Target path exists and is not a directory: {path}")
         if any(path.iterdir()):
             raise ValueError(f"Target directory must be empty: {path}")
-    path.parent.mkdir(parents=True, exist_ok=True)
+    make_directory(path.parent, parents=True, exist_ok=True)
 
 
 def tmp_dir(path: Path) -> Path:

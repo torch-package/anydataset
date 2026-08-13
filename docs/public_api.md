@@ -67,6 +67,75 @@ Built-in presets are map-style and are constructed through
 `AnyDataset.preset()`. `IterableAnyDataset` is constructed directly for custom
 streaming sources; it does not expose a preset constructor.
 
+## POSIX write permissions
+
+`WritePermissions` is stable from `anydataset.store`:
+
+```python
+from anydataset.store import WritePermissions
+
+permissions = WritePermissions(file=0o640, directory=0o750)
+```
+
+The two public keywords have distinct ownership boundaries:
+
+- `permissions=` controls workflow output. It is accepted by `DatasetWriter`,
+  `AnyDataset.write()`, materialization bindings/materializers,
+  `FilterRule.apply()` / `bind()`, `machine_translation()`, and write-producing
+  store maintenance functions (`migrate_store()`, `patch_item_metadata()`, and
+  `rebuild_store_payload_indexes()`).
+- `cache_permissions=` controls persistent support files created while reading
+  or preparing data. It is accepted by dataset constructors, materialization
+  bindings/materializers, `machine_translation()`, read-backed maintenance
+  functions, `lease_store_files()`, and `cleanup_store_files()`.
+
+`file` accepts requested modes through `0o777` that include owner read and
+write (`mode & 0o600 == 0o600`). `directory` accepts requested modes through
+`0o7777` that include owner read, write, and search
+(`mode & 0o700 == 0o700`). These checks apply to the requested values because
+AnyDataset-owned outputs may be reopened for atomic publication, lock reuse,
+recovery, or cleanup. An explicit value is passed as the mode of each creation
+syscall; the effective mode remains subject to the process `umask`, default
+ACLs, and filesystem semantics. An overly restrictive `umask` can therefore
+remove required owner access and make a later workflow step fail explicitly.
+`None` uses each operation's default requested mode under the same controls.
+The `anydataset-store` CLI exposes paired
+`--file-mode` / `--directory-mode` flags for workflow output and paired
+`--cache-file-mode` / `--cache-directory-mode` flags where a command also reads
+a store.
+
+Materializer and filter resume metadata record the selected requested value,
+including `None`. Reusing staging state with a different value fails explicitly
+before mixing requested modes in one resumable output. Resume metadata does not
+record or compare `umask` or effective modes; callers that require uniform
+effective modes must keep the launcher `umask` stable across runs. Existing
+paths, including source stores and parent directories, are not chmodded merely
+because an operation selects a permission policy.
+
+`cache_permissions` is an operational setting and does not enter preset load
+options, `Spec.id`, provenance, or cache identity. Its scope is limited to files
+anydataset creates while preparing or reading a source: source metadata and
+locks, converted tabular Parquet, store-validation markers, extracted
+`AudioView.FILE` payloads, and their leases/locks. It does not control caches
+managed internally by `datasets` or `huggingface_hub`, writes performed
+independently by a custom source or provider, or structured runtime logs.
+
+Process-private writer parts and temporary SQLite databases use private runtime
+permissions because they are not durable output and may cross worker-process
+boundaries before publication. Final stores and recoverable staging, fragments,
+catalogs, and locks are created with the public requested mode.
+
+Automatic SQLite spill files used for large validation scans live in a system
+temporary directory and are removed when the scan ends. Provider-service Unix
+sockets are runtime IPC endpoints. Neither is a persistent dataset/cache
+artifact, so neither permission keyword governs them.
+
+`WritePermissions` supplies requested POSIX mode bits only. It does not manage
+the process `umask`, default or access ACLs, filesystem-specific mode handling,
+ownership, UID, GID, or third-party files. Applications that need those policies
+must configure the filesystem, parent directory, launcher, or third-party
+library that owns them.
+
 Freeze automatic device selection at the owning process boundary when later
 routing must be deterministic:
 
@@ -299,8 +368,11 @@ readers use an explicit `legacy_policy` when a legacy format is still readable:
 the default is `reject`, while deliberate audits may opt in with `allow` or
 `warn`. Strict publishing and cache-sensitive paths must continue to reject
 legacy inputs. Upgrade a schema-v1 store with
-`anydataset.store.migrate_store(source, output)` or
-`anydataset-store migrate source output`. Schema-v2 stores lack provenance and
+`anydataset.store.migrate_store(source, output, permissions=permissions,
+cache_permissions=cache_permissions)` or `anydataset-store migrate source
+output --file-mode 640 --directory-mode 750 --cache-file-mode 600
+--cache-directory-mode 700`. Each CLI file/directory mode pair is optional but
+must be provided together. Schema-v2 stores lack provenance and
 must be rematerialized to schema-v3; `migrate_store` does not upgrade them.
 Store internals such as manifest readers, payload index writers, part commit
 helpers, and JSON path helpers remain private implementation details.

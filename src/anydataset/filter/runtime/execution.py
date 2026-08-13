@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from ..._runtime.devices import Devices, resolve_devices
+from ..._io.permissions import create_file, use_permissions, validate_permissions
 from ..._runtime.logging import write_info
 from ..._runtime.resume import dataset_sample_count
 from ..._validation import (
@@ -18,6 +19,7 @@ from ..._validation import (
 )
 from ..._io.locking import FileLock
 from ...runtime import Runtime
+from ...permissions import WritePermissions
 from ...store.jsonio import write_json
 from ..cache.generations import (
     FilterGeneration,
@@ -148,41 +150,45 @@ def apply_filter(
     dataset_factory: _DatasetFactory,
     chunk_observer: FilterChunkObserver | None = None,
     allow_logical: bool = False,
+    permissions: WritePermissions | None = None,
 ) -> _AppliedFilter:
-    dataset = filter_base(
-        dataset_factory(),
-        input_id=input_id,
-        allow_logical=allow_logical,
-    )
-    ensured = ensure_filter(
-        dataset,
-        rule,
-        input_id=input_id,
-        metrics=metrics,
-        device=device,
-        batch_size=batch_size,
-        num_workers=num_workers,
-        prefetch_factor=prefetch_factor,
-        commit_samples=commit_samples,
-        max_shard_samples=max_shard_samples,
-        write_workers=write_workers,
-        write_prefetch=write_prefetch,
-        worker_timeout=worker_timeout,
-        runtime=runtime,
-        rebuild=rebuild,
-        dataset_factory=dataset_factory,
-        chunk_observer=chunk_observer,
-        allow_logical=allow_logical,
-    )
-    try:
-        partitions = read_partitions(ensured.generation.path)
-        return _AppliedFilter(
-            partitions=partitions,
-            generation=ensured.generation,
+    validated = validate_permissions(permissions)
+    with use_permissions(validated):
+        dataset = filter_base(
+            dataset_factory(),
+            input_id=input_id,
+            allow_logical=allow_logical,
         )
-    except Exception:
-        ensured.generation.lease.close()
-        raise
+        ensured = ensure_filter(
+            dataset,
+            rule,
+            input_id=input_id,
+            metrics=metrics,
+            device=device,
+            batch_size=batch_size,
+            num_workers=num_workers,
+            prefetch_factor=prefetch_factor,
+            commit_samples=commit_samples,
+            max_shard_samples=max_shard_samples,
+            write_workers=write_workers,
+            write_prefetch=write_prefetch,
+            worker_timeout=worker_timeout,
+            runtime=runtime,
+            rebuild=rebuild,
+            dataset_factory=dataset_factory,
+            chunk_observer=chunk_observer,
+            allow_logical=allow_logical,
+            permissions=validated,
+        )
+        try:
+            partitions = read_partitions(ensured.generation.path)
+            return _AppliedFilter(
+                partitions=partitions,
+                generation=ensured.generation,
+            )
+        except Exception:
+            ensured.generation.lease.close()
+            raise
 
 
 def ensure_filter(
@@ -205,6 +211,7 @@ def ensure_filter(
     dataset_factory: _DatasetFactory,
     chunk_observer: FilterChunkObserver | None = None,
     allow_logical: bool = False,
+    permissions: WritePermissions | None = None,
 ) -> _EnsuredFilter:
     dataset = filter_base(
         dataset,
@@ -294,6 +301,7 @@ def ensure_filter(
             runtime=runtime,
             dataset_factory=dataset_factory,
             chunk_observer=chunk_observer,
+            permissions=permissions,
         )
         return _EnsuredFilter(generation=generation)
 
@@ -347,6 +355,7 @@ def write_cache(
     runtime: Runtime,
     dataset_factory: _DatasetFactory,
     chunk_observer: FilterChunkObserver | None = None,
+    permissions: WritePermissions | None = None,
 ) -> FilterGeneration:
     sample_count = int(expected["base"]["sample_count"])
     generation = create_filter_generation(
@@ -370,7 +379,9 @@ def write_cache(
             runtime=runtime,
             dataset_factory=dataset_factory,
             chunk_observer=chunk_observer,
+            permissions=permissions,
         ),
+        permissions=permissions,
     )
     try:
         cleanup_filter_resume_dir(path)
@@ -421,6 +432,7 @@ def _write_cache_tmp(
     runtime: Runtime,
     dataset_factory: _DatasetFactory,
     chunk_observer: FilterChunkObserver | None,
+    permissions: WritePermissions | None,
 ) -> None:
     write_json(tmp / "rule.json", dict(expected))
     write_partitions(
@@ -442,5 +454,6 @@ def _write_cache_tmp(
         runtime=runtime,
         dataset_factory=dataset_factory,
         chunk_observer=chunk_observer,
+        permissions=permissions,
     )
-    (tmp / ".ready").write_text("ready\n", encoding="utf-8")
+    create_file(tmp / ".ready", "ready\n")

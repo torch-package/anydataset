@@ -1,5 +1,6 @@
 import json
 import os
+import stat
 from pathlib import Path
 import tempfile
 import threading
@@ -18,6 +19,7 @@ from anydataset import (
 from anydataset._runtime.parallel import can_select_indexes, map_style_sample_index_loader
 from anydataset._io.locking import FileLock
 from anydataset.dataset.source.registry import source_exists
+from anydataset.permissions import WritePermissions
 from anydataset.dataset.source.sharded_csv import (
     _CsvShard,
     _ShardedCsvDataset,
@@ -678,6 +680,45 @@ class ShardedCsvSourceTest(unittest.TestCase):
                 self.assertEqual(list(dataset), ["zero", "one"])
 
             executor.assert_called_once()
+
+    def test_spawn_prepare_worker_permissions_respect_umask(self):
+        permissions = WritePermissions(file=0o640, directory=0o750)
+        umask = 0o077
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            data = root / "data"
+            home = root / "home"
+            shard_dir = data / "shard_0"
+            shard_dir.mkdir(parents=True)
+            (shard_dir / "0.csv").write_text("value\nzero\n", encoding="utf-8")
+            (shard_dir / "1.csv").write_text("value\none\n", encoding="utf-8")
+            previous_umask = os.umask(umask)
+            try:
+                with mock.patch.dict(os.environ, {"ANYDATASET_HOME": str(home)}):
+                    dataset = AnyDataset(
+                        Spec(
+                            source="sharded_csv",
+                            path=str(data),
+                            load_options={"prepare_workers": 2},
+                        ),
+                        cache_permissions=permissions,
+                    )
+                    self.assertEqual(len(dataset), 2)
+            finally:
+                os.umask(previous_umask)
+
+            for path in (
+                dataset.cache_manager.root,
+                *dataset.cache_manager.root.rglob("*"),
+            ):
+                requested = (
+                    permissions.directory if path.is_dir() else permissions.file
+                )
+                self.assertEqual(
+                    stat.S_IMODE(path.stat().st_mode),
+                    requested & ~umask,
+                    str(path),
+                )
 
     def test_unavailable_prepare_process_pool_falls_back_inline(self):
         with tempfile.TemporaryDirectory() as tmpdir:

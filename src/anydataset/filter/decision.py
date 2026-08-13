@@ -8,6 +8,7 @@ from types import MappingProxyType
 from typing import cast
 
 from .._runtime.devices import Devices
+from .._io.permissions import use_permissions, validate_permissions
 from ..dataset.abc import LiveMapStyleABC, MapStyleABC
 from ..dataset.universe import DatasetUniverse
 from ..dataset.view import (
@@ -17,6 +18,7 @@ from ..dataset.view import (
     live_selection,
 )
 from ..runtime import Runtime
+from ..permissions import WritePermissions
 from ._catalog import (
     _DecisionCatalogEntry,
     _catalog_entry,
@@ -61,6 +63,7 @@ class DecisionView:
     input_id: str | None = None
     metrics: bool = False
     max_new_samples: int = 100_000
+    permissions: WritePermissions | None = None
     _session: FilterExecutionSession = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -85,6 +88,7 @@ class DecisionView:
             raise TypeError("max_new_samples must be an integer.")
         if self.max_new_samples <= 0:
             raise ValueError("max_new_samples must be positive.")
+        self.permissions = validate_permissions(self.permissions)
         self._session = FilterExecutionSession(self.rule)
 
     def select(self, *labels: FilterLabel) -> DecisionView:
@@ -97,6 +101,7 @@ class DecisionView:
             input_id=self.input_id,
             metrics=self.metrics,
             max_new_samples=self.max_new_samples,
+            permissions=self.permissions,
         )
 
     def status(self) -> DecisionStatus:
@@ -143,6 +148,35 @@ class DecisionView:
         runtime: Runtime = _DEFAULT_RUNTIME,
     ) -> DecisionStatus:
         """Publish at most the next missing committed decision window."""
+
+        with use_permissions(self.permissions):
+            return self._produce(
+                device=device,
+                batch_size=batch_size,
+                num_workers=num_workers,
+                prefetch_factor=prefetch_factor,
+                commit_samples=commit_samples,
+                max_shard_samples=max_shard_samples,
+                write_workers=write_workers,
+                write_prefetch=write_prefetch,
+                worker_timeout=worker_timeout,
+                runtime=runtime,
+            )
+
+    def _produce(
+        self,
+        *,
+        device: Devices,
+        batch_size: int,
+        num_workers: int,
+        prefetch_factor: int | None,
+        commit_samples: int,
+        max_shard_samples: int | None,
+        write_workers: int,
+        write_prefetch: int | None,
+        worker_timeout: float | None,
+        runtime: Runtime,
+    ) -> DecisionStatus:
 
         source, universe = _source(self.dataset_factory())
         try:
@@ -192,7 +226,11 @@ class DecisionView:
                     )
                 finally:
                     ready.lease.close()
-                catalog = _publish_decision_entry(catalog, entry)
+                catalog = _publish_decision_entry(
+                    catalog,
+                    entry,
+                    permissions=self.permissions,
+                )
             if len(catalog.entries) < len(segments):
                 target = segments[len(catalog.entries)]
                 applied = apply_filter(
@@ -212,6 +250,7 @@ class DecisionView:
                     rebuild=False,
                     dataset_factory=_OpenedDatasetFactory(target.dataset),
                     allow_logical=True,
+                    permissions=self.permissions,
                 )
                 try:
                     entry = _catalog_entry(
@@ -222,7 +261,11 @@ class DecisionView:
                             for label, indexes in applied.partitions.items()
                         },
                     )
-                    catalog = _publish_decision_entry(catalog, entry)
+                    catalog = _publish_decision_entry(
+                        catalog,
+                        entry,
+                        permissions=self.permissions,
+                    )
                 finally:
                     applied.generation.lease.close()
             return _decision_status(len(universe), catalog.entries)

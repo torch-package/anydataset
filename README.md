@@ -102,6 +102,40 @@ Use `anydataset.runtime.resolve_devices(...)` when an application must freeze
 another process or a machine-specific router. The helper only resolves names;
 it does not reserve devices or load a model.
 
+## POSIX write permissions
+
+AnyDataset-owned write workflows accept one shared permission value:
+
+```python
+from anydataset.store import DatasetWriter, WritePermissions
+
+permissions = WritePermissions(file=0o640, directory=0o750)
+DatasetWriter(
+    "/data/my_anydataset",
+    dataset_id="shared-store",
+    permissions=permissions,
+).write(samples)
+```
+
+An explicit value is the requested mode passed when the workflow creates a
+file or directory. The effective mode remains subject to the process `umask`,
+default ACLs, and filesystem semantics. `permissions=None` uses each
+operation's default requested mode under the same controls. Requested file
+modes must include owner read and write (`0o600`); requested directory modes
+must include owner read, write, and search (`0o700`). Materializer and filter
+resumes require the same requested value that created their staging state but
+do not track `umask`; keep the launcher `umask` stable when effective modes
+must remain uniform. Dataset construction uses the separate
+`cache_permissions=` keyword for AnyDataset-owned source metadata, converted
+Parquet, store validation, `AudioView.FILE` extraction, and related locks.
+
+Neither option chmods an existing path merely because a workflow selects it, or
+controls `datasets` / `huggingface_hub` managed caches, files created by custom
+sources or providers, process-private scratch, runtime logs, ACLs, ownership,
+UID, or GID. See
+[Public API Boundaries](docs/public_api.md#posix-write-permissions) for
+the full ownership boundary.
+
 ## Feature documentation
 
 The feature set is organized into three modules. Each module documents its

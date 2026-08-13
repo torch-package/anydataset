@@ -17,6 +17,8 @@ from ..dataset._segment import dataset_segments as owned_dataset_segments
 from ..dataset.abc import MapStyleABC
 from ..dataset.universe import SampleIdentity
 from ..store.jsonio import read_json, write_json
+from .._io.permissions import make_directory, use_permissions
+from ..permissions import WritePermissions
 from ..types.item import Sample
 from .cache.generations import (
     FilterGeneration,
@@ -469,12 +471,17 @@ def _catalog_entry(
 def _publish_decision_entry(
     catalog: _DecisionCatalog,
     entry: _DecisionCatalogEntry,
+    *,
+    permissions: WritePermissions | None = None,
 ) -> _DecisionCatalog:
     root = catalog.path.parent
-    with FileLock(
-        root / _DECISION_CATALOG_LOCK_FILENAME,
-        wait_timeout=_CATALOG_LOCK_TIMEOUT,
-        poll_interval=_CATALOG_LOCK_POLL,
+    with (
+        use_permissions(permissions),
+        FileLock(
+            root / _DECISION_CATALOG_LOCK_FILENAME,
+            wait_timeout=_CATALOG_LOCK_TIMEOUT,
+            poll_interval=_CATALOG_LOCK_POLL,
+        ),
     ):
         if catalog.path.is_file():
             current = _read_decision_catalog(catalog.path, catalog.contract)
@@ -512,13 +519,16 @@ def _publish_decision_entry(
             generation=entry.generation,
             counts=entry.counts,
         )
-        retain_filter_generation(_generation_path(published))
+        retain_filter_generation(
+            _generation_path(published),
+            permissions=permissions,
+        )
         updated = _DecisionCatalog(
             current.path,
             current.contract,
             current.entries + (published,),
         )
-        root.mkdir(parents=True, exist_ok=True)
+        make_directory(root, parents=True, exist_ok=True)
         write_json(updated.path, _decision_catalog_dict(updated))
         return updated
 

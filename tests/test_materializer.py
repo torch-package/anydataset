@@ -2,6 +2,7 @@ import io
 import json
 import multiprocessing
 import os
+import stat
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -35,6 +36,7 @@ from anydataset.types import (
     TextView,
 )
 from anydataset.store import DatasetWriter
+from anydataset.permissions import WritePermissions
 from anydataset.store.jsonio import read_json, write_json
 from anydataset.store.manifest.io import read_samples_manifest, read_view_manifest
 from anydataset.store.materialize.identity import callable_id
@@ -50,6 +52,149 @@ from anydataset._runtime.resume import resume_dir
 
 
 class ViewMaterializerTest(unittest.TestCase):
+    def test_materializer_permissions_respect_umask(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            output = root / "target"
+            staging = root / "staging"
+            permissions = WritePermissions(file=0o640, directory=0o750)
+            umask = 0o077
+            sample = _audio_sample(torch.tensor([[1.0]]))
+            previous_umask = os.umask(umask)
+            try:
+                ViewMaterializer(
+                    output,
+                    split="train",
+                    staging_dir=staging,
+                    fragment_samples=1,
+                    write_workers=1,
+                    permissions=permissions,
+                ).write(
+                    dataset_factory=_DatasetFactory((sample,)),
+                    provider_factory=_ProviderFactory(),
+                    devices="cpu",
+                )
+            finally:
+                os.umask(previous_umask)
+
+            for path in output.rglob("*"):
+                requested = (
+                    permissions.directory if path.is_dir() else permissions.file
+                )
+                self.assertEqual(
+                    stat.S_IMODE(path.stat().st_mode), requested & ~umask, path
+                )
+            self.assertEqual(
+                stat.S_IMODE(output.stat().st_mode),
+                permissions.directory & ~umask,
+            )
+            self.assertFalse(staging.exists())
+            lock = root / ".target.materialize.lock"
+            self.assertEqual(
+                stat.S_IMODE(lock.stat().st_mode), permissions.file & ~umask
+            )
+
+    def test_materializer_resume_rejects_changed_permissions(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            output = root / "target"
+            staging = root / "staging"
+            samples = tuple(
+                _audio_sample(torch.tensor([[float(index)]])) for index in range(2)
+            )
+            first = WritePermissions(file=0o640, directory=0o750)
+            second = WritePermissions(file=0o660, directory=0o770)
+            umask = 0o027
+            previous_umask = os.umask(umask)
+            try:
+                status = ViewMaterializer(
+                    output,
+                    split="train",
+                    staging_dir=staging,
+                    fragment_samples=1,
+                    write_workers=0,
+                    permissions=first,
+                ).write(
+                    dataset_factory=_DatasetFactory(samples),
+                    provider_factory=_ProviderFactory(),
+                    devices="cpu",
+                    max_new_samples=1,
+                    finalize=False,
+                )
+                self.assertEqual(status.completed_samples, 1)
+
+                with self.assertRaisesRegex(ValueError, "permissions do not match"):
+                    ViewMaterializer(
+                        output,
+                        split="train",
+                        staging_dir=staging,
+                        fragment_samples=1,
+                        write_workers=0,
+                        permissions=second,
+                    ).write(
+                        dataset_factory=_DatasetFactory(samples),
+                        provider_factory=_ProviderFactory(),
+                        devices="cpu",
+                        max_new_samples=1,
+                        finalize=False,
+                    )
+            finally:
+                os.umask(previous_umask)
+
+            self.assertEqual(
+                stat.S_IMODE(staging.stat().st_mode), first.directory & ~umask
+            )
+            self.assertEqual(
+                stat.S_IMODE((staging / "resume.json").stat().st_mode),
+                first.file & ~umask,
+            )
+
+    def test_materializer_resumes_with_minimum_owner_permissions(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            output = root / "target"
+            staging = root / "staging"
+            samples = tuple(
+                _audio_sample(torch.tensor([[float(index)]])) for index in range(2)
+            )
+            permissions = WritePermissions(file=0o600, directory=0o700)
+            umask = 0o077
+            previous_umask = os.umask(umask)
+            try:
+                materializer = ViewMaterializer(
+                    output,
+                    split="train",
+                    staging_dir=staging,
+                    fragment_samples=1,
+                    write_workers=0,
+                    permissions=permissions,
+                )
+
+                first = materializer.write(
+                    dataset_factory=_DatasetFactory(samples),
+                    provider_factory=_ProviderFactory(),
+                    devices="cpu",
+                    max_new_samples=1,
+                    finalize=False,
+                )
+                second = materializer.write(
+                    dataset_factory=_DatasetFactory(samples),
+                    provider_factory=_ProviderFactory(),
+                    devices="cpu",
+                    max_new_samples=1,
+                    finalize=False,
+                )
+            finally:
+                os.umask(previous_umask)
+
+            self.assertEqual(first.completed_samples, 1)
+            self.assertEqual(second.completed_samples, 2)
+            self.assertEqual(stat.S_IMODE(staging.stat().st_mode), 0o700)
+            self.assertEqual(
+                stat.S_IMODE((root / ".target.materialize.lock").stat().st_mode),
+                0o600,
+            )
+
     def test_materialization_status_has_stable_json_representation(self):
         status = MaterializationStatus(
             output_dir=Path("target"),
