@@ -280,3 +280,28 @@ def test_empty_pipeline_selection_factory_validates_bound_contract() -> None:
         FilterPipeline().selection_factory(lambda: _Rows(()), input_id="")
     with pytest.raises(ValueError, match="max_new_samples"):
         FilterPipeline().selection_factory(lambda: _Rows(()), max_new_samples=0)
+
+
+def test_pipeline_selection_identity_composes_ordered_stages() -> None:
+    even = FilterRule("pipeline-even-id", _even_factory, version="2")
+    small = FilterRule("pipeline-small-id", _small_factory, content_id="threshold-4")
+    pipeline = (
+        FilterPipeline()
+        .append(even, labels=("accept", "review"))
+        .append(small, labels="accept")
+    )
+    bound = pipeline.bind(lambda: _Rows(range(6)), input_id="rows-v3")
+
+    expected = small.selection_id(
+        input_id=even.selection_id(
+            input_id="rows-v3",
+            labels=("review", "accept"),
+        ),
+        labels="accept",
+    )
+    assert bound.selection_id == expected
+    assert pipeline.selection_id(input_id="rows-v3") == expected
+    assert FilterPipeline().selection_id(input_id="rows-v3") == "rows-v3"
+
+    with pytest.raises(ValueError, match="requires the pipeline input_id"):
+        _ = pipeline.bind(lambda: _Rows(range(6))).selection_id

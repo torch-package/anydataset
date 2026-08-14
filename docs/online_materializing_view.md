@@ -149,18 +149,23 @@ fragments.
 
 ## Universe and selection
 
-The producer materializes the complete map-style universe supplied by
-`dataset_factory`; caller selection does not change transform identity,
-coverage, or the physical root. If the public source is a `SelectionView`, its
-ordered `sample_id` lineage is projected onto the committed output prefix only
-at the consumer boundary.
+The producer materializes the exact map-style dataset supplied by
+`dataset_factory`. If it returns a `SelectionView`, only selected rows are
+provider inputs; the output uses its own dense `sample_index` values and
+inherits the selected `sample_id` lineage. The selected input requires a
+concrete identity such as `DecisionView.selection_id` and a new physical output
+version rather than reusing a full-universe store.
+
+`selection_factory` is the separate consumer-only projection. It changes
+neither provider coverage nor materialization identity and projects its ordered
+`sample_id` lineage onto the committed output prefix.
 
 An unmaterialized source suffix is valid during projection. Unknown lineage,
 duplicate lineage, or a selection row that is not in the source universe is an
-error. This preserves chains such as `filter -> synthesize -> filter ->
-tokenize`: each transform covers its complete stage universe, while the final
-consumer sees the ordered intersection of selections that already falls within
-the committed prefix.
+error. This preserves efficient chains such as `filter -> synthesize -> filter
+-> tokenize`: each materializer can consume the previous accepted selection as
+its new dense stage universe, while filters still cover their own bound
+universe completely.
 
 ## Identity
 

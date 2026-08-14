@@ -805,7 +805,7 @@ def test_open_live_projects_selection_onto_growing_commits(tmp_path: Path) -> No
         live.close()
 
 
-def test_open_live_closes_selection_when_target_open_fails(
+def test_open_live_closes_identity_input_when_target_open_fails(
     tmp_path: Path,
     monkeypatch,
 ) -> None:
@@ -823,11 +823,6 @@ def test_open_live_closes_selection_when_target_open_fails(
         write_workers=0,
     )
 
-    def selection_factory() -> SelectionView:
-        universe = DatasetUniverse(source)
-        selected = DecisionSet(universe, (True,)).select(True)
-        return SelectionView(universe, (selected,))
-
     def fail_open(*args: Any, **kwargs: Any) -> MapStyleABC:
         del args, kwargs
         raise RuntimeError("target open failed")
@@ -839,8 +834,7 @@ def test_open_live_closes_selection_when_target_open_fails(
 
     with pytest.raises(RuntimeError, match="target open failed"):
         materializer.open_live(
-            dataset_factory=_fail_factory,
-            selection_factory=selection_factory,
+            dataset_factory=lambda: source,
         )
 
     assert source.close_calls == 1

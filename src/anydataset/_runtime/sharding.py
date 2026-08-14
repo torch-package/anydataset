@@ -9,6 +9,10 @@ from torch import distributed as dist
 from torch.utils.data import get_worker_info
 
 
+SHARD_COUNT_ENV = "ANYDATASET_SHARD_COUNT"
+SHARD_INDEX_ENV = "ANYDATASET_SHARD_INDEX"
+
+
 def validate_shard(num_shards: int, shard_id: int) -> None:
     if num_shards <= 0:
         raise ValueError("num_shards must be positive.")
@@ -172,6 +176,16 @@ def runtime_shard() -> Shard:
 
 
 def runtime_rank() -> tuple[int, int]:
+    shard_count = _optional_env_int(SHARD_COUNT_ENV)
+    shard_index = _optional_env_int(SHARD_INDEX_ENV)
+    if shard_count is not None or shard_index is not None:
+        if shard_count is None or shard_index is None:
+            raise ValueError(
+                f"{SHARD_COUNT_ENV} and {SHARD_INDEX_ENV} must be set together."
+            )
+        validate_shard(shard_count, shard_index)
+        return shard_count, shard_index
+
     if dist.is_available() and dist.is_initialized():
         return dist.get_world_size(), dist.get_rank()
 

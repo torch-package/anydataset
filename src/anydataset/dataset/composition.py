@@ -18,7 +18,7 @@ from typing import Any, cast
 
 from ..types import AudioItem, AudioMeta, AudioView, Modality, Role, Sample
 from ._identity import SampleIdentity
-from ._segment import DatasetSegment, GrowingSegmentPartitioned
+from ._segment import DatasetSegment, GrowingSegmentPartitioned, SegmentPartitioned
 from .abc import DatasetGrowth, MapStyleABC
 from .morphology import AudioLoader, load_audio_file, prepare_audio
 
@@ -194,11 +194,12 @@ class AudioWaveformView(MapStyleABC):
         **kwargs: Any,
     ) -> AudioWaveformView:
         del roles, kwargs
-        resolved = (
-            _GrowingAudioWaveformView
-            if cls is AudioWaveformView and isinstance(dataset, GrowingSegmentPartitioned)
-            else cls
-        )
+        resolved = cls
+        if cls is AudioWaveformView:
+            if isinstance(dataset, GrowingSegmentPartitioned):
+                resolved = _GrowingAudioWaveformView
+            elif isinstance(dataset, SegmentPartitioned):
+                resolved = _SegmentedAudioWaveformView
         return object.__new__(resolved)
 
     def __init__(
@@ -406,20 +407,12 @@ class AudioWaveformView(MapStyleABC):
             raise RuntimeError("AudioWaveformView is closed.")
 
 
-class _GrowingAudioWaveformView(AudioWaveformView):
-    """Preserve an append-only source catalog through waveform decoding."""
-
-    @property
-    def follows_segment_growth(self) -> bool:
-        source = cast(GrowingSegmentPartitioned, self.dataset)
-        value = source.follows_segment_growth
-        if type(value) is not bool:
-            raise TypeError("dataset follows_segment_growth must be a boolean.")
-        return value
+class _SegmentedAudioWaveformView(AudioWaveformView):
+    """Preserve immutable source segments through waveform decoding."""
 
     @property
     def segments(self) -> tuple[DatasetSegment, ...]:
-        source = cast(GrowingSegmentPartitioned, self.dataset)
+        source = cast(SegmentPartitioned, self.dataset)
         return tuple(
             DatasetSegment(
                 segment_id=segment.segment_id,
@@ -439,6 +432,18 @@ class _GrowingAudioWaveformView(AudioWaveformView):
             raise ValueError(
                 "segment_catalog_id() must return a non-empty string or None."
             )
+        return value
+
+
+class _GrowingAudioWaveformView(_SegmentedAudioWaveformView):
+    """Preserve an append-only source catalog through waveform decoding."""
+
+    @property
+    def follows_segment_growth(self) -> bool:
+        source = cast(GrowingSegmentPartitioned, self.dataset)
+        value = source.follows_segment_growth
+        if type(value) is not bool:
+            raise TypeError("dataset follows_segment_growth must be a boolean.")
         return value
 
 

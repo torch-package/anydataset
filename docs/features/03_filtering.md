@@ -17,6 +17,19 @@
 `name` 是显示名称，也参与 identity。模型、阈值、解析或预处理语义变化时，调用方必须
 更新 `rule_id`、`version` 或 `content_id`；库不会从 Python callable 自动推断变化。
 
+当 filter 的结果要成为下游 materializer 的物理输入时，bind 时提供稳定的上游
+`input_id`，再使用 `DecisionView.selection_id`。该 ID 稳定组合上游 input、rule identity
+和 terminal labels，不依赖 factory `repr`：
+
+```python
+decisions = quality_rule.bind(
+    dataset_factory=translated_text_factory,
+    input_id="translated-text-v3",
+    labels="accept",
+)
+speech_input_id = decisions.selection_id
+```
+
 ## 阻塞入口
 
 普通离线训练集可以直接使用 `apply()`：
@@ -105,6 +118,8 @@ with pipeline.open(
 `input_id` 和 `max_new_samples` 是整个 pipeline 的共享 catalog contract，也必须与生产时一致。
 这些参数只用于读取已发布 decisions，`FilterPipeline.open()` 不会调用 predicate 或生产缺失
 的 decisions。需要生产时分别保留各 stage 的 `DecisionView`，按相同 contract 调用 `produce()`。
+pipeline 的最终交集成为下游物化输入时，使用 `BoundFilterPipeline.selection_id`；它按 stage
+顺序稳定折叠每条 rule identity 与 labels，workspace 不需要读取私有 stage 字段自行拼接。
 
 ## Metrics 审计
 
@@ -165,6 +180,8 @@ lock，不控制 predicate/provider 自行创建的文件或 structured runtime 
 完整 universe identity 与 rule identity 一起决定 cache。application-owned logical dataset
 没有 `universe_id()` 时必须传非空 `input_id`，且在内容、顺序或 `sample_id` 集合变化时更新。
 selection labels、选中数量与上游 filter generation 不进入 identity。
+这是 decision cache identity；当 selection 成为下游物化输入时，必须改用上述
+`DecisionView.selection_id`。
 
 ## Batch、多设备与进程
 

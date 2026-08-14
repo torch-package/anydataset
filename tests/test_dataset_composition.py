@@ -11,6 +11,7 @@ from anydataset.dataset import (
     AudioWaveformView,
     DatasetSegment,
     NamespacedConcatDataset,
+    SegmentedDataset,
 )
 from anydataset.dataset.abc import DatasetGrowth, MapStyleABC
 from anydataset.dataset.morphology.utterance import AudioSource
@@ -287,6 +288,27 @@ def test_audio_waveform_view_pickles_ordinary_and_growing_sources() -> None:
 
     assert restored_growing.follows_segment_growth
     assert [segment.segment_id for segment in restored_growing.segments] == ["first"]
+
+
+def test_audio_waveform_view_preserves_fixed_segments() -> None:
+    source = SegmentedDataset(
+        (
+            DatasetSegment("first", 0, 1, _Dataset(("row-0",))),
+            DatasetSegment("second", 1, 1, _Dataset(("row-1",))),
+        ),
+        sealed=False,
+        universe_id="fixed-audio",
+    )
+    view = AudioWaveformView(source, (Role.SOURCE,))
+
+    assert [segment.segment_id for segment in view.segments] == ["first", "second"]
+    assert [segment.dataset.sample_id(0) for segment in view.segments] == [
+        "row-0",
+        "row-1",
+    ]
+
+    restored = pickle.loads(pickle.dumps(view))
+    assert [segment.segment_id for segment in restored.segments] == ["first", "second"]
 
 
 def test_audio_waveform_view_preserves_growing_segments_for_decisions(

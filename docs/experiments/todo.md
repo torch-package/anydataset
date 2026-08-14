@@ -43,7 +43,8 @@
 - **Problem:** `MaterializingViewDataset` tracks completed coverage but does not
   retain completed payload values. A post-filter full scan followed by a
   tokenizer scan over the same online lifecycle can therefore invoke an
-  expensive synthesis provider more than once per universe sample.
+  expensive synthesis provider more than once per supplied materializer-input
+  sample.
 - **Constraint:** do not solve this with an unbounded in-memory waveform/token
   cache, and do not expose partial staging as a public dataset mode. Provider,
   writer, and replay failures must remain sticky.
@@ -52,7 +53,7 @@
   fragment-local dense row. Define writer-completion visibility before replay,
   validate fragment identity and lineage, and bound open fragment handles and
   decoded payload cache independently of universe size.
-- **Ready gate:** verify one provider call per universe sample across sequential
+- **Ready gate:** verify one provider call per materializer-input sample across sequential
   filter/synthesis/tokenizer reads in one online lifecycle, replay from resumed
   fragments, scalar/batch order and duplicates, async writer failure, close and
   handle cleanup, and FILE/tensor payload behavior. Re-run materializer, filter,

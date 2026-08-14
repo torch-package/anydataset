@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import multiprocessing
 import logging
-import os
 import queue
 import time
 import traceback
@@ -32,8 +31,8 @@ from ..._runtime.parallel import (
     multiprocessing_context,
     restore_environment,
     sample_index_loader,
+    set_isolated_worker_environment,
     set_single_worker_environment,
-    set_worker_environment,
     validate_process_value,
     worker_configs,
 )
@@ -515,7 +514,10 @@ def _run_filter_worker(
     logger: logging.Logger,
 ) -> None:
     worker = config.worker
-    env = set_worker_environment(worker, device_env="ANYDATASET_FILTER_DEVICE")
+    env = set_isolated_worker_environment(
+        worker,
+        device_env="ANYDATASET_FILTER_DEVICE",
+    )
     processed = 0
     stats: _FilterWorkerStats | None = None
     status = "complete"
@@ -537,6 +539,7 @@ def _run_filter_worker(
             predicate,
             metrics,
             commit_samples,
+            worker_id=worker.rank,
             batch_size=config.batch_size,
             num_workers=config.num_workers,
             prefetch_factor=config.prefetch_factor,
@@ -575,6 +578,7 @@ def collect_shard(
     write_metrics: bool,
     commit_samples: int,
     *,
+    worker_id: int,
     batch_size: int,
     num_workers: int,
     prefetch_factor: int | None,
@@ -588,7 +592,7 @@ def collect_shard(
     rows: list[_FilterRow] = []
     if stats is None:
         stats = _FilterWorkerStats(
-            worker=int(os.environ["RANK"]),
+            worker=worker_id,
             predicate=type(predicate).__name__,
             requested_batch_size=batch_size,
             num_workers=num_workers,
@@ -616,7 +620,7 @@ def collect_shard(
         outputs = _predicate_outputs(
             predicate,
             tuple(sample for _index, sample in selected),
-            worker_id=int(os.environ["RANK"]),
+            worker_id=worker_id,
             stats=stats,
         )
         for (index, _sample), value in zip(selected, outputs):
@@ -634,12 +638,10 @@ def collect_shard(
             )
             stats.processed_samples += 1
             if len(rows) == commit_samples:
-                yield _IndexedFilterChunk(
-                    rank=int(os.environ["RANK"]), rows=tuple(rows)
-                )
+                yield _IndexedFilterChunk(rank=worker_id, rows=tuple(rows))
                 rows = []
     if rows:
-        yield _IndexedFilterChunk(rank=int(os.environ["RANK"]), rows=tuple(rows))
+        yield _IndexedFilterChunk(rank=worker_id, rows=tuple(rows))
 
 
 def _predicate_outputs(

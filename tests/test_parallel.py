@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from unittest import mock
 
 from anydataset._runtime.parallel import (
+    DeviceWorker,
     GlobalIndexSampler,
     MapStyleSampleIndexDataset,
     SelectedIndexSampler,
@@ -16,9 +17,11 @@ from anydataset._runtime.parallel import (
     iter_shard,
     map_style_sample_index_loader,
     restore_environment,
+    set_isolated_worker_environment,
     set_single_worker_environment,
     validate_process_parent,
 )
+from anydataset._runtime.sharding import runtime_rank
 from anydataset._runtime.resume import missing_indexes
 
 
@@ -158,6 +161,31 @@ class ParallelRuntimeTest(unittest.TestCase):
                 self.assertEqual(os.environ["ANYDATASET_TEST_DEVICE"], "cpu")
             finally:
                 restore_environment(previous)
+
+    def test_isolated_worker_hides_dataset_shards_from_model_runtime(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            previous = set_isolated_worker_environment(
+                DeviceWorker(
+                    device="cuda:0",
+                    rank=2,
+                    world_size=4,
+                    master_addr="127.0.0.1",
+                    master_port="12345",
+                ),
+                device_env="ANYDATASET_TEST_DEVICE",
+            )
+            try:
+                self.assertEqual(os.environ["RANK"], "0")
+                self.assertEqual(os.environ["LOCAL_RANK"], "0")
+                self.assertEqual(os.environ["WORLD_SIZE"], "1")
+                self.assertEqual(os.environ["LOCAL_WORLD_SIZE"], "1")
+                self.assertEqual(os.environ["MASTER_PORT"], "0")
+                self.assertEqual(runtime_rank(), (4, 2))
+            finally:
+                restore_environment(previous)
+
+            self.assertNotIn("ANYDATASET_SHARD_COUNT", os.environ)
+            self.assertNotIn("ANYDATASET_SHARD_INDEX", os.environ)
 
     def test_cuda_worker_visibility_maps_numeric_and_uuid_tokens(self):
         visibility = "6, GPU-aaaaaaaa, MIG-bbbbbbbb"

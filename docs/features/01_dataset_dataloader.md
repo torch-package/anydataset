@@ -48,32 +48,34 @@ view/meta 枚举。
 
 ## DatasetUniverse、Operation 和 Selection
 
-`DatasetUniverse` 表示某个流水线阶段完整、稳定的 map-style sample space。transform 和
-filter 是作用于 universe 的 operation；`SelectionView` 只保存 membership decision，并在
-调用方读取边界按 universe 顺序求交集。selection 不是 transform/filter 的输入裁剪器。
+`DatasetUniverse` 表示某个流水线阶段完整、稳定的 map-style sample space。filter
+decision 始终覆盖绑定阶段的完整 universe；`SelectionView` 保存 membership decision，
+并在读取边界按 universe 顺序求交集。materializer 则把 `dataset_factory()` 返回的对象
+作为精确输入：返回 `SelectionView` 就只物化选中样本，并为输出建立新的稠密 universe。
 
 ```text
 SelectionView(U0, S0)
-  -> transform every sample in U0
-  -> U1
-  -> SelectionView(U1, rebase(S0 by sample_id))
+  -> materialize selected samples with input_id=filter selection identity
+  -> dense U1, preserving selected sample_id values
   -> filter every sample in U1
-  -> SelectionView(U1, rebase(S0), new selection)
+  -> SelectionView(U1, S1)
 ```
 
-因此链式 `filter -> synthesize -> filter -> tokenize` 中，每个合成、tokenize 和判定过程
-都覆盖当前阶段完整 universe；实际返回对象才应用所有 selection 的有序交集。未完成判定
-是 unknown，不等于 reject。正索引只等待解析该返回位置所需的判定；`len()`、负索引、
-完整 index 列表和 shuffle plan 需要完整 selection，因此等待全量判定完成。
+因此链式 `filter -> synthesize -> filter -> tokenize` 中，filter 覆盖各自绑定的完整
+universe，而 synthesize/tokenize 只覆盖其 `dataset_factory` 实际返回的输入。把上一阶段
+`DecisionView.open()` 直接作为下一物化阶段的 factory，就不会为 reject 样本调用 provider。
+`selection_factory` 是另一条只读投影入口，不裁剪 provider。未完成判定是 unknown，不等于
+reject。正索引只等待解析该返回位置所需的判定；`len()`、负索引、完整 index 列表和
+shuffle plan 需要完整 selection，因此等待全量判定完成。
 
 `sample_id` 是一对一变换之间唯一稳定的 lineage key。transform writer 必须继承它，
 selection 跨阶段 rebase 也按它对齐；缺失或重复 ID 直接报错。`sample_index` 只是在一个
 universe/store 内的 `0..N-1` dense ordinal，用于本地覆盖、manifest lookup 和物理顺序，
 不证明跨阶段对齐。
 
-operation identity 只描述完整 input universe、operation 本身和输出契约，不包含
-selection。同一 universe 上不同 filter label 交集应复用同一份 transform 或 decision
-物化结果。
+filter decision identity 不包含返回 labels，因此同一规则的 decisions 可以重新选择。
+selected materialization identity 必须包含上游 input、filter rule 和 labels；使用
+`DecisionView.selection_id` 作为下游 materializer 的 `input_id`，不要复用未筛选输入 ID。
 
 ### 显式 ordered index view
 

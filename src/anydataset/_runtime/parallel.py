@@ -37,6 +37,8 @@ from ..dataset.batching import CostBatching, _DataLoader
 from .logging import run_logs_dir, set_run_logs_dir
 from .resume import ComplementIndexes
 from .sharding import (
+    SHARD_COUNT_ENV,
+    SHARD_INDEX_ENV,
     iter_map_style_shard,
     runtime_shard,
     validate_shard,
@@ -587,6 +589,32 @@ def set_single_worker_environment(
         ),
         device_env=device_env,
     )
+
+
+def set_isolated_worker_environment(
+    worker: DeviceWorker,
+    *,
+    device_env: str,
+) -> dict[str, str | None]:
+    """Expose one model replica while retaining private dataset sharding."""
+
+    previous_shard = {
+        SHARD_COUNT_ENV: os.environ.get(SHARD_COUNT_ENV),
+        SHARD_INDEX_ENV: os.environ.get(SHARD_INDEX_ENV),
+    }
+    previous = set_worker_environment(
+        DeviceWorker(
+            device=worker.device,
+            rank=0,
+            world_size=1,
+            master_addr="127.0.0.1",
+            master_port="0",
+        ),
+        device_env=device_env,
+    )
+    os.environ[SHARD_COUNT_ENV] = str(worker.world_size)
+    os.environ[SHARD_INDEX_ENV] = str(worker.rank)
+    return {**previous, **previous_shard}
 
 
 def restore_environment(previous: Mapping[str, str | None]) -> None:

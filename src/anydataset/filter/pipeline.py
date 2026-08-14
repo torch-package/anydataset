@@ -91,6 +91,18 @@ class FilterPipeline:
             max_new_samples=max_new_samples,
         )
 
+    def selection_id(self, *, input_id: str) -> str:
+        """Identify the ordered terminal intersection for downstream input."""
+
+        _validate_concrete_input_id(input_id)
+        selected = input_id
+        for stage in self.stages:
+            selected = stage.rule.selection_id(
+                input_id=selected,
+                labels=stage.labels,
+            )
+        return selected
+
     def selection_factory(
         self,
         dataset_factory: Callable[[], Any],
@@ -142,6 +154,14 @@ class BoundFilterPipeline:
     def __call__(self) -> MapStyleABC:
         return self.open()
 
+    @property
+    def selection_id(self) -> str:
+        if self.input_id is None:
+            raise ValueError(
+                "BoundFilterPipeline.selection_id requires the pipeline input_id."
+            )
+        return self.pipeline.selection_id(input_id=self.input_id)
+
     def open(self) -> MapStyleABC:
         dataset = self.dataset_factory()
         if not isinstance(dataset, MapStyleABC):
@@ -178,6 +198,13 @@ def _close(value: object) -> None:
 def _validate_input_id(value: str | None) -> None:
     if value is not None and (not isinstance(value, str) or not value):
         raise ValueError("bound filter pipeline input_id must be non-empty or None.")
+
+
+def _validate_concrete_input_id(value: object) -> None:
+    if not isinstance(value, str):
+        raise TypeError("filter pipeline selection input_id must be a string.")
+    if not value:
+        raise ValueError("filter pipeline selection input_id must not be empty.")
 
 
 def _validate_max_new_samples(value: int) -> None:

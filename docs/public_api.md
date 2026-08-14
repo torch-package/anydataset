@@ -201,21 +201,25 @@ the internal materializer modules that consume those contracts.
 
 ## Dynamic view composition
 
-Derived operations distinguish complete execution from returned selection:
+Derived operations distinguish decision coverage, provider input, and returned
+selection:
 
 - internal partitioning belongs to the dataset prefix, independently of any
   filter; materializers and decision producers consume
   that dataset-owned boundary without exposing it as application state;
 - a non-empty map-style dataset without explicit partition metadata is treated
   as one logical committed prefix; an empty dataset is the complete empty prefix;
-- transforms and filters execute over a complete `DatasetUniverse`;
-- `SelectionView` applies the ordered intersection only at the returned dataset
-  boundary;
+- filters execute over their bound complete `DatasetUniverse`;
+- a materializer consumes exactly what `dataset_factory()` returns, so a
+  `SelectionView` creates a selected, densely indexed output store;
+- `selection_factory()` remains a reader-only projection and never changes
+  provider coverage;
 - an unpublished decision suffix is unresolved, not reject;
-- one-to-one transforms preserve stable `sample_id` and rebase selections by that
-  ID;
+- one-to-one transforms preserve stable `sample_id`; reader projections align by
+  that ID;
 - `sample_index` is only a dense ordinal within one universe/store;
-- transform and filter identities exclude selection state.
+- decision-cache identity excludes terminal labels, while selected
+  materialization identity includes them through `DecisionView.selection_id`.
 
 `FilterRule.bind(max_new_samples=...)` returns a `DecisionView` over one input
 prefix and sets its maximum committed window size. Each `produce()` call
@@ -266,11 +270,18 @@ with pipeline.open(
 `bind()`, `selection_factory()`, and `open()` validate these values before
 opening the source and only read committed decisions. They never run a filter
 predicate or choose device, batching, worker, or writer execution options.
+`BoundFilterPipeline.selection_id` folds the ordered stage rule identities and
+labels over its concrete upstream `input_id` for downstream selected
+materialization.
 
 `FilterRule.bind()` returns a `DecisionView`; `FilterRule.apply()` is the
 blocking convenience and returns `SelectionView`. Incremental resources use `bind()` and
 explicit producer calls, then read through
 `DecisionView.open()` (fixed prefix) or `DecisionView.open_live()` (growing prefix).
+When that fixed selection is the next materializer's `dataset_factory`, bind the
+filter with an explicit upstream `input_id` and pass
+`DecisionView.selection_id` as the materializer `input_id`. The stable value
+combines upstream input identity, rule identity, and selected labels.
 
 `MaterializedViewBinding.open()` under READ access is a fixed-prefix consumer entrance. It opens a
 legacy ready store or a fixed committed prefix without
@@ -325,8 +336,9 @@ These paths are intended for users extending anydataset:
   while qualifying each `sample_id()` with its branch namespace.
   `AudioWaveformView` lazily decodes selected canonical `AudioView.FILE` items
   and preserves the underlying identity, ordering, cost, and lifecycle
-  contracts. Over a growing segmented source, it also preserves the
-  append-only segment catalog for downstream decision production.
+  contracts. Fixed and growing segmented sources expose the same immutable
+  segment identities; growing sources also preserve append-only catalog state
+  for downstream decision production.
 - `anydataset.dataset.view` exports the `Selection` protocol, `DecisionSet`,
   `StaticSelection`, `SelectionView`, and `UnknownDecisionError`. These types
   describe membership and ordered return-boundary intersection; they do not

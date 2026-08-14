@@ -9,7 +9,7 @@ from ..dataset.abc import MapStyleABC
 from ..dataset.view import SelectionView
 from ..permissions import WritePermissions
 from ..runtime import Runtime
-from ._rule import normalized_labels
+from ._rule import normalized_labels, selection_id
 from .types import FilterFactory, FilterLabel
 
 if TYPE_CHECKING:
@@ -110,6 +110,24 @@ class FilterRule:
     @property
     def content_id(self) -> str | None:
         return self._content_id
+
+    def selection_id(
+        self,
+        *,
+        input_id: str,
+        labels: FilterLabel | Sequence[FilterLabel] | None = None,
+    ) -> str:
+        """Identify selected membership for use as a downstream input ID."""
+
+        selected = ("accept",) if labels is None else normalized_labels(labels)
+        return selection_id(
+            self.name,
+            self.rule_id,
+            self.version,
+            self.content_id,
+            input_id=input_id,
+            labels=selected,
+        )
 
     def apply(
         self,

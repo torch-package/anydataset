@@ -138,9 +138,15 @@ Each `lang()` may provide its own `selection_factory`, allowing different role-
 or language-specific quality rules over the same source. Every language branch
 unwraps that selection for production and covers the complete source universe.
 Fixed `open()` projects it back by stable `sample_id`, so changing accepted
-labels does not invalidate generated translations. A source factory may itself
-return a `SelectionView`, but branch-specific selections are preferred when its
-languages use different rules.
+labels does not invalidate generated translations. This behavior is specific to
+the reader-only `selection_factory` argument.
+
+If the source factory itself returns a `SelectionView`, that view is instead the
+branch materializer's exact provider input and only selected rows are translated.
+Its `source_id` must therefore be versioned with the selected-input identity;
+do not reuse a full-universe source ID or output root. Branch-specific reader
+selections remain preferable when languages use different rules or translation
+generation should stay complete.
 
 Role projection delegates source `sample_id`, `global_index`, `cost_row`, and
 dataset-owned shuffle ordering. `costs` receives the lightweight

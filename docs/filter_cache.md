@@ -119,6 +119,24 @@ application-owned logical dataset without `universe_id()`, pass a non-empty
 `input_id` and change it when content, order, or sample lineage changes.
 Selections are excluded from identity.
 
+When a terminal selection becomes the physical input of a downstream
+materializer, it needs a distinct identity. Bind the filter with an explicit
+upstream `input_id`, then use `DecisionView.selection_id`; the value combines
+that upstream identity, declared rule identity, and selected labels without
+depending on a callable representation:
+
+```python
+decisions = rule.bind(
+    dataset_factory=dataset_factory,
+    input_id="translated-text-v3",
+    labels="accept",
+)
+tts_input_id = decisions.selection_id
+```
+
+The decision cache still excludes labels. The derived selection ID is a
+downstream materialization identity, not a decision-cache key.
+
 ## Metrics
 
 Metrics require an explicit decision handle:
@@ -199,8 +217,10 @@ Pass `device="cpu"` for one CPU process or an iterable such as
 `("cpu:0", "cpu:1")` or `("cuda:0", "cuda:1")` for explicit parallel
 execution. Multi-device execution uses `Runtime.process_start_method`, defaults
 to `spawn`, and requires picklable module-level dataset and predicate factories.
-Workers receive DDP-style rank environment variables, but filtering should run
-as an offline preprocessing step rather than inside an existing DDP trainer.
+Each worker is an isolated full-model replica: its model runtime receives
+`RANK=0` and `WORLD_SIZE=1`, while AnyDataset keeps sample ownership in private
+`ANYDATASET_SHARD_*` variables. A device list is replica/data parallel execution,
+not DDP or one model split across devices.
 
 `batch_size` controls predicate input batches. A predicate may implement
 `call_batch(samples)` and must return one ordered output per input sample.

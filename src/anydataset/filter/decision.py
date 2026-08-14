@@ -34,7 +34,7 @@ from ._catalog import (
     _validate_catalog_prefix,
 )
 from ._selection import _DecisionSelection, _LiveDecisionSelection
-from ._rule import normalized_labels
+from ._rule import normalized_labels, selection_id
 from .cache.generations import lease_filter_generation
 from .cache.storage import read_metrics
 from .runtime.execution import FilterExecutionSession, apply_filter
@@ -102,6 +102,23 @@ class DecisionView:
             metrics=self.metrics,
             max_new_samples=self.max_new_samples,
             permissions=self.permissions,
+        )
+
+    @property
+    def selection_id(self) -> str:
+        """Stable selected-input identity for a downstream materializer."""
+
+        if self.input_id is None:
+            raise ValueError(
+                "DecisionView.selection_id requires the filter binding input_id."
+            )
+        return selection_id(
+            self.rule.name,
+            self.rule.rule_id,
+            self.rule.version,
+            self.rule.content_id,
+            input_id=self.input_id,
+            labels=self.labels,
         )
 
     def status(self) -> DecisionStatus:
