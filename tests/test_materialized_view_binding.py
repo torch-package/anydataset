@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import multiprocessing
 import os
 import pickle
 import stat
@@ -16,6 +15,7 @@ from anydataset._io.locking import FileLease, FileLockError
 from anydataset.dataset.abc import MapStyleABC
 from anydataset.dataset.universe import DatasetUniverse
 from anydataset.dataset.view import DecisionSet, SelectionView, _LiveSelectionView
+from anydataset.filter import FilterRule
 from anydataset.store import (
     DatasetWriter,
     MaterializedModalityBinding,
@@ -133,33 +133,6 @@ def _reader_selection_factory() -> SelectionView:
     universe = DatasetUniverse(_ReaderSource())
     selected = DecisionSet(universe, (True, False)).select(True)
     return SelectionView(universe, (selected,))
-
-
-def _use_reader_process(reader: MapStyleABC, connection: Any) -> None:
-    try:
-        connection.send(("ready", len(reader), reader.sample_id(0)))
-        if connection.recv() != "close":
-            raise RuntimeError("reader process received an invalid command")
-        close = getattr(reader, "close", None)
-        if callable(close):
-            close()
-        connection.send(("closed",))
-    except BaseException as exc:
-        connection.send(("error", type(exc).__name__, str(exc)))
-    finally:
-        connection.close()
-
-
-def _close_reader_process(reader: MapStyleABC, connection: Any) -> None:
-    try:
-        close = getattr(reader, "close", None)
-        if callable(close):
-            close()
-        connection.send(("closed",))
-    except BaseException as exc:
-        connection.send(("error", type(exc).__name__, str(exc)))
-    finally:
-        connection.close()
 
 
 def _binding(
@@ -285,29 +258,10 @@ def _open_real_reader(tmp_path: Path, kind: str) -> tuple[Path, MapStyleABC]:
     return Path(read.output_dir), reader
 
 
-def _assert_read_lease_held(output: Path) -> None:
-    path = _access_lock_path(output, MaterializedViewAccess.READ)
-    with pytest.raises(FileLockError, match="already held"):
-        FileLease(path, mode="exclusive").acquire()
-
-
-def _assert_read_lease_released(output: Path) -> None:
-    path = _access_lock_path(output, MaterializedViewAccess.READ)
-    with FileLease(path, mode="exclusive"):
-        pass
-
-
 def _assert_write_lease_released(output: Path) -> None:
     path = _access_lock_path(output, MaterializedViewAccess.WRITE)
     with FileLease(path, mode="exclusive"):
         pass
-
-
-def _receive(connection: Any) -> tuple[Any, ...]:
-    assert connection.poll(10), "reader subprocess did not report lifecycle state"
-    message = connection.recv()
-    assert message[0] != "error", message
-    return message
 
 
 def test_binding_constructs_without_opening_dependencies(
@@ -503,31 +457,27 @@ def test_modality_binding_requires_an_immutable_role_set(tmp_path: Path) -> None
         )
 
 
-def test_access_lease_compatibility_matrix(tmp_path: Path) -> None:
-    read_path = _access_lock_path(tmp_path / "tokens", MaterializedViewAccess.READ)
+def test_write_access_lease_is_exclusive(tmp_path: Path) -> None:
     write_path = _access_lock_path(tmp_path / "tokens", MaterializedViewAccess.WRITE)
-    with FileLease(read_path, mode="shared"):
-        with FileLease(read_path, mode="shared"):
-            with FileLease(write_path, mode="exclusive"):
-                with pytest.raises(FileLockError, match="already held"):
-                    FileLease(write_path, mode="exclusive").acquire()
+    with FileLease(write_path, mode="exclusive"):
+        with pytest.raises(FileLockError, match="already held"):
+            FileLease(write_path, mode="exclusive").acquire()
 
 
-def test_open_holds_read_lease_through_reader_close(tmp_path: Path) -> None:
+def test_open_does_not_acquire_access_lease(tmp_path: Path) -> None:
     dataset = Mock()
-    dataset.close = Mock()
-    lease = Mock(spec=FileLease)
     binding = _binding(tmp_path, access=MaterializedViewAccess.READ)
     materializer = Mock()
     materializer.open.return_value = dataset
     with (
         patch.object(MaterializedViewBinding, "_materializer", return_value=materializer),
-        patch.object(MaterializedViewBinding, "_lease", return_value=lease),
-        pytest.raises(TypeError, match="lifecycle resource ownership"),
+        patch.object(
+            MaterializedViewBinding,
+            "_lease",
+            side_effect=AssertionError("read access acquired a lease"),
+        ),
     ):
-        binding.open()
-    lease.acquire.assert_called_once_with()
-    lease.close.assert_called_once_with()
+        assert binding.open() is dataset
 
 
 def test_file_lease_pickle_reacquires_and_close_releases(tmp_path: Path) -> None:
@@ -557,16 +507,15 @@ def test_file_lease_wait_timeout_is_explicit(tmp_path: Path) -> None:
     "kind",
     ["ready", "fixed", "live", "fixed-selection", "live-selection"],
 )
-def test_real_readers_hold_lease_until_close(tmp_path: Path, kind: str) -> None:
+def test_real_readers_do_not_create_access_lock(tmp_path: Path, kind: str) -> None:
     output, reader = _open_real_reader(tmp_path, kind)
     try:
         assert len(reader) == 1
         assert reader.sample_id(0) in {"reader-source-0", "000000000000-reader-dataset-v1"}
-        _assert_read_lease_held(output)
+        assert not _access_lock_path(output, MaterializedViewAccess.READ).exists()
     finally:
         reader.close()
 
-    _assert_read_lease_released(output)
     reopened = _reader_binding(
         tmp_path,
         access=MaterializedViewAccess.READ,
@@ -579,7 +528,41 @@ def test_real_readers_hold_lease_until_close(tmp_path: Path, kind: str) -> None:
     reopened.close()
 
 
-def test_reader_construction_failure_releases_lease(tmp_path: Path) -> None:
+def test_fixed_reader_reuses_decisions_produced_from_live_sibling(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ANYDATASET_HOME", str(tmp_path / "home"))
+    write = _reader_binding(tmp_path, access=MaterializedViewAccess.WRITE)
+    status = write.produce(
+        ViewMaterializationOptions(fragment_samples=1, write_workers=0),
+        max_new_samples=1,
+    )
+    assert status.completed_samples == 1
+
+    read = _reader_binding(tmp_path, access=MaterializedViewAccess.READ)
+    reader_kind = "live"
+
+    def source() -> MapStyleABC:
+        if reader_kind == "live":
+            return read.open_live(poll_interval=0.005)
+        return read.open()
+
+    decisions = FilterRule(
+        "live-fixed-catalog",
+        lambda: lambda _sample: "accept",
+    ).bind(dataset_factory=source, max_new_samples=1)
+
+    produced = decisions.produce(device="cpu", write_workers=0)
+    assert produced.completed_samples == produced.total_samples == 1
+
+    reader_kind = "fixed"
+    with decisions.open() as selected:
+        assert len(selected) == 1
+        assert selected.sample_id(0) == "reader-source-0"
+
+
+def test_reader_construction_failure_does_not_create_access_lock(tmp_path: Path) -> None:
     binding = _reader_binding(tmp_path, access=MaterializedViewAccess.READ)
     output = Path(binding.output_dir)
     output.mkdir()
@@ -588,10 +571,10 @@ def test_reader_construction_failure_releases_lease(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="catalog fields"):
         binding.open()
 
-    _assert_read_lease_released(output)
+    assert not _access_lock_path(output, MaterializedViewAccess.READ).exists()
 
 
-def test_reader_close_failure_still_releases_lease(tmp_path: Path) -> None:
+def test_reader_close_failure_does_not_create_access_lock(tmp_path: Path) -> None:
     binding = _reader_binding(tmp_path, access=MaterializedViewAccess.READ)
     _write_ready_reader_store(binding)
     reader = binding.open()
@@ -601,7 +584,10 @@ def test_reader_close_failure_still_releases_lease(tmp_path: Path) -> None:
     with pytest.raises(RuntimeError, match="reader close failed"):
         reader.close()
 
-    _assert_read_lease_released(Path(binding.output_dir))
+    assert not _access_lock_path(
+        binding.output_dir,
+        MaterializedViewAccess.READ,
+    ).exists()
 
 
 def test_provider_failure_releases_write_lease(tmp_path: Path) -> None:
@@ -620,128 +606,14 @@ def test_provider_failure_releases_write_lease(tmp_path: Path) -> None:
     _assert_write_lease_released(Path(binding.output_dir))
 
 
-@pytest.mark.parametrize(
-    "kind",
-    ["ready", "fixed", "live", "fixed-selection", "live-selection"],
-)
-def test_real_reader_pickle_reacquires_independent_lease(
-    tmp_path: Path,
-    kind: str,
-) -> None:
-    output, reader = _open_real_reader(tmp_path, kind)
-    restored = pickle.loads(pickle.dumps(reader))
-    try:
-        assert len(restored) == 1
-        assert restored.sample_id(0) == reader.sample_id(0)
-        reader.close()
-        _assert_read_lease_held(output)
-    finally:
-        reader.close()
-        restored.close()
+def test_missing_read_status_does_not_create_parent_directory(tmp_path: Path) -> None:
+    binding = _reader_binding(
+        tmp_path / "missing",
+        access=MaterializedViewAccess.READ,
+    )
+    parent = Path(binding.output_dir).parent
 
-    _assert_read_lease_released(output)
+    status = binding.status()
 
-
-@pytest.mark.parametrize(
-    "kind",
-    ["ready", "fixed", "live", "fixed-selection", "live-selection"],
-)
-def test_spawned_reader_reacquires_lease_until_child_close(
-    tmp_path: Path,
-    kind: str,
-) -> None:
-    output, reader = _open_real_reader(tmp_path, kind)
-    context = multiprocessing.get_context("spawn")
-    parent, child = context.Pipe()
-    process = context.Process(target=_use_reader_process, args=(reader, child))
-    try:
-        process.start()
-        child.close()
-        message = _receive(parent)
-        assert message[0] == "ready"
-        assert message[1] == 1
-
-        reader.close()
-        _assert_read_lease_held(output)
-        parent.send("close")
-        assert _receive(parent) == ("closed",)
-        process.join(timeout=10)
-        assert process.exitcode == 0
-        _assert_read_lease_released(output)
-    finally:
-        reader.close()
-        parent.close()
-        if process.is_alive():
-            process.terminate()
-            process.join(timeout=10)
-
-
-@pytest.mark.skipif(
-    "fork" not in multiprocessing.get_all_start_methods(),
-    reason="requires fork",
-)
-@pytest.mark.parametrize(
-    "kind",
-    ["ready", "fixed", "live", "fixed-selection", "live-selection"],
-)
-def test_fork_child_close_does_not_release_parent_lease(
-    tmp_path: Path,
-    kind: str,
-) -> None:
-    output, reader = _open_real_reader(tmp_path, kind)
-    context = multiprocessing.get_context("fork")
-    parent, child = context.Pipe()
-    process = context.Process(target=_close_reader_process, args=(reader, child))
-    try:
-        process.start()
-        child.close()
-        assert _receive(parent) == ("closed",)
-        process.join(timeout=10)
-        assert process.exitcode == 0
-        _assert_read_lease_held(output)
-    finally:
-        reader.close()
-        parent.close()
-        if process.is_alive():
-            process.terminate()
-            process.join(timeout=10)
-
-    _assert_read_lease_released(output)
-
-
-@pytest.mark.skipif(
-    "fork" not in multiprocessing.get_all_start_methods(),
-    reason="requires fork",
-)
-@pytest.mark.parametrize(
-    "kind",
-    ["ready", "fixed", "live", "fixed-selection", "live-selection"],
-)
-def test_fork_reader_reacquires_lease_on_first_child_access(
-    tmp_path: Path,
-    kind: str,
-) -> None:
-    output, reader = _open_real_reader(tmp_path, kind)
-    context = multiprocessing.get_context("fork")
-    parent, child = context.Pipe()
-    process = context.Process(target=_use_reader_process, args=(reader, child))
-    try:
-        process.start()
-        child.close()
-        message = _receive(parent)
-        assert message[0] == "ready"
-        assert message[1] == 1
-
-        reader.close()
-        _assert_read_lease_held(output)
-        parent.send("close")
-        assert _receive(parent) == ("closed",)
-        process.join(timeout=10)
-        assert process.exitcode == 0
-        _assert_read_lease_released(output)
-    finally:
-        reader.close()
-        parent.close()
-        if process.is_alive():
-            process.terminate()
-            process.join(timeout=10)
+    assert status.completed_samples == 0
+    assert not parent.exists()

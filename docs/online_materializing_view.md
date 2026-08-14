@@ -21,18 +21,15 @@ requires a provider factory. Passing raw strings, configuring a provider on a
 read binding, omitting one on a write binding, or calling an entrance outside
 the binding role fails at the public boundary.
 
-Every binding entrance obtains its permission lease before inspecting the
-catalog, resume metadata, source, reader, writer, or provider. Read leases are
-shared and remain held until the returned dataset closes. Write leases are
-exclusive against other write bindings and cover the complete bounded
-`produce()` call. Read and write permission channels intentionally remain
-compatible: a live reader must coexist with a producer. The existing
-`<root>/.producer.lock` remains the authority that serializes actual producers.
-`access_wait_timeout=None` fails immediately on a conflicting permission lease;
-a positive value waits with `access_poll_interval` polling and raises
-`TimeoutError` on expiry. Active read leases reacquire independent ownership
-after pickle/spawn or first child access after fork; child close never unlocks
-the parent's descriptor.
+READ `open()`, `open_live()`, and `status()` inspect published state without
+creating an access-lock file. This lets consumers open a root whose parent is
+read-only and avoids giving an observation-only operation a write requirement.
+Write leases are exclusive against other write bindings and cover the complete
+bounded `produce()` call. The existing `<root>/.producer.lock` remains the
+authority that serializes actual producers. `access_wait_timeout=None` fails
+immediately on a conflicting write lease; a positive value waits with
+`access_poll_interval` polling and raises `TimeoutError` on expiry. A live
+reader remains compatible with concurrent producer publication.
 
 A consumer opens the catalog once and receives the logical prefix committed at
 that instant. Its length remains fixed for the dataset lifetime. Training code
@@ -72,12 +69,10 @@ consumer opened after revision 1 -> fixed logical dataset [0, 100k)
 consumer opened after revision 2 -> fixed logical dataset [0, 127381)
 ```
 
-An absent root or catalog is the valid empty prefix. A normal READ binding creates
-only its permission-lock file before inspection; it creates no dataset state,
-provider, or writer. For an immutable store mounted read-only, set
-`access_lease=False` on the binding (or use a higher-level read-only loader); this
-skips the runtime-only permission lock while retaining the same dataset read
-semantics. A legacy compatible ready store remains readable as one sealed store.
+An absent root or catalog is the valid empty prefix. A READ binding creates no
+parent directory, access lock, dataset state, provider, or writer before
+inspection. A legacy compatible ready store remains readable as one sealed
+store.
 
 ## Public entrances
 

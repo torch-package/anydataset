@@ -27,9 +27,10 @@ chmod the existing store root or unrelated files. The same `permissions=`
 contract is available on `migrate_store()` and
 `rebuild_store_payload_indexes()` for the artifacts those maintenance
 operations create. These three read-backed maintenance functions also accept
-`cache_permissions=` for any store-validation marker or retained-file
-lease/lock created while opening their input; it does not select modes for
-existing input or output artifacts.
+`cache_permissions=` to opt into a persistent store-validation marker. Their
+ordinary metadata reads use the default bytes mode and do not create a
+retained-file lease/lock; explicit path extraction remains a separate reader
+choice. The setting does not select modes for existing input or output artifacts.
 
 An already-open `StoreDataset` remains pinned to the sample-manifest snapshot
 it opened. After an atomic metadata patch, cached row groups continue to read

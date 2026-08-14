@@ -5,6 +5,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from types import TracebackType
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast, runtime_checkable
 
 from torch.utils.data import Dataset, IterableDataset
@@ -31,7 +32,7 @@ from .loading import LoadingPlan
 if TYPE_CHECKING:
     from ..cache import CacheManager
     from ..types.item import Sample, Schema, Transforms
-    from .source.protocol import DatasetSource
+    from .source.protocol import DatasetSource, DirectDatasetSource
 
 
 _DEFAULT_MAX_SHARD_SAMPLES = 100_000
@@ -114,7 +115,7 @@ class _Base(_DatasetOperations, ABC):
         self.spec = resolve_spec(spec)
         self._cache_manager = None
         self._dataset = None
-        self._source: DatasetSource | None = None
+        self._source: DatasetSource | DirectDatasetSource | None = None
         self.cache_permissions = validate_permissions(cache_permissions)
         if parse_fn is not None and not callable(parse_fn):
             raise TypeError("parse_fn must be callable or None.")
@@ -125,9 +126,15 @@ class _Base(_DatasetOperations, ABC):
         if self._dataset is not None:
             return self._dataset
 
+        source = self.source
         with use_permissions(self.cache_permissions):
-            cache = self.cache_manager.prepare(self.spec)
-            self._dataset = self.source.prepare(self.spec, cache.cache_path)
+            from .source.protocol import DirectDatasetSource
+
+            if isinstance(source, DirectDatasetSource):
+                self._dataset = source.open(self.spec)
+            else:
+                cache = self.cache_manager.prepare(self.spec)
+                self._dataset = source.prepare(self.spec, cache.cache_path)
         return self._dataset
 
     @property
@@ -145,7 +152,7 @@ class _Base(_DatasetOperations, ABC):
         return self.prepare()
 
     @property
-    def source(self) -> DatasetSource:
+    def source(self) -> DatasetSource | DirectDatasetSource:
         if self._source is None:
             from .source.registry import create_source
 
@@ -409,6 +416,26 @@ class AnyDataset(_Base, MapStyleABC):
             raise TypeError("store datasets require a source with selected views.")
         return source.views
 
+    def close(self) -> None:
+        """Release resources held by the prepared physical dataset, if any."""
+
+        dataset = self._dataset
+        close = getattr(dataset, "close", None)
+        if callable(close):
+            close()
+
+    def __enter__(self) -> AnyDataset:
+        self.prepare()
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        self.close()
+
     @classmethod
     def from_store(
         cls,
@@ -419,7 +446,7 @@ class AnyDataset(_Base, MapStyleABC):
         transforms: Transforms | None = None,
         legacy_policy: str = "reject",
         unsafe_pickle_payloads: bool = False,
-        file_mode: Literal["path", "bytes"] = "path",
+        file_mode: Literal["path", "bytes"] = "bytes",
         cache_permissions: WritePermissions | None = None,
     ) -> AnyDataset:
         """Open a canonical store while loading only the selected views."""
@@ -439,7 +466,7 @@ class AnyDataset(_Base, MapStyleABC):
             load_options["legacy_policy"] = legacy_policy
         if unsafe_pickle_payloads:
             load_options["unsafe_pickle_payloads"] = True
-        if file_mode != "path":
+        if file_mode != "bytes":
             load_options["file_mode"] = file_mode
         dataset = cls(
             Spec(

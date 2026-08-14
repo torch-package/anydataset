@@ -7,11 +7,11 @@ from typing import cast
 
 from ..._source_identity import register_source_identity
 from ...types import Source, SourceKey, source_key
-from .protocol import DatasetSource
+from .protocol import DatasetSource, DirectDatasetSource
 
 __all__ = ["register_source"]
 
-DatasetSourceFactory = Callable[[], DatasetSource]
+DatasetSourceFactory = Callable[[], DatasetSource | DirectDatasetSource]
 _FACTORIES: dict[str, DatasetSourceFactory] = {}
 
 
@@ -20,10 +20,10 @@ class _LazySourceFactory:
     module: str
     name: str
 
-    def __call__(self) -> DatasetSource:
+    def __call__(self) -> DatasetSource | DirectDatasetSource:
         module = import_module(self.module, __package__)
         source_type = getattr(module, self.name)
-        return cast(DatasetSource, source_type())
+        return cast(DatasetSource | DirectDatasetSource, source_type())
 
 
 def register_source(
@@ -41,15 +41,19 @@ def register_source(
     _FACTORIES[key] = factory
 
 
-def create_source(source: SourceKey) -> DatasetSource:
+def create_source(source: SourceKey) -> DatasetSource | DirectDatasetSource:
     key = source_key(source)
     factory = _FACTORIES.get(key)
     if factory is None:
         raise KeyError(f"Unknown dataset source: {key!r}.")
     instance = factory()
-    if isinstance(instance, type) or not isinstance(instance, DatasetSource):
+    if isinstance(instance, type) or not isinstance(
+        instance,
+        (DatasetSource, DirectDatasetSource),
+    ):
         raise TypeError(
-            f"Dataset source factory for {key!r} must return a DatasetSource."
+            f"Dataset source factory for {key!r} must return a DatasetSource "
+            "or DirectDatasetSource."
         )
     return instance
 

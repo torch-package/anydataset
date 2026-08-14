@@ -67,14 +67,28 @@ class SparkTTSProvider:
         self._tts_options = TTSOptions
 
     def __call__(self, views: Mapping[Any, Any]) -> AudioItem:
+        if self.prompt_text is None:
+            raise ValueError("SparkTTSProvider direct calls require prompt_text.")
+        return self.synthesize(views, prompt_text=self.prompt_text)
+
+    def synthesize(
+        self,
+        views: Mapping[Any, Any],
+        *,
+        prompt_text: str,
+    ) -> AudioItem:
+        """Synthesize one item with an explicit immutable prompt transcript."""
+
         text = views[TextView.TEXT]
         if not isinstance(text, str):
             raise TypeError("SparkTTSProvider expects a string TextView.TEXT input.")
-        if self.prompt_text is None:
-            raise ValueError("SparkTTSProvider direct calls require prompt_text.")
+        if not isinstance(prompt_text, str):
+            raise TypeError("SparkTTSProvider prompt_text must be a string.")
+        if not prompt_text.strip():
+            raise ValueError("SparkTTSProvider prompt_text must not be empty.")
         output = self.tts.synthesize(
             text,
-            self._options(prompt_text=self.prompt_text),
+            self._options(prompt_text=prompt_text),
             reference_audio=self._reference(views),
         )
         return _audio_item(output)

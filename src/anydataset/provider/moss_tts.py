@@ -36,7 +36,7 @@ class MossTTSProvider:
         else:
             self.tts = MossTTS.from_pretrained(model, **kwargs)
         self.options = options
-        self.reference_role = reference_role
+        self.reference_role = _reference_role(reference_role)
         self._encoded_audio_reference = EncodedAudioReference
         self._waveform_reference = WaveformReference
         if max_reference_files is not None:
@@ -63,8 +63,26 @@ class MossTTSProvider:
         self,
         batch: SchemaBatch,
     ) -> Sequence[Any] | Mapping[tuple[Role, Modality], Sequence[Any]]:
+        return self.synthesize_batch(batch, reference_role=self.reference_role)
+
+    def synthesize_batch(
+        self,
+        batch: SchemaBatch,
+        *,
+        reference_role: Role | None,
+    ) -> Sequence[Any] | Mapping[tuple[Role, Modality], Sequence[Any]]:
+        """Synthesize one batch with an explicit immutable reference binding."""
+
+        resolved_reference_role = _reference_role(reference_role)
         refs = _text_refs(batch)
-        outputs = {ref: self._synthesize_ref_batch(batch, ref) for ref in refs}
+        outputs = {
+            ref: self._synthesize_ref_batch(
+                batch,
+                ref,
+                reference_role=resolved_reference_role,
+            )
+            for ref in refs
+        }
         if len(refs) == 1:
             return outputs[refs[0]]
         return outputs
@@ -73,6 +91,8 @@ class MossTTSProvider:
         self,
         batch: SchemaBatch,
         ref: tuple[Role, Modality],
+        *,
+        reference_role: Role | None,
     ) -> Sequence[Any]:
         item = batch.sample[ref]
         if not isinstance(item, TextItem):
@@ -81,7 +101,11 @@ class MossTTSProvider:
         outputs = self.tts.synthesize(
             texts,
             self.options,
-            reference_audios=self._references(batch, len(texts)),
+            reference_audios=self._references(
+                batch,
+                len(texts),
+                reference_role=reference_role,
+            ),
         )
         if not isinstance(outputs, Sequence):
             raise TypeError("MossTTS batch synthesize output must be a sequence.")
@@ -103,10 +127,16 @@ class MossTTSProvider:
             "AudioView.WAVEFORM."
         )
 
-    def _references(self, batch: SchemaBatch, count: int) -> Sequence[Any] | None:
-        if self.reference_role is None:
+    def _references(
+        self,
+        batch: SchemaBatch,
+        count: int,
+        *,
+        reference_role: Role | None,
+    ) -> Sequence[Any] | None:
+        if reference_role is None:
             return None
-        ref = (self.reference_role, Modality.AUDIO)
+        ref = (reference_role, Modality.AUDIO)
         item = batch.sample[ref]
         if not isinstance(item, AudioItem):
             raise TypeError(f"{ref!r} requires a collated AudioItem.")
@@ -175,6 +205,12 @@ def _file_batch(value: Any) -> list[Any]:
     if not isinstance(value, Sequence):
         raise TypeError("batched reference file view must be a sequence.")
     return list(value)
+
+
+def _reference_role(value: Role | None) -> Role | None:
+    if value is not None and not isinstance(value, Role):
+        raise TypeError("reference_role must be a Role or None.")
+    return value
 
 
 def _audio_output(output: Any) -> AudioItem:

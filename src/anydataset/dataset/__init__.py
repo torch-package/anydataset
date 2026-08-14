@@ -9,6 +9,7 @@ from .abc import (
 )
 from .batching import CostBatching
 from .collate import FieldGroup, FieldRef, SchemaBatch, collate_fn
+from .composition import AudioWaveformView, NamespacedConcatDataset
 from .index_view import OrderedIndexView
 from .loading import LoadingPlan
 from .morphology import (
@@ -36,6 +37,7 @@ __all__ = [
     "AppendOnlyMapStyleABC",
     "AnyDataset",
     "AudioBatch",
+    "AudioWaveformView",
     "CostBatching",
     "DatasetUniverse",
     "DatasetGrowth",
@@ -48,6 +50,7 @@ __all__ = [
     "LoadingPlan",
     "LiveMapStyleABC",
     "MapStyleABC",
+    "NamespacedConcatDataset",
     "OrderedIndexView",
     "SampleIdentity",
     "SchemaBatch",

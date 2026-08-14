@@ -170,8 +170,10 @@ cost factories must be picklable for process-backed execution.
 
 `permissions=` applies to the collection catalog and each branch's staging,
 fragments, locks, segment catalogs, and published stores. `cache_permissions=`
-is separate: it follows source and materialized-store reads into anydataset-owned
-validation markers, extracted `AudioView.FILE` payloads, and related cache locks.
+is separate: it follows source and materialized-store reads and explicitly
+enables anydataset-owned persistent validation markers. `AudioView.FILE`
+extraction and its cache locks occur only when a caller selects
+`file_mode="path"`; the store default is in-memory `FileBytes`.
 Both values reach branch worker processes. `None` leaves creation modes to the
 operation's default requested modes; an explicit `WritePermissions` supplies
 the requested modes to creation syscalls. Effective modes remain subject to the

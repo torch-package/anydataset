@@ -140,7 +140,7 @@ source 注册器还可以挂载字符串 key；当前内置字符串 key 有 `ts
   `load_options.prepare_workers=0/1` 可显式禁用 process pool。
 
 新物理 source 类型可以用小工厂注册。`anydataset.dataset.source` 的公共面只包含
-`DatasetSource`、`ShardingSource` 和 `register_source`；内置 source 实现保持私有：
+`DatasetSource`、`DirectDatasetSource`、`ShardingSource` 和 `register_source`；内置 source 实现保持私有：
 
 ```python
 from pathlib import Path
@@ -158,6 +158,11 @@ dataset = IterableAnyDataset(
     parse_fn=parse,
 )
 ```
+
+如果 source 只打开已存在资源、不需要 AnyDataset prepare state，则实现
+`DirectDatasetSource.open(spec)`；入口不会为它创建
+`$ANYDATASET_HOME/cache/sources/...`。需要转换、下载清单或 prepare lock 的 source 继续实现
+`DatasetSource.prepare(spec, cache_path)`。
 
 `register_source` 的 `operational_load_options=(...)` 声明不改变 prepared 物理数据的
 source-specific option，它们被排除在 `Spec.id` 之外；`prepare_workers` 对所有 source
@@ -188,8 +193,10 @@ Hugging Face `streaming=True` 在 `Source.HF` 入口显式拒绝；需要可索�
 
 `AnyDataset(...)`、`AnyDataset.preset(...)` 和 `AnyDataset.from_store(...)` 可显式传
 `cache_permissions=WritePermissions(file=0o640, directory=0o750)`。该关键字不进入 preset
-的 `load_options` 或 `Spec.id`，只控制 anydataset 自建的 source metadata/lock、转换后的
-tabular Parquet、store validation marker、`AudioView.FILE` 解包 cache 和 lease/lock。
+的 `load_options` 或 `Spec.id`，控制 anydataset 自建的 source metadata/lock、转换后的
+tabular Parquet，并显式启用 store validation marker。canonical store 默认读取只使用
+进程内 validation cache，`AudioView.FILE` 默认返回 `FileBytes`，两者都不创建持久文件。
+只有显式 `file_mode="path"` 才创建解包 cache 和 lease/lock。
 显式值是创建 syscall 的 requested mode，effective mode 仍受进程 `umask`、default ACL
 和文件系统语义约束；`None` 使用各操作的默认 requested mode。流程不会仅因选择该策略而
 chmod 既有路径。

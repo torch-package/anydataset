@@ -10,6 +10,9 @@
 Spec/Preset -> AnyDataset/IterableAnyDataset -> Sample -> Schema -> collate_fn -> SchemaBatch
 ```
 
+需要先判断“应该 import 哪个模块、最小调用是什么”时，见
+[模块与调用方式](docs/modules.md)；兼容性边界见[公共 API 边界](docs/public_api.md)。
+
 ## 安装
 
 ```bash
@@ -113,6 +116,8 @@ runtime logs、ACL、owner、UID 或 GID。完整所有权边界见
 [公共 API 边界](docs/public_api.md#posix-write-permissions)。
 
 ## 功能文档
+
+先用[模块与调用方式](docs/modules.md)选择入口，再进入下面的专题文档查看完整行为。
 
 功能按三个模块组织，各模块在适用处说明"一边生成一边读取"的语义。
 

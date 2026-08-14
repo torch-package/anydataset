@@ -242,6 +242,48 @@ class ModalityProviderTest(unittest.TestCase):
         self.assertEqual([reference.sample_rate for reference in references], [16000, 16000])
         self.assertEqual(len(outputs), 2)
 
+    def test_moss_tts_provider_accepts_call_local_reference_role(self):
+        FakeMossTTS.calls = []
+        FakeMossTTS.loaded = None
+        with _fake_anytrain_tts():
+            provider = MossTTSProvider(reference_role=None, device="cpu")
+
+        batch = collate_fn(
+            {
+                (Role.TARGET, Modality.TEXT): TextReq(
+                    views=frozenset({TextView.TEXT})
+                ),
+                (Role.SOURCE, Modality.AUDIO): AudioReq(
+                    views=frozenset({AudioView.WAVEFORM})
+                ),
+            }
+        )(
+            [
+                {
+                    (Role.TARGET, Modality.TEXT): TextItem(
+                        views={TextView.TEXT: "hello"}
+                    ),
+                    (Role.SOURCE, Modality.AUDIO): AudioItem(
+                        views={
+                            AudioView.WAVEFORM: (
+                                torch.tensor([[1.0, 2.0]]),
+                                16000,
+                            )
+                        }
+                    ),
+                }
+            ]
+        )
+
+        provider.synthesize_batch(batch, reference_role=Role.SOURCE)
+
+        self.assertIsNone(provider.reference_role)
+        _, _, references = FakeMossTTS.loaded.synthesize_calls[0]
+        self.assertEqual(len(references), 1)
+        self.assertTrue(
+            torch.equal(references[0].waveform, torch.tensor([[1.0, 2.0]]))
+        )
+
     def test_moss_tts_provider_preserves_file_bytes_reference_suffixes(self):
         FakeMossTTS.calls = []
         FakeMossTTS.loaded = None
