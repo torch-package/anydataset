@@ -66,6 +66,7 @@ class _MachineTranslationConfig:
     options: ViewMaterializationOptions
     permissions: WritePermissions | None
     cache_permissions: WritePermissions | None
+    read_access_lease: bool
 
 
 @dataclass(frozen=True)
@@ -177,6 +178,7 @@ class TranslationBranch:
             ),
             permissions=self._config.permissions,
             cache_permissions=self._config.cache_permissions,
+            access_lease=self._config.read_access_lease,
         )
 
     def produce(
@@ -268,6 +270,81 @@ class TranslationSource:
     ) -> TranslationSource:
         """Register one generated language branch on the current source."""
 
+        branch = self._branch_config(
+            language,
+            from_role=from_role,
+            into=into,
+            branch_id=branch_id,
+            selection_factory=selection_factory,
+            costs=costs,
+            cost_name=cost_name,
+            max_batch_memory=max_batch_memory,
+            work_metrics=work_metrics,
+        )
+        self._owner._register_branch(branch)
+        return self
+
+    def attach_lang(
+        self,
+        language: Lang | str,
+        *,
+        from_role: Role = Role.DEFAULT,
+        into: Role = Role.TARGET,
+        branch_id: str | None = None,
+        selection_factory: DatasetFactory | None = None,
+        costs: Costs = None,
+        cost_name: str = "cost",
+        max_batch_memory: int | None = None,
+        work_metrics: Mapping[str, WorkMetric] | None = None,
+    ) -> TranslationSource:
+        """Bind an existing catalog branch without mutating its catalog."""
+
+        branch = self._branch_config(
+            language,
+            from_role=from_role,
+            into=into,
+            branch_id=branch_id,
+            selection_factory=selection_factory,
+            costs=costs,
+            cost_name=cost_name,
+            max_batch_memory=max_batch_memory,
+            work_metrics=work_metrics,
+        )
+        persisted = self._owner._catalog.source(self.source_id)
+        catalog_branch = next(
+            (value for value in persisted.branches if value.branch_id == branch.branch_id),
+            None,
+        )
+        if catalog_branch is None:
+            raise KeyError(
+                f"translation branch {self.source_id!r}:{branch.branch_id!r} "
+                "is not registered."
+            )
+        if (
+            catalog_branch.source_role is not branch.source_role
+            or catalog_branch.target_role is not branch.target_role
+            or catalog_branch.target_language is not branch.target_language
+        ):
+            raise ValueError(
+                f"translation branch {self.source_id!r}:{branch.branch_id!r} "
+                "conflicts with its persisted definition."
+            )
+        self._owner._attach_branch(branch)
+        return self
+
+    def _branch_config(
+        self,
+        language: Lang | str,
+        *,
+        from_role: Role,
+        into: Role,
+        branch_id: str | None,
+        selection_factory: DatasetFactory | None,
+        costs: Costs,
+        cost_name: str,
+        max_batch_memory: int | None,
+        work_metrics: Mapping[str, WorkMetric] | None,
+    ) -> BranchConfig:
         target = remap_lang(language)
         if target is Lang.UND:
             raise ValueError("target language must be a declared Lang value.")
@@ -299,21 +376,18 @@ class TranslationSource:
         if max_batch_memory is not None:
             _positive_int("max_batch_memory", max_batch_memory)
         source = self._owner._runtime_source(self.source_id)
-        self._owner._register_branch(
-            BranchConfig(
-                source=source,
-                branch_id=path_id("branch_id", name),
-                source_role=from_role,
-                target_role=into,
-                target_language=target,
-                selection_factory=selection_factory,
-                costs=costs,
-                cost_name=cost_name,
-                max_batch_memory=max_batch_memory,
-                work_metrics=metrics,
-            )
+        return BranchConfig(
+            source=source,
+            branch_id=path_id("branch_id", name),
+            source_role=from_role,
+            target_role=into,
+            target_language=target,
+            selection_factory=selection_factory,
+            costs=costs,
+            cost_name=cost_name,
+            max_batch_memory=max_batch_memory,
+            work_metrics=metrics,
         )
-        return self
 
     @property
     def branches(self) -> tuple[TranslationBranch, ...]:
@@ -387,6 +461,22 @@ class MachineTranslation:
         self._sources[name] = SourceConfig(name, dataset_factory)
         return TranslationSource(self, name)
 
+    def attach_source(
+        self,
+        source_id: str,
+        dataset_factory: DatasetFactory,
+    ) -> TranslationSource:
+        """Bind an existing source for reads without changing its catalog."""
+
+        name = path_id("source_id", source_id)
+        if not callable(dataset_factory):
+            raise TypeError("dataset_factory must be callable.")
+        if name in self._sources:
+            raise ValueError(f"translation source {name!r} is already bound.")
+        self._catalog.source(name)
+        self._sources[name] = SourceConfig(name, dataset_factory)
+        return TranslationSource(self, name)
+
     def source(self, source_id: str) -> TranslationSource:
         name = path_id("source_id", source_id)
         self._runtime_source(name)
@@ -418,6 +508,16 @@ class MachineTranslation:
                 branch.target_language,
             ),
         )
+        self._branches[key] = branch
+
+    def _attach_branch(self, branch: BranchConfig) -> None:
+        key = (branch.source.source_id, branch.branch_id)
+        existing = self._branches.get(key)
+        if existing is not None and existing != branch:
+            raise ValueError(
+                f"translation branch {branch.qualified_id!r} is already bound "
+                "with different options."
+            )
         self._branches[key] = branch
 
     def _seal_source(self, source_id: str, branch_ids: tuple[str, ...]) -> None:
@@ -550,6 +650,7 @@ def machine_translation(
     runtime: Runtime | None = None,
     permissions: WritePermissions | None = None,
     cache_permissions: WritePermissions | None = None,
+    read_access_lease: bool = True,
 ) -> MachineTranslation:
     """Configure an append-only collection of translation sources."""
 
@@ -566,6 +667,8 @@ def machine_translation(
         raise TypeError("output_file_mode must be an integer.")
     if output_file_mode < 0 or output_file_mode > 0o7777:
         raise ValueError("output_file_mode must be between 0 and 0o7777.")
+    if type(read_access_lease) is not bool:
+        raise TypeError("read_access_lease must be a boolean.")
     output = Path(output_dir).expanduser()
     logical_id = output.name or "machine-translation"
     if dataset_id is not None:
@@ -591,6 +694,7 @@ def machine_translation(
         ),
         permissions=validate_permissions(permissions),
         cache_permissions=validate_permissions(cache_permissions),
+        read_access_lease=read_access_lease,
     )
     return MachineTranslation(config)
 

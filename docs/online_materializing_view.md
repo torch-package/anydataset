@@ -72,10 +72,12 @@ consumer opened after revision 1 -> fixed logical dataset [0, 100k)
 consumer opened after revision 2 -> fixed logical dataset [0, 127381)
 ```
 
-An absent root or catalog is the valid empty prefix. A READ binding creates only
-its permission-lock file before inspection; it creates no dataset state,
-provider, or writer. A legacy compatible ready store remains readable as one
-sealed store.
+An absent root or catalog is the valid empty prefix. A normal READ binding creates
+only its permission-lock file before inspection; it creates no dataset state,
+provider, or writer. For an immutable store mounted read-only, set
+`access_lease=False` on the binding (or use a higher-level read-only loader); this
+skips the runtime-only permission lock while retaining the same dataset read
+semantics. A legacy compatible ready store remains readable as one sealed store.
 
 ## Public entrances
 

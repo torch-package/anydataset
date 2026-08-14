@@ -31,6 +31,9 @@ validates its physical universe and lineage.
 Read-only reconstruction may omit `provider_factory`. `provider_id` remains
 required because it validates published branch provenance; only
 `TranslationBranch.produce()` requires a concrete `TranslationProviderFactory`.
+Use `attach_source()` and `attach_lang()` when reconstructing an existing
+catalog for read-only access; unlike `add_source()` and `lang()`, these methods
+do not acquire or create the collection catalog lock.
 
 ## WMT19 in both directions
 

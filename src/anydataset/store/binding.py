@@ -13,8 +13,8 @@ from .._io.permissions import validate_permissions
 from .._runtime.devices import Devices
 from .._validation import optional_positive_float, positive_float
 from ..dataset.batching import CostBatching
-from ..runtime import Runtime
 from ..permissions import WritePermissions
+from ..runtime import Runtime
 from ..types import Role, Schema, View
 from ..types._enum import _StrEnum
 from ._resources import own_materialization_resource
@@ -26,7 +26,6 @@ from .materialize.materializer import (
     ViewMaterializer,
 )
 
-
 _MaterializerT = TypeVar("_MaterializerT", bound=ViewMaterializer)
 
 
@@ -35,6 +34,25 @@ class MaterializedViewAccess(_StrEnum):
 
     READ = auto()
     WRITE = auto()
+
+
+class _NoopFileLease:
+    """Lifecycle-compatible lease for readers on immutable read-only stores."""
+
+    def acquire(self) -> _NoopFileLease:
+        return self
+
+    def __enter__(self) -> _NoopFileLease:  # noqa: PYI034
+        return self.acquire()
+
+    def __exit__(self, *_args: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        return None
+
+    def ensure_active(self) -> None:
+        return None
 
 
 @dataclass(frozen=True)
@@ -98,6 +116,7 @@ class _MaterializedBinding:
     access_poll_interval: float = 0.2
     permissions: WritePermissions | None = None
     cache_permissions: WritePermissions | None = None
+    access_lease: bool = True
 
     def __post_init__(self) -> None:
         if not isinstance(self.access, MaterializedViewAccess):
@@ -123,6 +142,8 @@ class _MaterializedBinding:
         positive_float("access_poll_interval", self.access_poll_interval)
         validate_permissions(self.permissions)
         validate_permissions(self.cache_permissions)
+        if type(self.access_lease) is not bool:
+            raise TypeError("materialization access_lease must be a boolean.")
         self._materializer()
 
     def _materializer(
@@ -270,7 +291,9 @@ class _MaterializedBinding:
             f"binding has {self.access.value!r} access."
         )
 
-    def _lease(self) -> FileLease:
+    def _lease(self) -> FileLease | _NoopFileLease:
+        if self.access is MaterializedViewAccess.READ and not self.access_lease:
+            return _NoopFileLease()
         return FileLease(
             _access_lock_path(self.output_dir, self.access),
             mode=(
@@ -342,9 +365,9 @@ def _access_lock_path(
 
 
 __all__ = [
-    "MaterializedViewAccess",
     "MaterializedModalityBinding",
     "MaterializedSampleBinding",
+    "MaterializedViewAccess",
     "MaterializedViewBinding",
     "ViewMaterializationOptions",
 ]
