@@ -6,12 +6,13 @@ import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 from unittest.mock import patch
+from typing import Any
 
 import pytest
 
 from anydataset import Lang, machine_translation
+from anydataset.permissions import WritePermissions
 from anydataset._translation.execution import produce_branches
 from anydataset.dataset import (
     CostBatching,
@@ -20,7 +21,6 @@ from anydataset.dataset import (
     MapStyleABC,
     SelectionView,
 )
-from anydataset.permissions import WritePermissions
 from anydataset.provider import TranslationProviderFactory
 from anydataset.runtime import Runtime
 from anydataset.store import MaterializationStatus
@@ -538,31 +538,6 @@ def test_catalog_can_be_attached_without_catalog_writes(tmp_path: Path) -> None:
     assert branch.status().sealed
     with branch.open() as dataset:
         assert _text(dataset[0], Role.TARGET) == "zh>en:你好:n1:cpu"
-
-
-def test_read_only_attachment_can_skip_access_lock(tmp_path: Path) -> None:
-    factory = _UnsupervisedFactory(("你好",))
-    translations = _translations(tmp_path)
-    source = translations.add_source("mono", factory)
-    source.lang(Lang.EN)
-    source.produce(assignments={Lang.EN: "cpu"})
-    source.seal()
-
-    reopened = machine_translation(
-        output_dir=tmp_path / "translations",
-        staging_dir=tmp_path / "staging",
-        provider_id="translator-v1",
-        read_access_lease=False,
-    )
-    rebound = reopened.attach_source("mono", factory)
-    rebound.attach_lang(Lang.EN)
-    with patch(
-        "anydataset.store.binding.FileLease.acquire",
-        side_effect=AssertionError("read-only attachment must not create an access lock"),
-    ):
-        assert rebound.status()["en"].sealed
-        with rebound.branch(Lang.EN).open() as dataset:
-            assert _text(dataset[0], Role.TARGET) == "zh>en:你好:n1:cpu"
 
 
 def test_source_validates_languages_and_assignments(tmp_path: Path) -> None:

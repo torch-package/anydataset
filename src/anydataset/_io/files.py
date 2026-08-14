@@ -17,15 +17,13 @@ def atomic_write_bytes(
     data: bytes,
     *,
     durable: bool = True,
-    file_mode: int = 0o666,
 ) -> None:
-    _validate_file_mode(file_mode)
     target = Path(path)
     make_directory(target.parent, parents=True, exist_ok=True)
     tmp = target.parent / f".{target.name}.{uuid.uuid4().hex}.tmp"
     created = False
     try:
-        fd = create_file_descriptor(tmp, default_mode=file_mode)
+        fd = create_file_descriptor(tmp, default_mode=0o600)
         created = True
         with os.fdopen(fd, "wb") as file:
             file.write(data)
@@ -41,20 +39,8 @@ def atomic_write_bytes(
         raise
 
 
-def atomic_write_text(
-    path: str | Path,
-    text: str,
-    *,
-    file_mode: int = 0o666,
-) -> None:
-    atomic_write_bytes(path, text.encode("utf-8"), file_mode=file_mode)
-
-
-def _validate_file_mode(value: int) -> None:
-    if type(value) is not int:
-        raise TypeError("file_mode must be an integer.")
-    if value < 0 or value > 0o7777:
-        raise ValueError("file_mode must be between 0 and 0o7777.")
+def atomic_write_text(path: str | Path, text: str) -> None:
+    atomic_write_bytes(path, text.encode("utf-8"))
 
 
 def stat_fingerprint(stat: os.stat_result) -> StatFingerprint:

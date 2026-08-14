@@ -9,7 +9,6 @@ from pathlib import Path
 from unittest import mock
 
 from anydataset._io.atomic import cleanup_dir, replace_dir
-from anydataset._io.files import atomic_write_bytes
 
 
 class AtomicDirectoryTest(unittest.TestCase):
@@ -87,23 +86,6 @@ class AtomicDirectoryTest(unittest.TestCase):
             self.assertTrue(target.is_dir())
             self.assertEqual(tuple(target.iterdir()), ())
             self.assertEqual({path.name for path in root.iterdir()}, {"target"})
-
-
-class AtomicFileTest(unittest.TestCase):
-    def test_atomic_write_bytes_applies_requested_file_mode(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            target = Path(tmpdir) / "metadata.json"
-
-            atomic_write_bytes(target, b"{}\n", file_mode=0o644)
-
-            self.assertEqual(os.stat(target).st_mode & 0o7777, 0o644)
-
-    def test_atomic_write_bytes_rejects_invalid_file_mode(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            target = Path(tmpdir) / "metadata.json"
-
-            with self.assertRaises(ValueError):
-                atomic_write_bytes(target, b"{}\n", file_mode=0o10000)
 
 
 if __name__ == "__main__":

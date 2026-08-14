@@ -66,7 +66,6 @@ class _MachineTranslationConfig:
     options: ViewMaterializationOptions
     permissions: WritePermissions | None
     cache_permissions: WritePermissions | None
-    read_access_lease: bool
 
 
 @dataclass(frozen=True)
@@ -178,7 +177,6 @@ class TranslationBranch:
             ),
             permissions=self._config.permissions,
             cache_permissions=self._config.cache_permissions,
-            access_lease=self._config.read_access_lease,
         )
 
     def produce(
@@ -646,11 +644,9 @@ def machine_translation(
     prefetch_factor: int | None = None,
     write_workers: int = 1,
     write_prefetch: int | None = None,
-    output_file_mode: int = 0o666,
     runtime: Runtime | None = None,
     permissions: WritePermissions | None = None,
     cache_permissions: WritePermissions | None = None,
-    read_access_lease: bool = True,
 ) -> MachineTranslation:
     """Configure an append-only collection of translation sources."""
 
@@ -663,12 +659,6 @@ def machine_translation(
         )
     if cost_batching is not None and not isinstance(cost_batching, CostBatching):
         raise TypeError("cost_batching must be CostBatching or None.")
-    if type(output_file_mode) is not int:
-        raise TypeError("output_file_mode must be an integer.")
-    if output_file_mode < 0 or output_file_mode > 0o7777:
-        raise ValueError("output_file_mode must be between 0 and 0o7777.")
-    if type(read_access_lease) is not bool:
-        raise TypeError("read_access_lease must be a boolean.")
     output = Path(output_dir).expanduser()
     logical_id = output.name or "machine-translation"
     if dataset_id is not None:
@@ -694,7 +684,6 @@ def machine_translation(
         ),
         permissions=validate_permissions(permissions),
         cache_permissions=validate_permissions(cache_permissions),
-        read_access_lease=read_access_lease,
     )
     return MachineTranslation(config)
 
