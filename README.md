@@ -14,6 +14,8 @@ rows are parsed into canonical samples.
 
 Public import paths and private implementation boundaries are documented in
 [Public API Boundaries](docs/public_api.md).
+For a task-oriented map of each public module and its smallest useful call,
+see [Modules and usage](docs/modules.md).
 
 ## Install
 
@@ -141,6 +143,9 @@ UID, or GID. See
 the full ownership boundary.
 
 ## Feature documentation
+
+Start with [Modules and usage](docs/modules.md) when choosing an import path;
+the documents below explain each subsystem's full behavior.
 
 The feature set is organized into three modules. Each module documents its
 generate-while-read semantics where applicable.
