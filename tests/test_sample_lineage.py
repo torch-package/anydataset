@@ -120,6 +120,29 @@ class _ReplicaProviderFactory:
         return _Provider()
 
 
+@dataclass(frozen=True)
+class _CudaProvider:
+    device: str
+    output = AudioView.LONGCAT
+
+    def __call__(self, views):
+        waveform, _sample_rate = views[AudioView.WAVEFORM]
+        return {
+            "semantic_codes": waveform.to(self.device, dtype=torch.int64).cpu(),
+        }
+
+
+@dataclass(frozen=True)
+class _CudaReplicaProviderFactory:
+    def __call__(self, device: str) -> _CudaProvider:
+        if os.environ.get("RANK") != "0" or os.environ.get("WORLD_SIZE") != "1":
+            raise RuntimeError("CUDA replica provider inherited dataset shard rank")
+        if device != "cuda:0" or torch.cuda.device_count() != 1:
+            raise RuntimeError("CUDA replica provider did not receive one local GPU")
+        torch.empty(1, device=device)
+        return _CudaProvider(device)
+
+
 def test_store_writer_preserves_stable_ids_and_dense_indexes(tmp_path: Path) -> None:
     output = tmp_path / "store"
     DatasetWriter(output, dataset_id="derived").write(
@@ -197,6 +220,27 @@ def test_materializer_preserves_source_sample_ids(tmp_path: Path) -> None:
         "source-a",
         "source-b",
         "source-c",
+    ]
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires two CUDA devices")
+def test_materializer_isolates_two_cuda_model_replicas(tmp_path: Path) -> None:
+    target = tmp_path / "target"
+
+    ViewMaterializer(target, split="train", fragment_samples=1).write(
+        dataset_factory=_StableFactory(
+            ("source-a", "source-b", "source-c", "source-d")
+        ),
+        provider_factory=_CudaReplicaProviderFactory(),
+        devices=("cuda:0", "cuda:1"),
+    )
+
+    entries = tuple(read_samples_manifest(target))
+    assert [entry.sample_id for entry in entries] == [
+        "source-a",
+        "source-b",
+        "source-c",
+        "source-d",
     ]
 
 
