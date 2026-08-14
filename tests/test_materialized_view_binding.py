@@ -15,6 +15,7 @@ from anydataset._io.locking import FileLease, FileLockError
 from anydataset.dataset.abc import MapStyleABC
 from anydataset.dataset.universe import DatasetUniverse
 from anydataset.dataset.view import DecisionSet, SelectionView, _LiveSelectionView
+from anydataset.filter import FilterRule
 from anydataset.store import (
     DatasetWriter,
     MaterializedModalityBinding,
@@ -525,6 +526,40 @@ def test_real_readers_do_not_create_access_lock(tmp_path: Path, kind: str) -> No
         selected=kind.endswith("selection"),
     ).open()
     reopened.close()
+
+
+def test_fixed_reader_reuses_decisions_produced_from_live_sibling(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ANYDATASET_HOME", str(tmp_path / "home"))
+    write = _reader_binding(tmp_path, access=MaterializedViewAccess.WRITE)
+    status = write.produce(
+        ViewMaterializationOptions(fragment_samples=1, write_workers=0),
+        max_new_samples=1,
+    )
+    assert status.completed_samples == 1
+
+    read = _reader_binding(tmp_path, access=MaterializedViewAccess.READ)
+    reader_kind = "live"
+
+    def source() -> MapStyleABC:
+        if reader_kind == "live":
+            return read.open_live(poll_interval=0.005)
+        return read.open()
+
+    decisions = FilterRule(
+        "live-fixed-catalog",
+        lambda: lambda _sample: "accept",
+    ).bind(dataset_factory=source, max_new_samples=1)
+
+    produced = decisions.produce(device="cpu", write_workers=0)
+    assert produced.completed_samples == produced.total_samples == 1
+
+    reader_kind = "fixed"
+    with decisions.open() as selected:
+        assert len(selected) == 1
+        assert selected.sample_id(0) == "reader-source-0"
 
 
 def test_reader_construction_failure_does_not_create_access_lock(tmp_path: Path) -> None:

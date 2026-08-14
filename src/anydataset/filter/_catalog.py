@@ -399,11 +399,7 @@ def _decision_contract(
     max_new_samples: int,
 ) -> dict[str, Any]:
     return {
-        "source": {
-            "type": f"{type(dataset).__module__}.{type(dataset).__qualname__}",
-            "catalog_id": _decision_source_id(dataset, input_id=input_id),
-            "input_id": input_id,
-        },
+        "source": _decision_source(dataset, input_id=input_id),
         "rule": rule_identity(
             rule.name,
             rule.rule_id,
@@ -421,9 +417,16 @@ def _decision_contract(
     }
 
 
-def _decision_source_id(dataset: MapStyleABC, *, input_id: str | None) -> str:
+def _decision_source(
+    dataset: MapStyleABC,
+    *,
+    input_id: str | None,
+) -> dict[str, str | None]:
     catalog_identity = getattr(dataset, "segment_catalog_id", None)
     value = catalog_identity() if callable(catalog_identity) else None
+    source_type = f"{type(dataset).__module__}.{type(dataset).__qualname__}"
+    if value is not None:
+        source_type = "segment-catalog"
     if value is None:
         value = input_id
     if value is None:
@@ -433,7 +436,11 @@ def _decision_source_id(dataset: MapStyleABC, *, input_id: str | None) -> str:
         value = _dataset_segment_id(dataset, input_id=input_id)
     if not isinstance(value, str) or not value:
         raise ValueError("decision catalog identity must be non-empty.")
-    return value
+    return {
+        "type": source_type,
+        "catalog_id": value,
+        "input_id": input_id,
+    }
 
 
 def _catalog_entry(
