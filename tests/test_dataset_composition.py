@@ -344,6 +344,30 @@ def test_audio_waveform_view_preserves_growing_segments_for_decisions(
         ]
 
 
+def test_audio_waveform_segments_follow_parent_lifecycle() -> None:
+    source = _GrowingAudioDataset()
+    source.append("first", ("row-0",))
+    view = AudioWaveformView(
+        source,
+        (Role.SOURCE,),
+        audio_loader=lambda _payload: (torch.zeros(1, 4), 16),
+    )
+    segment = view.segments[0].dataset
+
+    view.close()
+
+    with pytest.raises(RuntimeError, match="closed"):
+        len(segment)
+    with pytest.raises(RuntimeError, match="closed"):
+        segment[0]
+    with pytest.raises(RuntimeError, match="closed"):
+        segment.sample_id(0)
+    with pytest.raises(RuntimeError, match="closed"):
+        segment.global_index(0)
+    with pytest.raises(RuntimeError, match="closed"):
+        segment.cost_row(0)
+
+
 def test_audio_waveform_view_validates_missing_audio_and_duration() -> None:
     class InvalidDataset(_Dataset):
         def __getitem__(self, index: int) -> Sample:

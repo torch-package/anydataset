@@ -460,12 +460,15 @@ class _AudioWaveformSegment(MapStyleABC):
         self._dataset = dataset
 
     def __len__(self) -> int:
+        self._view._ensure_open()
         return len(self._dataset)
 
     def __getitem__(self, index: int) -> Sample:
+        self._view._ensure_open()
         return self._view._transform(self._dataset[_position(index, len(self))])
 
     def __getitems__(self, indexes: Sequence[int]) -> list[Sample]:
+        self._view._ensure_open()
         positions = tuple(_position(index, len(self)) for index in indexes)
         getitems = getattr(self._dataset, "__getitems__", None)
         if callable(getitems):
@@ -480,6 +483,7 @@ class _AudioWaveformSegment(MapStyleABC):
         return [self._view._transform(sample) for sample in samples]
 
     def sample_id(self, index: int) -> str:
+        self._view._ensure_open()
         value = cast(SampleIdentity, self._dataset).sample_id(
             _position(index, len(self))
         )
@@ -488,9 +492,11 @@ class _AudioWaveformSegment(MapStyleABC):
         return value
 
     def global_index(self, index: int) -> int:
+        self._view._ensure_open()
         return _position(index, len(self))
 
     def cost_row(self, index: int) -> Any:
+        self._view._ensure_open()
         return self._dataset.cost_row(_position(index, len(self)))
 
 
