@@ -819,13 +819,11 @@ class ViewMaterializer:
                                     restore_environment(env)
                             else:
                                 self._write_resumable_indexed_batches(
-                                    sample_index_batches(
-                                        _missing_sample_records(
-                                            dataset,
-                                            missing,
-                                            use_map_style_loader=True,
-                                        ),
-                                        self.batch_size,
+                                    _missing_sample_batches(
+                                        dataset,
+                                        missing,
+                                        batch_size=self.batch_size,
+                                        use_map_style_loader=True,
                                     ),
                                     provider,
                                     fragments_dir=fragments_dir,
@@ -1305,13 +1303,11 @@ class ViewMaterializer:
                         restore_environment(env)
                 else:
                     self._write_resumable_indexed_batches(
-                        sample_index_batches(
-                            _missing_sample_records(
-                                dataset,
-                                missing,
-                                use_map_style_loader=use_map_style_loader,
-                            ),
-                            self.batch_size,
+                        _missing_sample_batches(
+                            dataset,
+                            missing,
+                            batch_size=self.batch_size,
+                            use_map_style_loader=use_map_style_loader,
                         ),
                         provider,
                         fragments_dir=fragments_dir,
@@ -2785,17 +2781,28 @@ def _input_is_sealed(dataset: object) -> bool:
     return sealed
 
 
-def _missing_sample_records(
+def _missing_sample_batches(
     dataset: Any,
     indexes: Sequence[int],
     *,
+    batch_size: int,
     use_map_style_loader: bool,
-) -> Iterator[tuple[int, Sample]]:
+) -> Iterator[tuple[tuple[int, Sample], ...]]:
     if use_map_style_loader:
-        for index in indexes:
-            yield index, dataset[index]
+        getitems = getattr(dataset, "__getitems__", None)
+        for start in range(0, len(indexes), batch_size):
+            positions = tuple(
+                indexes[position]
+                for position in range(start, min(start + batch_size, len(indexes)))
+            )
+            if callable(getitems):
+                samples = tuple(cast(Iterable[Sample], getitems(positions)))
+            else:
+                samples = tuple(dataset[index] for index in positions)
+            validate_batch_outputs(samples, len(positions))
+            yield tuple(zip(positions, samples, strict=True))
         return
-    yield from iter_shard(dataset, 1, 0)
+    yield from sample_index_batches(iter_shard(dataset, 1, 0), batch_size)
 
 
 def _validate_materializable_input(dataset: Any) -> None:

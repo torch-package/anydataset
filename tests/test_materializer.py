@@ -44,6 +44,7 @@ from anydataset.store.materialize.materializer import (
     ModalityMaterializer,
     SampleMaterializer,
     ViewMaterializer,
+    _missing_sample_batches,
 )
 from anydataset.store.paths import view_dir
 from anydataset.store.reader import read_store_dataset
@@ -52,6 +53,33 @@ from anydataset._runtime.resume import resume_dir
 
 
 class ViewMaterializerTest(unittest.TestCase):
+    def test_direct_map_style_batches_delegate_batch_reads(self):
+        dataset = mock.Mock()
+        dataset.__getitems__ = mock.Mock(
+            side_effect=lambda indexes: tuple(f"sample-{index}" for index in indexes)
+        )
+
+        batches = tuple(
+            _missing_sample_batches(
+                dataset,
+                (1, 3, 4),
+                batch_size=2,
+                use_map_style_loader=True,
+            )
+        )
+
+        self.assertEqual(
+            batches,
+            (
+                ((1, "sample-1"), (3, "sample-3")),
+                ((4, "sample-4"),),
+            ),
+        )
+        self.assertEqual(
+            [call.args[0] for call in dataset.__getitems__.call_args_list],
+            [(1, 3), (4,)],
+        )
+
     def test_materializer_permissions_respect_umask(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
