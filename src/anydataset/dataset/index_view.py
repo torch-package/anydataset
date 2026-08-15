@@ -6,6 +6,7 @@ from typing import Any, Callable, cast
 from torch.utils.data import Dataset
 
 from ..types.item import Sample
+from ._identity import SampleIdentity, resolve_sample_ids
 from ._selection import selected_index_groups
 from .abc import MapStyleABC
 
@@ -61,6 +62,12 @@ class OrderedIndexView(MapStyleABC):
         if not isinstance(value, str) or not value:
             raise ValueError("sample_id() must return a non-empty string.")
         return value
+
+    def sample_ids(self, indexes: Sequence[int]) -> tuple[str, ...]:
+        positions = tuple(self._indices[index] for index in indexes)
+        if not isinstance(self.dataset, SampleIdentity):
+            raise TypeError("OrderedIndexView dataset does not provide sample_id().")
+        return resolve_sample_ids(self.dataset, positions)
 
     def universe_id(self) -> str | None:
         method = getattr(self.dataset, "universe_id", None)

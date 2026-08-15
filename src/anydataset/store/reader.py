@@ -204,6 +204,17 @@ class StoreDataset(MapStyleABC):
         self._ensure_open()
         return self.samples[_store_index(index, len(self))].sample_id
 
+    def sample_ids(self, indexes: Sequence[int]) -> tuple[str, ...]:
+        """Return one ordered lineage batch while reading row groups in order."""
+
+        self._ensure_open()
+        length = len(self.samples)
+        normalized = tuple(_store_index(index, length) for index in indexes)
+        resolved = {
+            index: self.samples[index].sample_id for index in sorted(set(normalized))
+        }
+        return tuple(resolved[index] for index in normalized)
+
     def universe_id(self) -> str | None:
         """Return a derived-universe identity shared with its online facade."""
 

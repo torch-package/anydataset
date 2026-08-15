@@ -20,7 +20,7 @@ from typing import Any, Protocol, cast, runtime_checkable
 
 from ..types.item import Sample
 from ._segment import GrowingSegmentPartitioned, SegmentPartitioned
-from ._identity import IndexIdentity, SampleIdentity
+from ._identity import IndexIdentity, SampleIdentity, resolve_sample_ids
 from ._selection import selected_index_groups
 from .abc import LiveMapStyleABC, MapStyleABC
 
@@ -82,6 +82,16 @@ class DatasetUniverse(MapStyleABC):
         if not isinstance(value, str) or not value:
             raise ValueError("sample_id() must return a non-empty string.")
         return value
+
+    def sample_ids(self, indexes: Sequence[int]) -> tuple[str, ...]:
+        """Resolve positive positions without refreshing a growing universe."""
+
+        raw = tuple(operator.index(index) for index in indexes)
+        positions = raw
+        if any(index < 0 for index in raw):
+            length = len(self)
+            positions = tuple(_position(index, length) for index in raw)
+        return resolve_sample_ids(self._sample_identity, positions)
 
     def global_index(self, index: int) -> int:
         position = _position(index, len(self))
@@ -580,6 +590,10 @@ class SelectionView(MapStyleABC):
     def sample_id(self, index: int) -> str:
         return self.universe.sample_id(self.universe_index(index))
 
+    def sample_ids(self, indexes: Sequence[int]) -> tuple[str, ...]:
+        universe_indexes = tuple(self.universe_index(index) for index in indexes)
+        return self.universe.sample_ids(universe_indexes)
+
     def universe_id(self) -> str | None:
         return self.universe.universe_id()
 
@@ -1047,6 +1061,9 @@ class _LiveSelectionView(LiveMapStyleABC):
 
     def sample_id(self, index: int) -> str:
         return self.universe.sample_id(self.universe_index(index))
+
+    def sample_ids(self, indexes: Sequence[int]) -> tuple[str, ...]:
+        return self.universe.sample_ids(self._universe_indexes(indexes))
 
     def universe_id(self) -> str | None:
         return self.universe.universe_id()

@@ -24,7 +24,13 @@ from .morphology import (
     speech_grid_collate,
 )
 from .selection import IndexSelection
-from .universe import DatasetUniverse, IndexIdentity, SampleIdentity, UniverseIdentity
+from .universe import (
+    BatchSampleIdentity,
+    DatasetUniverse,
+    IndexIdentity,
+    SampleIdentity,
+    UniverseIdentity,
+)
 from .view import (
     DecisionSet,
     Selection,
@@ -38,6 +44,7 @@ __all__ = [
     "AnyDataset",
     "AudioBatch",
     "AudioWaveformView",
+    "BatchSampleIdentity",
     "CostBatching",
     "DatasetUniverse",
     "DatasetGrowth",

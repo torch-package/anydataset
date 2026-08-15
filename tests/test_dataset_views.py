@@ -28,7 +28,7 @@ class _Dataset(MapStyleABC):
         global_offset: int = 0,
     ) -> None:
         self.values = tuple(values)
-        self.sample_ids = tuple(sample_ids)
+        self._sample_ids = tuple(sample_ids)
         self.global_offset = global_offset
 
     def __len__(self) -> int:
@@ -42,7 +42,7 @@ class _Dataset(MapStyleABC):
         }
 
     def sample_id(self, index: int) -> str:
-        return self.sample_ids[index]
+        return self._sample_ids[index]
 
     def global_index(self, index: int) -> int:
         return self.global_offset + index
@@ -75,6 +75,22 @@ class _CountingDataset(_Dataset):
     def __len__(self) -> int:
         self.length_calls += 1
         return super().__len__()
+
+
+class _BatchCountingDataset(_CountingDataset):
+    def __init__(self, values: Sequence[int], sample_ids: Sequence[str]) -> None:
+        super().__init__(values, sample_ids)
+        self.scalar_identity_calls = 0
+        self.identity_batches: list[tuple[int, ...]] = []
+
+    def sample_id(self, index: int) -> str:
+        self.scalar_identity_calls += 1
+        return super().sample_id(index)
+
+    def sample_ids(self, indexes: Sequence[int]) -> tuple[str, ...]:
+        positions = tuple(indexes)
+        self.identity_batches.append(positions)
+        return tuple(self._sample_ids[index] for index in positions)
 
 
 class _ClosableDataset(_Dataset):
@@ -250,6 +266,34 @@ def test_universe_batch_reads_positive_indexes_without_length_refresh() -> None:
 
     with pytest.raises(IndexError):
         universe.__getitems__((3,))
+
+
+def test_universe_batch_identity_uses_optional_protocol_and_scalar_fallback() -> None:
+    batched = _BatchCountingDataset((10, 20, 30), ("a", "b", "c"))
+    universe = DatasetUniverse(batched)
+
+    assert universe.sample_ids((2, 0, 2)) == ("c", "a", "c")
+    assert batched.length_calls == 0
+    assert batched.identity_batches == [(2, 0, 2)]
+    assert batched.scalar_identity_calls == 0
+
+    scalar = DatasetUniverse(_Dataset((10, 20), ("a", "b")))
+    assert scalar.sample_ids((1, 0, 1)) == ("b", "a", "b")
+
+
+def test_fixed_and_live_selection_batch_identity_remaps_once() -> None:
+    dataset = _BatchCountingDataset((10, 20, 30, 40), ("a", "b", "c", "d"))
+    universe = DatasetUniverse(dataset)
+    selected = DecisionSet(universe, (True, False, True, True)).select(True)
+    fixed = SelectionView(universe, (selected,))
+    live = _LiveSelectionView(universe, (selected,), resources=(universe, selected))
+
+    assert fixed.sample_ids((1, 0, 1)) == ("c", "a", "c")
+    after_open = dataset.length_calls
+    assert live.sample_ids((1, 0, 1)) == ("c", "a", "c")
+    assert dataset.length_calls == after_open
+    assert dataset.identity_batches[-2:] == [(2, 0, 2), (2, 0, 2)]
+    assert dataset.scalar_identity_calls == 0
 
 
 def test_universe_context_exit_and_close_share_one_ownership_claim() -> None:

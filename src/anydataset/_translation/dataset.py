@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from typing import Any, cast
 
 from ..dataset import DatasetUniverse, SelectionView
+from ..dataset._identity import resolve_sample_ids
 from ..dataset.abc import MapStyleABC
 from ..dataset.universe import SampleIdentity
 from ..provider import translation_request
@@ -55,6 +56,14 @@ class DatasetAdapter(MapStyleABC):
         if not isinstance(value, str) or not value:
             raise ValueError("sample_id() must return a non-empty string.")
         return value
+
+    def sample_ids(self, indexes: Sequence[int]) -> tuple[str, ...]:
+        raw = tuple(operator.index(index) for index in indexes)
+        positions = raw
+        if any(index < 0 for index in raw):
+            length = len(self)
+            positions = tuple(_position(index, length) for index in raw)
+        return resolve_sample_ids(cast(SampleIdentity, self.dataset), positions)
 
     def global_index(self, index: int) -> int:
         position = _position(index, len(self))
@@ -157,6 +166,11 @@ class QualifiedDataset(DatasetAdapter):
 
     def sample_id(self, index: int) -> str:
         return f"{self.branch_id}:{super().sample_id(index)}"
+
+    def sample_ids(self, indexes: Sequence[int]) -> tuple[str, ...]:
+        return tuple(
+            f"{self.branch_id}:{value}" for value in super().sample_ids(indexes)
+        )
 
     def universe_id(self) -> str:
         return f"machine-translation-branch-v3:{self.branch_id}:{len(self)}"

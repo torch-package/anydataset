@@ -26,6 +26,7 @@ from ..types._sample import select as select_sample
 from ..types.item import Modality, Role, View
 from ..resolver import resolve_spec, split_name_and_split
 from ._ddp import minimum_rank_length
+from ._identity import SampleIdentity, resolve_sample_ids
 from ._shuffle import index_groups, shuffle_index_groups
 from .loading import LoadingPlan
 
@@ -516,6 +517,19 @@ class AnyDataset(_Base, MapStyleABC):
                 raise ValueError("sample_id() must return a non-empty string.")
             return value
         return f"spec:{self.spec.id}:{position}"
+
+    def sample_ids(self, indexes: Sequence[int]) -> tuple[str, ...]:
+        raw = tuple(operator.index(index) for index in indexes)
+        positions = raw
+        if any(index < 0 for index in raw):
+            length = len(self)
+            positions = tuple(_map_position(index, length) for index in raw)
+        dataset = self.dataset
+        if isinstance(dataset, SampleIdentity):
+            return resolve_sample_ids(dataset, positions)
+        length = len(self)
+        normalized = tuple(_map_position(index, length) for index in positions)
+        return tuple(f"spec:{self.spec.id}:{index}" for index in normalized)
 
     def global_index(self, index: int) -> int:
         position = _map_position(index, len(self))

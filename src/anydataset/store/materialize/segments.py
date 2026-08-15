@@ -25,6 +25,7 @@ from typing import Any, cast
 from ...dataset._segment import (
     DatasetSegment,
     _batch_segment_read,
+    _batch_segment_sample_ids,
 )
 from ..._io.permissions import make_directory
 from ...dataset.abc import MapStyleABC
@@ -234,6 +235,10 @@ class _LazySegmentStore(MapStyleABC):
     def sample_id(self, index: int) -> str:
         with self._pool.borrow(self._path, self._sample_count) as dataset:
             return dataset.sample_id(index)
+
+    def sample_ids(self, indexes: Sequence[int]) -> tuple[str, ...]:
+        with self._pool.borrow(self._path, self._sample_count) as dataset:
+            return dataset.sample_ids(indexes)
 
     def cost_row(self, index: int) -> Any:
         with self._pool.borrow(self._path, self._sample_count) as dataset:
@@ -495,8 +500,9 @@ class SegmentDataset(MapStyleABC):
             self._refresh()
         length = self._sample_count
         positions = tuple(self._normalize_position(index, length) for index in raw)
-        if positions:
-            self._wait_for(max(positions) + 1)
+        target = 0 if not positions else max(positions) + 1
+        if target > length:
+            self._wait_for(target)
             self._refresh()
             length = self._sample_count
         if any(position >= length for position in positions):
@@ -525,6 +531,24 @@ class SegmentDataset(MapStyleABC):
         if not isinstance(value, str) or not value:
             raise ValueError("live segment sample_id() must return a non-empty string.")
         return value
+
+    def sample_ids(self, indexes: Sequence[int]) -> tuple[str, ...]:
+        self._ensure_open()
+        raw = tuple(operator.index(index) for index in indexes)
+        if any(position < 0 or position >= self._sample_count for position in raw):
+            self._refresh()
+        length = self._sample_count
+        positions = tuple(self._normalize_position(index, length) for index in raw)
+        target = 0 if not positions else max(positions) + 1
+        if target > length:
+            self._wait_for(target)
+            self._refresh()
+            length = self._sample_count
+        if any(position >= length for position in positions):
+            raise IndexError(
+                "Live segment identity index is beyond the sealed committed prefix."
+            )
+        return tuple(_batch_segment_sample_ids(self._segments, self._stops, positions))
 
     def global_index(self, index: int) -> int:
         self._ensure_open()

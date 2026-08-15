@@ -17,7 +17,7 @@ from ...permissions import WritePermissions
 from ...types.item import Sample
 from .batch import validate_batch_outputs
 from .types import MaterializerProvider
-from ..part.writer import DatasetFragmentWriter, SampleRecord, sample_record
+from ..part.writer import DatasetFragmentWriter, SampleRecord, sample_records
 
 
 ProgressSink = ProgressWriter[Progress]
@@ -132,13 +132,26 @@ class FragmentOutputSink:
             raise RuntimeError("fragment output sink is already closed.")
         for index, _sample in outputs:
             self._validate_index(index)
+        accepted: list[tuple[int, Sample]] = []
+        reserved = set(self._reserved_indexes)
         for index, sample in outputs:
-            if index in self.completed or index in self._reserved_indexes:
+            if index in self.completed or index in reserved:
                 continue
-            self._reserved_indexes.add(index)
-            self._pending_outputs.append(
-                sample_record(self.sample_identity, index, sample)
+            reserved.add(index)
+            accepted.append((index, sample))
+        if not accepted:
+            return
+        identity_start = time.perf_counter()
+        records = sample_records(self.sample_identity, accepted)
+        if self.performance is not None:
+            self.performance.record_identity(
+                len(records),
+                time.perf_counter() - identity_start,
             )
+        for record in records:
+            index = record[0]
+            self._reserved_indexes.add(index)
+            self._pending_outputs.append(record)
         while len(self._pending_outputs) >= self.config.fragment_samples:
             self._submit_pending(self.config.fragment_samples)
 
@@ -251,7 +264,15 @@ class FragmentBatchWriter:
                     read_start = time.perf_counter()
                     continue
                 outputs = self._materialized_batch(pending)
-                sink.submit(outputs)
+                postprocess_start = time.perf_counter()
+                try:
+                    sink.submit(outputs)
+                finally:
+                    if self.performance is not None:
+                        self.performance.record_postprocess(
+                            len(outputs),
+                            time.perf_counter() - postprocess_start,
+                        )
                 read_start = time.perf_counter()
 
     def _pending_batch(

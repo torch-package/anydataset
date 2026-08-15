@@ -17,7 +17,7 @@ from types import TracebackType
 from typing import Any, cast
 
 from ..types import AudioItem, AudioMeta, AudioView, Modality, Role, Sample
-from ._identity import SampleIdentity
+from ._identity import SampleIdentity, resolve_sample_ids
 from ._segment import DatasetSegment, GrowingSegmentPartitioned, SegmentPartitioned
 from .abc import DatasetGrowth, MapStyleABC
 from .morphology import AudioLoader, load_audio_file, prepare_audio
@@ -125,6 +125,26 @@ class NamespacedConcatDataset(MapStyleABC):
         if not isinstance(value, str) or not value:
             raise ValueError("branch sample_id() must return a non-empty string.")
         return f"{namespace}:{value}"
+
+    def sample_ids(self, indexes: Sequence[int]) -> tuple[str, ...]:
+        positions = tuple(_position(index, self._sample_count) for index in indexes)
+        requests: dict[int, list[tuple[int, int]]] = {}
+        for output_index, index in enumerate(positions):
+            branch_index = bisect_right(self._stops, index)
+            start = 0 if branch_index == 0 else self._stops[branch_index - 1]
+            requests.setdefault(branch_index, []).append((output_index, index - start))
+        output: list[str | None] = [None] * len(positions)
+        for branch_index, selected in requests.items():
+            namespace, dataset = self._branches[branch_index]
+            local_indexes = tuple(index for _output, index in selected)
+            values = resolve_sample_ids(cast(SampleIdentity, dataset), local_indexes)
+            for (output_index, _local), value in zip(selected, values, strict=True):
+                output[output_index] = f"{namespace}:{value}"
+        if any(value is None for value in output):
+            raise AssertionError(
+                "namespaced identity routing left an unresolved sample."
+            )
+        return cast(tuple[str, ...], tuple(output))
 
     def global_index(self, index: int) -> int:
         return _position(index, len(self))
@@ -291,6 +311,10 @@ class AudioWaveformView(MapStyleABC):
         if not isinstance(value, str) or not value:
             raise ValueError("sample_id() must return a non-empty string.")
         return value
+
+    def sample_ids(self, indexes: Sequence[int]) -> tuple[str, ...]:
+        positions = tuple(_position(index, len(self)) for index in indexes)
+        return resolve_sample_ids(cast(SampleIdentity, self.dataset), positions)
 
     def global_index(self, index: int) -> int:
         position = _position(index, len(self))
@@ -501,6 +525,11 @@ class _AudioWaveformSegment(MapStyleABC):
         if not isinstance(value, str) or not value:
             raise ValueError("segment sample_id() must return a non-empty string.")
         return value
+
+    def sample_ids(self, indexes: Sequence[int]) -> tuple[str, ...]:
+        self._view._ensure_open()
+        positions = tuple(_position(index, len(self)) for index in indexes)
+        return resolve_sample_ids(cast(SampleIdentity, self._dataset), positions)
 
     def global_index(self, index: int) -> int:
         self._view._ensure_open()

@@ -37,6 +37,7 @@ class _ClosableSegmentStore(MapStyleABC):
     def __init__(self, sample_id: str) -> None:
         self._sample_id = sample_id
         self.close_calls = 0
+        self.identity_batches: list[tuple[int, ...]] = []
 
     def __len__(self) -> int:
         return 1
@@ -50,6 +51,11 @@ class _ClosableSegmentStore(MapStyleABC):
         if index not in (0, -1):
             raise IndexError(index)
         return self._sample_id
+
+    def sample_ids(self, indexes) -> tuple[str, ...]:
+        positions = tuple(indexes)
+        self.identity_batches.append(positions)
+        return tuple(self.sample_id(index) for index in positions)
 
     def cost_row(self, index: int) -> str:
         return self.sample_id(index)
@@ -148,9 +154,22 @@ def test_segment_store_pool_bounds_resources_and_reuses_committed_prefix(
     )
     try:
         assert catalog_reads == 1
+        catalog_reads = 0
+        assert live.sample_ids((11, 0, 11, 1)) == (
+            "00000011-000000000011-000000000012",
+            "00000000-000000000000-000000000001",
+            "00000011-000000000011-000000000012",
+            "00000001-000000000001-000000000002",
+        )
+        assert catalog_reads == 0
+        assert [store.identity_batches for store in opened] == [
+            [(0, 0)],
+            [(0,)],
+            [(0,)],
+        ]
         for index in range(12):
             assert live.sample_id(index)
-        assert len(opened) == 12
+        assert len(opened) == 13
         assert sum(store.close_calls == 0 for store in opened) == 8
 
         catalog_reads = 0

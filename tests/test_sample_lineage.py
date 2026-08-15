@@ -161,6 +161,12 @@ def test_store_writer_preserves_stable_ids_and_dense_indexes(tmp_path: Path) -> 
     try:
         assert dataset.sample_id(0) == "source-a"
         assert dataset.sample_id(-1) == "source-c"
+        assert dataset.sample_ids((2, 0, 2, -2)) == (
+            "source-c",
+            "source-a",
+            "source-c",
+            "source-b",
+        )
     finally:
         dataset.close()
 

@@ -205,6 +205,7 @@ def test_dataset_public_api_boundary() -> None:
             "AnyDataset",
             "AudioBatch",
             "AudioWaveformView",
+            "BatchSampleIdentity",
             "CostBatching",
             "DatasetUniverse",
             "DatasetGrowth",

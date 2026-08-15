@@ -324,10 +324,13 @@ filter, or selection and is never sample metadata.
 
 These paths are intended for users extending anydataset:
 
-- `anydataset.dataset.universe` exports `DatasetUniverse`, `SampleIdentity`, and
-  `IndexIdentity`. `DatasetUniverse` is the complete map-style sample space for
-  operation coverage; stable lineage must come from `sample_id()`, not a dense
-  position.
+- `anydataset.dataset.universe` exports `DatasetUniverse`, `SampleIdentity`,
+  `BatchSampleIdentity`, and `IndexIdentity`. `DatasetUniverse` is the complete
+  map-style sample space for operation coverage; stable lineage must come from
+  `sample_id()`, not a dense position. Implementing the optional
+  `sample_ids(indexes)` extension lets composed views resolve an ordered identity
+  batch without repeated scalar metadata refreshes; callers retain a scalar
+  compatibility fallback.
 - `anydataset.dataset.SegmentedDataset` and `DatasetSegment` compose a
   fixed dense prefix from immutable map-style datasets. Dataset-specific
   catalog schemas, generation stages and publication policies remain in the
