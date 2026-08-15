@@ -66,7 +66,8 @@ class DatasetUniverse(MapStyleABC):
         return self.dataset[_position(index, len(self))]
 
     def __getitems__(self, indexes: Sequence[int]) -> list[Sample]:
-        positions = tuple(_position(index, len(self)) for index in indexes)
+        length = len(self)
+        positions = tuple(_position(index, length) for index in indexes)
         getitems = getattr(self.dataset, "__getitems__", None)
         if callable(getitems):
             return list(cast(Iterable[Sample], getitems(positions)))
@@ -900,7 +901,9 @@ class _LiveSelectionView(LiveMapStyleABC):
         return offset < len(self._indices) and self._indices[offset] == position
 
     def _wait_for(self, count: int) -> None:
-        if self.__len__() >= count:
+        self._ensure_open()
+        self._refresh()
+        if self._visible_count() >= count:
             return
         warnings.warn(
             "Live mapped position is not committed yet; waiting for the "
@@ -912,7 +915,7 @@ class _LiveSelectionView(LiveMapStyleABC):
         while True:
             time.sleep(self._poll_interval)
             self._refresh()
-            if self.__len__() >= count or self._sealed:
+            if self._visible_count() >= count or self._sealed:
                 return
             if deadline is not None and time.monotonic() >= deadline:
                 raise TimeoutError(
@@ -973,14 +976,18 @@ class _LiveSelectionView(LiveMapStyleABC):
             time.sleep(self._poll_interval)
 
     def selected_index(self, position: int) -> int:
+        self._ensure_open()
         logical = operator.index(position)
         if logical < 0:
-            logical += self.__len__()
+            self._refresh()
+            logical += self._visible_count()
         if logical < 0:
             raise IndexError("live selection index out of range")
-        if logical >= self.__len__():
+        if logical >= self._visible_count():
+            self._refresh()
+        if logical >= self._visible_count():
             self._wait_for(logical + 1)
-        if logical >= self.__len__():
+        if logical >= self._visible_count():
             raise IndexError("live selection index out of range")
         if not self.selections:
             return logical
@@ -1008,8 +1015,32 @@ class _LiveSelectionView(LiveMapStyleABC):
         return self.universe[self.universe_index(index)]
 
     def __getitems__(self, indexes: Sequence[int]) -> list[Sample]:
-        universe_indexes = tuple(self.universe_index(index) for index in indexes)
+        universe_indexes = self._universe_indexes(indexes)
         return self.universe.__getitems__(universe_indexes)
+
+    def _universe_indexes(self, indexes: Sequence[int]) -> tuple[int, ...]:
+        raw = tuple(operator.index(index) for index in indexes)
+        if not raw:
+            return ()
+        self._ensure_open()
+        visible = self._visible_count()
+        if any(index < 0 or index >= visible for index in raw):
+            self._refresh()
+            visible = self._visible_count()
+        pending = tuple(index for index in raw if index >= visible)
+        if pending:
+            self._wait_for(max(pending) + 1)
+            visible = self._visible_count()
+        result: list[int] = []
+        for index in raw:
+            logical = index + visible if index < 0 else index
+            if logical < 0 or logical >= visible:
+                raise IndexError("live selection index out of range")
+            result.append(logical if not self.selections else self._indices[logical])
+        return tuple(result)
+
+    def _visible_count(self) -> int:
+        return self._covered if not self.selections else len(self._indices)
 
     def sample_id(self, index: int) -> str:
         return self.universe.sample_id(self.universe_index(index))

@@ -66,6 +66,17 @@ class _Dataset(MapStyleABC):
         yield from groups
 
 
+class _CountingDataset(_Dataset):
+    def __init__(self, values: Sequence[int], sample_ids: Sequence[str]) -> None:
+        super().__init__(values, sample_ids)
+        self.length_calls = 0
+        self.sealed = False
+
+    def __len__(self) -> int:
+        self.length_calls += 1
+        return super().__len__()
+
+
 class _ClosableDataset(_Dataset):
     def __init__(self, values: Sequence[int], sample_ids: Sequence[str]) -> None:
         super().__init__(values, sample_ids)
@@ -310,6 +321,24 @@ def test_live_projection_rejects_sample_lineage_reordering() -> None:
 
     with pytest.raises(ValueError, match="sample_id order changed"):
         _LiveSelectionView.projected(selected, target)
+
+
+def test_live_selection_reuses_cached_prefix_for_scalar_and_batch_reads() -> None:
+    dataset = _CountingDataset((10, 20, 30, 40), ("a", "b", "c", "d"))
+    universe = DatasetUniverse(dataset)
+    selected = DecisionSet(universe, (True, False, True, True)).select(True)
+    live = _LiveSelectionView(universe, (selected,), resources=(universe, selected))
+
+    after_open = dataset.length_calls
+    assert live.selected_index(1) == 2
+    assert dataset.length_calls == after_open
+
+    values = live.__getitems__((1, 0, 1))
+    assert [_value(sample) for sample in values] == [30, 10, 30]
+    assert dataset.length_calls == after_open + 1
+
+    assert live.selected_index(-1) == 3
+    assert dataset.length_calls > after_open + 1
 
 
 def test_append_only_projection_reuses_incremental_selected_index_mapping() -> None:
