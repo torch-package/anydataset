@@ -24,6 +24,7 @@ from anydataset.store.materialize.segments import (
     CATALOG_FILENAME,
     CATALOG_SCHEMA_VERSION,
     SEGMENTS_DIRNAME,
+    SegmentDataset,
     SegmentPublisher,
     producer_lock_path,
 )
@@ -935,6 +936,12 @@ def test_status_reads_only_committed_catalog(tmp_path: Path) -> None:
     source = _SourceFactory(_SourceState(2))
     provider = _ProviderFactory(_ProviderState())
     materializer.produce(dataset_factory=source, provider_factory=provider)
+    committed = materializer.status()
+    assert (
+        committed.expected_samples,
+        committed.completed_samples,
+        committed.sealed,
+    ) == (None, 1, False)
     partial = materializer.status(dataset_factory=source)
     assert (partial.expected_samples, partial.completed_samples, partial.sealed) == (
         2,
@@ -942,6 +949,12 @@ def test_status_reads_only_committed_catalog(tmp_path: Path) -> None:
         False,
     )
     materializer.produce(dataset_factory=source, provider_factory=provider)
+    committed = materializer.status()
+    assert (
+        committed.expected_samples,
+        committed.completed_samples,
+        committed.sealed,
+    ) == (2, 2, True)
     ready = materializer.status(dataset_factory=source)
     assert (ready.expected_samples, ready.completed_samples, ready.sealed) == (
         2,
@@ -959,16 +972,18 @@ def test_open_live_grows_with_producer_commits(tmp_path: Path) -> None:
 
     live = materializer.open_live(dataset_factory=_fail_factory, poll_interval=0.005)
     try:
+        assert isinstance(live, SegmentDataset)
+        physical = live
         assert len(live) == 0
-        assert live.segments == ()
+        assert physical.segments == ()
         materializer.produce(
             dataset_factory=source,
             provider_factory=provider,
             max_new_samples=2,
         )
         assert len(live) == 2
-        first_segment_ids = tuple(segment.segment_id for segment in live.segments)
-        assert sum(segment.sample_count for segment in live.segments) == 2
+        first_segment_ids = tuple(segment.segment_id for segment in physical.segments)
+        assert sum(segment.sample_count for segment in physical.segments) == 2
         assert [_codes(live[index]) for index in range(2)] == [10, 11]
 
         source_state.count = 5
@@ -987,11 +1002,11 @@ def test_open_live_grows_with_producer_commits(tmp_path: Path) -> None:
         assert (
             tuple(
                 segment.segment_id
-                for segment in live.segments[: len(first_segment_ids)]
+                for segment in physical.segments[: len(first_segment_ids)]
             )
             == first_segment_ids
         )
-        assert sum(segment.sample_count for segment in live.segments) == 5
+        assert sum(segment.sample_count for segment in physical.segments) == 5
         assert [live.sample_id(index) for index in range(5)] == [
             f"source-{index}" for index in range(5)
         ]

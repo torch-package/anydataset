@@ -179,6 +179,11 @@ class _MaterializedBinding:
             selection_factory=self.selection_factory,
         )
 
+    def segment_catalog_id(self) -> str | None:
+        """Identify the bound append-only catalog without opening its store."""
+
+        return self._materializer().segment_catalog_id()
+
     def open_live(
         self,
         options: ViewMaterializationOptions | None = None,
@@ -199,9 +204,7 @@ class _MaterializedBinding:
         options: ViewMaterializationOptions | None = None,
     ) -> MaterializationStatus:
         if self.access is MaterializedViewAccess.READ:
-            return self._materializer(options).status(
-                dataset_factory=self.dataset_factory
-            )
+            return self._materializer(options).status()
         with self._lease():
             return self._materializer(options).status(
                 dataset_factory=self.dataset_factory

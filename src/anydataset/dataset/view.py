@@ -525,6 +525,8 @@ class SelectionView(MapStyleABC):
                 wait()
 
     def selected_index(self, position: int) -> int:
+        if not self.selections:
+            return _position(position, len(self.universe))
         if len(self.selections) == 1:
             return self.selections[0].selected_index(position)
         logical = operator.index(position)
@@ -544,6 +546,8 @@ class SelectionView(MapStyleABC):
 
     @property
     def indices(self) -> tuple[int, ...]:
+        if not self.selections:
+            return tuple(range(len(self.universe)))
         if len(self.selections) == 1:
             selection = self.selections[0]
             return tuple(
@@ -554,6 +558,8 @@ class SelectionView(MapStyleABC):
         return tuple(self._index_state.indices)
 
     def __len__(self) -> int:
+        if not self.selections:
+            return len(self.universe)
         if len(self.selections) == 1:
             return len(self.selections[0])
         self._wait_complete_index()
@@ -588,6 +594,15 @@ class SelectionView(MapStyleABC):
         num_replicas: int,
         rank: int,
     ) -> Iterator[Sequence[int]]:
+        if not self.selections:
+            yield from self.universe._shuffle(
+                shuffle=shuffle,
+                seed=seed,
+                epoch=epoch,
+                num_replicas=num_replicas,
+                rank=rank,
+            )
+            return
         yield from selected_index_groups(
             self.universe,
             self.indices,
@@ -849,6 +864,8 @@ class _LiveSelectionView(LiveMapStyleABC):
             if self._sealed or self._closed:
                 return
             sample_count = len(self.universe)
+            if not self.selections:
+                self._covered = sample_count
             while self._covered < sample_count:
                 position = self._covered
                 states = tuple(
@@ -875,6 +892,8 @@ class _LiveSelectionView(LiveMapStyleABC):
         self._ensure_open()
         position = _position(universe_index, len(self.universe))
         self._refresh()
+        if not self.selections:
+            return True
         if position >= self._covered:
             return None
         offset = bisect_left(self._indices, position)
@@ -884,8 +903,8 @@ class _LiveSelectionView(LiveMapStyleABC):
         if self.__len__() >= count:
             return
         warnings.warn(
-            "Live selection position is not published yet; waiting for all "
-            f"selections to reach returned sample {count}.",
+            "Live mapped position is not committed yet; waiting for the "
+            f"universe and all selections to reach returned sample {count}.",
             RuntimeWarning,
             stacklevel=3,
         )
@@ -963,6 +982,8 @@ class _LiveSelectionView(LiveMapStyleABC):
             self._wait_for(logical + 1)
         if logical >= self.__len__():
             raise IndexError("live selection index out of range")
+        if not self.selections:
+            return logical
         return self._indices[logical]
 
     def universe_index(self, logical_index: int) -> int:
@@ -972,11 +993,15 @@ class _LiveSelectionView(LiveMapStyleABC):
     def indices(self) -> tuple[int, ...]:
         self._ensure_open()
         self._refresh()
+        if not self.selections:
+            return tuple(range(len(self.universe)))
         return tuple(self._indices)
 
     def __len__(self) -> int:
         self._ensure_open()
         self._refresh()
+        if not self.selections:
+            return len(self.universe)
         return len(self._indices)
 
     def __getitem__(self, index: int) -> Sample:

@@ -6,7 +6,9 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from ..dataset import MapStyleABC
+from ..dataset import DatasetUniverse, MapStyleABC, Selection, SelectionView
+from ..dataset.view import _LiveSelectionView
+from .decision import DecisionSource
 from ._rule import normalized_labels
 from .rule import FilterRule
 from .types import FilterLabel
@@ -83,12 +85,14 @@ class FilterPipeline:
         *,
         input_id: str | None = None,
         max_new_samples: int = 100_000,
+        source: DecisionSource | None = None,
     ) -> BoundFilterPipeline:
         return BoundFilterPipeline(
             self,
             dataset_factory,
             input_id=input_id,
             max_new_samples=max_new_samples,
+            source=source,
         )
 
     def selection_id(self, *, input_id: str) -> str:
@@ -109,15 +113,18 @@ class FilterPipeline:
         *,
         input_id: str | None = None,
         max_new_samples: int = 100_000,
+        source: DecisionSource | None = None,
     ) -> BoundFilterPipeline | None:
         _validate_input_id(input_id)
         _validate_max_new_samples(max_new_samples)
+        _validate_source(source)
         if not self:
             return None
         return self.bind(
             dataset_factory,
             input_id=input_id,
             max_new_samples=max_new_samples,
+            source=source,
         )
 
     def open(
@@ -142,6 +149,7 @@ class BoundFilterPipeline:
     dataset_factory: Callable[[], Any]
     input_id: str | None = None
     max_new_samples: int = 100_000
+    source: DecisionSource | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.pipeline, FilterPipeline):
@@ -150,6 +158,7 @@ class BoundFilterPipeline:
             raise TypeError("bound filter pipeline dataset_factory must be callable.")
         _validate_input_id(self.input_id)
         _validate_max_new_samples(self.max_new_samples)
+        _validate_source(self.source)
 
     def __call__(self) -> MapStyleABC:
         return self.open()
@@ -180,6 +189,139 @@ class BoundFilterPipeline:
             _close(dataset)
             raise
 
+    def map_selection(
+        self,
+        universe: DatasetUniverse,
+        *,
+        follow: bool,
+        timeout: float | None = None,
+        poll_interval: float = 0.1,
+    ) -> MapStyleABC:
+        """Map every committed stage onto one aligned fixed/live universe."""
+
+        if not isinstance(universe, DatasetUniverse):
+            raise TypeError("filter pipeline target must be a DatasetUniverse.")
+        if type(follow) is not bool:
+            raise TypeError("filter pipeline follow must be a boolean.")
+        selections = self._selections(
+            universe,
+            follow=follow,
+            timeout=timeout,
+            poll_interval=poll_interval,
+        )
+        return _mapped_view(
+            universe,
+            selections,
+            follow=follow,
+            timeout=timeout,
+            poll_interval=poll_interval,
+        )
+
+    def _selections(
+        self,
+        universe: DatasetUniverse,
+        *,
+        follow: bool,
+        timeout: float | None,
+        poll_interval: float,
+    ) -> tuple[Selection, ...]:
+        selections: list[Selection] = []
+        try:
+            for stage in self.pipeline.stages:
+                decisions = stage.rule.bind(
+                    dataset_factory=self.dataset_factory,
+                    labels=stage.labels,
+                    input_id=self.input_id,
+                    metrics=stage.metrics,
+                    max_new_samples=self.max_new_samples,
+                    source=self.source,
+                )
+                selections.append(
+                    decisions.selection(
+                        universe,
+                        follow=follow,
+                        timeout=timeout,
+                        poll_interval=poll_interval,
+                    )
+                )
+            return tuple(selections)
+        except BaseException:
+            for selection in reversed(selections):
+                _close(selection)
+            raise
+
+
+@dataclass(frozen=True)
+class BoundSelection:
+    """An intersection of decision pipelines over one aligned target universe."""
+
+    dataset_factory: Callable[[], Any]
+    pipelines: tuple[BoundFilterPipeline, ...]
+
+    def __post_init__(self) -> None:
+        if not callable(self.dataset_factory):
+            raise TypeError("bound selection dataset_factory must be callable.")
+        if not isinstance(self.pipelines, tuple) or not self.pipelines:
+            raise ValueError("bound selection pipelines must be a non-empty tuple.")
+        if any(not isinstance(value, BoundFilterPipeline) for value in self.pipelines):
+            raise TypeError(
+                "bound selection pipelines must contain BoundFilterPipeline values."
+            )
+
+    def __call__(self) -> MapStyleABC:
+        return self.open()
+
+    def open(self) -> MapStyleABC:
+        dataset = self.dataset_factory()
+        if not isinstance(dataset, MapStyleABC):
+            raise TypeError("bound selection requires a map-style target dataset.")
+        universe: DatasetUniverse | None = None
+        try:
+            universe = DatasetUniverse(dataset)
+            result = self.map_selection(universe, follow=False)
+            universe = None
+            return result
+        except BaseException:
+            _close(universe if universe is not None else dataset)
+            raise
+
+    def map_selection(
+        self,
+        universe: DatasetUniverse,
+        *,
+        follow: bool,
+        timeout: float | None = None,
+        poll_interval: float = 0.1,
+    ) -> MapStyleABC:
+        """Map every pipeline onto one fixed or growing target universe."""
+
+        if not isinstance(universe, DatasetUniverse):
+            raise TypeError("bound selection target must be a DatasetUniverse.")
+        if type(follow) is not bool:
+            raise TypeError("bound selection follow must be a boolean.")
+        selections: list[Selection] = []
+        try:
+            for pipeline in self.pipelines:
+                selections.extend(
+                    pipeline._selections(
+                        universe,
+                        follow=follow,
+                        timeout=timeout,
+                        poll_interval=poll_interval,
+                    )
+                )
+            return _mapped_view(
+                universe,
+                tuple(selections),
+                follow=follow,
+                timeout=timeout,
+                poll_interval=poll_interval,
+            )
+        except BaseException:
+            for selection in reversed(selections):
+                _close(selection)
+            raise
+
 
 @dataclass(frozen=True)
 class _OpenedDatasetFactory:
@@ -195,6 +337,25 @@ def _close(value: object) -> None:
         close()
 
 
+def _mapped_view(
+    universe: DatasetUniverse,
+    selections: tuple[Selection, ...],
+    *,
+    follow: bool,
+    timeout: float | None,
+    poll_interval: float,
+) -> MapStyleABC:
+    if follow:
+        return _LiveSelectionView(
+            universe,
+            selections,
+            resources=(universe, *selections),
+            timeout=timeout,
+            poll_interval=poll_interval,
+        )
+    return SelectionView(universe, selections)
+
+
 def _validate_input_id(value: str | None) -> None:
     if value is not None and (not isinstance(value, str) or not value):
         raise ValueError("bound filter pipeline input_id must be non-empty or None.")
@@ -207,6 +368,11 @@ def _validate_concrete_input_id(value: object) -> None:
         raise ValueError("filter pipeline selection input_id must not be empty.")
 
 
+def _validate_source(value: DecisionSource | None) -> None:
+    if value is not None and not isinstance(value, DecisionSource):
+        raise TypeError("filter pipeline source must be a DecisionSource or None.")
+
+
 def _validate_max_new_samples(value: int) -> None:
     if isinstance(value, bool) or not isinstance(value, int):
         raise TypeError("bound filter pipeline max_new_samples must be an integer.")
@@ -214,4 +380,4 @@ def _validate_max_new_samples(value: int) -> None:
         raise ValueError("bound filter pipeline max_new_samples must be positive.")
 
 
-__all__ = ["BoundFilterPipeline", "FilterPipeline", "FilterStage"]
+__all__ = ["BoundFilterPipeline", "BoundSelection", "FilterPipeline", "FilterStage"]

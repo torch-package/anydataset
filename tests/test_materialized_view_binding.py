@@ -3,7 +3,9 @@ from __future__ import annotations
 import os
 import pickle
 import stat
-from dataclasses import dataclass
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, cast
 from unittest.mock import Mock, patch
@@ -15,7 +17,7 @@ from anydataset._io.locking import FileLease, FileLockError
 from anydataset.dataset.abc import MapStyleABC
 from anydataset.dataset.universe import DatasetUniverse
 from anydataset.dataset.view import DecisionSet, SelectionView, _LiveSelectionView
-from anydataset.filter import FilterRule
+from anydataset.filter import DecisionSource, FilterPipeline, FilterRule
 from anydataset.store import (
     DatasetWriter,
     MaterializedModalityBinding,
@@ -115,6 +117,25 @@ class _FailingReaderProvider(_ReaderProvider):
 class _CloseFailure:
     def close(self) -> None:
         raise RuntimeError("reader close failed")
+
+
+class _CloseOnceReaderSource(_ReaderSource):
+    def __init__(self) -> None:
+        self.close_calls = 0
+
+    def close(self) -> None:
+        self.close_calls += 1
+        if self.close_calls > 1:
+            raise RuntimeError("reader target was closed more than once")
+
+
+@dataclass(frozen=True)
+class _LegacyProjector:
+    def __call__(self) -> MapStyleABC:
+        raise AssertionError("legacy projector was opened as a selection source")
+
+    def project(self, _dataset: MapStyleABC) -> MapStyleABC:
+        raise ValueError("legacy projection branch must not run")
 
 
 def _reader_dataset_factory() -> _ReaderSource:
@@ -227,6 +248,140 @@ def _write_ready_reader_store(binding: MaterializedViewBinding) -> None:
     )
 
 
+def test_binding_exposes_segment_catalog_identity_without_opening_store(
+    tmp_path: Path,
+) -> None:
+    binding = _binding(tmp_path, access=MaterializedViewAccess.READ)
+
+    catalog_id = binding.segment_catalog_id()
+
+    assert catalog_id is not None
+    assert catalog_id.startswith("materialized-catalog-v1:")
+    assert catalog_id == replace(
+        binding,
+        output_dir=tmp_path / "another-output",
+        staging_dir=tmp_path / "another-staging",
+    ).segment_catalog_id()
+
+
+def _projected_reader_materializer(tmp_path: Path) -> ViewMaterializer:
+    return ViewMaterializer(
+        tmp_path / "projected-reader-output",
+        split="train",
+        input_id="projected-reader-materialization-input",
+        provider_id="projected-reader-provider",
+        output=AudioView.LONGCAT,
+        schema=_READER_SCHEMA,
+        dataset_id="projected-reader-dataset",
+    )
+
+
+def test_fixed_reader_maps_bound_pipeline_without_opening_source(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ANYDATASET_HOME", str(tmp_path / "home"))
+    input_id = "projected-reader-selection-input"
+    rule = FilterRule(
+        "projected-reader-accept-all",
+        lambda: lambda _sample: "accept",
+    )
+    decisions = rule.bind(
+        dataset_factory=_reader_dataset_factory,
+        input_id=input_id,
+        max_new_samples=2,
+    )
+    produced = decisions.produce(device="cpu", write_workers=0)
+    assert produced.completed_samples == produced.total_samples == 2
+    selection = FilterPipeline().append(rule).bind(
+        _reader_dataset_factory,
+        input_id=input_id,
+        max_new_samples=2,
+        source=DecisionSource.dataset(_ReaderSource, catalog_id=input_id),
+    )
+    target = _ReaderSource()
+    monkeypatch.setattr(
+        ViewMaterializer,
+        "_consumer_dataset",
+        lambda _self, **_kwargs: target,
+    )
+
+    with _projected_reader_materializer(tmp_path).open(
+        dataset_factory=_dataset_factory,
+        selection_factory=selection,
+    ) as selected:
+        assert isinstance(selected, SelectionView)
+        assert [selected.sample_id(index) for index in range(len(selected))] == [
+            "reader-source-0",
+            "reader-source-1",
+        ]
+
+
+def test_fixed_reader_requires_stable_decision_source_without_opening_factory(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ANYDATASET_HOME", str(tmp_path / "home"))
+    input_id = "source-backed-reader-selection-input"
+    source_calls = 0
+
+    def source() -> _ReaderSource:
+        nonlocal source_calls
+        source_calls += 1
+        return _ReaderSource()
+
+    rule = FilterRule(
+        "source-backed-reader-accept-all",
+        lambda: lambda _sample: "accept",
+    )
+    produced = rule.bind(
+        dataset_factory=source,
+        input_id=input_id,
+        max_new_samples=2,
+    ).produce(device="cpu", write_workers=0)
+    assert produced.completed_samples == produced.total_samples == 2
+    source_calls = 0
+    selection = FilterPipeline().append(rule).bind(
+        source,
+        input_id=input_id,
+        max_new_samples=2,
+    )
+    target = _ReaderSource()
+    monkeypatch.setattr(
+        ViewMaterializer,
+        "_consumer_dataset",
+        lambda _self, **_kwargs: target,
+    )
+
+    with pytest.raises(ValueError, match="stable DecisionSource"):
+        _projected_reader_materializer(tmp_path).open(
+            dataset_factory=_dataset_factory,
+            selection_factory=selection,
+        )
+
+    assert source_calls == 0
+
+
+def test_legacy_projector_is_not_special_cased_and_closes_target_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target = _CloseOnceReaderSource()
+    monkeypatch.setattr(
+        ViewMaterializer,
+        "_consumer_dataset",
+        lambda _self, **_kwargs: target,
+    )
+
+    with pytest.raises(AssertionError, match="opened as a selection source"):
+        _projected_reader_materializer(tmp_path).open(
+            dataset_factory=_dataset_factory,
+            selection_factory=_LegacyProjector(),
+        )
+
+    assert target.close_calls == 1
+
+
 def _open_real_reader(tmp_path: Path, kind: str) -> tuple[Path, MapStyleABC]:
     read = _reader_binding(
         tmp_path,
@@ -262,6 +417,37 @@ def _assert_write_lease_released(output: Path) -> None:
     path = _access_lock_path(output, MaterializedViewAccess.WRITE)
     with FileLease(path, mode="exclusive"):
         pass
+
+
+def _tree_snapshot(root: Path) -> dict[str, tuple[int, int, int]]:
+    paths = (root, *sorted(root.rglob("*")))
+    return {
+        str(path.relative_to(root)) if path != root else ".": (
+            stat.S_IMODE(path.stat().st_mode),
+            path.stat().st_size,
+            path.stat().st_mtime_ns,
+        )
+        for path in paths
+    }
+
+
+@contextmanager
+def _read_only_tree(root: Path) -> Iterator[None]:
+    paths = (root, *sorted(root.rglob("*")))
+    modes = {path: stat.S_IMODE(path.stat().st_mode) for path in paths}
+    files = tuple(path for path in paths if not path.is_dir())
+    directories = tuple(path for path in paths if path.is_dir())
+    for path in files:
+        path.chmod(modes[path] & ~0o222)
+    for path in sorted(directories, key=lambda value: len(value.parts), reverse=True):
+        path.chmod(modes[path] & ~0o222)
+    try:
+        yield
+    finally:
+        for path in sorted(directories, key=lambda value: len(value.parts)):
+            path.chmod(modes[path])
+        for path in files:
+            path.chmod(modes[path])
 
 
 def test_binding_constructs_without_opening_dependencies(
@@ -480,6 +666,49 @@ def test_open_does_not_acquire_access_lease(tmp_path: Path) -> None:
         assert binding.open() is dataset
 
 
+def test_read_status_does_not_construct_the_source(tmp_path: Path) -> None:
+    binding = _binding(tmp_path, access=MaterializedViewAccess.READ)
+    materializer = Mock()
+    expected = Mock()
+    materializer.status.return_value = expected
+
+    with patch.object(
+        MaterializedViewBinding,
+        "_materializer",
+        return_value=materializer,
+    ):
+        assert binding.status() is expected
+
+    materializer.status.assert_called_once_with()
+
+
+def test_read_status_requires_an_explicit_input_identity(tmp_path: Path) -> None:
+    binding = replace(
+        _binding(tmp_path, access=MaterializedViewAccess.READ),
+        input_id=None,
+        input_id_factory=lambda _dataset: "binding-input-v1",
+    )
+
+    with pytest.raises(ValueError, match="requires an explicit input_id"):
+        binding.status()
+
+
+def test_write_status_constructs_the_source_for_exact_coverage(tmp_path: Path) -> None:
+    binding = _binding(tmp_path, access=MaterializedViewAccess.WRITE)
+    materializer = Mock()
+    expected = Mock()
+    materializer.status.return_value = expected
+
+    with patch.object(
+        MaterializedViewBinding,
+        "_materializer",
+        return_value=materializer,
+    ):
+        assert binding.status() is expected
+
+    materializer.status.assert_called_once_with(dataset_factory=_dataset_factory)
+
+
 def test_file_lease_pickle_reacquires_and_close_releases(tmp_path: Path) -> None:
     path = tmp_path / "read.lock"
     first = FileLease(path, mode="shared").acquire()
@@ -526,6 +755,80 @@ def test_real_readers_do_not_create_access_lock(tmp_path: Path, kind: str) -> No
         selected=kind.endswith("selection"),
     ).open()
     reopened.close()
+
+
+@pytest.mark.parametrize(
+    "mode",
+    ["fixed", "live", "fixed-filtered", "live-filtered", "status"],
+)
+def test_read_paths_do_not_modify_read_only_store_or_filter_trees(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    home = tmp_path / "anydataset"
+    monkeypatch.setenv("ANYDATASET_HOME", str(home))
+    write = _reader_binding(tmp_path, access=MaterializedViewAccess.WRITE)
+    produced = write.produce(
+        ViewMaterializationOptions(fragment_samples=1, write_workers=0),
+        max_new_samples=2,
+    )
+    assert produced.completed_samples == 2
+
+    selection = None
+    source_available = [True]
+
+    def source() -> _ReaderSource:
+        if not source_available[0]:
+            pytest.fail("read-only decision mapping opened its source factory")
+        return _ReaderSource()
+
+    if mode.endswith("filtered"):
+        input_id = "reader-input-v1"
+        rule = FilterRule(
+            "read-only-prefix-selection",
+            lambda: lambda _sample: "accept",
+        )
+        decision = rule.bind(
+            dataset_factory=source,
+            input_id=input_id,
+            max_new_samples=1,
+        ).produce(device="cpu", write_workers=0)
+        assert decision.completed_samples == 1
+        selection = FilterPipeline().append(rule).bind(
+            source,
+            input_id=input_id,
+            max_new_samples=1,
+            source=DecisionSource.dataset(_ReaderSource, catalog_id=input_id),
+        )
+        source_available[0] = False
+
+    home.mkdir(parents=True, exist_ok=True)
+    read = replace(
+        _reader_binding(tmp_path, access=MaterializedViewAccess.READ),
+        selection_factory=selection,
+    )
+    output = Path(read.output_dir)
+
+    with _read_only_tree(output), _read_only_tree(home):
+        before = (_tree_snapshot(output), _tree_snapshot(home))
+        if mode == "status":
+            status = read.status()
+            assert status.completed_samples == 2
+        else:
+            reader = (
+                read.open_live(poll_interval=0.005)
+                if mode.startswith("live")
+                else read.open()
+            )
+            try:
+                assert len(reader) == (1 if mode.endswith("filtered") else 2)
+                assert reader.sample_id(0) == "reader-source-0"
+            finally:
+                reader.close()
+        after = (_tree_snapshot(output), _tree_snapshot(home))
+
+    assert after == before
 
 
 def test_fixed_reader_reuses_decisions_produced_from_live_sibling(

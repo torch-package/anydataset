@@ -31,7 +31,7 @@ immediately on a conflicting write lease; a positive value waits with
 `access_poll_interval` polling and raises `TimeoutError` on expiry. A live
 reader remains compatible with concurrent producer publication.
 
-A consumer opens the catalog once and receives the logical prefix committed at
+A fixed consumer opens the catalog once and receives the logical prefix committed at
 that instant. Its length remains fixed for the dataset lifetime. Training code
 reopens the entrance at each epoch boundary and therefore sees the newest
 prefix without first asking whether the root changed.
@@ -128,9 +128,13 @@ with read_binding.open() as dataset:
     train_one_epoch(dataset)
 ```
 
-`open()` never accepts a provider or device. `status()` also inspects only the
-committed prefix and never constructs a provider. `produce()` owns device
-selection, one provider process per selected device, staging writes, and commits.
+`open()` never accepts a provider or device. READ `status()` also inspects only
+the committed prefix and never calls `dataset_factory`: an unsealed catalog
+reports `expected_samples=None`, while a sealed catalog reports its committed
+count as the expected count. WRITE `status()` deliberately calls
+`dataset_factory` to validate and report exact source coverage. `produce()` owns
+device selection, one provider process per selected device, staging writes, and
+commits.
 
 The selected catalog revision is fixed when `open()` returns. A concurrent
 producer may append later revisions, but an already opened fixed dataset does
@@ -157,16 +161,26 @@ inherits the selected `sample_id` lineage. The selected input requires a
 concrete identity such as `DecisionView.selection_id` and a new physical output
 version rather than reusing a full-universe store.
 
-`selection_factory` is the separate consumer-only projection. It changes
-neither provider coverage nor materialization identity and projects its ordered
-`sample_id` lineage onto the committed output prefix.
+`selection_factory` is the separate consumer-only index map. It changes neither
+provider coverage nor materialization identity. `None` is an O(1) identity map;
+a mapper receives the same physical `DatasetUniverse` and returns accepted
+physical positions. Decision-backed maps may cover only a committed prefix;
+the uncovered suffix is excluded by fixed readers and remains unresolved for
+live readers.
 
-An unmaterialized source suffix is valid during projection. Unknown lineage,
-duplicate lineage, or a selection row that is not in the source universe is an
-error. This preserves efficient chains such as `filter -> synthesize -> filter
--> tokenize`: each materializer can consume the previous accepted selection as
-its new dense stage universe, while filters still cover their own bound
-universe completely.
+`open()` and `open_live()` use the same physical reader and mapping path. The
+only difference is metadata liveness: fixed mode captures the segment catalog
+and index-map catalog once, while live mode refreshes their append-only
+prefixes. A stable decision source descriptor lets the mapper locate existing
+catalogs without constructing the original dataset or preparing its cache.
+`binding.segment_catalog_id()` exposes the materialized catalog descriptor
+without opening the store. Multiple decision pipelines with distinct source
+catalogs can be intersected over the same physical universe with
+`BoundSelection`; this does not add another reader path.
+For physical sources, `DecisionSource.dataset(..., spec=...)` can also resolve
+an already complete standard filter generation when no decision catalog was
+published. The generation remains in place and is held through its existing
+read-only shared lease.
 
 ## Identity
 
@@ -253,7 +267,8 @@ waits for, signals, or releases a producer.
 - Provider startup or execution failure is returned only by the producer.
 - Partial fragments are never exposed to consumers.
 - A producer lease is exclusive per physical root.
-- Selection projection must preserve one-to-one `sample_id` lineage.
+- A positional selection map must target the one-to-one physical universe for
+  which its decisions were produced.
 
 ## Offline boundary
 
@@ -275,5 +290,7 @@ the online consumer lifecycle. Online callers should use only `open()` or
   repeated calls continue from the committed watermark.
 - Producer reruns reuse durable fragments and support append-only input growth.
 - A second producer and every identity mismatch fail explicitly.
-- Selection projection permits an uncommitted source suffix but rejects unknown
-  or duplicate lineage.
+- Fixed and live readers share the same optional index-map path; fixed metadata
+  freezes at open, while live metadata grows only by append.
+- Read-only store and decision access creates or modifies no path; shared
+  generation locks use an already existing `.lease` file.

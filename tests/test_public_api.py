@@ -259,7 +259,9 @@ def test_filter_public_api_boundary() -> None:
         [
             "BatchFilterPredicate",
             "BoundFilterPipeline",
+            "BoundSelection",
             "DecisionRecord",
+            "DecisionSource",
             "DecisionStatus",
             "DecisionView",
             "FilterDecision",

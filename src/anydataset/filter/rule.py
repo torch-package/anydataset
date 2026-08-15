@@ -13,7 +13,7 @@ from ._rule import normalized_labels, selection_id
 from .types import FilterFactory, FilterLabel
 
 if TYPE_CHECKING:
-    from .decision import DecisionView
+    from .decision import DecisionSource, DecisionView
 
 _DEFAULT_RUNTIME = Runtime()
 
@@ -190,6 +190,7 @@ class FilterRule:
         metrics: bool = False,
         max_new_samples: int = 100_000,
         permissions: WritePermissions | None = None,
+        source: DecisionSource | None = None,
     ) -> DecisionView:
         """Bind this rule to one complete decision universe."""
 
@@ -204,6 +205,7 @@ class FilterRule:
             metrics=metrics,
             max_new_samples=max_new_samples,
             permissions=validate_permissions(permissions),
+            source=source,
         )
 
 

@@ -19,6 +19,7 @@ from ..dataset.view import (
 )
 from ..runtime import Runtime
 from ..permissions import WritePermissions
+from ..types import Spec
 from ._catalog import (
     _DecisionCatalogEntry,
     _catalog_entry,
@@ -26,6 +27,7 @@ from ._catalog import (
     _decision_catalog,
     _generation_path,
     _load_decision_catalog,
+    _load_referenced_decision_catalog,
     _partition_counts,
     _publish_decision_entry,
     _ready_generation,
@@ -33,7 +35,12 @@ from ._catalog import (
     _segments,
     _validate_catalog_prefix,
 )
-from ._selection import _DecisionSelection, _LiveDecisionSelection
+from ._selection import (
+    _complete_generation_selection,
+    _DecisionSelection,
+    _LiveDecisionSelection,
+    _ReferencedDecisionSelection,
+)
 from ._rule import normalized_labels, selection_id
 from .cache.generations import lease_filter_generation
 from .cache.storage import read_metrics
@@ -53,6 +60,71 @@ class DecisionStatus:
     counts: Mapping[str, int]
 
 
+@dataclass(frozen=True)
+class DecisionSource:
+    """Stable identity needed to read a decision catalog without its dataset."""
+
+    type: str
+    catalog_id: str
+    spec: Spec | None = field(default=None, repr=False)
+
+    def __post_init__(self) -> None:
+        for name, value in (("type", self.type), ("catalog_id", self.catalog_id)):
+            if not isinstance(value, str) or not value:
+                raise ValueError(f"decision source {name} must be a non-empty string.")
+        if self.spec is not None:
+            if not isinstance(self.spec, Spec):
+                raise TypeError("decision source spec must be a Spec or None.")
+            if self.spec.id != self.catalog_id:
+                raise ValueError(
+                    "decision source spec id must match its catalog_id."
+                )
+
+    @classmethod
+    def dataset(
+        cls,
+        dataset_type: type[MapStyleABC],
+        *,
+        catalog_id: str,
+        spec: Spec | None = None,
+    ) -> DecisionSource:
+        if not isinstance(dataset_type, type) or not issubclass(
+            dataset_type,
+            MapStyleABC,
+        ):
+            raise TypeError("decision dataset_type must be a map-style dataset type.")
+        return cls(
+            type=f"{dataset_type.__module__}.{dataset_type.__qualname__}",
+            catalog_id=catalog_id,
+            spec=spec,
+        )
+
+    @classmethod
+    def segment_catalog(cls, catalog_id: str) -> DecisionSource:
+        """Describe decisions produced from one materialized segment catalog."""
+
+        return cls(type="segment-catalog", catalog_id=catalog_id)
+
+    def contract(self, *, input_id: str | None) -> dict[str, str | None]:
+        return {
+            "type": self.type,
+            "catalog_id": self.catalog_id,
+            "input_id": input_id,
+        }
+
+    def complete_generation_identity(self) -> dict[str, object] | None:
+        """Return the standard physical filter identity when fully described."""
+
+        if self.spec is None:
+            return None
+        return {
+            "kind": "physical",
+            "type": self.type,
+            "spec_id": self.spec.id,
+            "spec": self.spec.to_dict(),
+        }
+
+
 @dataclass
 class DecisionView:
     """One filter rule bound to a complete one-to-one sample universe."""
@@ -64,6 +136,7 @@ class DecisionView:
     metrics: bool = False
     max_new_samples: int = 100_000
     permissions: WritePermissions | None = None
+    source: DecisionSource | None = None
     _session: FilterExecutionSession = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -88,6 +161,8 @@ class DecisionView:
             raise TypeError("max_new_samples must be an integer.")
         if self.max_new_samples <= 0:
             raise ValueError("max_new_samples must be positive.")
+        if self.source is not None and not isinstance(self.source, DecisionSource):
+            raise TypeError("source must be a DecisionSource or None.")
         self.permissions = validate_permissions(self.permissions)
         self._session = FilterExecutionSession(self.rule)
 
@@ -102,6 +177,7 @@ class DecisionView:
             metrics=self.metrics,
             max_new_samples=self.max_new_samples,
             permissions=self.permissions,
+            source=self.source,
         )
 
     @property
@@ -414,6 +490,81 @@ class DecisionView:
         except BaseException:
             _close(source)
             raise
+
+    def selection(
+        self,
+        universe: DatasetUniverse,
+        *,
+        follow: bool,
+        timeout: float | None = None,
+        poll_interval: float = 0.1,
+    ) -> Selection:
+        """Open an optional fixed/live index map over an aligned universe."""
+
+        if not isinstance(universe, DatasetUniverse):
+            raise TypeError("decision target must be a DatasetUniverse.")
+        if type(follow) is not bool:
+            raise TypeError("decision follow must be a boolean.")
+        if self.source is None:
+            raise ValueError(
+                "source-free decision mapping requires a stable DecisionSource."
+            )
+        identity = self.source.complete_generation_identity()
+        catalog = _load_referenced_decision_catalog(
+            self.source.contract(input_id=self.input_id),
+            self.rule,
+            metrics=self.metrics,
+            max_new_samples=self.max_new_samples,
+            missing_ok=True,
+        )
+        if catalog is None and identity is not None:
+            complete = _complete_generation_selection(
+                universe=universe,
+                identity=identity,
+                rule=self.rule,
+                labels=self.labels,
+                metrics=self.metrics,
+                follow=follow,
+                timeout=timeout,
+                poll_interval=poll_interval,
+            )
+            if complete is not None:
+                return complete
+        return _ReferencedDecisionSelection(
+            universe=universe,
+            source=self.source.contract(input_id=self.input_id),
+            rule=self.rule,
+            labels=self.labels,
+            metrics=self.metrics,
+            max_new_samples=self.max_new_samples,
+            follow=follow,
+            timeout=timeout,
+            poll_interval=poll_interval,
+        )
+
+    def map_selection(
+        self,
+        universe: DatasetUniverse,
+        *,
+        follow: bool,
+        timeout: float | None = None,
+        poll_interval: float = 0.1,
+    ) -> MapStyleABC:
+        selection = self.selection(
+            universe,
+            follow=follow,
+            timeout=timeout,
+            poll_interval=poll_interval,
+        )
+        if follow:
+            return _LiveSelectionView(
+                universe,
+                (selection,),
+                resources=(universe, selection),
+                timeout=timeout,
+                poll_interval=poll_interval,
+            )
+        return SelectionView(universe, (selection,))
 
     def open_live(
         self,

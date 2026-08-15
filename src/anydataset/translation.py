@@ -117,11 +117,8 @@ class TranslationBranch:
         )
 
     @property
-    def selection_factory(self) -> TranslationRequestFactory:
-        factory = self._branch.selection_factory
-        if factory is None:
-            return self.request_factory
-        return TranslationRequestFactory(self._branch, factory)
+    def selection_factory(self) -> DatasetFactory | None:
+        return self._branch.selection_factory
 
     def _options(self) -> ViewMaterializationOptions:
         """Apply branch-specific costs to the shared execution options."""
@@ -192,10 +189,7 @@ class TranslationBranch:
         )
 
     def open(self) -> MapStyleABC:
-        return self._binding(
-            MaterializedViewAccess.READ,
-            selection=True,
-        ).open(self._options())
+        return self._open(follow=False)
 
     def open_complete(self) -> MapStyleABC:
         """Open the complete fixed branch without selection projection."""
@@ -208,16 +202,37 @@ class TranslationBranch:
         timeout: float | None = None,
         poll_interval: float = 0.1,
     ) -> MapStyleABC:
-        """Open the complete growing branch without selection projection."""
+        """Open the growing branch with the same optional index mapping."""
 
-        return self._binding(MaterializedViewAccess.READ).open_live(
-            self._options(),
+        return self._open(
+            follow=True,
             timeout=timeout,
             poll_interval=poll_interval,
         )
 
+    def _open(
+        self,
+        *,
+        follow: bool,
+        timeout: float | None = None,
+        poll_interval: float = 0.1,
+    ) -> MapStyleABC:
+        binding = self._binding(MaterializedViewAccess.READ, selection=True)
+        if follow:
+            return binding.open_live(
+                self._options(),
+                timeout=timeout,
+                poll_interval=poll_interval,
+            )
+        return binding.open(self._options())
+
     def status(self) -> MaterializationStatus:
         return self._binding(MaterializedViewAccess.READ).status(self._options())
+
+    def production_status(self) -> MaterializationStatus:
+        """Return exact source-backed status for a configured producer."""
+
+        return self._binding(MaterializedViewAccess.WRITE).status(self._options())
 
 
 def _translation_source_schema(source_role: Role) -> Schema:
@@ -266,7 +281,11 @@ class TranslationSource:
         max_batch_memory: int | None = None,
         work_metrics: Mapping[str, WorkMetric] | None = None,
     ) -> TranslationSource:
-        """Register one generated language branch on the current source."""
+        """Bind one generated language branch on the current source.
+
+        Write-capable collections register missing definitions. Read-only
+        collections require the definition to exist in the durable catalog.
+        """
 
         target = remap_lang(language)
         if target is Lang.UND:
@@ -343,6 +362,14 @@ class TranslationSource:
     def status(self) -> dict[str, MaterializationStatus]:
         return {branch.branch_id: branch.status() for branch in self.branches}
 
+    def production_status(self) -> dict[str, MaterializationStatus]:
+        """Return exact source-backed status for every configured producer."""
+
+        return {
+            branch.branch_id: branch.production_status()
+            for branch in self.branches
+        }
+
     def seal(self) -> None:
         statuses = self.status()
         if not statuses:
@@ -376,14 +403,21 @@ class MachineTranslation:
         source_id: str,
         dataset_factory: DatasetFactory,
     ) -> TranslationSource:
-        """Bind one replayable factory after every earlier source is sealed."""
+        """Bind one replayable factory after every earlier source is sealed.
+
+        A collection without ``provider_factory`` is read-only and only binds
+        definitions already present in its durable catalog.
+        """
 
         name = path_id("source_id", source_id)
         if not callable(dataset_factory):
             raise TypeError("dataset_factory must be callable.")
         if name in self._sources:
             raise ValueError(f"translation source {name!r} is already bound.")
-        self._catalog.add_source(name)
+        if self._config.provider_factory is None:
+            self._catalog.bind_source(name)
+        else:
+            self._catalog.add_source(name)
         self._sources[name] = SourceConfig(name, dataset_factory)
         return TranslationSource(self, name)
 
@@ -409,18 +443,21 @@ class MachineTranslation:
             raise ValueError(
                 f"translation branch {branch.qualified_id!r} is already bound."
             )
-        self._catalog.register_branch(
-            branch.source.source_id,
-            CatalogBranch(
-                branch.branch_id,
-                branch.source_role,
-                branch.target_role,
-                branch.target_language,
-            ),
+        definition = CatalogBranch(
+            branch.branch_id,
+            branch.source_role,
+            branch.target_role,
+            branch.target_language,
         )
+        if self._config.provider_factory is None:
+            self._catalog.bind_branch(branch.source.source_id, definition)
+        else:
+            self._catalog.register_branch(branch.source.source_id, definition)
         self._branches[key] = branch
 
     def _seal_source(self, source_id: str, branch_ids: tuple[str, ...]) -> None:
+        if self._config.provider_factory is None:
+            raise RuntimeError("read-only translation collections cannot seal sources.")
         self._catalog.seal_source(source_id, branch_ids)
 
     def _assert_active_source(self, source_id: str) -> None:
@@ -550,7 +587,12 @@ def machine_translation(
     permissions: WritePermissions | None = None,
     cache_permissions: WritePermissions | None = None,
 ) -> MachineTranslation:
-    """Configure an append-only collection of translation sources."""
+    """Configure an append-only or read-only translation collection.
+
+    Omitting ``provider_factory`` creates a strictly read-only catalog binding:
+    source and branch definitions must already exist and no catalog lock is
+    created. Supplying it enables registration and production.
+    """
 
     if provider_factory is not None and not isinstance(
         provider_factory,
