@@ -145,7 +145,8 @@ stating that the position is not committed yet and then blocks until the
 producer watermark passes that index (an optional `timeout` raises on expiry).
 `wait_until(count, timeout=None)` waits for at least `count` committed samples
 explicitly. Waiting polls `catalog.json` revisions; it never observes private
-fragments.
+fragments. Each `segments` read is a complete, dense, immutable snapshot of one
+committed prefix; a later read may append newly committed segments.
 
 ## Universe and selection
 

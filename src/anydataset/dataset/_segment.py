@@ -196,6 +196,20 @@ def dataset_segments(
     if not isinstance(fallback_segment_id, str) or not fallback_segment_id:
         raise ValueError("fallback_segment_id must be a non-empty string.")
     if isinstance(dataset, SegmentPartitioned):
+        if isinstance(dataset, GrowingSegmentPartitioned):
+            follows_growth = dataset.follows_segment_growth
+            if type(follows_growth) is not bool:
+                raise TypeError(
+                    "dataset follows_segment_growth must be a boolean."
+                )
+            if follows_growth:
+                observed_length = len(dataset)
+                segments, sample_count = _validated_segments(dataset.segments)
+                if sample_count < observed_length:
+                    raise ValueError(
+                        "segments do not cover the complete logical dataset."
+                    )
+                return segments
         segments, sample_count = _validated_segments(dataset.segments)
         if sample_count != len(dataset):
             raise ValueError("segments do not cover the complete logical dataset.")

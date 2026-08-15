@@ -3,6 +3,10 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, cast
 
+import pytest
+
+from anydataset.dataset import DatasetSegment
+from anydataset.dataset._segment import dataset_segments
 from anydataset.dataset.abc import MapStyleABC
 from anydataset.store.materialize import segments as segment_module
 from anydataset.store.materialize.segments import (
@@ -54,6 +58,24 @@ class _ClosableSegmentStore(MapStyleABC):
         self.close_calls += 1
         if self.close_calls > 1:
             raise AssertionError("segment store must be closed exactly once")
+
+
+class _UndercoveredSegmentDataset(MapStyleABC):
+    def __init__(self) -> None:
+        store = _ClosableSegmentStore("fixed-0")
+        self._segments = (DatasetSegment("fixed-0", 0, 1, store),)
+
+    @property
+    def segments(self) -> tuple[DatasetSegment, ...]:
+        return self._segments
+
+    def __len__(self) -> int:
+        return 2
+
+    def __getitem__(self, index: int) -> Sample:
+        if index not in (0, 1, -1, -2):
+            raise IndexError(index)
+        return cast(Sample, {})
 
 
 def test_segmented_readers_do_not_eagerly_open_large_catalogs(
@@ -139,6 +161,54 @@ def test_segment_store_pool_bounds_resources_and_reuses_committed_prefix(
         live.close()
 
     assert all(store.close_calls == 1 for store in opened)
+
+
+def test_dataset_segments_observes_live_growth_without_mixing_snapshots(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    root = tmp_path / "output"
+    _write_catalog(root, 1)
+    live = open_live_segmented_dataset(
+        root,
+        dataset_id="train",
+        split="train",
+        provenance=_PROVENANCE,
+        schema=_SCHEMA,
+    )
+    original_load_catalog = segment_module.load_catalog
+    catalog_reads = 0
+
+    def grow_after_catalog_read(*args: Any, **kwargs: Any) -> Any:
+        nonlocal catalog_reads
+        catalog = original_load_catalog(*args, **kwargs)
+        catalog_reads += 1
+        if catalog_reads == 1:
+            _write_catalog(root, 2)
+        return catalog
+
+    monkeypatch.setattr(segment_module, "load_catalog", grow_after_catalog_read)
+    try:
+        segments = dataset_segments(live, fallback_segment_id="fallback")
+        assert [segment.segment_id for segment in segments] == [
+            "materialized-0",
+            "materialized-1",
+        ]
+        assert catalog_reads == 2
+        assert len(live) == 2
+    finally:
+        live.close()
+
+
+def test_dataset_segments_keeps_fixed_coverage_strict() -> None:
+    with pytest.raises(
+        ValueError,
+        match="segments do not cover the complete logical dataset",
+    ):
+        dataset_segments(
+            _UndercoveredSegmentDataset(),
+            fallback_segment_id="fallback",
+        )
 
 
 def _write_catalog(root: Path, count: int) -> None:
