@@ -66,8 +66,11 @@ class DatasetUniverse(MapStyleABC):
         return self.dataset[_position(index, len(self))]
 
     def __getitems__(self, indexes: Sequence[int]) -> list[Sample]:
-        length = len(self)
-        positions = tuple(_position(index, length) for index in indexes)
+        raw = tuple(operator.index(index) for index in indexes)
+        positions = raw
+        if any(index < 0 for index in raw):
+            length = len(self)
+            positions = tuple(_position(index, length) for index in raw)
         getitems = getattr(self.dataset, "__getitems__", None)
         if callable(getitems):
             return list(cast(Iterable[Sample], getitems(positions)))
