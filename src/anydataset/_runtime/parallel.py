@@ -110,6 +110,17 @@ class MapStyleSampleIndexDataset(Dataset):
     def __getitem__(self, index: int) -> tuple[int, Any]:
         return index, self.dataset[index]
 
+    def __getitems__(self, indexes: Sequence[int]) -> list[tuple[int, Any]]:
+        positions = tuple(indexes)
+        getitems = getattr(self.dataset, "__getitems__", None)
+        if callable(getitems):
+            values = list(cast(Iterable[Any], getitems(positions)))
+        else:
+            values = [self.dataset[index] for index in positions]
+        if len(values) != len(positions):
+            raise ValueError("dataset batch read returned the wrong count.")
+        return list(zip(positions, values, strict=True))
+
 
 class CostAwareSampleIndexDataset(Dataset):
     """Expose indexed samples while delegating lightweight source costs."""

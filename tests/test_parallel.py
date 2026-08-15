@@ -4,6 +4,7 @@ import os
 import pickle
 import multiprocessing
 import unittest
+from collections.abc import Sequence
 from dataclasses import dataclass
 from unittest import mock
 
@@ -144,6 +145,24 @@ class ParallelRuntimeTest(unittest.TestCase):
 
         self.assertEqual(rows, [(2, 2), (5, 5)])
         self.assertEqual(dataset.calls, [2, 5])
+
+    def test_map_style_loader_delegates_one_batch_read(self):
+        dataset = _BatchTrackedDataset(6)
+
+        loader = map_style_sample_index_loader(
+            _DatasetFactory(6),
+            sample_count=6,
+            sample_indexes=(2, 5),
+            batch_size=2,
+            num_workers=0,
+            dataset=dataset,
+        )
+
+        rows = [row for batch in loader for row in batch]
+
+        self.assertEqual(rows, [(2, 2), (5, 5)])
+        self.assertEqual(dataset.batch_calls, [(2, 5)])
+        self.assertEqual(dataset.calls, [])
 
     def test_single_worker_environment_does_not_bind_free_port(self):
         with mock.patch.dict(os.environ, {}, clear=True):
@@ -319,6 +338,17 @@ class _TrackedDataset:
     def __getitem__(self, index: int) -> int:
         self.calls.append(index)
         return index
+
+
+class _BatchTrackedDataset(_TrackedDataset):
+    def __init__(self, count: int) -> None:
+        super().__init__(count)
+        self.batch_calls: list[tuple[int, ...]] = []
+
+    def __getitems__(self, indexes: Sequence[int]) -> list[int]:
+        positions = tuple(indexes)
+        self.batch_calls.append(positions)
+        return list(positions)
 
 
 @dataclass(frozen=True)
