@@ -92,7 +92,9 @@ class _ContextDataset(_ClosableDataset):
     def __init__(self, values: Sequence[int], sample_ids: Sequence[str]) -> None:
         super().__init__(values, sample_ids)
         self.exit_calls: list[
-            tuple[type[BaseException] | None, BaseException | None, TracebackType | None]
+            tuple[
+                type[BaseException] | None, BaseException | None, TracebackType | None
+            ]
         ] = []
 
     def __enter__(self) -> _ContextDataset:

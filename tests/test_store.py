@@ -100,9 +100,7 @@ class StoreTest(unittest.TestCase):
         sample = SampleManifestEntry(
             sample_id="toy-audio-000000",
             sample_index=3,
-            items=(
-                ((Role.DEFAULT, Modality.AUDIO), {"label": "speech"}),
-            ),
+            items=(((Role.DEFAULT, Modality.AUDIO), {"label": "speech"}),),
         )
         payload = ViewManifestEntry(
             role=Role.DEFAULT,

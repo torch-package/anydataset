@@ -16,7 +16,7 @@ from .._io.permissions import use_permissions, validate_permissions
 from ..cache import anydataset_home
 from ..dataset.abc import MapStyleABC
 from ..dataset._shuffle import shuffle_index_groups
-from ..types import item
+from ..types import Source, Spec, item
 from ..types.language import remap_lang
 from ..permissions import WritePermissions
 from ._identity import materialized_universe_id
@@ -79,9 +79,7 @@ _STORE_DATASET_PICKLE_FIELDS = frozenset(
         "_cache_permissions",
     }
 )
-_STORE_DATASET_PICKLE_V3_FIELDS = _STORE_DATASET_PICKLE_FIELDS - {
-    "_cache_permissions"
-}
+_STORE_DATASET_PICKLE_V3_FIELDS = _STORE_DATASET_PICKLE_FIELDS - {"_cache_permissions"}
 _STORE_DATASET_PICKLE_V2_FIELDS = _STORE_DATASET_PICKLE_V3_FIELDS - {"_resources"}
 _STORE_DATASET_PICKLE_V1_FIELDS = _STORE_DATASET_PICKLE_V2_FIELDS - {"_file_mode"}
 _STORE_DATASET_LEGACY_OPTIONAL_FIELDS = frozenset(
@@ -151,6 +149,24 @@ class StoreDataset(MapStyleABC):
         compare=False,
         repr=False,
     )
+
+    @property
+    def spec(self) -> Spec:
+        """Describe this canonical store through the physical-source contract."""
+
+        return Spec(
+            source=Source.STORE,
+            path=str(self.root),
+            split=self.manifest.split,
+        )
+
+    @property
+    def selected_store_views(
+        self,
+    ) -> tuple[tuple[item.Role, item.Modality, item.View], ...]:
+        """Return the published views selected when this reader was opened."""
+
+        return tuple(self.views)
 
     def __len__(self) -> int:
         self._ensure_open()
@@ -417,14 +433,12 @@ def _validate_store_dataset_pickle_state(state: Mapping[str, Any]) -> None:
     for name, field_type in expected.items():
         if not isinstance(state[name], field_type):
             raise TypeError(
-                f"StoreDataset pickle field {name!r} must be a "
-                f"{field_type.__name__}."
+                f"StoreDataset pickle field {name!r} must be a {field_type.__name__}."
             )
     file_lease = state["_file_lease"]
     if file_lease is not None and not isinstance(file_lease, StoreFilesLease):
         raise TypeError(
-            "StoreDataset pickle field '_file_lease' must be a "
-            "StoreFilesLease or None."
+            "StoreDataset pickle field '_file_lease' must be a StoreFilesLease or None."
         )
     if type(state["_unsafe_pickle_payloads"]) is not bool:
         raise TypeError(
@@ -433,9 +447,7 @@ def _validate_store_dataset_pickle_state(state: Mapping[str, Any]) -> None:
     _validate_file_mode(state["_file_mode"])
     cache_permissions = validate_permissions(state["_cache_permissions"])
     if type(state["_resource_state"].closed) is not bool:
-        raise TypeError(
-            "StoreDataset pickle resource closed state must be a boolean."
-        )
+        raise TypeError("StoreDataset pickle resource closed state must be a boolean.")
     root = state["root"]
     samples = state["samples"]
     views = state["views"]
@@ -446,18 +458,11 @@ def _validate_store_dataset_pickle_state(state: Mapping[str, Any]) -> None:
     if views.samples is not samples:
         raise ValueError("StoreDataset pickle views must reference its samples.")
     if len(samples) != manifest.sample_count:
-        raise ValueError(
-            "StoreDataset pickle sample count must match its manifest."
-        )
+        raise ValueError("StoreDataset pickle sample count must match its manifest.")
     if file_lease is not None and file_lease.root != root:
         raise ValueError("StoreDataset pickle file lease root must match.")
-    if (
-        file_lease is not None
-        and file_lease.cache_permissions != cache_permissions
-    ):
-        raise ValueError(
-            "StoreDataset pickle file lease cache permissions must match."
-        )
+    if file_lease is not None and file_lease.cache_permissions != cache_permissions:
+        raise ValueError("StoreDataset pickle file lease cache permissions must match.")
 
 
 def read_store_dataset(
@@ -636,9 +641,7 @@ def _validate_sample_manifest_index_locked(
     if sample_ids is None:
         temporary = tempfile.TemporaryDirectory(prefix="anydataset-sample-index-")
         connection = sqlite3.connect(Path(temporary.name) / "ids.sqlite")
-        connection.execute(
-            "CREATE TABLE sample_ids (sample_id TEXT PRIMARY KEY)"
-        )
+        connection.execute("CREATE TABLE sample_ids (sample_id TEXT PRIMARY KEY)")
     count = 0
     try:
         active_cache = manifest_parquet_cache() if cache is None else cache

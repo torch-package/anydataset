@@ -152,9 +152,7 @@ def _octal_mode(
         raise argparse.ArgumentTypeError(f"{name} must be an octal integer")
     mode = int(digits, 8)
     if mode > maximum:
-        raise argparse.ArgumentTypeError(
-            f"{name} must be between 0 and {maximum:#o}"
-        )
+        raise argparse.ArgumentTypeError(f"{name} must be between 0 and {maximum:#o}")
     if mode & required != required:
         raise argparse.ArgumentTypeError(
             f"{name} must include owner permissions {required:#o}"

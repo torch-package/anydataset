@@ -15,13 +15,7 @@ from anydataset.types import AudioView, Modality, Role, TextItem, TextView
 
 def _write_text_store(root: Path) -> None:
     DatasetWriter(root, dataset_id="toy-store", split="train").write(
-        [
-            {
-                (Role.DEFAULT, Modality.TEXT): TextItem(
-                    views={TextView.TEXT: "hello"}
-                )
-            }
-        ]
+        [{(Role.DEFAULT, Modality.TEXT): TextItem(views={TextView.TEXT: "hello"})}]
     )
 
 

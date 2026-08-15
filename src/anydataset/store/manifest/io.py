@@ -51,9 +51,9 @@ class ManifestParquetCache:
             raise ValueError("max_open_files must be positive.")
         self.max_open_files = max_open_files
         self._pid = os.getpid()
-        self._files: OrderedDict[
-            tuple[int, Path, _StatFingerprint], Any
-        ] = OrderedDict()
+        self._files: OrderedDict[tuple[int, Path, _StatFingerprint], Any] = (
+            OrderedDict()
+        )
         self._lock = threading.RLock()
 
     def get(
@@ -437,9 +437,7 @@ def _sample_items(value: object) -> tuple[SampleItem, ...]:
         if not isinstance(metadata, Mapping) or any(
             not isinstance(key, str) for key in metadata
         ):
-            raise ValueError(
-                "Sample manifest item metadata must be a JSON object."
-            )
+            raise ValueError("Sample manifest item metadata must be a JSON object.")
         items.append(((role, modality), dict(metadata)))
     return tuple(items)
 

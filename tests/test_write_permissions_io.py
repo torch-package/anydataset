@@ -73,9 +73,7 @@ class WritePermissionsIOTest(unittest.TestCase):
             original_inode = target.stat().st_ino
             previous_umask = os.umask(0o027)
             try:
-                with use_permissions(
-                    WritePermissions(file=0o664, directory=0o775)
-                ):
+                with use_permissions(WritePermissions(file=0o664, directory=0o775)):
                     atomic_write_bytes(target, b"new")
             finally:
                 os.umask(previous_umask)
@@ -149,9 +147,7 @@ class WritePermissionsIOTest(unittest.TestCase):
                 source_modes,
             )
             for path in output.rglob("*"):
-                requested = (
-                    permissions.directory if path.is_dir() else permissions.file
-                )
+                requested = permissions.directory if path.is_dir() else permissions.file
                 expected = requested & ~0o027
                 self.assertEqual(_mode(path), expected, path)
             self.assertEqual(_mode(output), permissions.directory & ~0o027)

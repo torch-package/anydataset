@@ -142,9 +142,7 @@ class _Base(_DatasetOperations, ABC):
         if self._cache_manager is None:
             from ..cache import CacheManager
 
-            self._cache_manager = CacheManager(
-                cache_permissions=self.cache_permissions
-            )
+            self._cache_manager = CacheManager(cache_permissions=self.cache_permissions)
         return self._cache_manager
 
     @property
@@ -168,9 +166,7 @@ class _Base(_DatasetOperations, ABC):
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         vars(self).update(state)
-        self.cache_permissions = validate_permissions(
-            state.get("cache_permissions")
-        )
+        self.cache_permissions = validate_permissions(state.get("cache_permissions"))
         self._cache_manager = None
         self._dataset = None
 

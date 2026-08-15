@@ -333,9 +333,7 @@ class SegmentDataset(MapStyleABC):
         closed = state["closed"]
         follow = state["follow"]
         if not isinstance(resources, ResourceStack):
-            raise TypeError(
-                "SegmentDataset pickle resources must be a ResourceStack."
-            )
+            raise TypeError("SegmentDataset pickle resources must be a ResourceStack.")
         if type(closed) is not bool:
             raise TypeError("SegmentDataset pickle closed state must be a boolean.")
         if type(follow) is not bool:
@@ -727,9 +725,7 @@ class SegmentPublisher:
         started = time.perf_counter()
         try:
             revision = len(self.catalog.entries)
-            relative = (
-                f"{SEGMENTS_DIRNAME}/{revision:08d}-{start:012d}-{stop:012d}"
-            )
+            relative = f"{SEGMENTS_DIRNAME}/{revision:08d}-{start:012d}-{stop:012d}"
             target = self.root / relative
             count = stop - start
             if target.exists():
@@ -849,9 +845,7 @@ def _open_segmented_dataset(
         if not path.is_dir():
             raise ValueError(f"Materialization root is not a directory: {path}")
         unexpected = {
-            item.name
-            for item in path.iterdir()
-            if item.name != PRODUCER_LOCK_FILENAME
+            item.name for item in path.iterdir() if item.name != PRODUCER_LOCK_FILENAME
         }
         if unexpected:
             raise ValueError(
@@ -960,9 +954,7 @@ def _catalog_from_dict(value: object) -> SegmentCatalog:
         entry = SegmentEntry(
             revision=_integer(raw["revision"], "revision", minimum=0),
             start=_integer(raw["start"], "start", minimum=0),
-            sample_count=_integer(
-                raw["sample_count"], "sample_count", minimum=1
-            ),
+            sample_count=_integer(raw["sample_count"], "sample_count", minimum=1),
             store_path=_relative_store_path(raw["store_path"]),
         )
         if entry.revision != revision or entry.start != start:

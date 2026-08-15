@@ -179,12 +179,8 @@ class RowMapTest(unittest.TestCase):
                 "image": [[1]],
             },
             items={
-                (Role.SOURCE, Modality.AUDIO): audio_map(
-                    {"audio": AudioView.WAVEFORM}
-                ),
-                (Role.TARGET, Modality.IMAGE): image_map(
-                    {"image": ImageView.PIXEL}
-                ),
+                (Role.SOURCE, Modality.AUDIO): audio_map({"audio": AudioView.WAVEFORM}),
+                (Role.TARGET, Modality.IMAGE): image_map({"image": ImageView.PIXEL}),
             },
         )
 

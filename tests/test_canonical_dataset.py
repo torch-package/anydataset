@@ -49,6 +49,8 @@ from anydataset.types import (
     TextMeta,
     TextReq,
 )
+
+
 def _audio_codec_schema():
     return {
         (Role.DEFAULT, Modality.AUDIO): AudioReq(
@@ -480,9 +482,7 @@ class CanonicalDatasetTest(unittest.TestCase):
     def test_wmt19_preset_normalizes_lang_enum_values(self):
         dataset = WMT19(source_lang=Lang.ZH, target_lang=Lang.EN)
 
-        sample = dataset.parse_fn(
-            {"translation": {"zh": "Ni hao.", "en": "Hello."}}
-        )
+        sample = dataset.parse_fn({"translation": {"zh": "Ni hao.", "en": "Hello."}})
 
         self.assertEqual(dataset.spec.load_options["config_name"], "zh-en")
         self.assertEqual(
@@ -593,7 +593,7 @@ class CanonicalDatasetTest(unittest.TestCase):
                     views={ImageView.PIXEL: item.views[ImageView.PIXEL] + 1},
                     meta=item.meta,
                 )
-            }
+            },
         )
         dataset._dataset = [
             {
@@ -751,9 +751,7 @@ class CanonicalDatasetTest(unittest.TestCase):
         )
         source = _ShardedSource()
         dataset._source = source
-        dataset._dataset = _NoScanRows(
-            [{"value": index} for index in range(5)]
-        )
+        dataset._dataset = _NoScanRows([{"value": index} for index in range(5)])
 
         values = list(dataset.iter_shard(2, 1))
 
@@ -767,9 +765,7 @@ class CanonicalDatasetTest(unittest.TestCase):
         )
         source = _ShardedSource()
         dataset._source = source
-        dataset._dataset = _NoScanRows(
-            [{"value": index} for index in range(5)]
-        )
+        dataset._dataset = _NoScanRows([{"value": index} for index in range(5)])
 
         values = list(dataset.iter_shard(2, 1))
 
@@ -907,10 +903,7 @@ class CanonicalDatasetTest(unittest.TestCase):
                     parse_fn=lambda row: row["value"],
                 )
                 dataset._source = _FixedShardedSource(entries)
-                dataset._dataset = [
-                    {"value": index}
-                    for index in range(4)
-                ]
+                dataset._dataset = [{"value": index} for index in range(4)]
 
                 with self.assertRaisesRegex(error, message):
                     list(dataset.iter_shard(2, 1))
@@ -947,11 +940,19 @@ class CanonicalDatasetTest(unittest.TestCase):
         worker = _WorkerInfo(num_workers=4, id=2)
 
         with (
-            mock.patch("anydataset._runtime.sharding.dist.is_available", return_value=True),
-            mock.patch("anydataset._runtime.sharding.dist.is_initialized", return_value=True),
-            mock.patch("anydataset._runtime.sharding.dist.get_world_size", return_value=3),
+            mock.patch(
+                "anydataset._runtime.sharding.dist.is_available", return_value=True
+            ),
+            mock.patch(
+                "anydataset._runtime.sharding.dist.is_initialized", return_value=True
+            ),
+            mock.patch(
+                "anydataset._runtime.sharding.dist.get_world_size", return_value=3
+            ),
             mock.patch("anydataset._runtime.sharding.dist.get_rank", return_value=1),
-            mock.patch("anydataset._runtime.sharding.get_worker_info", return_value=worker),
+            mock.patch(
+                "anydataset._runtime.sharding.get_worker_info", return_value=worker
+            ),
         ):
             values = list(dataset)
 
@@ -965,11 +966,22 @@ class CanonicalDatasetTest(unittest.TestCase):
             dataset = _map_dataset(range(7))
             worker = _WorkerInfo(num_workers=8, id=0)
             with (
-                mock.patch("anydataset._runtime.sharding.dist.is_available", return_value=True),
-                mock.patch("anydataset._runtime.sharding.dist.is_initialized", return_value=True),
-                mock.patch("anydataset._runtime.sharding.dist.get_world_size", return_value=4),
-                mock.patch("anydataset._runtime.sharding.dist.get_rank", return_value=rank),
-                mock.patch("anydataset._runtime.sharding.get_worker_info", return_value=worker),
+                mock.patch(
+                    "anydataset._runtime.sharding.dist.is_available", return_value=True
+                ),
+                mock.patch(
+                    "anydataset._runtime.sharding.dist.is_initialized",
+                    return_value=True,
+                ),
+                mock.patch(
+                    "anydataset._runtime.sharding.dist.get_world_size", return_value=4
+                ),
+                mock.patch(
+                    "anydataset._runtime.sharding.dist.get_rank", return_value=rank
+                ),
+                mock.patch(
+                    "anydataset._runtime.sharding.get_worker_info", return_value=worker
+                ),
             ):
                 values_by_rank.append(list(dataset))
 
@@ -1091,9 +1103,7 @@ class CanonicalDatasetTest(unittest.TestCase):
                     {
                         ref: AudioItem(
                             views={
-                                view: torch.tensor(
-                                    [[1, 4, 7], [2, 5, 8], [3, 6, 9]]
-                                )
+                                view: torch.tensor([[1, 4, 7], [2, 5, 8], [3, 6, 9]])
                             },
                         )
                     },
@@ -1188,9 +1198,7 @@ class CanonicalDatasetTest(unittest.TestCase):
         )
         self.assertTrue(
             torch.equal(
-                batch.masks[
-                    FieldRef(ref, FieldGroup.VIEWS, AudioView.BICODEC)
-                ],
+                batch.masks[FieldRef(ref, FieldGroup.VIEWS, AudioView.BICODEC)],
                 torch.tensor([[True, True], [True, False]]),
             )
         )
@@ -1230,7 +1238,9 @@ class CanonicalDatasetTest(unittest.TestCase):
             }
         ]
 
-        with self.assertRaisesRegex(TypeError, "global values must contain integer ids"):
+        with self.assertRaisesRegex(
+            TypeError, "global values must contain integer ids"
+        ):
             collate_fn(schema)(samples)
 
     def test_collate_fn_rejects_mixed_codec_dtypes(self):

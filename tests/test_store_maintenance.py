@@ -299,9 +299,12 @@ class StoreIntegrityTest(unittest.TestCase):
         view = (Role.DEFAULT, Modality.TEXT, TextView.TEXT)
         for key in ("", ".", "..", "nested/payload.txt", "nested\\payload.txt"):
             entry = ViewManifestEntry(*view, 0, "000000.tar", key)
-            with self.subTest(key=key), mock.patch(
-                "anydataset.store.payload.integrity.read_view_manifest",
-                return_value=iter((entry,)),
+            with (
+                self.subTest(key=key),
+                mock.patch(
+                    "anydataset.store.payload.integrity.read_view_manifest",
+                    return_value=iter((entry,)),
+                ),
             ):
                 with self.assertRaisesRegex(ValueError, "invalid payload key"):
                     validate_store_view_payloads(Path("unused"), view, level="fast")
@@ -411,14 +414,18 @@ class StorePayloadIndexMaintenanceTest(unittest.TestCase):
             legacy["fingerprint"] = [0] * len(legacy["fingerprint"])
             write_json(index, legacy)
 
-            self.assertIsNone(_read_payload_index(shard, stat_fingerprint(shard.stat())))
+            self.assertIsNone(
+                _read_payload_index(shard, stat_fingerprint(shard.stat()))
+            )
 
             rebuilt = rebuild_store_payload_indexes(root)
 
             self.assertEqual(len(rebuilt), 2)
             self.assertIn(index, rebuilt)
             self.assertIn("portable_fingerprint", read_json(index))
-            self.assertIsNotNone(_read_payload_index(shard, stat_fingerprint(shard.stat())))
+            self.assertIsNotNone(
+                _read_payload_index(shard, stat_fingerprint(shard.stat()))
+            )
 
     def test_rebuild_store_payload_indexes_applies_file_permissions_only(self):
         permissions = WritePermissions(file=0o640, directory=0o750)
@@ -479,10 +486,13 @@ class StorePayloadIndexMaintenanceTest(unittest.TestCase):
     def test_maintenance_commands_parse_octal_permissions(self):
         migrate_permissions = WritePermissions(file=0o640, directory=0o2750)
         migrate_cache_permissions = WritePermissions(file=0o600, directory=0o700)
-        with mock.patch(
-            "anydataset.store.maintenance.migrate_store",
-            return_value=Path("output"),
-        ) as migrate, redirect_stdout(io.StringIO()):
+        with (
+            mock.patch(
+                "anydataset.store.maintenance.migrate_store",
+                return_value=Path("output"),
+            ) as migrate,
+            redirect_stdout(io.StringIO()),
+        ):
             status = maintenance_main(
                 [
                     "migrate",
@@ -507,10 +517,13 @@ class StorePayloadIndexMaintenanceTest(unittest.TestCase):
         )
 
         reindex_permissions = WritePermissions(file=0o600, directory=0o700)
-        with mock.patch(
-            "anydataset.store.maintenance.rebuild_store_payload_indexes",
-            return_value=(),
-        ) as reindex, redirect_stdout(io.StringIO()):
+        with (
+            mock.patch(
+                "anydataset.store.maintenance.rebuild_store_payload_indexes",
+                return_value=(),
+            ) as reindex,
+            redirect_stdout(io.StringIO()),
+        ):
             status = maintenance_main(
                 [
                     "reindex-payloads",
@@ -529,10 +542,13 @@ class StorePayloadIndexMaintenanceTest(unittest.TestCase):
         )
 
         cache_permissions = WritePermissions(file=0o640, directory=0o750)
-        with mock.patch(
-            "anydataset.store.maintenance.rebuild_store_payload_indexes",
-            return_value=(),
-        ) as reindex, redirect_stdout(io.StringIO()):
+        with (
+            mock.patch(
+                "anydataset.store.maintenance.rebuild_store_payload_indexes",
+                return_value=(),
+            ) as reindex,
+            redirect_stdout(io.StringIO()),
+        ):
             status = maintenance_main(
                 [
                     "reindex-payloads",
@@ -551,10 +567,13 @@ class StorePayloadIndexMaintenanceTest(unittest.TestCase):
         )
 
         cleanup_permissions = WritePermissions(file=0o660, directory=0o770)
-        with mock.patch(
-            "anydataset.store.maintenance.cleanup_store_files",
-            return_value=False,
-        ) as cleanup, redirect_stdout(io.StringIO()):
+        with (
+            mock.patch(
+                "anydataset.store.maintenance.cleanup_store_files",
+                return_value=False,
+            ) as cleanup,
+            redirect_stdout(io.StringIO()),
+        ):
             status = maintenance_main(
                 [
                     "cleanup-files",
@@ -647,10 +666,14 @@ class StorePayloadIndexMaintenanceTest(unittest.TestCase):
             ),
         )
         for argv, message in cases:
-            with self.subTest(argv=argv), mock.patch(
-                "sys.stderr",
-                new_callable=io.StringIO,
-            ) as stderr, self.assertRaises(SystemExit) as raised:
+            with (
+                self.subTest(argv=argv),
+                mock.patch(
+                    "sys.stderr",
+                    new_callable=io.StringIO,
+                ) as stderr,
+                self.assertRaises(SystemExit) as raised,
+            ):
                 maintenance_main(argv)
             self.assertEqual(raised.exception.code, 2)
             self.assertIn(message, stderr.getvalue())
@@ -659,9 +682,12 @@ class StorePayloadIndexMaintenanceTest(unittest.TestCase):
 class StoreFilesCleanupTest(unittest.TestCase):
     def test_lease_pickle_state_is_explicit_and_versioned(self):
         permissions = WritePermissions(file=0o640, directory=0o750)
-        with tempfile.TemporaryDirectory() as tmpdir, mock.patch(
-            "anydataset.store.payload.files.anydataset_home",
-            return_value=Path(tmpdir) / "home",
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            mock.patch(
+                "anydataset.store.payload.files.anydataset_home",
+                return_value=Path(tmpdir) / "home",
+            ),
         ):
             root = Path(tmpdir) / "store"
             lease = lease_store_files(root, cache_permissions=permissions)
@@ -681,9 +707,12 @@ class StoreFilesCleanupTest(unittest.TestCase):
         )
 
     def test_lease_migrates_v1_and_derives_runtime_paths_from_root(self):
-        with tempfile.TemporaryDirectory() as tmpdir, mock.patch(
-            "anydataset.store.payload.files.anydataset_home",
-            return_value=Path(tmpdir) / "home",
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            mock.patch(
+                "anydataset.store.payload.files.anydataset_home",
+                return_value=Path(tmpdir) / "home",
+            ),
         ):
             root = (Path(tmpdir) / "store").resolve()
             restored = StoreFilesLease.__new__(StoreFilesLease)
@@ -703,9 +732,12 @@ class StoreFilesCleanupTest(unittest.TestCase):
 
     def test_existing_lease_lock_permissions_are_not_changed(self):
         permissions = WritePermissions(file=0o640, directory=0o750)
-        with tempfile.TemporaryDirectory() as tmpdir, mock.patch(
-            "anydataset.store.payload.files.anydataset_home",
-            return_value=Path(tmpdir) / "home",
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            mock.patch(
+                "anydataset.store.payload.files.anydataset_home",
+                return_value=Path(tmpdir) / "home",
+            ),
         ):
             root = Path(tmpdir) / "store"
             original = lease_store_files(root)
@@ -717,9 +749,7 @@ class StoreFilesCleanupTest(unittest.TestCase):
             lease.close()
             self.assertEqual(stat.S_IMODE(lock.stat().st_mode), 0o600)
 
-            self.assertFalse(
-                cleanup_store_files(root, cache_permissions=permissions)
-            )
+            self.assertFalse(cleanup_store_files(root, cache_permissions=permissions))
             self.assertEqual(stat.S_IMODE(lock.stat().st_mode), 0o600)
 
     def test_lease_rejects_invalid_current_pickle_state(self):
@@ -794,9 +824,12 @@ class StoreFilesCleanupTest(unittest.TestCase):
                     restored.__setstate__(state)
 
     def test_lease_migrates_consistent_legacy_pickle_state(self):
-        with tempfile.TemporaryDirectory() as tmpdir, mock.patch(
-            "anydataset.store.payload.files.anydataset_home",
-            return_value=Path(tmpdir) / "home",
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            mock.patch(
+                "anydataset.store.payload.files.anydataset_home",
+                return_value=Path(tmpdir) / "home",
+            ),
         ):
             root = Path(tmpdir) / "store"
             original = lease_store_files(root)
@@ -820,9 +853,12 @@ class StoreFilesCleanupTest(unittest.TestCase):
                 restored.close()
 
     def test_lease_rejects_invalid_legacy_pickle_state_before_acquire(self):
-        with tempfile.TemporaryDirectory() as tmpdir, mock.patch(
-            "anydataset.store.payload.files.anydataset_home",
-            return_value=Path(tmpdir) / "home",
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            mock.patch(
+                "anydataset.store.payload.files.anydataset_home",
+                return_value=Path(tmpdir) / "home",
+            ),
         ):
             root = Path(tmpdir) / "store"
             original = lease_store_files(root)
@@ -867,10 +903,13 @@ class StoreFilesCleanupTest(unittest.TestCase):
                 ),
             )
             for state, error, message in cases:
-                with self.subTest(state=state), mock.patch.object(
-                    StoreFilesLease,
-                    "_acquire",
-                ) as acquire:
+                with (
+                    self.subTest(state=state),
+                    mock.patch.object(
+                        StoreFilesLease,
+                        "_acquire",
+                    ) as acquire,
+                ):
                     restored = StoreFilesLease.__new__(StoreFilesLease)
                     with self.assertRaisesRegex(error, message):
                         restored.__setstate__(state)
@@ -949,7 +988,9 @@ class StoreFilesCleanupTest(unittest.TestCase):
             gc.collect()
             self.assertFalse(cleanup_store_files(store))
 
-    @unittest.skipUnless("fork" in multiprocessing.get_all_start_methods(), "requires fork")
+    @unittest.skipUnless(
+        "fork" in multiprocessing.get_all_start_methods(), "requires fork"
+    )
     def test_fork_child_close_does_not_release_parent_reader_lease(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
@@ -974,7 +1015,9 @@ class StoreFilesCleanupTest(unittest.TestCase):
             gc.collect()
             self.assertFalse(cleanup_store_files(store))
 
-    @unittest.skipUnless("fork" in multiprocessing.get_all_start_methods(), "requires fork")
+    @unittest.skipUnless(
+        "fork" in multiprocessing.get_all_start_methods(), "requires fork"
+    )
     def test_fork_parent_close_does_not_release_child_reader_lease(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
@@ -1039,13 +1082,7 @@ def _write_store(path: Path) -> None:
 def _write_file_store(store: Path, audio: Path) -> None:
     audio.write_bytes(b"RIFF-data")
     DatasetWriter(store, dataset_id="files").write(
-        [
-            {
-                (Role.DEFAULT, Modality.AUDIO): AudioItem(
-                    views={AudioView.FILE: audio}
-                )
-            }
-        ]
+        [{(Role.DEFAULT, Modality.AUDIO): AudioItem(views={AudioView.FILE: audio})}]
     )
 
 

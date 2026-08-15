@@ -98,8 +98,7 @@ def _view_dirs(root: Path) -> Iterator[Path]:
         if any(part.startswith(".") for part in path.relative_to(root).parts):
             continue
         if any(
-            (path / name).exists()
-            for name in ("manifest.parquet", ".ready", "shards")
+            (path / name).exists() for name in ("manifest.parquet", ".ready", "shards")
         ):
             yield path
 

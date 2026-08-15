@@ -56,9 +56,7 @@ class ParallelRuntimeTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "extra index 5"):
             list(
                 iter_shard(
-                    _SizedShardedDataset(
-                        ((1, "one"), (3, "three"), (5, "five"))
-                    ),
+                    _SizedShardedDataset(((1, "one"), (3, "three"), (5, "five"))),
                     2,
                     1,
                 )

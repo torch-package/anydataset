@@ -34,10 +34,13 @@ def test_non_interactive_progress_reports_start_updates_and_finish() -> None:
 
 def test_non_interactive_progress_prints_only_the_primary_bar() -> None:
     stdout = io.StringIO()
-    with redirect_stdout(stdout), ProgressDashboard(
-        desc="scan",
-        total=2,
-        stages=("reader",),
+    with (
+        redirect_stdout(stdout),
+        ProgressDashboard(
+            desc="scan",
+            total=2,
+            stages=("reader",),
+        ),
     ):
         pass
 
@@ -48,10 +51,13 @@ def test_non_interactive_progress_prints_only_the_primary_bar() -> None:
 
 def test_progress_can_render_non_interactive_logs_to_stdout() -> None:
     stdout = io.StringIO()
-    with redirect_stdout(stdout), ProgressDashboard(
-        desc="qwen tts",
-        total=2,
-    ) as progress:
+    with (
+        redirect_stdout(stdout),
+        ProgressDashboard(
+            desc="qwen tts",
+            total=2,
+        ) as progress,
+    ):
         progress.put(Progress(0, 1, False, None))
 
     output = stdout.getvalue()

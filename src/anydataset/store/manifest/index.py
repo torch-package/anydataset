@@ -410,7 +410,9 @@ def validate_view_indexes(
             if index == previous:
                 raise ValueError(f"Duplicate view entry for sample_index {index}.")
             if index < previous:
-                raise ValueError("View manifest entries must be ordered by sample_index.")
+                raise ValueError(
+                    "View manifest entries must be ordered by sample_index."
+                )
         previous = index
 
 

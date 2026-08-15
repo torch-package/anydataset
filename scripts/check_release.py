@@ -45,6 +45,20 @@ def main() -> None:
             [
                 sys.executable,
                 "-m",
+                "ruff",
+                "format",
+                "--check",
+                "src",
+                "tests",
+                "scripts",
+                "examples",
+            ],
+            root,
+        )
+        _run(
+            [
+                sys.executable,
+                "-m",
                 "basedpyright",
                 "--pythonpath",
                 sys.executable,
@@ -69,9 +83,7 @@ def main() -> None:
         _smoke_install(root, project_version)
 
 
-def _run(
-    command: list[str], root: Path, *, env: dict[str, str] | None = None
-) -> None:
+def _run(command: list[str], root: Path, *, env: dict[str, str] | None = None) -> None:
     subprocess.run(command, cwd=root, check=True, env=env)
 
 

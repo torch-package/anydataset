@@ -174,9 +174,7 @@ class MossTTSProvider:
             return self._encoded_audio_reference(value.data, value.suffix)
         if isinstance(value, bytes):
             return self._encoded_audio_reference(value, ".wav")
-        raise TypeError(
-            "reference file view must be a path, FileBytes, or bytes."
-        )
+        raise TypeError("reference file view must be a path, FileBytes, or bytes.")
 
 
 def _text_refs(batch: SchemaBatch) -> tuple[tuple[Role, Modality], ...]:

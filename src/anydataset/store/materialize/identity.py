@@ -239,9 +239,7 @@ def tensor_value(value: torch.Tensor) -> dict[str, object]:
             metadata["zero_point"] = value.q_zero_point()
         else:
             metadata["axis"] = value.q_per_channel_axis()
-            metadata["scales"] = dense_tensor_digest(
-                value.q_per_channel_scales()
-            )
+            metadata["scales"] = dense_tensor_digest(value.q_per_channel_scales())
             metadata["zero_points"] = dense_tensor_digest(
                 value.q_per_channel_zero_points()
             )

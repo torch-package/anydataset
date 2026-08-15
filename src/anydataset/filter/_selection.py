@@ -91,9 +91,7 @@ class _DecisionIndex:
         entries = state["entries"]
         labels = state["labels"]
         if not isinstance(entries, tuple) or not isinstance(labels, tuple):
-            raise TypeError(
-                "Decision index pickle entries and labels must be tuples."
-            )
+            raise TypeError("Decision index pickle entries and labels must be tuples.")
         covered_samples = state["covered_samples"]
         if covered_samples is not None and type(covered_samples) is not int:
             raise TypeError(

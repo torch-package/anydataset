@@ -138,7 +138,9 @@ class _MaterializedBinding:
     ) -> _MaterializerT:
         selected = ViewMaterializationOptions() if options is None else options
         if not isinstance(selected, ViewMaterializationOptions):
-            raise TypeError("materialization options must be ViewMaterializationOptions.")
+            raise TypeError(
+                "materialization options must be ViewMaterializationOptions."
+            )
         return materializer(
             self.output_dir,
             split=self.split,
@@ -266,9 +268,7 @@ class _MaterializedBinding:
         return FileLease(
             _access_lock_path(self.output_dir, self.access),
             mode=(
-                "shared"
-                if self.access is MaterializedViewAccess.READ
-                else "exclusive"
+                "shared" if self.access is MaterializedViewAccess.READ else "exclusive"
             ),
             wait_timeout=self.access_wait_timeout,
             poll_interval=self.access_poll_interval,

@@ -16,7 +16,10 @@ from anydataset import (
     Spec,
     resolve_spec,
 )
-from anydataset._runtime.parallel import can_select_indexes, map_style_sample_index_loader
+from anydataset._runtime.parallel import (
+    can_select_indexes,
+    map_style_sample_index_loader,
+)
 from anydataset._io.locking import FileLock
 from anydataset.dataset.source.registry import source_exists
 from anydataset.permissions import WritePermissions
@@ -148,11 +151,14 @@ class ShardedCsvSourceTest(unittest.TestCase):
     def test_resolves_registered_source_shorthand(self):
         spec = resolve_spec("sharded_csv:///tmp/data:train")
 
-        self.assertEqual((spec.source, spec.path, spec.split), (
-            "sharded_csv",
-            "/tmp/data",
-            "train",
-        ))
+        self.assertEqual(
+            (spec.source, spec.path, spec.split),
+            (
+                "sharded_csv",
+                "/tmp/data",
+                "train",
+            ),
+        )
 
     def test_rejects_unsafe_split(self):
         for split in ("../train", "nested/train", ".."):
@@ -172,13 +178,11 @@ class ShardedCsvSourceTest(unittest.TestCase):
             shard_0.mkdir()
             shard_1.mkdir()
             (shard_0 / "0.csv").write_text(
-                "src_lang,src_text,target_lang,target_text\n"
-                "en,hello,zh,nihao\n",
+                "src_lang,src_text,target_lang,target_text\nen,hello,zh,nihao\n",
                 encoding="utf-8",
             )
             (shard_1 / "0.csv").write_text(
-                "src_lang,src_text,target_lang,target_text\n"
-                "en,tea,zh,cha\n",
+                "src_lang,src_text,target_lang,target_text\nen,tea,zh,cha\n",
                 encoding="utf-8",
             )
 
@@ -195,13 +199,11 @@ class ShardedCsvSourceTest(unittest.TestCase):
             shard_dir = root / "shard_0"
             shard_dir.mkdir()
             (shard_dir / "10.csv").write_text(
-                "src_text\n"
-                "ten\n",
+                "src_text\nten\n",
                 encoding="utf-8",
             )
             (shard_dir / "2.csv").write_text(
-                "src_text\n"
-                "two\n",
+                "src_text\ntwo\n",
                 encoding="utf-8",
             )
 
@@ -251,13 +253,11 @@ class ShardedCsvSourceTest(unittest.TestCase):
             shard_dir = root / "shard_0"
             shard_dir.mkdir()
             (shard_dir / "0.csv").write_text(
-                "src_text\n"
-                "zero\n",
+                "src_text\nzero\n",
                 encoding="utf-8",
             )
             (shard_dir / "metadata.csv").write_text(
-                "src_text\n"
-                "ignored\n",
+                "src_text\nignored\n",
                 encoding="utf-8",
             )
 
@@ -283,7 +283,9 @@ class ShardedCsvSourceTest(unittest.TestCase):
             shard_dir = root / "shard_0"
             shard_dir.mkdir()
             (shard_dir / "0.csv").write_text("src_text\nzero\n", encoding="utf-8")
-            (shard_dir / "notes.csv").write_text("src_text\nignored\n", encoding="utf-8")
+            (shard_dir / "notes.csv").write_text(
+                "src_text\nignored\n", encoding="utf-8"
+            )
 
             dataset = AnyDataset(
                 Spec(source="sharded_csv", path=tmpdir),
@@ -305,14 +307,11 @@ class ShardedCsvSourceTest(unittest.TestCase):
             shard_0.mkdir()
             shard_1.mkdir()
             (shard_0 / "0.csv").write_text(
-                "src_text\n"
-                "zero\n"
-                "one\n",
+                "src_text\nzero\none\n",
                 encoding="utf-8",
             )
             (shard_1 / "0.csv").write_text(
-                "src_text\n"
-                "two\n",
+                "src_text\ntwo\n",
                 encoding="utf-8",
             )
 
@@ -472,9 +471,7 @@ class ShardedCsvSourceTest(unittest.TestCase):
             shard_dir = data / "shard_0"
             shard_dir.mkdir(parents=True)
             (shard_dir / "0.csv").write_text(
-                "src_text\n"
-                "zero\n"
-                "one\n",
+                "src_text\nzero\none\n",
                 encoding="utf-8",
             )
             spec = Spec(source="sharded_csv", path=str(data))
@@ -711,9 +708,7 @@ class ShardedCsvSourceTest(unittest.TestCase):
                 dataset.cache_manager.root,
                 *dataset.cache_manager.root.rglob("*"),
             ):
-                requested = (
-                    permissions.directory if path.is_dir() else permissions.file
-                )
+                requested = permissions.directory if path.is_dir() else permissions.file
                 self.assertEqual(
                     stat.S_IMODE(path.stat().st_mode),
                     requested & ~umask,
@@ -866,10 +861,7 @@ class ShardedCsvSourceTest(unittest.TestCase):
             shard_dir = root / "shard_0"
             shard_dir.mkdir()
             (shard_dir / "0.csv").write_text(
-                "src_text\n"
-                "zero\n"
-                "one\n"
-                "two\n",
+                "src_text\nzero\none\ntwo\n",
                 encoding="utf-8",
             )
 
@@ -878,7 +870,9 @@ class ShardedCsvSourceTest(unittest.TestCase):
                 parse_fn=lambda row: row["src_text"],
             )
 
-            self.assertEqual(list(dataset.iter_indexed_range(1, 3)), [(1, "one"), (2, "two")])
+            self.assertEqual(
+                list(dataset.iter_indexed_range(1, 3)), [(1, "one"), (2, "two")]
+            )
             self.assertEqual(list(dataset.iter_shard(2, 1)), [(1, "one")])
 
     def test_iter_shard_keeps_global_indices(self):
@@ -887,10 +881,7 @@ class ShardedCsvSourceTest(unittest.TestCase):
             shard_dir = root / "shard_0"
             shard_dir.mkdir()
             (shard_dir / "0.csv").write_text(
-                "src_text\n"
-                "zero\n"
-                "one\n"
-                "two\n",
+                "src_text\nzero\none\ntwo\n",
                 encoding="utf-8",
             )
 
@@ -917,14 +908,11 @@ class ShardedCsvSourceTest(unittest.TestCase):
             shard_0.mkdir()
             shard_1.mkdir()
             (shard_0 / "0.csv").write_text(
-                "src_text\n"
-                "zero\n"
-                "one\n",
+                "src_text\nzero\none\n",
                 encoding="utf-8",
             )
             (shard_1 / "0.csv").write_text(
-                "src_text\n"
-                "two\n",
+                "src_text\ntwo\n",
                 encoding="utf-8",
             )
 
@@ -948,8 +936,7 @@ class ShardedCsvSourceTest(unittest.TestCase):
             shard_dir = root / "train" / "shard_0"
             shard_dir.mkdir(parents=True)
             (shard_dir / "0.csv").write_text(
-                "src_lang,src_text,target_lang,target_text\n"
-                "en,hello,zh,nihao\n",
+                "src_lang,src_text,target_lang,target_text\nen,hello,zh,nihao\n",
                 encoding="utf-8",
             )
 
@@ -1021,8 +1008,7 @@ def _events(home: Path) -> list[dict[str, object]]:
     if len(logs) != 1:
         raise AssertionError(f"expected one events.jsonl, found: {logs}")
     return [
-        json.loads(line)
-        for line in logs[0].read_text(encoding="utf-8").splitlines()
+        json.loads(line) for line in logs[0].read_text(encoding="utf-8").splitlines()
     ]
 
 

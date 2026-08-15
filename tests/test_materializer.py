@@ -106,9 +106,7 @@ class ViewMaterializerTest(unittest.TestCase):
                 os.umask(previous_umask)
 
             for path in output.rglob("*"):
-                requested = (
-                    permissions.directory if path.is_dir() else permissions.file
-                )
+                requested = permissions.directory if path.is_dir() else permissions.file
                 self.assertEqual(
                     stat.S_IMODE(path.stat().st_mode), requested & ~umask, path
                 )

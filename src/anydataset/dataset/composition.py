@@ -33,7 +33,9 @@ class NamespacedConcatDataset(MapStyleABC):
         if isinstance(branches, (str, bytes, bytearray)) or not isinstance(
             branches, Sequence
         ):
-            raise TypeError("branches must be a sequence of (namespace, dataset) pairs.")
+            raise TypeError(
+                "branches must be a sequence of (namespace, dataset) pairs."
+            )
         if not branches:
             raise ValueError("branches must contain at least one dataset.")
 
@@ -383,7 +385,9 @@ class AudioWaveformView(MapStyleABC):
             if payload is None:
                 raise ValueError(f"audio item at {ref!r} has no FILE view.")
             waveform, source_rate = self._audio_loader(payload)
-            target_rate = source_rate if self._sample_rate is None else self._sample_rate
+            target_rate = (
+                source_rate if self._sample_rate is None else self._sample_rate
+            )
             target_channels = (
                 _waveform_channels(waveform)
                 if self._channels is None
@@ -484,7 +488,9 @@ class _AudioWaveformSegment(MapStyleABC):
         else:
             samples = [self._dataset[index] for index in positions]
         if len(samples) != len(positions):
-            raise ValueError("segment dataset batch read returned the wrong sample count.")
+            raise ValueError(
+                "segment dataset batch read returned the wrong sample count."
+            )
         return [self._view._transform(sample) for sample in samples]
 
     def sample_id(self, index: int) -> str:

@@ -38,7 +38,12 @@ class SourceRegistryTest(unittest.TestCase):
         with tempfile.TemporaryDirectory():
             spec = Spec(source="unit_test_list", path="/tmp/custom")
             dataset = AnyDataset(spec)
-            metadata_path = dataset.cache_manager.root / "sources" / spec.cache_relpath / "metadata.json"
+            metadata_path = (
+                dataset.cache_manager.root
+                / "sources"
+                / spec.cache_relpath
+                / "metadata.json"
+            )
 
             self.assertEqual(dataset[0]["path"], "/tmp/custom")
             metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
@@ -66,11 +71,14 @@ class SourceRegistryTest(unittest.TestCase):
 
         spec = resolve_spec("unit_test_shorthand:///tmp/custom:train")
 
-        self.assertEqual((spec.source, spec.path, spec.split), (
-            "unit_test_shorthand",
-            "/tmp/custom",
-            "train",
-        ))
+        self.assertEqual(
+            (spec.source, spec.path, spec.split),
+            (
+                "unit_test_shorthand",
+                "/tmp/custom",
+                "train",
+            ),
+        )
         self.assertTrue(source_exists(spec.source))
 
     def test_rejects_duplicate_source_registration(self):

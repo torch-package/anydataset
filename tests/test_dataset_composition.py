@@ -156,7 +156,7 @@ class _GrowingAudioDataset(MapStyleABC):
 def test_namespaced_concat_routes_payload_batch_identity_cost_and_close() -> None:
     left = _Dataset(("same", "left-1"))
     right = _Dataset(("same",), sealed=False)
-    dataset = NamespacedConcatDataset((('left', left), ('right', right)))
+    dataset = NamespacedConcatDataset((("left", left), ("right", right)))
 
     assert len(dataset) == 3
     assert dataset.sample_id(0) == "left:same"
@@ -230,13 +230,15 @@ def test_audio_waveform_view_decodes_selected_roles_and_preserves_contracts() ->
     assert dataset.universe_id() == "source-v1"
     assert dataset.cost_row(1) == ("cost", 1)
     assert dataset._planning_length() == 1
-    assert tuple(dataset._shuffle(
-        shuffle=True,
-        seed=0,
-        epoch=0,
-        num_replicas=1,
-        rank=0,
-    )) == ((1, 0),)
+    assert tuple(
+        dataset._shuffle(
+            shuffle=True,
+            seed=0,
+            epoch=0,
+            num_replicas=1,
+            rank=0,
+        )
+    ) == ((1, 0),)
     assert dataset.refresh() == DatasetGrowth(1, 2)
     dataset.wait_until(2, timeout=1.5)
     assert source.waited == (2, 1.5)

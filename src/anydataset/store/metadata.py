@@ -173,8 +173,7 @@ def _patched_entries(
             raise ValueError("Sample manifest has more rows than dataset.json.")
         if entry.sample_index != position:
             raise ValueError(
-                f"Sample manifest row {position} has sample_index "
-                f"{entry.sample_index}."
+                f"Sample manifest row {position} has sample_index {entry.sample_index}."
             )
         if patch is not None and patch.sample_index < position:
             raise ValueError("Metadata patches must follow sample-manifest order.")

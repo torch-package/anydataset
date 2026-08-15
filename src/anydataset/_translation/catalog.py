@@ -121,8 +121,7 @@ class CatalogStore:
         if _branch_is_registered(source_id, source, branch):
             return
         raise KeyError(
-            f"translation branch {source_id!r}:{branch.branch_id!r} "
-            "is not registered."
+            f"translation branch {source_id!r}:{branch.branch_id!r} is not registered."
         )
 
     def seal_source(self, source_id: str, branch_ids: tuple[str, ...]) -> None:
@@ -200,11 +199,7 @@ def _branch_is_registered(
     branch: CatalogBranch,
 ) -> bool:
     existing = next(
-        (
-            value
-            for value in source.branches
-            if value.branch_id == branch.branch_id
-        ),
+        (value for value in source.branches if value.branch_id == branch.branch_id),
         None,
     )
     if existing is None:

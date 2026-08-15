@@ -25,9 +25,7 @@ from ..manifest.schema import ViewManifestEntry
 from ..paths import view_shard_path
 
 _STORE_FILES_LEASE_PICKLE_VERSION = 2
-_STORE_FILES_LEASE_PICKLE_FIELDS = frozenset(
-    {"root", "active", "cache_permissions"}
-)
+_STORE_FILES_LEASE_PICKLE_FIELDS = frozenset({"root", "active", "cache_permissions"})
 _STORE_FILES_LEASE_PICKLE_V1_FIELDS = _STORE_FILES_LEASE_PICKLE_FIELDS - {
     "cache_permissions"
 }
@@ -166,9 +164,7 @@ def _migrate_store_files_lease_pickle_v0(
                 f"StoreFilesLease legacy pickle field {name!r} must be a Path."
             )
         if value != expected:
-            raise ValueError(
-                f"StoreFilesLease legacy pickle {name} must match root."
-            )
+            raise ValueError(f"StoreFilesLease legacy pickle {name} must match root.")
     return {"root": root, "active": active, "cache_permissions": None}
 
 

@@ -175,9 +175,7 @@ def _binding(
         provider_id="binding-provider-v1",
         output=AudioView.DAC,
         schema={
-            (Role.DEFAULT, Modality.AUDIO): AudioReq(
-                views=frozenset({AudioView.DAC})
-            )
+            (Role.DEFAULT, Modality.AUDIO): AudioReq(views=frozenset({AudioView.DAC}))
         },
     )
 
@@ -237,11 +235,7 @@ def _write_ready_reader_store(binding: MaterializedViewBinding) -> None:
         [
             {
                 _REF: AudioItem(
-                    views={
-                        AudioView.LONGCAT: {
-                            "semantic_codes": torch.tensor([[17]])
-                        }
-                    }
+                    views={AudioView.LONGCAT: {"semantic_codes": torch.tensor([[17]])}}
                 )
             }
         ]
@@ -257,11 +251,14 @@ def test_binding_exposes_segment_catalog_identity_without_opening_store(
 
     assert catalog_id is not None
     assert catalog_id.startswith("materialized-catalog-v1:")
-    assert catalog_id == replace(
-        binding,
-        output_dir=tmp_path / "another-output",
-        staging_dir=tmp_path / "another-staging",
-    ).segment_catalog_id()
+    assert (
+        catalog_id
+        == replace(
+            binding,
+            output_dir=tmp_path / "another-output",
+            staging_dir=tmp_path / "another-staging",
+        ).segment_catalog_id()
+    )
 
 
 def _projected_reader_materializer(tmp_path: Path) -> ViewMaterializer:
@@ -293,11 +290,15 @@ def test_fixed_reader_maps_bound_pipeline_without_opening_source(
     )
     produced = decisions.produce(device="cpu", write_workers=0)
     assert produced.completed_samples == produced.total_samples == 2
-    selection = FilterPipeline().append(rule).bind(
-        _reader_dataset_factory,
-        input_id=input_id,
-        max_new_samples=2,
-        source=DecisionSource.dataset(_ReaderSource, catalog_id=input_id),
+    selection = (
+        FilterPipeline()
+        .append(rule)
+        .bind(
+            _reader_dataset_factory,
+            input_id=input_id,
+            max_new_samples=2,
+            source=DecisionSource.dataset(_ReaderSource, catalog_id=input_id),
+        )
     )
     target = _ReaderSource()
     monkeypatch.setattr(
@@ -341,10 +342,14 @@ def test_fixed_reader_requires_stable_decision_source_without_opening_factory(
     ).produce(device="cpu", write_workers=0)
     assert produced.completed_samples == produced.total_samples == 2
     source_calls = 0
-    selection = FilterPipeline().append(rule).bind(
-        source,
-        input_id=input_id,
-        max_new_samples=2,
+    selection = (
+        FilterPipeline()
+        .append(rule)
+        .bind(
+            source,
+            input_id=input_id,
+            max_new_samples=2,
+        )
     )
     target = _ReaderSource()
     monkeypatch.setattr(
@@ -476,9 +481,7 @@ def test_all_bindings_propagate_permissions(
         provider_id="binding-provider-v1",
         output=AudioView.DAC,
         schema={
-            (Role.DEFAULT, Modality.AUDIO): AudioReq(
-                views=frozenset({AudioView.DAC})
-            )
+            (Role.DEFAULT, Modality.AUDIO): AudioReq(views=frozenset({AudioView.DAC}))
         },
         input_id="binding-input-v1",
         permissions=permissions,
@@ -499,9 +502,7 @@ def test_binding_access_lease_uses_permissions(tmp_path: Path) -> None:
         provider_id="binding-provider-v1",
         output=AudioView.DAC,
         schema={
-            (Role.DEFAULT, Modality.AUDIO): AudioReq(
-                views=frozenset({AudioView.DAC})
-            )
+            (Role.DEFAULT, Modality.AUDIO): AudioReq(views=frozenset({AudioView.DAC}))
         },
         input_id="binding-input-v1",
         permissions=permissions,
@@ -549,9 +550,7 @@ def test_binding_requires_explicit_valid_access_and_role_dependencies(
         "provider_id": "binding-provider-v1",
         "output": AudioView.DAC,
         "schema": {
-            (Role.DEFAULT, Modality.AUDIO): AudioReq(
-                views=frozenset({AudioView.DAC})
-            )
+            (Role.DEFAULT, Modality.AUDIO): AudioReq(views=frozenset({AudioView.DAC}))
         },
         "input_id": "binding-input-v1",
     }
@@ -596,9 +595,7 @@ def test_all_binding_modes_enforce_access_roles(
         "provider_id": "binding-provider-v1",
         "output": AudioView.DAC,
         "schema": {
-            (Role.DEFAULT, Modality.AUDIO): AudioReq(
-                views=frozenset({AudioView.DAC})
-            )
+            (Role.DEFAULT, Modality.AUDIO): AudioReq(views=frozenset({AudioView.DAC}))
         },
         "input_id": "binding-input-v1",
     }
@@ -623,9 +620,7 @@ def test_modality_binding_requires_an_immutable_role_set(tmp_path: Path) -> None
         "provider_id": "binding-provider-v1",
         "output": AudioView.DAC,
         "schema": {
-            (Role.DEFAULT, Modality.AUDIO): AudioReq(
-                views=frozenset({AudioView.DAC})
-            )
+            (Role.DEFAULT, Modality.AUDIO): AudioReq(views=frozenset({AudioView.DAC}))
         },
         "input_id": "binding-input-v1",
     }
@@ -656,7 +651,9 @@ def test_open_does_not_acquire_access_lease(tmp_path: Path) -> None:
     materializer = Mock()
     materializer.open.return_value = dataset
     with (
-        patch.object(MaterializedViewBinding, "_materializer", return_value=materializer),
+        patch.object(
+            MaterializedViewBinding, "_materializer", return_value=materializer
+        ),
         patch.object(
             MaterializedViewBinding,
             "_lease",
@@ -740,20 +737,27 @@ def test_real_readers_do_not_create_access_lock(tmp_path: Path, kind: str) -> No
     output, reader = _open_real_reader(tmp_path, kind)
     try:
         assert len(reader) == 1
-        assert reader.sample_id(0) in {"reader-source-0", "000000000000-reader-dataset-v1"}
+        assert reader.sample_id(0) in {
+            "reader-source-0",
+            "000000000000-reader-dataset-v1",
+        }
         assert not _access_lock_path(output, MaterializedViewAccess.READ).exists()
     finally:
         reader.close()
 
-    reopened = _reader_binding(
-        tmp_path,
-        access=MaterializedViewAccess.READ,
-        selected=kind.endswith("selection"),
-    ).open_live() if kind.startswith("live") else _reader_binding(
-        tmp_path,
-        access=MaterializedViewAccess.READ,
-        selected=kind.endswith("selection"),
-    ).open()
+    reopened = (
+        _reader_binding(
+            tmp_path,
+            access=MaterializedViewAccess.READ,
+            selected=kind.endswith("selection"),
+        ).open_live()
+        if kind.startswith("live")
+        else _reader_binding(
+            tmp_path,
+            access=MaterializedViewAccess.READ,
+            selected=kind.endswith("selection"),
+        ).open()
+    )
     reopened.close()
 
 
@@ -795,11 +799,15 @@ def test_read_paths_do_not_modify_read_only_store_or_filter_trees(
             max_new_samples=1,
         ).produce(device="cpu", write_workers=0)
         assert decision.completed_samples == 1
-        selection = FilterPipeline().append(rule).bind(
-            source,
-            input_id=input_id,
-            max_new_samples=1,
-            source=DecisionSource.dataset(_ReaderSource, catalog_id=input_id),
+        selection = (
+            FilterPipeline()
+            .append(rule)
+            .bind(
+                source,
+                input_id=input_id,
+                max_new_samples=1,
+                source=DecisionSource.dataset(_ReaderSource, catalog_id=input_id),
+            )
         )
         source_available[0] = False
 
@@ -865,7 +873,9 @@ def test_fixed_reader_reuses_decisions_produced_from_live_sibling(
         assert selected.sample_id(0) == "reader-source-0"
 
 
-def test_reader_construction_failure_does_not_create_access_lock(tmp_path: Path) -> None:
+def test_reader_construction_failure_does_not_create_access_lock(
+    tmp_path: Path,
+) -> None:
     binding = _reader_binding(tmp_path, access=MaterializedViewAccess.READ)
     output = Path(binding.output_dir)
     output.mkdir()

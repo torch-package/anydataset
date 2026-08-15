@@ -171,12 +171,8 @@ class WorkStats:
             )
         self.count += 1
         self.total += resolved
-        self.minimum = (
-            resolved if self.minimum is None else min(self.minimum, resolved)
-        )
-        self.maximum = (
-            resolved if self.maximum is None else max(self.maximum, resolved)
-        )
+        self.minimum = resolved if self.minimum is None else min(self.minimum, resolved)
+        self.maximum = resolved if self.maximum is None else max(self.maximum, resolved)
 
     def fields(
         self,
@@ -546,9 +542,7 @@ def _aggregate_work_units(
     for summary in summaries:
         value = summary.get("work_units")
         if isinstance(value, Mapping):
-            unit_names.update(
-                name for name in value if isinstance(name, str)
-            )
+            unit_names.update(name for name in value if isinstance(name, str))
     if not unit_names:
         return {}
 

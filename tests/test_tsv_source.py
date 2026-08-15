@@ -24,19 +24,20 @@ class TsvSourceTest(unittest.TestCase):
     def test_resolves_registered_source_shorthand(self):
         spec = resolve_spec("tsv:///tmp/data:train")
 
-        self.assertEqual((spec.source, spec.path, spec.split), (
-            "tsv",
-            "/tmp/data",
-            "train",
-        ))
+        self.assertEqual(
+            (spec.source, spec.path, spec.split),
+            (
+                "tsv",
+                "/tmp/data",
+                "train",
+            ),
+        )
 
     def test_reads_split_tsv(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
             (root / "train.tsv").write_text(
-                "path\tsentence\n"
-                "a.mp3\thello\n"
-                "b.mp3\ttea\n",
+                "path\tsentence\na.mp3\thello\nb.mp3\ttea\n",
                 encoding="utf-8",
             )
 
@@ -54,8 +55,7 @@ class TsvSourceTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
             (root / "train.tsv").write_text(
-                'path\tsentence\n'
-                'a.mp3\t"hello\nworld"\n',
+                'path\tsentence\na.mp3\t"hello\nworld"\n',
                 encoding="utf-8",
             )
 
@@ -130,13 +130,11 @@ class TsvSourceTest(unittest.TestCase):
             en.mkdir()
             zh.mkdir()
             en.joinpath("train.tsv").write_text(
-                "path\tsentence\n"
-                "en.mp3\thello\n",
+                "path\tsentence\nen.mp3\thello\n",
                 encoding="utf-8",
             )
             zh.joinpath("train.tsv").write_text(
-                "path\tsentence\n"
-                "zh.mp3\tni hao\n",
+                "path\tsentence\nzh.mp3\tni hao\n",
                 encoding="utf-8",
             )
 
@@ -167,10 +165,7 @@ class TsvSourceTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
             (root / "train.tsv").write_text(
-                "path\tsentence\n"
-                "a.mp3\tzero\n"
-                "b.mp3\tone\n"
-                "c.mp3\ttwo\n",
+                "path\tsentence\na.mp3\tzero\nb.mp3\tone\nc.mp3\ttwo\n",
                 encoding="utf-8",
             )
 
@@ -250,9 +245,7 @@ class TsvSourceTest(unittest.TestCase):
                 dataset.cache_manager.root,
                 *dataset.cache_manager.root.rglob("*"),
             ):
-                requested = (
-                    permissions.directory if path.is_dir() else permissions.file
-                )
+                requested = permissions.directory if path.is_dir() else permissions.file
                 self.assertEqual(
                     stat.S_IMODE(path.stat().st_mode),
                     requested & ~umask,

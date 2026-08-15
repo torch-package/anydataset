@@ -366,8 +366,7 @@ class TranslationSource:
         """Return exact source-backed status for every configured producer."""
 
         return {
-            branch.branch_id: branch.production_status()
-            for branch in self.branches
+            branch.branch_id: branch.production_status() for branch in self.branches
         }
 
     def seal(self) -> None:
@@ -565,6 +564,7 @@ class MachineTranslation:
         return (
             f"machine-translation-v3:{self._config.dataset_id}:{names}:{sample_count}"
         )
+
 
 def machine_translation(
     *,

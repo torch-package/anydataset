@@ -170,8 +170,7 @@ def _language_pair(
     config_name = f"{source_token}_{target_token}"
     if config_name not in _CONFIGS:
         raise ValueError(
-            "unsupported CoVoST2 language pair: "
-            f"{source_token!r} -> {target_token!r}."
+            f"unsupported CoVoST2 language pair: {source_token!r} -> {target_token!r}."
         )
     return (
         _canonical_lang("source_lang", source_token),

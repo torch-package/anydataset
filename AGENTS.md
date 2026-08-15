@@ -12,8 +12,9 @@
 - `Sample` 统一使用 `Mapping[tuple[Role, Modality], Item]`，不要恢复旧的 wrapper / `.data` 结构。
 - `AnyDataset` 表示 map-style 数据集；`IterableAnyDataset` 表示 iterable 数据集。
 - store 的公开入口是 `DatasetWriter`，view / modality / complete-sample 三类
-  materializer，provider 类型，`MaterializationStatus`，migration / integrity /
-  retained-file maintenance facade 和 `Source.STORE`。part、fragment、manifest、
+  `Materialized*Binding`、`MaterializedViewAccess`、provider 类型，
+  `MaterializationStatus`，migration / integrity / retained-file maintenance facade
+  和 `Source.STORE`。part、fragment、manifest、
   payload 读写与 commit helper 都是内部实现。
 - `dataset.morphology` 提供跨下游复用的 audio 样本形态契约：`audio` / `speech` /
   `speech_grid` 的 batch、utterance collate 和 grid view。它不持有 Lightning
@@ -41,4 +42,6 @@
 - source 如果原生支持 sharding，优先使用 source 原生 shard；否则用 index modulo 作为保底。
 - source prepare cache path 只由物理 `Spec` 决定，不能因为 task、schema 或 sample metadata 不同而分裂。
 - filter cache path 由 dataset identity 和 `FilterRule.name` 决定；物理 dataset 使用 class、`Spec` 和 store provenance，业务管理的输入用显式 `input_id` 版本化。
-- `RejectReplaceDataset` 只做低拒绝率的在线 CPU 安全网，不进入 filter cache identity；主力质量筛选仍用 `FilteredDataset`。
+- `RejectReplaceDataset` 只做低拒绝率的在线 CPU 安全网，不进入 filter cache identity；
+  主力质量筛选使用 `FilterRule.bind()` / `DecisionView`，阻塞便捷入口
+  `FilterRule.apply()` 返回 `SelectionView`。

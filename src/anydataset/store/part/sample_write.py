@@ -183,12 +183,8 @@ class UniqueSampleIds:
             prefix=".sample-ids-",
             dir=self._root,
         )
-        self._connection = sqlite3.connect(
-            Path(self._temporary.name) / "ids.sqlite"
-        )
-        self._connection.execute(
-            "CREATE TABLE sample_ids (sample_id TEXT PRIMARY KEY)"
-        )
+        self._connection = sqlite3.connect(Path(self._temporary.name) / "ids.sqlite")
+        self._connection.execute("CREATE TABLE sample_ids (sample_id TEXT PRIMARY KEY)")
         self._connection.executemany(
             "INSERT INTO sample_ids(sample_id) VALUES (?)",
             ((value,) for value in ids),

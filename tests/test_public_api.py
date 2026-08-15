@@ -375,6 +375,9 @@ def test_store_public_api_boundary() -> None:
         [
             "read_store_dataset",
             "read_store_manifest",
+            "StoreDataset",
+            "DatasetManifest",
+            "STORE_SCHEMA_VERSION",
             "DatasetPartWriter",
             "DatasetFragmentWriter",
             "commit_store_parts",

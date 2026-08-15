@@ -237,7 +237,9 @@ def _pad_waveforms(waveforms: Sequence[Tensor]) -> tuple[Tensor, Tensor]:
     if any(waveform.shape[0] != channels for waveform in waveforms):
         raise ValueError("prepared waveforms must share the same channel count.")
 
-    lengths = torch.tensor([waveform.shape[-1] for waveform in waveforms], dtype=torch.long)
+    lengths = torch.tensor(
+        [waveform.shape[-1] for waveform in waveforms], dtype=torch.long
+    )
     max_length = int(lengths.max().item())
     batch = waveforms[0].new_zeros((len(waveforms), channels, max_length))
     for index, waveform in enumerate(waveforms):

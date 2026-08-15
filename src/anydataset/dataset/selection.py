@@ -56,7 +56,9 @@ class IndexSelection:
         for source_index in range(len(self.universe)):
             sample_id = self.universe.sample_id(source_index)
             if sample_id in source_ids:
-                raise ValueError(f"duplicate sample_id {sample_id!r} in source universe.")
+                raise ValueError(
+                    f"duplicate sample_id {sample_id!r} in source universe."
+                )
             source_ids.add(sample_id)
             try:
                 target_index = target_positions[sample_id]

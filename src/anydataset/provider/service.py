@@ -64,6 +64,7 @@ class RemoteProvider:
             request(self.address, self.authkey, _ProviderCommand.CALL_BATCH, batch)
         )
 
+
 @dataclass(frozen=True)
 class RemoteProviderFactory:
     output: View
@@ -90,7 +91,10 @@ class RemoteFilterPredicate:
     authkey: bytes | None = field(default_factory=_default_authkey, repr=False)
 
     def __call__(self, sample: Any) -> Any:
-        return _value(request(self.address, self.authkey, _ProviderCommand.CALL, sample))
+        return _value(
+            request(self.address, self.authkey, _ProviderCommand.CALL, sample)
+        )
+
 
 @dataclass(frozen=True)
 class RemoteFilterFactory:

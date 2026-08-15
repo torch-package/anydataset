@@ -7,9 +7,8 @@ from pathlib import Path
 from typing import Any
 
 from ...cache import anydataset_home
-from ...dataset.abc import AnyDataset, MapStyleABC
-from ...store.manifest.schema import STORE_SCHEMA_VERSION
-from ...store.reader import StoreDataset, read_store_manifest
+from ...dataset.abc import MapStyleABC
+from ...store.inspection import inspect_store
 from ...types import Source, Spec
 from .generations import filter_generation_lock_path
 from .._rule import rule_cache_key, rule_identity
@@ -24,7 +23,7 @@ def filter_base(
     input_id: str | None = None,
     allow_logical: bool = False,
 ) -> FilterBase:
-    if isinstance(dataset, (AnyDataset, StoreDataset)):
+    if isinstance(dataset, MapStyleABC) and _physical_spec(dataset) is not None:
         return dataset
     if allow_logical and isinstance(dataset, MapStyleABC):
         if input_id is None and dataset_universe_id(dataset) is None:
@@ -33,19 +32,17 @@ def filter_base(
                 "without universe_id()."
             )
         return dataset
-    raise TypeError("dataset must be an AnyDataset or StoreDataset.")
+    raise TypeError(
+        "dataset must be a physical map-style dataset with a Spec, or a logical "
+        "map-style dataset with allow_logical=True."
+    )
 
 
 def filter_spec(dataset: FilterBase) -> Spec:
-    if isinstance(dataset, AnyDataset):
-        return dataset.spec
-    if isinstance(dataset, StoreDataset):
-        return Spec(
-            source=Source.STORE,
-            path=str(dataset.root),
-            split=dataset.manifest.split,
-        )
-    raise TypeError("dataset must be an AnyDataset or StoreDataset.")
+    spec = _physical_spec(dataset)
+    if spec is None:
+        raise TypeError("dataset must expose a physical Spec.")
+    return spec
 
 
 def filter_identity(
@@ -62,7 +59,8 @@ def filter_identity(
             },
             input_id,
         )
-    if not isinstance(dataset, (AnyDataset, StoreDataset)):
+    spec = _physical_spec(dataset)
+    if spec is None:
         if input_id is None:
             raise ValueError(
                 "input_id is required to identify a logical map-style dataset."
@@ -72,14 +70,13 @@ def filter_identity(
             "type": f"{type(dataset).__module__}.{type(dataset).__qualname__}",
             "input_id": input_id,
         }
-    spec = filter_spec(dataset)
     identity = {
         "kind": "physical",
         "type": f"{type(dataset).__module__}.{type(dataset).__qualname__}",
         "spec_id": spec.id,
         "spec": spec.to_dict(),
     }
-    provenance = _store_provenance(dataset, spec)
+    provenance = _store_provenance(spec)
     if provenance:
         identity["provenance"] = dict(provenance)
     selection = _store_selection(dataset)
@@ -100,36 +97,25 @@ def dataset_universe_id(dataset: object) -> str | None:
     return value
 
 
-def _store_provenance(
-    dataset: FilterBase,
-    spec: Spec,
-) -> Mapping[str, str]:
-    if isinstance(dataset, StoreDataset):
-        if dataset.manifest.schema_version != STORE_SCHEMA_VERSION:
-            raise ValueError(
-                f"Store schema_version {dataset.manifest.schema_version} is legacy "
-                "and lacks provenance. Rematerialize the store to schema_version 3 "
-                "before using it as the basis for cache-sensitive derived data."
-            )
-        return dataset.manifest.provenance
-    if isinstance(dataset, AnyDataset) and spec.source == Source.STORE:
-        return read_store_manifest(
-            spec.path,
-            legacy_policy="reject",
-        ).provenance
+def _store_provenance(spec: Spec) -> Mapping[str, str]:
+    if spec.source == Source.STORE:
+        return inspect_store(spec.path).provenance
     return {}
 
 
 def _store_selection(dataset: FilterBase) -> list[list[str]] | None:
-    if isinstance(dataset, StoreDataset):
-        views = tuple(dataset.views)
-    elif isinstance(dataset, AnyDataset) and dataset.spec.source == Source.STORE:
-        if dataset.selected_store_views is None:
-            return None
-        views = dataset.selected_store_views
-    else:
+    spec = _physical_spec(dataset)
+    if spec is None or spec.source != Source.STORE:
+        return None
+    views = getattr(dataset, "selected_store_views", None)
+    if views is None:
         return None
     return [[role.value, modality.value, view.value] for role, modality, view in views]
+
+
+def _physical_spec(dataset: object) -> Spec | None:
+    spec = getattr(dataset, "spec", None)
+    return spec if isinstance(spec, Spec) else None
 
 
 def metadata(

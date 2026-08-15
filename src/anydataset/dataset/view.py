@@ -221,12 +221,12 @@ class _SelectionIndexState:
         complete_waited = state["complete_waited"]
         if type(covered) is not int or covered < 0:
             raise TypeError("Selection index pickle coverage must be non-negative.")
-        if not isinstance(indices, tuple) or any(type(index) is not int for index in indices):
+        if not isinstance(indices, tuple) or any(
+            type(index) is not int for index in indices
+        ):
             raise TypeError("Selection index pickle indices must be integer tuples.")
         if type(complete_waited) is not bool:
-            raise TypeError(
-                "Selection index pickle complete state must be a boolean."
-            )
+            raise TypeError("Selection index pickle complete state must be a boolean.")
         self.covered = covered
         self.indices = list(indices)
         self.complete_waited = complete_waited
@@ -797,14 +797,14 @@ class _LiveSelectionView(LiveMapStyleABC):
             raise TypeError(
                 "Live selection view pickle selections and resources must be tuples."
             )
-        if not isinstance(indices, tuple) or any(type(index) is not int for index in indices):
+        if not isinstance(indices, tuple) or any(
+            type(index) is not int for index in indices
+        ):
             raise TypeError(
                 "Live selection view pickle indices must be an integer tuple."
             )
         if type(covered) is not int or covered < 0:
-            raise TypeError(
-                "Live selection view pickle coverage must be non-negative."
-            )
+            raise TypeError("Live selection view pickle coverage must be non-negative.")
         if type(sealed) is not bool or type(closed) is not bool:
             raise TypeError(
                 "Live selection view pickle lifecycle states must be boolean."
@@ -1189,10 +1189,10 @@ class _AppendOnlyProjectedSelection:
                 "Projected selection pickle universe must be a DatasetUniverse."
             )
         if type(validated) is not int or type(resolved) is not int:
-            raise TypeError(
-                "Projected selection pickle positions must be integers."
-            )
-        if not isinstance(indices, tuple) or any(type(index) is not int for index in indices):
+            raise TypeError("Projected selection pickle positions must be integers.")
+        if not isinstance(indices, tuple) or any(
+            type(index) is not int for index in indices
+        ):
             raise TypeError(
                 "Projected selection pickle indices must be an integer tuple."
             )

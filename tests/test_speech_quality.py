@@ -39,9 +39,7 @@ class FakeBatchSpeechEvaluator(FakeSpeechEvaluator):
         reference_texts,
         **decode_options,
     ):
-        self.batch_calls.append(
-            (audios, sample_rates, reference_texts, decode_options)
-        )
+        self.batch_calls.append((audios, sample_rates, reference_texts, decode_options))
         return tuple(dict(metrics) for metrics in self.metrics)
 
 

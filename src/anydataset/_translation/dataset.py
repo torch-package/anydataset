@@ -211,6 +211,7 @@ class TranslationRequestFactory:
         finally:
             close_dataset(source)
 
+
 def dataset_sealed(dataset: object) -> bool:
     value = getattr(dataset, "sealed", True)
     if type(value) is not bool:

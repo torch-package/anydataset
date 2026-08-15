@@ -14,9 +14,7 @@ def decode_pickle_state(
     kind: str,
     current_version: int,
 ) -> tuple[bool, dict[str, Any]]:
-    if not isinstance(state, dict) or any(
-        not isinstance(name, str) for name in state
-    ):
+    if not isinstance(state, dict) or any(not isinstance(name, str) for name in state):
         raise TypeError(f"Invalid {kind} pickle state.")
     values = dict(state)
     if PICKLE_SCHEMA_VERSION_FIELD not in values:

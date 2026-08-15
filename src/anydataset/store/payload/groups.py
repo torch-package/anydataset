@@ -26,7 +26,11 @@ from ..manifest.io import (
     read_samples_manifest,
     read_view_manifest,
 )
-from ..paths import payload_groups_path, samples_parquet_path, view_manifest_parquet_path
+from ..paths import (
+    payload_groups_path,
+    samples_parquet_path,
+    view_manifest_parquet_path,
+)
 
 PAYLOAD_GROUPS_VERSION = 2
 ViewRef = tuple[Role, Modality, View]
@@ -76,12 +80,14 @@ def write_payload_groups(
 ) -> Path:
     root = Path(root)
     fingerprints = {
-        _relative_path(root, samples_parquet_path(root)):
-        list(stat_fingerprint(samples_parquet_path(root).stat()))
+        _relative_path(root, samples_parquet_path(root)): list(
+            stat_fingerprint(samples_parquet_path(root).stat())
+        )
     }
     portable_fingerprints = {
-        _relative_path(root, samples_parquet_path(root)):
-        list(portable_stat_fingerprint(samples_parquet_path(root).stat()))
+        _relative_path(root, samples_parquet_path(root)): list(
+            portable_stat_fingerprint(samples_parquet_path(root).stat())
+        )
     }
     for view in views:
         path = view_manifest_parquet_path(root, view)

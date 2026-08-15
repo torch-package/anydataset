@@ -206,11 +206,7 @@ def output_shapes(output: Any) -> list[list[int]]:
     if isinstance(output, torch.Tensor):
         return [list(output.shape)]
     if isinstance(output, (list, tuple)):
-        return [
-            list(item.shape)
-            for item in output
-            if isinstance(item, torch.Tensor)
-        ]
+        return [list(item.shape) for item in output if isinstance(item, torch.Tensor)]
     raise TypeError("LongCat benchmark output must contain tensors.")
 
 

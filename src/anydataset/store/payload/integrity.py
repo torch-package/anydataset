@@ -195,11 +195,7 @@ class _ExpectedPayloads:
         )
         database.executemany(
             "INSERT INTO expected(shard, key) VALUES (?, ?)",
-            (
-                (shard, key)
-                for shard, keys in keys_by_shard.items()
-                for key in keys
-            ),
+            ((shard, key) for shard, keys in keys_by_shard.items() for key in keys),
         )
         database.commit()
         self._keys = None

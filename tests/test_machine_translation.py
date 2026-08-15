@@ -279,8 +279,8 @@ def test_branch_fixed_read_maps_decisions_without_opening_source(
 
     rule = FilterRule(
         "machine-translation-first-row",
-        lambda: lambda sample: (
-            "accept" if _text(sample, Role.SOURCE) == "one" else "reject"
+        lambda: (
+            lambda sample: "accept" if _text(sample, Role.SOURCE) == "one" else "reject"
         ),
     )
     decisions = rule.bind(
@@ -291,14 +291,18 @@ def test_branch_fixed_read_maps_decisions_without_opening_source(
     status = decisions.produce(device="cpu", write_workers=0)
     assert status.completed_samples == status.total_samples == 2
 
-    selection = FilterPipeline().append(rule).bind(
-        selection_source,
-        input_id=input_id,
-        max_new_samples=2,
-        source=DecisionSource.dataset(
-            _ParallelTextDataset,
-            catalog_id=input_id,
-        ),
+    selection = (
+        FilterPipeline()
+        .append(rule)
+        .bind(
+            selection_source,
+            input_id=input_id,
+            max_new_samples=2,
+            source=DecisionSource.dataset(
+                _ParallelTextDataset,
+                catalog_id=input_id,
+            ),
+        )
     )
     translations = _translations(tmp_path)
     source = translations.add_source("wmt19", factory)
@@ -477,9 +481,7 @@ def test_branch_passes_named_cost_and_work_metrics_to_binding_options(
         expected_samples=1,
         completed_samples=0,
     )
-    with patch(
-        "anydataset.store.binding.SampleMaterializer"
-    ) as materializer_cls:
+    with patch("anydataset.store.binding.SampleMaterializer") as materializer_cls:
         materializer_cls.return_value.status.return_value = expected
         assert source.branch(Lang.EN).status() is expected
 

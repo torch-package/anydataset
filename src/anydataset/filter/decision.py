@@ -76,9 +76,7 @@ class DecisionSource:
             if not isinstance(self.spec, Spec):
                 raise TypeError("decision source spec must be a Spec or None.")
             if self.spec.id != self.catalog_id:
-                raise ValueError(
-                    "decision source spec id must match its catalog_id."
-                )
+                raise ValueError("decision source spec id must match its catalog_id.")
 
     @classmethod
     def dataset(

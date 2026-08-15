@@ -746,9 +746,7 @@ def _validate_referenced_catalog(
         if entry.rule_key != expected_rule_key:
             raise ValueError("Decision catalog rule key does not match.")
         if entry.sample_count > max_new_samples:
-            raise ValueError(
-                "Decision catalog entry exceeds max_new_samples."
-            )
+            raise ValueError("Decision catalog entry exceeds max_new_samples.")
         generation = lease_filter_generation(_generation_path(entry))
         try:
             actual = read_json(generation.path / "rule.json")
@@ -770,7 +768,9 @@ def _validate_referenced_catalog(
                 base.get("identity_id") != entry.identity_key
                 or filter_identity_key(identity) != entry.identity_key
             ):
-                raise ValueError("Decision generation identity does not match its catalog.")
+                raise ValueError(
+                    "Decision generation identity does not match its catalog."
+                )
             expected = metadata(identity, entry.sample_count, rule)
             reason = not_ready_reason(
                 generation.path,
@@ -778,12 +778,8 @@ def _validate_referenced_catalog(
                 metrics=metrics,
             )
             if reason is not None:
-                raise ValueError(
-                    "Decision generation is not ready: " + reason
-                )
-            manifest = load_partition_manifest(
-                generation.path / "partitions.json"
-            )
+                raise ValueError("Decision generation is not ready: " + reason)
+            manifest = load_partition_manifest(generation.path / "partitions.json")
             counts = tuple(
                 sorted(
                     (partition.label, partition.count)

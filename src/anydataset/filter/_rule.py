@@ -108,7 +108,9 @@ def selection_id(
     if not input_id:
         raise ValueError("input_id must not be empty.")
     normalized = tuple(sorted(set(labels)))
-    if not normalized or any(not isinstance(label, str) or not label for label in normalized):
+    if not normalized or any(
+        not isinstance(label, str) or not label for label in normalized
+    ):
         raise ValueError("labels must contain non-empty strings.")
     payload = json.dumps(
         {

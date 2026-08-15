@@ -300,9 +300,7 @@ class ProviderServerTest(unittest.TestCase):
                 self.assertEqual(predicate("still-running"), "still-running")
 
     def test_broken_response_connection_is_isolated(self):
-        self.assertFalse(
-            _serve_connection(_EchoProvider(), _BrokenPipeConnection())
-        )
+        self.assertFalse(_serve_connection(_EchoProvider(), _BrokenPipeConnection()))
 
     def test_unsupported_command_does_not_stop_server(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -414,8 +412,7 @@ def _events(home: Path) -> list[dict[str, object]]:
     rows: list[dict[str, object]] = []
     for path in logs:
         rows.extend(
-            json.loads(line)
-            for line in path.read_text(encoding="utf-8").splitlines()
+            json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()
         )
     return rows
 

@@ -173,7 +173,9 @@ def _revision(spec: Spec) -> str:
     if revision is not None and load_revision is not None:
         load_revision = _string_option(load_revision, "revision")
         if revision != load_revision:
-            raise ValueError("Use either matching Spec.version and revision, or only one.")
+            raise ValueError(
+                "Use either matching Spec.version and revision, or only one."
+            )
     if revision is None:
         revision = load_revision if load_revision is not None else "main"
     return _string_option(revision, "revision")

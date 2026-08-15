@@ -318,16 +318,18 @@ def test_pipeline_mapping_failure_leaves_borrowed_target_open(
 ) -> None:
     monkeypatch.setenv("ANYDATASET_HOME", str(tmp_path / "home"))
     target = _CloseOnceRows(range(2))
-    bound = FilterPipeline().append(
-        FilterRule("pipeline-project-missing", _even_factory)
-    ).bind(
-        lambda: _Rows(range(2)),
-        input_id="pipeline-project-missing-input",
-        max_new_samples=2,
-        source=DecisionSource.dataset(
-            _Rows,
-            catalog_id="pipeline-project-missing-input",
-        ),
+    bound = (
+        FilterPipeline()
+        .append(FilterRule("pipeline-project-missing", _even_factory))
+        .bind(
+            lambda: _Rows(range(2)),
+            input_id="pipeline-project-missing-input",
+            max_new_samples=2,
+            source=DecisionSource.dataset(
+                _Rows,
+                catalog_id="pipeline-project-missing-input",
+            ),
+        )
     )
     universe = DatasetUniverse(target)
 

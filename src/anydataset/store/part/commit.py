@@ -125,9 +125,7 @@ def _commit_provenance(
         return {} if input_provenance is None else dict(input_provenance)
     normalized = normalize_provenance(explicit)
     if input_provenance is not None and normalized != input_provenance:
-        raise ValueError(
-            "Explicit commit provenance does not match input provenance."
-        )
+        raise ValueError("Explicit commit provenance does not match input provenance.")
     return normalized
 
 
@@ -357,6 +355,7 @@ def commit_fragment_part(
         provenance=commit_provenance,
         progress=progress,
     ) as merged:
+
         def write(root: Path) -> Path:
             _commit_roots_to_tmp(
                 root,
@@ -438,10 +437,7 @@ def store_fragments(
                     split=split,
                 )[shard_id::num_shards]
             keyed.append((key, path))
-        ordered = tuple(
-            path
-            for _key, path in sorted(keyed, key=lambda item: item[0])
-        )
+        ordered = tuple(path for _key, path in sorted(keyed, key=lambda item: item[0]))
         paths = ordered[shard_id::num_shards]
         return tuple(
             info.path
@@ -586,10 +582,7 @@ def _write_committed_view_manifests(
         return
     sample_indexes_by_ref = _sample_indexes_by_ref(root)
     for view in selected_views:
-        if (
-            repack_max_shard_samples is not None
-            or repack_max_shard_bytes is not None
-        ):
+        if repack_max_shard_samples is not None or repack_max_shard_bytes is not None:
             repack = True
             view_count, expected_view_count = _write_repacked_view_manifest(
                 root,
@@ -753,13 +746,11 @@ def _write_ordered_view_manifest(
                 current = _next_entry(entries)
             if current is None:
                 raise ValueError(
-                    f"View {view_path(view)} is missing sample_index "
-                    f"{source_index}."
+                    f"View {view_path(view)} is missing sample_index {source_index}."
                 )
             if current.sample_index != source_index:
                 raise ValueError(
-                    f"View {view_path(view)} is missing sample_index "
-                    f"{source_index}."
+                    f"View {view_path(view)} is missing sample_index {source_index}."
                 )
             writer.write(
                 ViewManifestEntry(
@@ -842,14 +833,12 @@ def _write_repacked_view_manifest(
                 current = _next_sourced_entry(entries)
             if current is None:
                 raise ValueError(
-                    f"View {view_path(view)} is missing sample_index "
-                    f"{source_index}."
+                    f"View {view_path(view)} is missing sample_index {source_index}."
                 )
             source, entry = current
             if entry.sample_index != source_index:
                 raise ValueError(
-                    f"View {view_path(view)} is missing sample_index "
-                    f"{source_index}."
+                    f"View {view_path(view)} is missing sample_index {source_index}."
                 )
             writer.write_payload(
                 sample_index,
@@ -910,9 +899,7 @@ def _merged_view_entries(
     stores: tuple[Path, ...],
     view: tuple[Role, Modality, View],
 ) -> Iterator[ViewManifestEntry]:
-    selected = tuple(
-        store for store in stores if view_ready_path(store, view).exists()
-    )
+    selected = tuple(store for store in stores if view_ready_path(store, view).exists())
     cache = ManifestParquetCache(max_open_files=max(1, len(selected)))
     try:
         entries = (
@@ -931,9 +918,7 @@ def _merged_sourced_view_entries(
     stores: tuple[Path, ...],
     view: tuple[Role, Modality, View],
 ) -> Iterator[tuple[Path, ViewManifestEntry]]:
-    selected = tuple(
-        store for store in stores if view_ready_path(store, view).exists()
-    )
+    selected = tuple(store for store in stores if view_ready_path(store, view).exists())
     cache = ManifestParquetCache(max_open_files=max(1, len(selected)))
     try:
         entries = (
@@ -1392,8 +1377,7 @@ def _fragment_validation_cached(path: Path, validation_id: str) -> bool:
     except (OSError, TypeError, ValueError):
         return False
     return (
-        record["fragment_id"] == path.name
-        and record["validation_id"] == validation_id
+        record["fragment_id"] == path.name and record["validation_id"] == validation_id
     )
 
 
@@ -1578,9 +1562,7 @@ def _copy_view_shards(
         shard = source.name
         target = view_shard_path(target_root, view, shard)
         if target.exists():
-            raise ValueError(
-                f"Duplicate view shard {shard!r} for {view_path(view)}."
-            )
+            raise ValueError(f"Duplicate view shard {shard!r} for {view_path(view)}.")
         make_directory(target.parent, parents=True, exist_ok=True)
         if copy_payloads:
             _copy_file(source, target)

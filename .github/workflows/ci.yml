@@ -1,0 +1,61 @@
+name: CI
+
+"on":
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: anydataset
+
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: anydataset
+
+      - uses: actions/checkout@v5
+        with:
+          repository: torch-package/anytrain
+          ref: ce9e81beaffc57ff2a5f18cc913b52991ff5e199
+          path: anytrain
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            anydataset/pyproject.toml
+            anytrain/pyproject.toml
+
+      - name: Upgrade pip
+        run: python -m pip install --upgrade pip
+
+      - name: Install CPU PyTorch
+        run: >-
+          python -m pip install
+          --index-url https://download.pytorch.org/whl/cpu
+          torch torchaudio
+
+      - name: Install test dependencies
+        run: |
+          python -m pip install -e ../anytrain
+          python -m pip install -e '.[dev,audio]' av
+          python -m pip check
+
+      - name: Compile Python sources
+        run: python -m compileall -q src tests examples
+
+      - name: Run release gate
+        run: python scripts/check_release.py

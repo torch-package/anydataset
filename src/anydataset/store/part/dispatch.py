@@ -17,7 +17,12 @@ from ..._io.permissions import (
     validate_permissions,
 )
 from ...permissions import WritePermissions
-from ..._runtime.progress import Progress, iter_with_progress, put_progress, watch_workers
+from ..._runtime.progress import (
+    Progress,
+    iter_with_progress,
+    put_progress,
+    watch_workers,
+)
 from ..._io.atomic import validate_empty_target
 from ..._runtime.parallel import (
     DeviceWorker,
