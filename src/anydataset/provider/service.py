@@ -125,7 +125,7 @@ class ProviderServer:
     device: str
     authkey: bytes | None = field(default_factory=_default_authkey, repr=False)
     start_method: StartMethod = "spawn"
-    startup_timeout: float | None = 120.0
+    startup_timeout: float | None = 1200.0
     shutdown_timeout: float = 10.0
     _process: BaseProcess | None = field(default=None, init=False, repr=False)
 

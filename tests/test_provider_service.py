@@ -124,6 +124,15 @@ class ProviderServerTest(unittest.TestCase):
                         **kwargs,
                     )
 
+    def test_default_startup_timeout_allows_slow_provider_loading(self):
+        server = ProviderServer(
+            address="unused.sock",
+            provider_factory=_echo_provider,
+            device="cpu",
+        )
+
+        self.assertEqual(server.startup_timeout, 20 * 60)
+
     def test_start_failure_clears_process_handle(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             address = Path(tmpdir) / "provider.sock"
