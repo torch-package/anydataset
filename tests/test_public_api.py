@@ -214,6 +214,7 @@ def test_dataset_public_api_boundary() -> None:
             "FieldRef",
             "IterableAnyDataset",
             "IndexSelection",
+            "IncrementalSelection",
             "IndexIdentity",
             "LoadingPlan",
             "LiveMapStyleABC",

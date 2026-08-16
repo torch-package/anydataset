@@ -241,6 +241,13 @@ source is sealed and all committed segments have decisions.
 The live selection view returned by incremental readers composes multiple
 selections without blocking `len()` and publishes only their common resolved
 universe prefix, so returned indexes are append-only.
+An `IncrementalSelection` exposes a non-blocking `resolved_length()` for its
+append-only index prefix. A single live incremental selection delegates that
+count and its `selected_index()` mapping directly; selections without this
+capability and intersections of multiple selections retain the shared
+incremental scan. Opening a large terminal decision selection therefore does
+not rescan every covered universe row, while a lineage selection whose full
+length waits for sealing remains non-blocking.
 A READ binding's `open_live()` projects an upstream fixed
 or live selection onto a growing one-to-one materialized universe with
 incremental `sample_id` validation. A downstream `DecisionView` unwraps that

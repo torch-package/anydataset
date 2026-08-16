@@ -213,6 +213,29 @@ class _CountingSelection:
         return rebase_selection(self, universe)
 
 
+class _IndexedCountingSelection(_CountingSelection):
+    def __init__(
+        self,
+        universe: DatasetUniverse,
+        decisions: Sequence[bool],
+    ) -> None:
+        super().__init__(universe, decisions)
+        self._indices = tuple(
+            index for index, selected in enumerate(self._decisions) if selected
+        )
+        self.selected_index_calls = 0
+
+    def selected_index(self, position: int) -> int:
+        self.selected_index_calls += 1
+        return self._indices[position]
+
+    def __len__(self) -> int:
+        return len(self._indices)
+
+    def resolved_length(self) -> int:
+        return len(self)
+
+
 def _value(sample: Sample) -> int:
     return sample[Role.DEFAULT, Modality.AUDIO].views[AudioView.WAVEFORM]
 
@@ -401,6 +424,27 @@ def test_live_selection_reuses_cached_prefix_for_scalar_and_batch_reads() -> Non
 
     assert live.selected_index(-1) == 3
     assert dataset.length_calls > after_open
+
+
+def test_live_single_selection_delegates_index_without_universe_scan() -> None:
+    count = 4096
+    dataset = _CountingDataset(
+        tuple(range(count)),
+        tuple(f"sample-{index}" for index in range(count)),
+    )
+    universe = DatasetUniverse(dataset)
+    selected = _IndexedCountingSelection(
+        universe,
+        tuple(index % 2 == 0 for index in range(count)),
+    )
+
+    live = _LiveSelectionView(universe, (selected,), resources=(universe, selected))
+
+    assert selected.contains_calls == 0
+    assert len(live) == count // 2
+    assert live.__getitems__((0, count // 2 - 1)) == [dataset[0], dataset[count - 2]]
+    assert selected.contains_calls == 0
+    assert selected.selected_index_calls == 2
 
 
 def test_append_only_projection_reuses_incremental_selected_index_mapping() -> None:

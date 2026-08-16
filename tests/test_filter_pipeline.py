@@ -207,6 +207,38 @@ def test_pipeline_opens_metrics_catalog_with_bound_input_and_window(
         assert [_value(sample) for sample in selected] == [0, 2, 4]
 
 
+def test_pipeline_opens_live_selection_over_committed_decisions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ANYDATASET_HOME", str(tmp_path / "home"))
+    rule = FilterRule("pipeline-live", _even_factory)
+    _produce_all(
+        rule.bind(
+            dataset_factory=lambda: _Rows(range(6)),
+            input_id="pipeline-live-input",
+            max_new_samples=2,
+        )
+    )
+
+    selected = (
+        FilterPipeline()
+        .append(rule)
+        .open_live(
+            dataset_factory=lambda: _Rows(range(6)),
+            input_id="pipeline-live-input",
+            max_new_samples=2,
+            timeout=1.0,
+            poll_interval=0.01,
+        )
+    )
+    try:
+        assert [_value(sample) for sample in selected] == [0, 2, 4]
+        assert selected.sealed
+    finally:
+        selected.close()
+
+
 def test_pipeline_maps_committed_intersection_without_source_reads(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

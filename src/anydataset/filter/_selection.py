@@ -227,6 +227,9 @@ class _DecisionSelection:
     def __len__(self) -> int:
         return len(self._index)
 
+    def resolved_length(self) -> int:
+        return len(self)
+
     def rebase(self, universe: DatasetUniverse) -> Selection:
         return rebase_selection(self, universe)
 
@@ -276,6 +279,9 @@ class _CompleteGenerationSelection:
     def __len__(self) -> int:
         self._ensure_open()
         return bisect_left(self._index, self._covered())
+
+    def resolved_length(self) -> int:
+        return len(self)
 
     def rebase(self, universe: DatasetUniverse) -> Selection:
         return rebase_selection(self, universe)
@@ -469,6 +475,9 @@ class _ReferencedDecisionSelection:
         if self._follow:
             self._refresh()
         return len(self._index)
+
+    def resolved_length(self) -> int:
+        return len(self)
 
     def rebase(self, universe: DatasetUniverse) -> Selection:
         return rebase_selection(self, universe)
@@ -709,6 +718,9 @@ class _LiveDecisionSelection:
         self._ensure_open()
         self._refresh()
         return len(self._index)
+
+    def resolved_length(self) -> int:
+        return len(self)
 
     def rebase(self, universe: DatasetUniverse) -> Selection:
         return rebase_selection(self, universe)

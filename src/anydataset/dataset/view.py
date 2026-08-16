@@ -202,6 +202,15 @@ class Selection(Protocol):
     def rebase(self, universe: DatasetUniverse) -> Selection: ...
 
 
+@runtime_checkable
+class IncrementalSelection(Selection, Protocol):
+    """Selection with a non-blocking append-only resolved index prefix."""
+
+    def resolved_length(self) -> int:
+        """Return the number of currently indexable selected positions."""
+        ...
+
+
 class _SelectionIndexState:
     __slots__ = ("complete_waited", "covered", "indices", "lock", "pid")
 
@@ -882,25 +891,30 @@ class _LiveSelectionView(LiveMapStyleABC):
             if self._sealed or self._closed:
                 return
             sample_count = len(self.universe)
+            direct = self._direct_selection()
             if not self.selections:
                 self._covered = sample_count
-            while self._covered < sample_count:
-                position = self._covered
-                states = tuple(
-                    selection.contains(position) for selection in self.selections
-                )
-                if any(state is None for state in states):
-                    break
-                if all(states):
-                    self._indices.append(position)
-                self._covered += 1
+            elif direct is not None:
+                self._covered = direct.resolved_length()
+            else:
+                while self._covered < sample_count:
+                    position = self._covered
+                    states = tuple(
+                        selection.contains(position) for selection in self.selections
+                    )
+                    if any(state is None for state in states):
+                        break
+                    if all(states):
+                        self._indices.append(position)
+                    self._covered += 1
+            coverage_complete = direct is not None or self._covered == sample_count
             self._sealed = (
                 _sealed(self.universe.dataset, "live selection universe")
                 and all(
                     _sealed(selection, "live selection")
                     for selection in self.selections
                 )
-                and self._covered == len(self.universe)
+                and coverage_complete
             )
 
     def _refresh_impl(self) -> None:
@@ -912,6 +926,9 @@ class _LiveSelectionView(LiveMapStyleABC):
         self._refresh()
         if not self.selections:
             return True
+        direct = self._direct_selection()
+        if direct is not None:
+            return direct.contains(position)
         if position >= self._covered:
             return None
         offset = bisect_left(self._indices, position)
@@ -1008,6 +1025,9 @@ class _LiveSelectionView(LiveMapStyleABC):
             raise IndexError("live selection index out of range")
         if not self.selections:
             return logical
+        direct = self._direct_selection()
+        if direct is not None:
+            return direct.selected_index(logical)
         return self._indices[logical]
 
     def universe_index(self, logical_index: int) -> int:
@@ -1019,14 +1039,18 @@ class _LiveSelectionView(LiveMapStyleABC):
         self._refresh()
         if not self.selections:
             return tuple(range(len(self.universe)))
+        direct = self._direct_selection()
+        if direct is not None:
+            return tuple(
+                direct.selected_index(position)
+                for position in range(self._visible_count())
+            )
         return tuple(self._indices)
 
     def __len__(self) -> int:
         self._ensure_open()
         self._refresh()
-        if not self.selections:
-            return len(self.universe)
-        return len(self._indices)
+        return self._visible_count()
 
     def __getitem__(self, index: int) -> Sample:
         return self.universe[self.universe_index(index)]
@@ -1053,11 +1077,33 @@ class _LiveSelectionView(LiveMapStyleABC):
             logical = index + visible if index < 0 else index
             if logical < 0 or logical >= visible:
                 raise IndexError("live selection index out of range")
-            result.append(logical if not self.selections else self._indices[logical])
+            if not self.selections:
+                result.append(logical)
+            elif (direct := self._direct_selection()) is not None:
+                result.append(direct.selected_index(logical))
+            else:
+                result.append(self._indices[logical])
         return tuple(result)
 
     def _visible_count(self) -> int:
-        return self._covered if not self.selections else len(self._indices)
+        if not self.selections or self._direct_selection() is not None:
+            return self._covered
+        return len(self._indices)
+
+    def resolved_length(self) -> int:
+        """Return the current append-only selected prefix without waiting."""
+
+        self._ensure_open()
+        self._refresh()
+        return self._visible_count()
+
+    def _direct_selection(self) -> IncrementalSelection | None:
+        if len(self.selections) != 1:
+            return None
+        selection = self.selections[0]
+        if isinstance(selection, IncrementalSelection):
+            return selection
+        return None
 
     def sample_id(self, index: int) -> str:
         return self.universe.sample_id(self.universe_index(index))
@@ -1334,6 +1380,12 @@ class _AppendOnlyProjectedSelection:
         self.wait_complete()
         return len(self._indices)
 
+    def resolved_length(self) -> int:
+        """Return the currently resolved projected selection prefix."""
+
+        self._refresh()
+        return len(self._indices)
+
     def rebase(self, universe: DatasetUniverse) -> Selection:
         if universe is self.universe:
             return self
@@ -1361,6 +1413,10 @@ def _cached_selected_index(
         logical += _cached_selected_length(selection, state)
     if logical < 0:
         raise IndexError("selection index out of range")
+    state.ensure_current_process()
+    with state.lock:
+        if logical < len(state.indices):
+            return state.indices[logical]
     _fill_cached_selection(selection, state, logical + 1)
     if logical >= len(state.indices):
         raise IndexError("selection index out of range")

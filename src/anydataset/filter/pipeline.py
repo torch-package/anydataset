@@ -140,6 +140,23 @@ class FilterPipeline:
             max_new_samples=max_new_samples,
         ).open()
 
+    def open_live(
+        self,
+        *,
+        dataset_factory: Callable[[], Any],
+        input_id: str | None = None,
+        max_new_samples: int = 100_000,
+        timeout: float | None = None,
+        poll_interval: float = 0.1,
+    ) -> MapStyleABC:
+        """Open a growing source and decision intersection."""
+
+        return self.bind(
+            dataset_factory,
+            input_id=input_id,
+            max_new_samples=max_new_samples,
+        ).open_live(timeout=timeout, poll_interval=poll_interval)
+
 
 @dataclass(frozen=True)
 class BoundFilterPipeline:
@@ -184,6 +201,34 @@ class BoundFilterPipeline:
                     metrics=stage.metrics,
                     max_new_samples=self.max_new_samples,
                 ).open()
+            return dataset
+        except BaseException:
+            _close(dataset)
+            raise
+
+    def open_live(
+        self,
+        *,
+        timeout: float | None = None,
+        poll_interval: float = 0.1,
+    ) -> MapStyleABC:
+        """Open every stage over one growing map-style dataset."""
+
+        dataset = self.dataset_factory()
+        if not isinstance(dataset, MapStyleABC):
+            raise TypeError("filter pipeline requires a map-style dataset.")
+        try:
+            for stage in self.pipeline.stages:
+                dataset = stage.rule.bind(
+                    dataset_factory=_OpenedDatasetFactory(dataset),
+                    labels=stage.labels,
+                    input_id=self.input_id,
+                    metrics=stage.metrics,
+                    max_new_samples=self.max_new_samples,
+                ).open_live(
+                    timeout=timeout,
+                    poll_interval=poll_interval,
+                )
             return dataset
         except BaseException:
             _close(dataset)

@@ -33,6 +33,7 @@ from .universe import (
 )
 from .view import (
     DecisionSet,
+    IncrementalSelection,
     Selection,
     SelectionView,
     StaticSelection,
@@ -53,6 +54,7 @@ __all__ = [
     "FieldRef",
     "IterableAnyDataset",
     "IndexSelection",
+    "IncrementalSelection",
     "IndexIdentity",
     "LoadingPlan",
     "LiveMapStyleABC",
