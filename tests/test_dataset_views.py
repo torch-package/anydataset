@@ -408,6 +408,70 @@ def test_live_projection_rejects_sample_lineage_reordering() -> None:
         _LiveSelectionView.projected(selected, target)
 
 
+def test_prefix_projection_validates_only_selected_rows_when_read() -> None:
+    source_dataset = _BatchCountingDataset(
+        (10, 20, 30, 40),
+        ("a", "b", "c", "d"),
+    )
+    target_dataset = _BatchCountingDataset(
+        (100, 200, 300),
+        ("a", "b", "c"),
+    )
+    source = DatasetUniverse(source_dataset)
+    target = DatasetUniverse(target_dataset)
+    selected = DecisionSet(source, (True, False, True, True)).select(True)
+
+    projected = SelectionView(source, (selected,)).project_prefix(target)
+
+    assert len(projected) == 2
+    assert source_dataset.scalar_identity_calls == 0
+    assert target_dataset.scalar_identity_calls == 0
+    assert _value(projected[1]) == 300
+    assert source_dataset.scalar_identity_calls == 1
+    assert target_dataset.scalar_identity_calls == 1
+    assert projected.sample_id(0) == "a"
+    assert source_dataset.scalar_identity_calls == 2
+    assert target_dataset.scalar_identity_calls == 3
+
+
+def test_prefix_projection_reports_accessed_lineage_mismatch() -> None:
+    source = DatasetUniverse(_Dataset((10, 20), ("a", "b")))
+    target = DatasetUniverse(_Dataset((100, 200), ("a", "replacement")))
+    selected = DecisionSet(source, (False, True)).select(True)
+    projected = SelectionView(source, (selected,)).project_prefix(target)
+
+    assert len(projected) == 1
+    with pytest.raises(ValueError, match="sample_id order changed at position 1"):
+        projected[0]
+
+
+def test_prefix_projection_can_trust_external_lineage_contract() -> None:
+    source_dataset = _BatchCountingDataset((10, 20), ("a", "b"))
+    target_dataset = _BatchCountingDataset((100, 200), ("a", "replacement"))
+    source = DatasetUniverse(source_dataset)
+    target = DatasetUniverse(target_dataset)
+    selected = DecisionSet(source, (False, True)).select(True)
+
+    projected = SelectionView(source, (selected,)).project_prefix(
+        target,
+        validate=False,
+    )
+
+    assert len(projected) == 1
+    assert _value(projected[0]) == 200
+    assert source_dataset.scalar_identity_calls == 0
+    assert target_dataset.scalar_identity_calls == 0
+
+
+def test_prefix_projection_rejects_longer_target() -> None:
+    source = DatasetUniverse(_Dataset((10,), ("a",)))
+    target = DatasetUniverse(_Dataset((100, 200), ("a", "b")))
+    selected = DecisionSet(source, (True,)).select(True)
+
+    with pytest.raises(ValueError, match="cannot be longer"):
+        SelectionView(source, (selected,)).project_prefix(target)
+
+
 def test_live_selection_reuses_cached_prefix_for_scalar_and_batch_reads() -> None:
     dataset = _CountingDataset((10, 20, 30, 40), ("a", "b", "c", "d"))
     universe = DatasetUniverse(dataset)

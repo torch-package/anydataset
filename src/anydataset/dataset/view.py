@@ -417,6 +417,65 @@ class _LineageSelection:
 
 
 @dataclass(frozen=True)
+class _PrefixProjectionSelection:
+    """Apply source decisions by position over one aligned target prefix."""
+
+    source: Selection
+    universe: DatasetUniverse
+    validate: bool
+    _index_state: _SelectionIndexState = field(
+        default_factory=_SelectionIndexState,
+        init=False,
+        repr=False,
+        compare=False,
+    )
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.source, Selection):
+            raise TypeError("source must implement the Selection protocol.")
+        if not isinstance(self.universe, DatasetUniverse):
+            raise TypeError("universe must be a DatasetUniverse.")
+        if type(self.validate) is not bool:
+            raise TypeError("validate must be a boolean.")
+        if len(self.universe) > len(self.source.universe):
+            raise ValueError(
+                "prefix projection target cannot be longer than its source universe."
+            )
+
+    def contains(self, universe_index: int) -> bool | None:
+        position = _position(universe_index, len(self.universe))
+        return self.source.contains(position)
+
+    def selected_index(self, position: int) -> int:
+        universe_index = _cached_selected_index(self, self._index_state, position)
+        if self.validate:
+            source_id = self.source.universe.sample_id(universe_index)
+            target_id = self.universe.sample_id(universe_index)
+            if source_id != target_id:
+                raise ValueError(
+                    "prefix projection sample_id order changed at position "
+                    f"{universe_index}: {source_id!r} != {target_id!r}."
+                )
+        return universe_index
+
+    def __len__(self) -> int:
+        return _cached_selected_length(self, self._index_state)
+
+    def rebase(self, universe: DatasetUniverse) -> Selection:
+        return rebase_selection(self, universe)
+
+    def wait_decision(self, universe_index: int) -> bool:
+        position = _position(universe_index, len(self.universe))
+        wait = getattr(self.source, "wait_decision", None)
+        if not callable(wait):
+            state = self.source.contains(position)
+            if state is None:
+                raise UnknownDecisionError(position)
+            return state
+        return bool(wait(position))
+
+
+@dataclass(frozen=True)
 class _BorrowedSelection:
     """Delegate selection behavior without claiming ownership of its source."""
 
@@ -688,6 +747,29 @@ class SelectionView(MapStyleABC):
             universe,
             tuple(
                 _BorrowedSelection(project_selection(selection, universe))
+                for selection in self.selections
+            ),
+            (self,),
+        )
+
+    def project_prefix(
+        self,
+        universe: DatasetUniverse,
+        *,
+        validate: bool = True,
+    ) -> SelectionView:
+        """Project onto an aligned target prefix, validating rows when read."""
+
+        if not isinstance(universe, DatasetUniverse):
+            raise TypeError("universe must be a DatasetUniverse.")
+        if type(validate) is not bool:
+            raise TypeError("validate must be a boolean.")
+        return SelectionView(
+            universe,
+            tuple(
+                _BorrowedSelection(
+                    _PrefixProjectionSelection(selection, universe, validate)
+                )
                 for selection in self.selections
             ),
             (self,),
