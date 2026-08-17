@@ -33,7 +33,9 @@ class StoreSource:
         unsafe_pickle_payloads = spec.load_options.get("unsafe_pickle_payloads", False)
         file_mode = spec.load_options.get("file_mode", "bytes")
         if type(unsafe_pickle_payloads) is not bool:
-            raise TypeError("store unsafe_pickle_payloads load option must be a boolean.")
+            raise TypeError(
+                "store unsafe_pickle_payloads load option must be a boolean."
+            )
         dataset = read_store_dataset(
             spec.path,
             views=self.views,

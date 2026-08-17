@@ -28,7 +28,7 @@ class _Dataset(MapStyleABC):
         global_offset: int = 0,
     ) -> None:
         self.values = tuple(values)
-        self.sample_ids = tuple(sample_ids)
+        self._sample_ids = tuple(sample_ids)
         self.global_offset = global_offset
 
     def __len__(self) -> int:
@@ -42,7 +42,7 @@ class _Dataset(MapStyleABC):
         }
 
     def sample_id(self, index: int) -> str:
-        return self.sample_ids[index]
+        return self._sample_ids[index]
 
     def global_index(self, index: int) -> int:
         return self.global_offset + index
@@ -66,6 +66,33 @@ class _Dataset(MapStyleABC):
         yield from groups
 
 
+class _CountingDataset(_Dataset):
+    def __init__(self, values: Sequence[int], sample_ids: Sequence[str]) -> None:
+        super().__init__(values, sample_ids)
+        self.length_calls = 0
+        self.sealed = False
+
+    def __len__(self) -> int:
+        self.length_calls += 1
+        return super().__len__()
+
+
+class _BatchCountingDataset(_CountingDataset):
+    def __init__(self, values: Sequence[int], sample_ids: Sequence[str]) -> None:
+        super().__init__(values, sample_ids)
+        self.scalar_identity_calls = 0
+        self.identity_batches: list[tuple[int, ...]] = []
+
+    def sample_id(self, index: int) -> str:
+        self.scalar_identity_calls += 1
+        return super().sample_id(index)
+
+    def sample_ids(self, indexes: Sequence[int]) -> tuple[str, ...]:
+        positions = tuple(indexes)
+        self.identity_batches.append(positions)
+        return tuple(self._sample_ids[index] for index in positions)
+
+
 class _ClosableDataset(_Dataset):
     def __init__(self, values: Sequence[int], sample_ids: Sequence[str]) -> None:
         super().__init__(values, sample_ids)
@@ -81,7 +108,9 @@ class _ContextDataset(_ClosableDataset):
     def __init__(self, values: Sequence[int], sample_ids: Sequence[str]) -> None:
         super().__init__(values, sample_ids)
         self.exit_calls: list[
-            tuple[type[BaseException] | None, BaseException | None, TracebackType | None]
+            tuple[
+                type[BaseException] | None, BaseException | None, TracebackType | None
+            ]
         ] = []
 
     def __enter__(self) -> _ContextDataset:
@@ -184,6 +213,29 @@ class _CountingSelection:
         return rebase_selection(self, universe)
 
 
+class _IndexedCountingSelection(_CountingSelection):
+    def __init__(
+        self,
+        universe: DatasetUniverse,
+        decisions: Sequence[bool],
+    ) -> None:
+        super().__init__(universe, decisions)
+        self._indices = tuple(
+            index for index, selected in enumerate(self._decisions) if selected
+        )
+        self.selected_index_calls = 0
+
+    def selected_index(self, position: int) -> int:
+        self.selected_index_calls += 1
+        return self._indices[position]
+
+    def __len__(self) -> int:
+        return len(self._indices)
+
+    def resolved_length(self) -> int:
+        return len(self)
+
+
 def _value(sample: Sample) -> int:
     return sample[Role.DEFAULT, Modality.AUDIO].views[AudioView.WAVEFORM]
 
@@ -221,6 +273,50 @@ def test_universe_delegates_payload_identity_cost_and_shuffle() -> None:
             rank=0,
         )
     ) == ((2, 3), (0, 1))
+
+
+def test_universe_batch_reads_positive_indexes_without_length_refresh() -> None:
+    dataset = _CountingDataset((10, 20, 30), ("a", "b", "c"))
+    universe = DatasetUniverse(dataset)
+
+    values = universe.__getitems__((2, 0, 2))
+    assert [_value(sample) for sample in values] == [30, 10, 30]
+    assert dataset.length_calls == 0
+
+    values = universe.__getitems__((-1, 0))
+    assert [_value(sample) for sample in values] == [30, 10]
+    assert dataset.length_calls == 1
+
+    with pytest.raises(IndexError):
+        universe.__getitems__((3,))
+
+
+def test_universe_batch_identity_uses_optional_protocol_and_scalar_fallback() -> None:
+    batched = _BatchCountingDataset((10, 20, 30), ("a", "b", "c"))
+    universe = DatasetUniverse(batched)
+
+    assert universe.sample_ids((2, 0, 2)) == ("c", "a", "c")
+    assert batched.length_calls == 0
+    assert batched.identity_batches == [(2, 0, 2)]
+    assert batched.scalar_identity_calls == 0
+
+    scalar = DatasetUniverse(_Dataset((10, 20), ("a", "b")))
+    assert scalar.sample_ids((1, 0, 1)) == ("b", "a", "b")
+
+
+def test_fixed_and_live_selection_batch_identity_remaps_once() -> None:
+    dataset = _BatchCountingDataset((10, 20, 30, 40), ("a", "b", "c", "d"))
+    universe = DatasetUniverse(dataset)
+    selected = DecisionSet(universe, (True, False, True, True)).select(True)
+    fixed = SelectionView(universe, (selected,))
+    live = _LiveSelectionView(universe, (selected,), resources=(universe, selected))
+
+    assert fixed.sample_ids((1, 0, 1)) == ("c", "a", "c")
+    after_open = dataset.length_calls
+    assert live.sample_ids((1, 0, 1)) == ("c", "a", "c")
+    assert dataset.length_calls == after_open
+    assert dataset.identity_batches[-2:] == [(2, 0, 2), (2, 0, 2)]
+    assert dataset.scalar_identity_calls == 0
 
 
 def test_universe_context_exit_and_close_share_one_ownership_claim() -> None:
@@ -310,6 +406,109 @@ def test_live_projection_rejects_sample_lineage_reordering() -> None:
 
     with pytest.raises(ValueError, match="sample_id order changed"):
         _LiveSelectionView.projected(selected, target)
+
+
+def test_prefix_projection_validates_only_selected_rows_when_read() -> None:
+    source_dataset = _BatchCountingDataset(
+        (10, 20, 30, 40),
+        ("a", "b", "c", "d"),
+    )
+    target_dataset = _BatchCountingDataset(
+        (100, 200, 300),
+        ("a", "b", "c"),
+    )
+    source = DatasetUniverse(source_dataset)
+    target = DatasetUniverse(target_dataset)
+    selected = DecisionSet(source, (True, False, True, True)).select(True)
+
+    projected = SelectionView(source, (selected,)).project_prefix(target)
+
+    assert len(projected) == 2
+    assert source_dataset.scalar_identity_calls == 0
+    assert target_dataset.scalar_identity_calls == 0
+    assert _value(projected[1]) == 300
+    assert source_dataset.scalar_identity_calls == 1
+    assert target_dataset.scalar_identity_calls == 1
+    assert projected.sample_id(0) == "a"
+    assert source_dataset.scalar_identity_calls == 2
+    assert target_dataset.scalar_identity_calls == 3
+
+
+def test_prefix_projection_reports_accessed_lineage_mismatch() -> None:
+    source = DatasetUniverse(_Dataset((10, 20), ("a", "b")))
+    target = DatasetUniverse(_Dataset((100, 200), ("a", "replacement")))
+    selected = DecisionSet(source, (False, True)).select(True)
+    projected = SelectionView(source, (selected,)).project_prefix(target)
+
+    assert len(projected) == 1
+    with pytest.raises(ValueError, match="sample_id order changed at position 1"):
+        projected[0]
+
+
+def test_prefix_projection_can_trust_external_lineage_contract() -> None:
+    source_dataset = _BatchCountingDataset((10, 20), ("a", "b"))
+    target_dataset = _BatchCountingDataset((100, 200), ("a", "replacement"))
+    source = DatasetUniverse(source_dataset)
+    target = DatasetUniverse(target_dataset)
+    selected = DecisionSet(source, (False, True)).select(True)
+
+    projected = SelectionView(source, (selected,)).project_prefix(
+        target,
+        validate=False,
+    )
+
+    assert len(projected) == 1
+    assert _value(projected[0]) == 200
+    assert source_dataset.scalar_identity_calls == 0
+    assert target_dataset.scalar_identity_calls == 0
+
+
+def test_prefix_projection_rejects_longer_target() -> None:
+    source = DatasetUniverse(_Dataset((10,), ("a",)))
+    target = DatasetUniverse(_Dataset((100, 200), ("a", "b")))
+    selected = DecisionSet(source, (True,)).select(True)
+
+    with pytest.raises(ValueError, match="cannot be longer"):
+        SelectionView(source, (selected,)).project_prefix(target)
+
+
+def test_live_selection_reuses_cached_prefix_for_scalar_and_batch_reads() -> None:
+    dataset = _CountingDataset((10, 20, 30, 40), ("a", "b", "c", "d"))
+    universe = DatasetUniverse(dataset)
+    selected = DecisionSet(universe, (True, False, True, True)).select(True)
+    live = _LiveSelectionView(universe, (selected,), resources=(universe, selected))
+
+    after_open = dataset.length_calls
+    assert live.selected_index(1) == 2
+    assert dataset.length_calls == after_open
+
+    values = live.__getitems__((1, 0, 1))
+    assert [_value(sample) for sample in values] == [30, 10, 30]
+    assert dataset.length_calls == after_open
+
+    assert live.selected_index(-1) == 3
+    assert dataset.length_calls > after_open
+
+
+def test_live_single_selection_delegates_index_without_universe_scan() -> None:
+    count = 4096
+    dataset = _CountingDataset(
+        tuple(range(count)),
+        tuple(f"sample-{index}" for index in range(count)),
+    )
+    universe = DatasetUniverse(dataset)
+    selected = _IndexedCountingSelection(
+        universe,
+        tuple(index % 2 == 0 for index in range(count)),
+    )
+
+    live = _LiveSelectionView(universe, (selected,), resources=(universe, selected))
+
+    assert selected.contains_calls == 0
+    assert len(live) == count // 2
+    assert live.__getitems__((0, count // 2 - 1)) == [dataset[0], dataset[count - 2]]
+    assert selected.contains_calls == 0
+    assert selected.selected_index_calls == 2
 
 
 def test_append_only_projection_reuses_incremental_selected_index_mapping() -> None:

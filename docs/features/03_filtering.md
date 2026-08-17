@@ -17,6 +17,19 @@
 `name` 是显示名称，也参与 identity。模型、阈值、解析或预处理语义变化时，调用方必须
 更新 `rule_id`、`version` 或 `content_id`；库不会从 Python callable 自动推断变化。
 
+当 filter 的结果要成为下游 materializer 的物理输入时，bind 时提供稳定的上游
+`input_id`，再使用 `DecisionView.selection_id`。该 ID 稳定组合上游 input、rule identity
+和 terminal labels，不依赖 factory `repr`：
+
+```python
+decisions = quality_rule.bind(
+    dataset_factory=translated_text_factory,
+    input_id="translated-text-v3",
+    labels="accept",
+)
+speech_input_id = decisions.selection_id
+```
+
 ## 阻塞入口
 
 普通离线训练集可以直接使用 `apply()`：
@@ -76,10 +89,54 @@ pending 数量直接相减得到。增长 source 在 status 返回后仍可能�
 dataset 层统一的 `LiveMapStyleABC`，支持 `sealed`、`wait_until(count, timeout=...)`
 和 `close()`，同时跟随 source segment 与 decision publication。
 
+一对一物化数据已经具备完整 payload、但原 source cache 只读时，用稳定的
+`DecisionSource` 直接定位已提交 decision catalog，再把 decision index 映射到物化
+universe：
+
+```python
+from anydataset.dataset import DatasetUniverse
+from anydataset.filter import DecisionSource
+
+
+decisions = quality_rule.bind(
+    dataset_factory=source_factory,
+    input_id=source_spec.id,
+    source=DecisionSource.dataset(
+        SourceDataset,
+        catalog_id=source_spec.id,
+        spec=source_spec,
+    ),
+)
+selected = decisions.map_selection(
+    DatasetUniverse(translated),
+    follow=False,
+)
+```
+
+这条路径不构造 `dataset_factory`，因此不会触发原 source 的 prepare、cache lock 或其他
+副作用；读取只涉及已有 decision catalog、generation 元数据和已有 `.lease` 上的只读共享
+锁。target 必须是与 decision source 按物理位置一对一对齐的 dense prefix。fixed mapping
+冻结打开时的 catalog，超过 decision coverage 的 target 后缀不选中；最后一个 decision
+window 可以只使用其中一部分。live mapping 同时跟随 target 和 decision catalog，尚未覆盖
+的位置保持 unresolved，后续 producer 提交后才追加到可见 index。
+
+传入不可变 `spec` 后，reader 还可以复用相同 dataset type、Spec 和 rule identity 下已经
+完整发布的标准 filter generation。新式 decision catalog 存在时始终优先使用它；不存在时，
+完整 generation 作为单个只读 index map 使用。该兼容路径不创建 decision catalog、不迁移
+文件，也不构造 source。
+
+多规则使用 `pipeline.bind(..., source=...).map_selection(universe, follow=...)`，所有 stage
+都映射到同一个完整 target universe 后求交集。绑定后的 pipeline 可直接交给 materialized
+reader；materializer 只认识通用的可选 index map，不包含数据集或 filter 专属分支。
+当多个 pipeline 来自不同 catalog（例如原始 source 与后续 waveform）时，用
+`BoundSelection(target_factory, pipelines)` 把它们映射到同一个 target universe 后求交集。
+materialized binding 的 `segment_catalog_id()` 可在不打开 store 的情况下构造
+`DecisionSource.segment_catalog(...)`，因此后处理决策也不需要回读上游 source。
+
 如果 factory 返回上游 `SelectionView`，producer 会解开它并扫描完整 universe；最终
 reader 再把上游 selection 与本规则 selection 有序相交。因此上游 label 不改变本规则
-覆盖范围和 identity。跨一对一 transform 的 selection 通过稳定 `sample_id` 校验并投影，
-不使用局部 dense index 作为 lineage。
+覆盖范围和 identity。把同一 decisions 映射到物化输出时依赖物化协议保证的一对一顺序，
+不对任意 transform 猜测或重建 lineage。
 
 ## 多规则组合
 
@@ -105,6 +162,8 @@ with pipeline.open(
 `input_id` 和 `max_new_samples` 是整个 pipeline 的共享 catalog contract，也必须与生产时一致。
 这些参数只用于读取已发布 decisions，`FilterPipeline.open()` 不会调用 predicate 或生产缺失
 的 decisions。需要生产时分别保留各 stage 的 `DecisionView`，按相同 contract 调用 `produce()`。
+pipeline 的最终交集成为下游物化输入时，使用 `BoundFilterPipeline.selection_id`；它按 stage
+顺序稳定折叠每条 rule identity 与 labels，workspace 不需要读取私有 stage 字段自行拼接。
 
 ## Metrics 审计
 
@@ -165,6 +224,8 @@ lock，不控制 predicate/provider 自行创建的文件或 structured runtime 
 完整 universe identity 与 rule identity 一起决定 cache。application-owned logical dataset
 没有 `universe_id()` 时必须传非空 `input_id`，且在内容、顺序或 `sample_id` 集合变化时更新。
 selection labels、选中数量与上游 filter generation 不进入 identity。
+这是 decision cache identity；当 selection 成为下游物化输入时，必须改用上述
+`DecisionView.selection_id`。
 
 ## Batch、多设备与进程
 

@@ -74,9 +74,7 @@ def test_patch_item_metadata_updates_skips_and_serializes_summary(
         "skipped": 1,
         "mismatched": 0,
     }
-    audio = tuple(read_samples_manifest(store))[0].item(
-        (Role.DEFAULT, Modality.AUDIO)
-    )
+    audio = tuple(read_samples_manifest(store))[0].item((Role.DEFAULT, Modality.AUDIO))
     assert audio is not None
     assert audio[1][AudioMeta.DURATION.value] == 0.25
 
@@ -189,9 +187,7 @@ def test_patch_item_metadata_can_skip_or_overwrite_conflicts(tmp_path: Path) -> 
     overwritten = patch_item_metadata(store, (patch,), on_mismatch="overwrite")
     assert overwritten.updated == 1
     assert overwritten.mismatched == 1
-    text = tuple(read_samples_manifest(store))[1].item(
-        (Role.DEFAULT, Modality.TEXT)
-    )
+    text = tuple(read_samples_manifest(store))[1].item((Role.DEFAULT, Modality.TEXT))
     assert text is not None
     assert text[1][TextMeta.LANG.value] == "zh"
 

@@ -40,7 +40,9 @@ def _rebuild_store_payload_indexes(
 
     outputs: list[Path] = []
     for view in views:
-        shards = dict.fromkeys(entry.shard for entry in read_view_manifest(resolved, view))
+        shards = dict.fromkeys(
+            entry.shard for entry in read_view_manifest(resolved, view)
+        )
         outputs.extend(write_payload_index(resolved, view, shard) for shard in shards)
     return tuple(outputs)
 

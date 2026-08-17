@@ -75,6 +75,7 @@ from ...types.item import (
     Schema,
     View,
 )
+from .._identity import materialized_catalog_id
 from ...view import BatchSampleProvider, Provider, SampleProvider
 from .batch import (
     sample_index_batches,
@@ -105,7 +106,6 @@ from .resume import (
     stored_resume_metadata,
 )
 from .segments import (
-    FixedSegmentDataset,
     SegmentPublisher,
     open_live_segmented_dataset,
     open_segmented_dataset,
@@ -167,17 +167,6 @@ def _run_work_units(value: object, elapsed: float) -> dict[str, object]:
         fields["wall_clock_units_per_second"] = rate(total, elapsed)
         result[name] = fields
     return result
-
-
-@dataclass(frozen=True)
-class _UniverseDatasetFactory:
-    """Recreate only the complete payload universe for worker execution."""
-
-    factory: DatasetFactory
-
-    def __call__(self) -> Any:
-        dataset, _ = _materialization_input(self.factory())
-        return dataset
 
 
 @dataclass(frozen=True)
@@ -334,6 +323,18 @@ class ViewMaterializer:
         )
         return f"view-v1:{digest}"
 
+    def segment_catalog_id(self) -> str | None:
+        """Identify this append-only materialization without opening its store."""
+
+        if self.schema is None:
+            return None
+        return materialized_catalog_id(
+            self._dataset_id,
+            self.split,
+            self._provenance,
+            _schema_views(self.schema),
+        )
+
     def _resolve_input_id(self, dataset: Any) -> None:
         if self.input_id is not None or self.input_id_factory is None:
             return
@@ -357,34 +358,13 @@ class ViewMaterializer:
         Reopen it at the next epoch boundary to see a newer prefix.
         """
 
-        self._validate_online_contract()
-        if selection_factory is not None and not callable(selection_factory):
-            raise TypeError("selection_factory must be callable or None.")
-        source_view: SelectionView | _LiveSelectionView | None = None
-        dataset: MapStyleABC | None = None
-        try:
-            if self.input_id is None:
-                source_view = self._resolve_ready_input_id(
-                    dataset_factory=dataset_factory,
-                    selection_factory=selection_factory,
-                )
-            dataset = self._consumer_dataset()
-            if source_view is not None:
-                if isinstance(source_view, _LiveSelectionView):
-                    raise TypeError(
-                        "ViewMaterializer.open() requires a fixed selection; use "
-                        "open_live() with a live selection_factory."
-                    )
-                result = source_view.project(DatasetUniverse(dataset))
-                dataset = None
-                source_view = None
-                return result
-            result = _ready_materialization_result(dataset, selection_factory)
-            dataset = None
-            return result
-        except BaseException:
-            _close_resources_quietly(source_view, dataset)
-            raise
+        return self._open(
+            dataset_factory=dataset_factory,
+            selection_factory=selection_factory,
+            follow=False,
+            timeout=None,
+            poll_interval=0.1,
+        )
 
     def open_live(
         self,
@@ -407,69 +387,53 @@ class ViewMaterializer:
         affects only this returned reader, never provider production.
         """
 
+        return self._open(
+            dataset_factory=dataset_factory,
+            selection_factory=selection_factory,
+            follow=True,
+            timeout=timeout,
+            poll_interval=poll_interval,
+        )
+
+    def _open(
+        self,
+        *,
+        dataset_factory: DatasetFactory | None,
+        selection_factory: DatasetFactory | None,
+        follow: bool,
+        timeout: float | None,
+        poll_interval: float,
+    ) -> MapStyleABC:
+        """Open one physical prefix with an optional fixed/live index map."""
+
         self._validate_online_contract()
         if selection_factory is not None and not callable(selection_factory):
             raise TypeError("selection_factory must be callable or None.")
-        from ..paths import dataset_ready_path
-
-        source_view: SelectionView | _LiveSelectionView | None = None
         dataset: MapStyleABC | None = None
         try:
             if self.input_id is None:
-                identity_factory = (
-                    selection_factory
-                    if selection_factory is not None
-                    else dataset_factory
-                )
-                if identity_factory is None:
+                if dataset_factory is None:
                     raise ValueError(
-                        "dataset_factory or selection_factory is required to resolve "
-                        "the materialization input_id."
+                        "dataset_factory is required to resolve the materialization "
+                        "input_id."
                     )
-                source_view = self._resolve_ready_input_id(
-                    dataset_factory=identity_factory,
-                    selection_factory=selection_factory,
-                )
-            root = Path(self.output_dir).expanduser()
-            if dataset_ready_path(root).is_file():
-                dataset = self._ready_dataset()
-                if dataset is None:
-                    raise RuntimeError(
-                        "ready materialization store could not be opened."
-                    )
-            else:
-                if self.input_id is None:
-                    raise RuntimeError("materialization input_id was not resolved.")
-                schema = self.schema
-                if schema is None:
-                    raise RuntimeError("materialization schema was not resolved.")
-                dataset = open_live_segmented_dataset(
-                    root,
-                    dataset_id=self._dataset_id,
-                    split=self.split,
-                    provenance=self._provenance,
-                    schema=schema,
-                    timeout=timeout,
-                    poll_interval=poll_interval,
-                    cache_permissions=self.cache_permissions,
-                )
-
-            # The result helper owns both objects after this call.  Clear the
-            # local references so a construction failure cannot close either
-            # object twice in the outer error path.
-            owned_dataset = dataset
-            owned_source_view = source_view
+                self._resolve_ready_input_id(dataset_factory=dataset_factory)
+            dataset = self._consumer_dataset(
+                follow=follow,
+                timeout=timeout,
+                poll_interval=poll_interval,
+            )
+            owned = dataset
             dataset = None
-            source_view = None
-            return _live_materialization_result(
-                owned_dataset,
+            return _materialization_result(
+                owned,
                 selection_factory=selection_factory,
-                source_view=owned_source_view,
+                follow=follow,
                 timeout=timeout,
                 poll_interval=poll_interval,
             )
         except BaseException:
-            _close_resources_quietly(source_view, dataset)
+            _close_resources_quietly(dataset)
             raise
 
     def status(
@@ -482,10 +446,9 @@ class ViewMaterializer:
         self._validate_online_contract()
         expected: int | None = None
         source: Any | None = None
-        source_view: SelectionView | _LiveSelectionView | None = None
         if dataset_factory is not None:
             try:
-                source, source_view = _materialization_input(dataset_factory())
+                source = _materialization_input(dataset_factory())
                 _validate_materializable_input(source)
                 self._resolve_input_id(_materialization_identity_input(source))
                 expected = dataset_sample_count(
@@ -493,17 +456,24 @@ class ViewMaterializer:
                     context="materialization status",
                 )
             finally:
-                _close_resources_quietly(
-                    source_view if source_view is not None else source
-                )
+                _close_resources_quietly(source)
         elif self.input_id is None:
             raise ValueError(
-                "dataset_factory is required to resolve the materialization input_id."
+                "materialization status requires an explicit input_id when "
+                "dataset_factory is omitted."
             )
-        dataset = self._consumer_dataset()
+        dataset = self._consumer_dataset(
+            follow=False,
+            timeout=None,
+            poll_interval=0.1,
+        )
         try:
             count = len(dataset)
-            finalized = not isinstance(dataset, FixedSegmentDataset) or dataset.sealed
+            finalized = getattr(dataset, "catalog_sealed", True)
+            if type(finalized) is not bool:
+                raise TypeError("materialization catalog_sealed must be a boolean.")
+            if expected is None and finalized:
+                expected = count
             return MaterializationStatus(
                 output_dir=Path(self.output_dir).expanduser(),
                 expected_samples=expected,
@@ -513,68 +483,27 @@ class ViewMaterializer:
         finally:
             _close_resource(dataset)
 
-    def _ready_result(
-        self,
-        ready: MapStyleABC,
-        *,
-        dataset_factory: DatasetFactory,
-        selection_factory: DatasetFactory | None,
-    ) -> MapStyleABC:
-        if self.input_id is not None:
-            return _ready_materialization_result(ready, selection_factory)
-        source_view: SelectionView | _LiveSelectionView | None = None
-        try:
-            source_view = self._resolve_ready_input_id(
-                dataset_factory=dataset_factory,
-                selection_factory=selection_factory,
-            )
-            self._validate_ready_input_id(ready)
-            if source_view is None:
-                return ready
-            if isinstance(source_view, _LiveSelectionView):
-                return _LiveSelectionView.projected(
-                    source_view,
-                    DatasetUniverse(ready),
-                )
-            return source_view.project(DatasetUniverse(ready))
-        except BaseException:
-            _close_resources_quietly(source_view, ready)
-            raise
-
     def _resolve_ready_input_id(
         self,
         *,
         dataset_factory: DatasetFactory,
-        selection_factory: DatasetFactory | None = None,
-    ) -> SelectionView | _LiveSelectionView | None:
+    ) -> None:
         if self.input_id is not None:
-            return None
-        source_factory = (
-            dataset_factory if selection_factory is None else selection_factory
-        )
+            return
         source: Any | None = None
         try:
-            source = source_factory()
-            dataset, source_view = _materialization_input(source)
+            source = _materialization_input(dataset_factory())
+            dataset = source
             _validate_materializable_input(dataset)
             if not can_select_indexes(dataset):
                 raise TypeError(
                     "Online materializing views require a map-style source dataset."
                 )
             self._resolve_input_id(_materialization_identity_input(dataset))
-            if selection_factory is None:
-                identity_source = source
-                source = None
-                _close_resource(identity_source)
-                return None
-            if source_view is None:
-                raise TypeError(
-                    "selection_factory must return a SelectionView or DatasetUniverse."
-                )
-            return source_view
         except BaseException:
             _close_resources_quietly(source)
             raise
+        _close_resource(source)
 
     def _validate_ready_input_id(self, ready: MapStyleABC) -> None:
         if self.input_id is None:
@@ -651,7 +580,13 @@ class ViewMaterializer:
                 _close_resources_quietly(dataset)
             raise
 
-    def _consumer_dataset(self) -> MapStyleABC:
+    def _consumer_dataset(
+        self,
+        *,
+        follow: bool,
+        timeout: float | None,
+        poll_interval: float,
+    ) -> MapStyleABC:
         from ..paths import dataset_ready_path
 
         root = Path(self.output_dir).expanduser()
@@ -665,6 +600,17 @@ class ViewMaterializer:
         schema = self.schema
         if schema is None:
             raise RuntimeError("materialization schema was not resolved.")
+        if follow:
+            return open_live_segmented_dataset(
+                root,
+                dataset_id=self._dataset_id,
+                split=self.split,
+                provenance=self._provenance,
+                schema=schema,
+                timeout=timeout,
+                poll_interval=poll_interval,
+                cache_permissions=self.cache_permissions,
+            )
         return open_segmented_dataset(
             root,
             dataset_id=self._dataset_id,
@@ -721,7 +667,6 @@ class ViewMaterializer:
         worker_summary: Mapping[str, object] | None = None
         worker_fields: Mapping[str, object] | None = None
         dataset: Any | None = None
-        source_view: SelectionView | _LiveSelectionView | None = None
         provider: MaterializerProvider | None = None
         try:
             if len(devices) > 1:
@@ -737,7 +682,7 @@ class ViewMaterializer:
                     context="multi-device segment production",
                     start_method=self.runtime.process_start_method,
                 )
-            dataset, source_view = _materialization_input(dataset_factory())
+            dataset = _materialization_input(dataset_factory())
             _validate_materializable_input(dataset)
             if not can_select_indexes(dataset):
                 raise TypeError("Segment producers require a map-style source dataset.")
@@ -751,7 +696,6 @@ class ViewMaterializer:
                     provider_factory=provider_factory,
                     expected=expected,
                     use_map_style_loader=True,
-                    selection_agnostic=source_view is not None,
                 ),
                 staging_dir=self.staging_dir,
                 allow_input_growth=True,
@@ -875,13 +819,11 @@ class ViewMaterializer:
                                     restore_environment(env)
                             else:
                                 self._write_resumable_indexed_batches(
-                                    sample_index_batches(
-                                        _missing_sample_records(
-                                            dataset,
-                                            missing,
-                                            use_map_style_loader=True,
-                                        ),
-                                        self.batch_size,
+                                    _missing_sample_batches(
+                                        dataset,
+                                        missing,
+                                        batch_size=self.batch_size,
+                                        use_map_style_loader=True,
                                     ),
                                     provider,
                                     fragments_dir=fragments_dir,
@@ -912,16 +854,11 @@ class ViewMaterializer:
                         (worker_summary,), operation="provider"
                     )
                 else:
-                    execution_factory: DatasetFactory = (
-                        _UniverseDatasetFactory(dataset_factory)
-                        if source_view is not None
-                        else dataset_factory
-                    )
                     logs_dir = run_logs_dir()
                     worker_logs_dir = logs_dir / "materializer"
                     logs_dir.mkdir(parents=True, exist_ok=True)
                     worker_fields = self._run_parallel_parts(
-                        dataset_factory=execution_factory,
+                        dataset_factory=dataset_factory,
                         provider_factory=provider_factory,
                         devices=devices,
                         logs_dir=logs_dir,
@@ -969,9 +906,7 @@ class ViewMaterializer:
             return status
         finally:
             _close_resources_quietly(provider)
-            _close_resources_quietly(
-                source_view if source_view is not None else dataset
-            )
+            _close_resources_quietly(dataset)
 
     def write(
         self,
@@ -1049,7 +984,7 @@ class ViewMaterializer:
             source,
             staging_dir=self.staging_dir,
         )
-        dataset, source_view = _materialization_input(dataset_factory())
+        dataset = _materialization_input(dataset_factory())
         try:
             _validate_materializable_input(dataset)
             self._resolve_input_id(_materialization_identity_input(dataset))
@@ -1060,7 +995,6 @@ class ViewMaterializer:
                 provider_factory=provider_factory,
                 expected=expected,
                 use_map_style_loader=can_select_indexes(dataset),
-                selection_agnostic=source_view is not None,
             )
             if stored_resume_metadata(fragments_dir) != expected_metadata:
                 raise ValueError(
@@ -1146,12 +1080,7 @@ class ViewMaterializer:
             context="multi-device materialization",
             start_method=self.runtime.process_start_method,
         )
-        dataset, source_view = _materialization_input(dataset_factory())
-        execution_factory: DatasetFactory = (
-            _UniverseDatasetFactory(dataset_factory)
-            if source_view is not None
-            else dataset_factory
-        )
+        dataset = _materialization_input(dataset_factory())
         _validate_materializable_input(dataset)
         self._resolve_input_id(_materialization_identity_input(dataset))
         expected = dataset_sample_count(dataset, context="resume")
@@ -1164,7 +1093,6 @@ class ViewMaterializer:
                 provider_factory=provider_factory,
                 expected=expected,
                 use_map_style_loader=use_map_style_loader,
-                selection_agnostic=source_view is not None,
             ),
             staging_dir=self.staging_dir,
         )
@@ -1208,7 +1136,7 @@ class ViewMaterializer:
         worker_logs_dir = logs_dir / "materializer"
         logs_dir.mkdir(parents=True, exist_ok=True)
         worker_fields = self._run_parallel_parts(
-            dataset_factory=execution_factory,
+            dataset_factory=dataset_factory,
             provider_factory=provider_factory,
             devices=devices,
             logs_dir=logs_dir,
@@ -1269,12 +1197,7 @@ class ViewMaterializer:
     ) -> Path | MaterializationStatus:
         run_started = time.perf_counter()
         output_dir = Path(self.output_dir).expanduser()
-        dataset, source_view = _materialization_input(dataset_factory())
-        execution_factory: DatasetFactory = (
-            _UniverseDatasetFactory(dataset_factory)
-            if source_view is not None
-            else dataset_factory
-        )
+        dataset = _materialization_input(dataset_factory())
         _validate_materializable_input(dataset)
         self._resolve_input_id(_materialization_identity_input(dataset))
         expected = dataset_sample_count(dataset, context="resume")
@@ -1287,7 +1210,6 @@ class ViewMaterializer:
                 provider_factory=provider_factory,
                 expected=expected,
                 use_map_style_loader=use_map_style_loader,
-                selection_agnostic=source_view is not None,
             ),
             staging_dir=self.staging_dir,
         )
@@ -1366,7 +1288,7 @@ class ViewMaterializer:
                     try:
                         self._write_resumable_loader_batches(
                             provider,
-                            dataset_factory=execution_factory,
+                            dataset_factory=dataset_factory,
                             dataset=dataset,
                             sample_count=expected,
                             use_map_style_loader=use_map_style_loader,
@@ -1381,13 +1303,11 @@ class ViewMaterializer:
                         restore_environment(env)
                 else:
                     self._write_resumable_indexed_batches(
-                        sample_index_batches(
-                            _missing_sample_records(
-                                dataset,
-                                missing,
-                                use_map_style_loader=use_map_style_loader,
-                            ),
-                            self.batch_size,
+                        _missing_sample_batches(
+                            dataset,
+                            missing,
+                            batch_size=self.batch_size,
+                            use_map_style_loader=use_map_style_loader,
                         ),
                         provider,
                         fragments_dir=fragments_dir,
@@ -1997,12 +1917,11 @@ class ViewMaterializer:
         provider_factory: ProviderFactory,
         expected: int,
         use_map_style_loader: bool,
-        selection_agnostic: bool = False,
     ) -> dict[str, object]:
-        if selection_agnostic and self.input_id is None:
+        if _is_selected_input(dataset) and self.input_id is None:
             raise ValueError(
                 "Materializing a selected dataset requires a concrete input_id so "
-                "the physical transform identity can exclude selection state."
+                "the selected-input identity is part of transform provenance."
             )
         identity_input = _materialization_identity_input(dataset)
         return {
@@ -2216,11 +2135,11 @@ class ViewMaterializer:
 
 @dataclass
 class MaterializingViewDataset(MapStyleABC):
-    """Single-process online view with full-universe background coverage.
+    """Single-process online view with complete input background coverage.
 
     Foreground access claims the requested indexes first when possible. A
     background sweep independently covers every remaining source index, so
-    selection and sampler behavior cannot reduce transform materialization.
+    sampler behavior cannot reduce coverage of the supplied input dataset.
     Completed staging indexes suppress duplicate persistence but are recomputed
     when a caller needs their value because partial staging is never readable.
     The dataset owns its source, provider, background sink and materializer lock
@@ -2707,7 +2626,7 @@ class MaterializerWorker:
         on_fragment_complete: Callable[[tuple[int, ...]], None] | None = None,
     ) -> None:
         self.materializer._validate_provider_output(provider)
-        dataset, _ = _materialization_input(dataset_factory())
+        dataset = _materialization_input(dataset_factory())
         try:
             self.materializer._write_resumable_loader_batches(
                 provider,
@@ -2730,8 +2649,20 @@ class MaterializerWorker:
 
 def _materialization_input(
     source: Any,
+) -> Any:
+    """Return the exact dataset whose dense positions the provider consumes."""
+
+    selected = live_selection(source)
+    if selected is not None:
+        if not isinstance(selected, _LiveSelectionView):
+            raise TypeError("live selection reader returned an invalid view.")
+    return source
+
+
+def _selection_input(
+    source: Any,
 ) -> tuple[Any, SelectionView | _LiveSelectionView | None]:
-    """Separate complete provider input from the caller-facing selection."""
+    """Separate a reader-only selection from its projection universe."""
 
     if isinstance(source, SelectionView):
         return source.universe, source
@@ -2745,80 +2676,77 @@ def _materialization_input(
     return source, None
 
 
+def _is_selected_input(dataset: Any) -> bool:
+    return isinstance(dataset, SelectionView) or live_selection(dataset) is not None
+
+
 def _materialization_identity_input(dataset: Any) -> Any:
     if isinstance(dataset, DatasetUniverse):
         return dataset.dataset
     return dataset
 
 
+def _materialization_physical_input(dataset: Any) -> Any:
+    if isinstance(dataset, SelectionView):
+        dataset = dataset.universe
+    else:
+        selected = live_selection(dataset)
+        if selected is not None:
+            if not isinstance(selected, _LiveSelectionView):
+                raise TypeError("live selection reader returned an invalid view.")
+            dataset = selected.universe
+    if isinstance(dataset, DatasetUniverse):
+        return dataset.dataset
+    return dataset
+
+
 def _materialization_result(
-    dataset: MaterializingViewDataset,
-    source_view: SelectionView | _LiveSelectionView | None,
-) -> MapStyleABC:
-    if source_view is None:
-        return dataset
-    output_universe = DatasetUniverse(dataset)
-    if isinstance(source_view, _LiveSelectionView):
-        return _LiveSelectionView.projected(source_view, output_universe)
-    return source_view.rebase(output_universe)
-
-
-def _live_materialization_result(
     dataset: MapStyleABC,
     *,
     selection_factory: DatasetFactory | None,
-    source_view: SelectionView | _LiveSelectionView | None,
+    follow: bool,
     timeout: float | None,
     poll_interval: float,
 ) -> MapStyleABC:
     if selection_factory is None:
         return dataset
-    source: Any | None = source_view
-    try:
-        if source is None:
-            source = selection_factory()
-            _, source_view = _materialization_input(source)
-        if source_view is None:
-            raise TypeError(
-                "selection_factory must return a SelectionView, "
-                "a live selection view, or DatasetUniverse."
-            )
-        result = _LiveSelectionView.projected(
-            source_view,
-            DatasetUniverse(dataset),
-            timeout=timeout,
-            poll_interval=poll_interval,
-        )
-        source = None
-        return result
-    except BaseException:
-        _close_resources_quietly(source, dataset)
-        raise
-
-
-def _ready_materialization_result(
-    dataset: MapStyleABC,
-    selection_factory: DatasetFactory | None,
-) -> MapStyleABC:
-    if selection_factory is None:
-        return dataset
+    universe: DatasetUniverse | None = None
     source: Any | None = None
     try:
+        universe = DatasetUniverse(dataset)
+        mapper = getattr(selection_factory, "map_selection", None)
+        if callable(mapper):
+            result = mapper(
+                universe,
+                follow=follow,
+                timeout=timeout,
+                poll_interval=poll_interval,
+            )
+            if not isinstance(result, MapStyleABC):
+                raise TypeError("selection mapper must return a map-style dataset.")
+            universe = None
+            return result
         source = selection_factory()
-        _, source_view = _materialization_input(source)
+        _, source_view = _selection_input(source)
         if source_view is None:
             raise TypeError(
                 "selection_factory must return a SelectionView, "
                 "a live selection view, or DatasetUniverse."
             )
-        if isinstance(source_view, _LiveSelectionView):
-            return _LiveSelectionView.projected(
+        if follow or isinstance(source_view, _LiveSelectionView):
+            result = _LiveSelectionView.projected(
                 source_view,
-                DatasetUniverse(dataset),
+                universe,
+                timeout=timeout,
+                poll_interval=poll_interval,
             )
-        return source_view.project(DatasetUniverse(dataset))
+        else:
+            result = source_view.project(universe)
+        source = None
+        universe = None
+        return result
     except BaseException:
-        _close_resources_quietly(source, dataset)
+        _close_resources_quietly(source, universe)
         raise
 
 
@@ -2830,6 +2758,21 @@ def _validated_sample_provider_output(output: object) -> Sample:
 
 def _input_is_sealed(dataset: object) -> bool:
     identity_input = _materialization_identity_input(dataset)
+    candidate = identity_input
+    seen: set[int] = set()
+    while id(candidate) not in seen:
+        seen.add(id(candidate))
+        catalog_sealed = getattr(candidate, "catalog_sealed", None)
+        if catalog_sealed is not None:
+            if type(catalog_sealed) is not bool:
+                raise TypeError(
+                    "source dataset catalog_sealed must be a boolean when provided."
+                )
+            return catalog_sealed
+        nested = getattr(candidate, "dataset", None)
+        if nested is None or nested is candidate:
+            break
+        candidate = nested
     sealed = getattr(identity_input, "sealed", None)
     if sealed is None:
         return True
@@ -2838,17 +2781,28 @@ def _input_is_sealed(dataset: object) -> bool:
     return sealed
 
 
-def _missing_sample_records(
+def _missing_sample_batches(
     dataset: Any,
     indexes: Sequence[int],
     *,
+    batch_size: int,
     use_map_style_loader: bool,
-) -> Iterator[tuple[int, Sample]]:
+) -> Iterator[tuple[tuple[int, Sample], ...]]:
     if use_map_style_loader:
-        for index in indexes:
-            yield index, dataset[index]
+        getitems = getattr(dataset, "__getitems__", None)
+        for start in range(0, len(indexes), batch_size):
+            positions = tuple(
+                indexes[position]
+                for position in range(start, min(start + batch_size, len(indexes)))
+            )
+            if callable(getitems):
+                samples = tuple(cast(Iterable[Sample], getitems(positions)))
+            else:
+                samples = tuple(dataset[index] for index in positions)
+            validate_batch_outputs(samples, len(positions))
+            yield tuple(zip(positions, samples, strict=True))
         return
-    yield from iter_shard(dataset, 1, 0)
+    yield from sample_index_batches(iter_shard(dataset, 1, 0), batch_size)
 
 
 def _validate_materializable_input(dataset: Any) -> None:
@@ -2857,7 +2811,7 @@ def _validate_materializable_input(dataset: Any) -> None:
     from ..manifest.schema import STORE_SCHEMA_VERSION
     from ..reader import StoreDataset, read_store_manifest
 
-    dataset = _materialization_identity_input(dataset)
+    dataset = _materialization_physical_input(dataset)
     if isinstance(dataset, StoreDataset):
         if dataset.manifest.schema_version != STORE_SCHEMA_VERSION:
             raise ValueError(
@@ -2875,7 +2829,7 @@ def _store_input_metadata(dataset: Any) -> dict[str, object] | None:
     from ...types import Source
     from ..reader import StoreDataset
 
-    dataset = _materialization_identity_input(dataset)
+    dataset = _materialization_physical_input(dataset)
     store: StoreDataset | None
     if isinstance(dataset, StoreDataset):
         store = dataset

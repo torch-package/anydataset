@@ -50,7 +50,11 @@ class OpusEncoder:
         except ImportError as exc:
             raise ImportError("OpusEncoder requires torch.") from exc
 
-        audio = waveform if isinstance(waveform, torch.Tensor) else torch.as_tensor(waveform)
+        audio = (
+            waveform
+            if isinstance(waveform, torch.Tensor)
+            else torch.as_tensor(waveform)
+        )
         if audio.ndim == 1:
             audio = audio.unsqueeze(0)
         if audio.ndim != 2:
@@ -142,7 +146,10 @@ def _encoded_output(value: object, encoder: WaveformFileEncoder) -> object:
     if isinstance(value, Mapping):
         if not value:
             raise ValueError("waveform provider output mapping must not be empty.")
-        if all(isinstance(item, (AudioItem, ImageItem, TextItem)) for item in value.values()):
+        if all(
+            isinstance(item, (AudioItem, ImageItem, TextItem))
+            for item in value.values()
+        ):
             return {
                 ref: _encoded_item(item, encoder)
                 if isinstance(item, AudioItem)
@@ -150,8 +157,7 @@ def _encoded_output(value: object, encoder: WaveformFileEncoder) -> object:
                 for ref, item in value.items()
             }
         return {
-            ref: _encoded_sequence(outputs, encoder)
-            for ref, outputs in value.items()
+            ref: _encoded_sequence(outputs, encoder) for ref, outputs in value.items()
         }
     if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
         return tuple(_encoded_output(item, encoder) for item in value)
@@ -160,7 +166,9 @@ def _encoded_output(value: object, encoder: WaveformFileEncoder) -> object:
     )
 
 
-def _encoded_sequence(value: object, encoder: WaveformFileEncoder) -> tuple[object, ...]:
+def _encoded_sequence(
+    value: object, encoder: WaveformFileEncoder
+) -> tuple[object, ...]:
     if isinstance(value, (str, bytes, bytearray)) or not isinstance(value, Sequence):
         raise TypeError("batched waveform provider outputs must be sequences.")
     return tuple(_encoded_output(item, encoder) for item in value)
@@ -170,7 +178,9 @@ def _encoded_item(item: AudioItem, encoder: WaveformFileEncoder) -> AudioItem:
     try:
         waveform = item.views[AudioView.WAVEFORM]
     except KeyError as exc:
-        raise ValueError("waveform provider output is missing AudioView.WAVEFORM.") from exc
+        raise ValueError(
+            "waveform provider output is missing AudioView.WAVEFORM."
+        ) from exc
     if not isinstance(waveform, tuple) or len(waveform) != 2:
         raise TypeError("AudioView.WAVEFORM must be a (waveform, sample_rate) tuple.")
     values, sample_rate = waveform

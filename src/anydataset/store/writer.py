@@ -38,9 +38,7 @@ _DATASET_WRITER_PICKLE_FIELDS = frozenset(
         "permissions",
     }
 )
-_DATASET_WRITER_PICKLE_V2_FIELDS = _DATASET_WRITER_PICKLE_FIELDS - {
-    "permissions"
-}
+_DATASET_WRITER_PICKLE_V2_FIELDS = _DATASET_WRITER_PICKLE_FIELDS - {"permissions"}
 _DATASET_WRITER_PICKLE_V1_FIELDS = _DATASET_WRITER_PICKLE_V2_FIELDS - {
     "max_shard_bytes"
 }
@@ -283,6 +281,4 @@ def _validate_dataset_writer_pickle_state(
         )
     split = state["split"]
     if split is not None and not isinstance(split, str):
-        raise TypeError(
-            "DatasetWriter pickle field 'split' must be a string or None."
-        )
+        raise TypeError("DatasetWriter pickle field 'split' must be a string or None.")

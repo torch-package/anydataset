@@ -171,12 +171,8 @@ class WorkStats:
             )
         self.count += 1
         self.total += resolved
-        self.minimum = (
-            resolved if self.minimum is None else min(self.minimum, resolved)
-        )
-        self.maximum = (
-            resolved if self.maximum is None else max(self.maximum, resolved)
-        )
+        self.minimum = resolved if self.minimum is None else min(self.minimum, resolved)
+        self.maximum = resolved if self.maximum is None else max(self.maximum, resolved)
 
     def fields(
         self,
@@ -212,6 +208,8 @@ class PipelineWorkerStats:
     selected_samples: int = 0
     loader: BatchStats = field(default_factory=BatchStats)
     operation_calls: BatchStats = field(default_factory=BatchStats)
+    identity: BatchStats = field(default_factory=BatchStats)
+    postprocess: BatchStats = field(default_factory=BatchStats)
     writer: BatchStats = field(default_factory=BatchStats)
     writer_pending: int | None = None
     writer_pending_max: int = 0
@@ -291,6 +289,12 @@ class PipelineWorkerStats:
         self.operation_calls.batch_size_min = 1
         self.operation_calls.batch_size_max = 1
 
+    def record_identity(self, batch_size: int, elapsed: float) -> None:
+        self.identity.record(batch_size, elapsed)
+
+    def record_postprocess(self, batch_size: int, elapsed: float) -> None:
+        self.postprocess.record(batch_size, elapsed)
+
     def record_writer_submit(self, pending: int) -> None:
         self.writer_pending = pending
         self.writer_pending_max = max(self.writer_pending_max, pending)
@@ -349,6 +353,20 @@ class PipelineWorkerStats:
             f"{operation}_call_seconds_mean": self.operation_calls.call_seconds_mean,
             f"{operation}_service_samples_per_second": (
                 self.operation_calls.service_samples_per_second
+            ),
+            "identity_batches": self.identity.calls,
+            "identity_samples": self.identity.samples,
+            "identity_seconds": self.identity.elapsed_seconds,
+            "identity_seconds_mean": self.identity.call_seconds_mean,
+            "identity_service_samples_per_second": (
+                self.identity.service_samples_per_second
+            ),
+            "postprocess_batches": self.postprocess.calls,
+            "postprocess_samples": self.postprocess.samples,
+            "postprocess_seconds": self.postprocess.elapsed_seconds,
+            "postprocess_seconds_mean": self.postprocess.call_seconds_mean,
+            "postprocess_service_samples_per_second": (
+                self.postprocess.service_samples_per_second
             ),
             "writer_jobs": self.writer.calls,
             "writer_samples": self.writer.samples,
@@ -409,6 +427,12 @@ def aggregate_worker_summaries(
     writer_samples = _sum_int(summaries, "writer_samples")
     writer_jobs = _sum_int(summaries, "writer_jobs")
     writer_seconds = _sum_float(summaries, "writer_job_seconds")
+    identity_samples = _sum_int(summaries, "identity_samples")
+    identity_batches = _sum_int(summaries, "identity_batches")
+    identity_seconds = _sum_float(summaries, "identity_seconds")
+    postprocess_samples = _sum_int(summaries, "postprocess_samples")
+    postprocess_batches = _sum_int(summaries, "postprocess_batches")
+    postprocess_seconds = _sum_float(summaries, "postprocess_seconds")
     setup_seconds = _sum_float(summaries, f"{operation}_setup_seconds")
     oom_count = _sum_int(summaries, "oom_count")
     fields: dict[str, object] = {
@@ -444,6 +468,18 @@ def aggregate_worker_summaries(
         f"{operation}_call_seconds_mean": mean(operation_seconds, operation_calls),
         f"{operation}_service_samples_per_second": rate(
             operation_samples, operation_seconds
+        ),
+        "identity_batches": identity_batches,
+        "identity_samples": identity_samples,
+        "identity_seconds": identity_seconds,
+        "identity_seconds_mean": mean(identity_seconds, identity_batches),
+        "identity_service_samples_per_second": rate(identity_samples, identity_seconds),
+        "postprocess_batches": postprocess_batches,
+        "postprocess_samples": postprocess_samples,
+        "postprocess_seconds": postprocess_seconds,
+        "postprocess_seconds_mean": mean(postprocess_seconds, postprocess_batches),
+        "postprocess_service_samples_per_second": rate(
+            postprocess_samples, postprocess_seconds
         ),
         "writer_jobs": writer_jobs,
         "writer_samples": writer_samples,
@@ -546,9 +582,7 @@ def _aggregate_work_units(
     for summary in summaries:
         value = summary.get("work_units")
         if isinstance(value, Mapping):
-            unit_names.update(
-                name for name in value if isinstance(name, str)
-            )
+            unit_names.update(name for name in value if isinstance(name, str))
     if not unit_names:
         return {}
 

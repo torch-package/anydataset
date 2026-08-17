@@ -24,8 +24,8 @@ from typing import Any, cast
 
 from ...dataset._segment import (
     DatasetSegment,
-    SegmentedDataset,
     _batch_segment_read,
+    _batch_segment_sample_ids,
 )
 from ..._io.permissions import make_directory
 from ...dataset.abc import MapStyleABC
@@ -236,6 +236,10 @@ class _LazySegmentStore(MapStyleABC):
         with self._pool.borrow(self._path, self._sample_count) as dataset:
             return dataset.sample_id(index)
 
+    def sample_ids(self, indexes: Sequence[int]) -> tuple[str, ...]:
+        with self._pool.borrow(self._path, self._sample_count) as dataset:
+            return dataset.sample_ids(indexes)
+
     def cost_row(self, index: int) -> Any:
         with self._pool.borrow(self._path, self._sample_count) as dataset:
             return dataset.cost_row(index)
@@ -248,89 +252,12 @@ class _LazySegmentStore(MapStyleABC):
         return None
 
 
-class FixedSegmentDataset(SegmentedDataset):
-    """A fixed map-style concatenation of immutable materialization segments."""
+class SegmentDataset(MapStyleABC):
+    """A fixed snapshot or growing view of committed materialization segments.
 
-    def __init__(
-        self,
-        *,
-        root: Path,
-        catalog: SegmentCatalog,
-        views: tuple[tuple[Role, Modality, View], ...],
-        cache_permissions: WritePermissions | None = None,
-    ) -> None:
-        pool = _SegmentStorePool(
-            dataset_id=catalog.dataset_id,
-            split=catalog.split,
-            provenance=catalog.provenance,
-            views=views,
-            cache_permissions=cache_permissions,
-        )
-        segments = tuple(
-            _dataset_segment(root, entry, pool) for entry in catalog.entries
-        )
-        super().__init__(segments, sealed=catalog.sealed)
-        self.root = root
-        self.catalog = catalog
-        self._views = views
-        self._pool = pool
-        self._resources = ResourceStack()
-
-    def universe_id(self) -> str | None:
-        self._ensure_open()
-        return materialized_universe_id(
-            self.catalog.dataset_id,
-            self.catalog.split,
-            self.catalog.provenance,
-            len(self),
-            self._views,
-        )
-
-    def segment_catalog_id(self) -> str | None:
-        self._ensure_open()
-        return materialized_catalog_id(
-            self.catalog.dataset_id,
-            self.catalog.split,
-            self.catalog.provenance,
-            self._views,
-        )
-
-    def _ensure_open(self) -> None:
-        super()._ensure_open()
-        self._resources.ensure_active()
-
-    def close(self) -> None:
-        if self._closed:
-            return
-        error: BaseException | None = None
-        try:
-            super().close()
-        except BaseException as exc:
-            error = exc
-        try:
-            self._pool.close()
-        except BaseException as exc:
-            if error is None:
-                error = exc
-        try:
-            self._resources.close()
-        except BaseException as exc:
-            if error is None:
-                error = exc
-        if error is not None:
-            raise error
-
-
-class LiveSegmentDataset(MapStyleABC):
-    """A growing map-style concatenation of committed materialization segments.
-
-    Re-reads the catalog before each access, appends newly committed segments
-    (append-only, never replays old ones), and freezes once the catalog is
-    sealed. ``len()`` returns the current committed length without blocking.
-    Indexing an already committed position returns immediately; indexing past
-    the committed watermark emits a ``RuntimeWarning`` and blocks until the
-    producer commits that position. A still-missing position after the catalog
-    is sealed raises ``IndexError``.
+    ``follow=False`` captures the catalog at construction. ``follow=True``
+    refreshes the same append-only state before observations and waits beyond
+    the current committed watermark.
     """
 
     def __init__(
@@ -344,7 +271,10 @@ class LiveSegmentDataset(MapStyleABC):
         timeout: float | None = None,
         poll_interval: float = 0.1,
         cache_permissions: WritePermissions | None = None,
+        follow: bool = True,
     ) -> None:
+        if type(follow) is not bool:
+            raise TypeError("segment follow must be a boolean.")
         self._root = Path(root).expanduser()
         self._dataset_id = dataset_id
         self._split = split
@@ -353,10 +283,12 @@ class LiveSegmentDataset(MapStyleABC):
         self._timeout = timeout
         self._poll_interval = poll_interval
         self._cache_permissions = cache_permissions
+        self._follow = follow
         self._segments: list[DatasetSegment] = []
         self._stops: list[int] = []
         self._sample_count = 0
         self._sealed = False
+        self._catalog_sealed = False
         self._closed = False
         self._resources = ResourceStack()
         self._pid = os.getpid()
@@ -381,6 +313,7 @@ class LiveSegmentDataset(MapStyleABC):
             "timeout": self._timeout,
             "poll_interval": self._poll_interval,
             "cache_permissions": self._cache_permissions,
+            "follow": self._follow,
             "resources": self._resources,
             "closed": self._closed,
         }
@@ -395,19 +328,21 @@ class LiveSegmentDataset(MapStyleABC):
             "timeout",
             "poll_interval",
             "cache_permissions",
+            "follow",
             "resources",
             "closed",
         }
         if not isinstance(state, dict) or set(state) != expected:
-            raise TypeError("Invalid LiveSegmentDataset pickle state.")
+            raise TypeError("Invalid SegmentDataset pickle state.")
         resources = state["resources"]
         closed = state["closed"]
+        follow = state["follow"]
         if not isinstance(resources, ResourceStack):
-            raise TypeError(
-                "LiveSegmentDataset pickle resources must be a ResourceStack."
-            )
+            raise TypeError("SegmentDataset pickle resources must be a ResourceStack.")
         if type(closed) is not bool:
-            raise TypeError("LiveSegmentDataset pickle closed state must be a boolean.")
+            raise TypeError("SegmentDataset pickle closed state must be a boolean.")
+        if type(follow) is not bool:
+            raise TypeError("SegmentDataset pickle follow state must be a boolean.")
         self._root = state["root"]
         self._dataset_id = state["dataset_id"]
         self._split = state["split"]
@@ -416,10 +351,12 @@ class LiveSegmentDataset(MapStyleABC):
         self._timeout = state["timeout"]
         self._poll_interval = state["poll_interval"]
         self._cache_permissions = state["cache_permissions"]
+        self._follow = follow
         self._segments = []
         self._stops = []
         self._sample_count = 0
         self._sealed = False
+        self._catalog_sealed = False
         self._closed = closed
         self._resources = resources
         self._pid = os.getpid()
@@ -438,7 +375,7 @@ class LiveSegmentDataset(MapStyleABC):
 
     @property
     def follows_segment_growth(self) -> bool:
-        return True
+        return self._follow
 
     @property
     def segments(self) -> tuple[DatasetSegment, ...]:
@@ -461,6 +398,8 @@ class LiveSegmentDataset(MapStyleABC):
                 missing_ok=True,
             )
             if catalog is None:
+                if not self._follow:
+                    self._sealed = True
                 return
             loaded = len(self._segments)
             for entry in catalog.entries[loaded:]:
@@ -471,10 +410,13 @@ class LiveSegmentDataset(MapStyleABC):
                 self._segments.append(_dataset_segment(self._root, entry, self._pool))
                 self._stops.append(entry.stop)
                 self._sample_count = entry.stop
-            self._sealed = catalog.sealed
+            self._catalog_sealed = catalog.sealed
+            self._sealed = catalog.sealed or not self._follow
 
     def _wait_for(self, target: int) -> None:
         if target <= self._sample_count:
+            return
+        if not self._follow:
             return
         warnings.warn(
             "Live segment position is not committed yet; waiting for the "
@@ -558,8 +500,9 @@ class LiveSegmentDataset(MapStyleABC):
             self._refresh()
         length = self._sample_count
         positions = tuple(self._normalize_position(index, length) for index in raw)
-        if positions:
-            self._wait_for(max(positions) + 1)
+        target = 0 if not positions else max(positions) + 1
+        if target > length:
+            self._wait_for(target)
             self._refresh()
             length = self._sample_count
         if any(position >= length for position in positions):
@@ -588,6 +531,24 @@ class LiveSegmentDataset(MapStyleABC):
         if not isinstance(value, str) or not value:
             raise ValueError("live segment sample_id() must return a non-empty string.")
         return value
+
+    def sample_ids(self, indexes: Sequence[int]) -> tuple[str, ...]:
+        self._ensure_open()
+        raw = tuple(operator.index(index) for index in indexes)
+        if any(position < 0 or position >= self._sample_count for position in raw):
+            self._refresh()
+        length = self._sample_count
+        positions = tuple(self._normalize_position(index, length) for index in raw)
+        target = 0 if not positions else max(positions) + 1
+        if target > length:
+            self._wait_for(target)
+            self._refresh()
+            length = self._sample_count
+        if any(position >= length for position in positions):
+            raise IndexError(
+                "Live segment identity index is beyond the sealed committed prefix."
+            )
+        return tuple(_batch_segment_sample_ids(self._segments, self._stops, positions))
 
     def global_index(self, index: int) -> int:
         self._ensure_open()
@@ -637,6 +598,12 @@ class LiveSegmentDataset(MapStyleABC):
         self._refresh()
         return self._sealed
 
+    @property
+    def catalog_sealed(self) -> bool:
+        self._ensure_open()
+        self._refresh()
+        return self._catalog_sealed
+
     def close(self) -> None:
         if self._closed:
             return
@@ -654,7 +621,7 @@ class LiveSegmentDataset(MapStyleABC):
         if error is not None:
             raise error
 
-    def __enter__(self) -> LiveSegmentDataset:
+    def __enter__(self) -> SegmentDataset:
         self._ensure_open()
         return self
 
@@ -683,7 +650,7 @@ class LiveSegmentDataset(MapStyleABC):
     def _ensure_open(self) -> None:
         self._reset_after_fork()
         if self._closed:
-            raise RuntimeError("LiveSegmentDataset is closed.")
+            raise RuntimeError("SegmentDataset is closed.")
         self._resources.ensure_active()
 
     def _reset_after_fork(self) -> None:
@@ -692,6 +659,10 @@ class LiveSegmentDataset(MapStyleABC):
             return
         self._pid = pid
         self._lock = Lock()
+
+
+FixedSegmentDataset = SegmentDataset
+LiveSegmentDataset = SegmentDataset
 
 
 class SegmentPublisher:
@@ -778,9 +749,7 @@ class SegmentPublisher:
         started = time.perf_counter()
         try:
             revision = len(self.catalog.entries)
-            relative = (
-                f"{SEGMENTS_DIRNAME}/{revision:08d}-{start:012d}-{stop:012d}"
-            )
+            relative = f"{SEGMENTS_DIRNAME}/{revision:08d}-{start:012d}-{stop:012d}"
             target = self.root / relative
             count = stop - start
             if target.exists():
@@ -850,7 +819,7 @@ def open_live_segmented_dataset(
 ) -> LiveSegmentDataset:
     """Open a growing materialized prefix backed by the append-only catalog."""
 
-    return LiveSegmentDataset(
+    return _open_segmented_dataset(
         root=root,
         dataset_id=dataset_id,
         split=split,
@@ -859,6 +828,7 @@ def open_live_segmented_dataset(
         timeout=timeout,
         poll_interval=poll_interval,
         cache_permissions=cache_permissions,
+        follow=True,
     )
 
 
@@ -871,38 +841,50 @@ def open_segmented_dataset(
     schema: Schema,
     cache_permissions: WritePermissions | None = None,
 ) -> FixedSegmentDataset:
-    path = Path(root).expanduser()
-    views = _schema_views(schema)
-    catalog = load_catalog(
-        path,
+    return _open_segmented_dataset(
+        root=root,
         dataset_id=dataset_id,
         split=split,
         provenance=provenance,
-        missing_ok=True,
-    )
-    if catalog is None:
-        if path.exists():
-            if not path.is_dir():
-                raise ValueError(f"Materialization root is not a directory: {path}")
-            unexpected = {
-                item.name
-                for item in path.iterdir()
-                if item.name != PRODUCER_LOCK_FILENAME
-            }
-            if unexpected:
-                raise ValueError(
-                    f"Materialization root exists without {CATALOG_FILENAME}: {path}"
-                )
-        catalog = SegmentCatalog(
-            dataset_id=dataset_id,
-            split=split,
-            provenance=normalize_provenance(provenance),
-        )
-    return FixedSegmentDataset(
-        root=path,
-        catalog=catalog,
-        views=views,
+        schema=schema,
         cache_permissions=cache_permissions,
+        follow=False,
+    )
+
+
+def _open_segmented_dataset(
+    root: str | Path,
+    *,
+    dataset_id: str,
+    split: str | None,
+    provenance: Mapping[str, str],
+    schema: Schema,
+    cache_permissions: WritePermissions | None,
+    follow: bool,
+    timeout: float | None = None,
+    poll_interval: float = 0.1,
+) -> SegmentDataset:
+    path = Path(root).expanduser()
+    if not follow and not (path / CATALOG_FILENAME).is_file() and path.exists():
+        if not path.is_dir():
+            raise ValueError(f"Materialization root is not a directory: {path}")
+        unexpected = {
+            item.name for item in path.iterdir() if item.name != PRODUCER_LOCK_FILENAME
+        }
+        if unexpected:
+            raise ValueError(
+                f"Materialization root exists without {CATALOG_FILENAME}: {path}"
+            )
+    return SegmentDataset(
+        root=path,
+        dataset_id=dataset_id,
+        split=split,
+        provenance=provenance,
+        schema=schema,
+        timeout=timeout,
+        poll_interval=poll_interval,
+        cache_permissions=cache_permissions,
+        follow=follow,
     )
 
 
@@ -996,9 +978,7 @@ def _catalog_from_dict(value: object) -> SegmentCatalog:
         entry = SegmentEntry(
             revision=_integer(raw["revision"], "revision", minimum=0),
             start=_integer(raw["start"], "start", minimum=0),
-            sample_count=_integer(
-                raw["sample_count"], "sample_count", minimum=1
-            ),
+            sample_count=_integer(raw["sample_count"], "sample_count", minimum=1),
             store_path=_relative_store_path(raw["store_path"]),
         )
         if entry.revision != revision or entry.start != start:
@@ -1140,6 +1120,8 @@ def _integer(value: object, name: str, *, minimum: int) -> int:
 __all__ = [
     "SegmentCatalog",
     "FixedSegmentDataset",
+    "LiveSegmentDataset",
+    "SegmentDataset",
     "SegmentEntry",
     "SegmentPublisher",
     "open_segmented_dataset",

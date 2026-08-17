@@ -61,7 +61,9 @@ class StoreCanonicalTest(unittest.TestCase):
                 (Role.SOURCE, Modality.TEXT, TextView.TEXT),
             },
         )
-        waveform, sample_rate = sample[Role.DEFAULT, Modality.AUDIO].views[AudioView.WAVEFORM]
+        waveform, sample_rate = sample[Role.DEFAULT, Modality.AUDIO].views[
+            AudioView.WAVEFORM
+        ]
         self.assertTrue(torch.equal(waveform, torch.tensor([[1.0, 2.0]])))
         self.assertEqual(sample_rate, 4)
         self.assertTrue(
@@ -70,7 +72,9 @@ class StoreCanonicalTest(unittest.TestCase):
                 torch.tensor([[1, 2], [3, 4]]),
             )
         )
-        self.assertEqual(sample[Role.SOURCE, Modality.TEXT].views[TextView.TEXT], "hello")
+        self.assertEqual(
+            sample[Role.SOURCE, Modality.TEXT].views[TextView.TEXT], "hello"
+        )
 
     def test_materializer_can_add_text_view(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -105,7 +109,9 @@ class StoreCanonicalTest(unittest.TestCase):
             set(stored.views),
             {(Role.SOURCE, Modality.TEXT, TextView.TEXT)},
         )
-        self.assertEqual(sample[Role.SOURCE, Modality.TEXT].views[TextView.TEXT], "HELLO")
+        self.assertEqual(
+            sample[Role.SOURCE, Modality.TEXT].views[TextView.TEXT], "HELLO"
+        )
 
 
 class _UpperProvider:

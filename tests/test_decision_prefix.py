@@ -59,7 +59,7 @@ def test_decision_windows_publish_and_pin_committed_prefix(
     assert first_status.completed_samples == 2
     assert first_status.total_samples - first_status.completed_samples == 3
     assert [_value(first[index]) for index in range(len(first))] == [0, 1]
-    assert not first.sealed
+    assert first.sealed
     assert calls == [0, 1]
 
     second_status = decisions.produce(
@@ -74,7 +74,7 @@ def test_decision_windows_publish_and_pin_committed_prefix(
     assert second_status.completed_samples == 4
     assert second_status.total_samples - second_status.completed_samples == 1
     assert [_value(second[index]) for index in range(len(second))] == [0, 1, 2, 3]
-    assert not second.sealed
+    assert second.sealed
     assert calls == [0, 1, 2, 3]
 
     final_status = decisions.produce(

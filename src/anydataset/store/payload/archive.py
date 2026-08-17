@@ -255,9 +255,7 @@ def payload_tar_span(archive: tarfile.TarFile, payload: Payload) -> int:
 
     _validate_payload_key(payload.key)
     info = _payload_info(payload)
-    header_size = len(
-        info.tobuf(archive.format, archive.encoding, archive.errors)
-    )
+    header_size = len(info.tobuf(archive.format, archive.encoding, archive.errors))
     data_size = (
         (len(payload.data) + tarfile.BLOCKSIZE - 1)
         // tarfile.BLOCKSIZE
@@ -360,9 +358,7 @@ def _file_payload(
         data = path.read_bytes()
         suffix = path.suffix if path.suffix else ".bin"
     else:
-        raise TypeError(
-            "file views must be FileBytes, bytes, or a filesystem path."
-        )
+        raise TypeError("file views must be FileBytes, bytes, or a filesystem path.")
     return Payload(
         key=f"{_sample_key(sample_index)}{suffix}",
         data=data,
@@ -421,9 +417,7 @@ def _payload_members(archive: tarfile.TarFile) -> dict[str, tarfile.TarInfo]:
         if not member.isfile():
             continue
         if member.name in members:
-            raise ValueError(
-                f"View shard has duplicate payload key {member.name!r}."
-            )
+            raise ValueError(f"View shard has duplicate payload key {member.name!r}.")
         _validate_payload_key(member.name)
         members[member.name] = member
     return members

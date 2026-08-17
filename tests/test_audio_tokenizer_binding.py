@@ -84,7 +84,9 @@ def test_factory_validates_real_structured_spec_and_loads_lazily(
     monkeypatch.setattr(
         codec,
         "load_audio_tokenizer",
-        lambda preset, *, device: loads.append((preset, device)) or _Tokenizer(code_spec),
+        lambda preset, *, device: (
+            loads.append((preset, device)) or _Tokenizer(code_spec)
+        ),
     )
 
     provider = factory("cpu")
@@ -136,8 +138,7 @@ def test_published_v1_provider_identities_remain_stable() -> None:
             preset="glm4",
             artifact="zai-org/glm-4-voice-tokenizer",
             revision=(
-                "a5f2404e63c84e92f5238908e1706316324ebafa"
-                "+anytrain-batched-chunked-v1"
+                "a5f2404e63c84e92f5238908e1706316324ebafa+anytrain-batched-chunked-v1"
             ),
             spec=AudioTokenizerSpec(
                 sample_rate=16_000,

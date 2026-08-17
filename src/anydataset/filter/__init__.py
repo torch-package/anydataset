@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 from .online import MaxAudioDuration, RejectReplaceDataset, all_of
-from .decision import DecisionStatus, DecisionView
-from .pipeline import BoundFilterPipeline, FilterPipeline, FilterStage
+from .decision import DecisionSource, DecisionStatus, DecisionView
+from .pipeline import BoundFilterPipeline, BoundSelection, FilterPipeline, FilterStage
 from .rule import FilterRule
 from .types import (
     BatchFilterPredicate,
@@ -16,7 +16,9 @@ from .types import (
 __all__ = [
     "BatchFilterPredicate",
     "BoundFilterPipeline",
+    "BoundSelection",
     "DecisionRecord",
+    "DecisionSource",
     "DecisionStatus",
     "DecisionView",
     "FilterDecision",

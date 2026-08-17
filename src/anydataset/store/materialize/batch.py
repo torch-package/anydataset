@@ -89,8 +89,7 @@ def with_batch_modality_provider(
     )
     outputs: list[dict[tuple[Role, Modality], Item]] = [{} for _ in samples]
     input_refs = {
-        role: _batch_modality_input_ref(samples, role, out_modality)
-        for role in roles
+        role: _batch_modality_input_ref(samples, role, out_modality) for role in roles
     }
     if input_refs:
         schema_refs = tuple(input_refs.values()) + _reference_refs(
@@ -304,9 +303,8 @@ def _validate_ref_outputs(
     *,
     provider_kind: str,
 ) -> None:
-    if (
-        isinstance(outputs, (str, bytes, bytearray, Mapping))
-        or not isinstance(outputs, Sequence)
+    if isinstance(outputs, (str, bytes, bytearray, Mapping)) or not isinstance(
+        outputs, Sequence
     ):
         raise TypeError(
             f"Batch {provider_kind} provider outputs for {_ref_name(ref)} "

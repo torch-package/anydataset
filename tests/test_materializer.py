@@ -44,14 +44,43 @@ from anydataset.store.materialize.materializer import (
     ModalityMaterializer,
     SampleMaterializer,
     ViewMaterializer,
+    _missing_sample_batches,
 )
 from anydataset.store.paths import view_dir
 from anydataset.store.reader import read_store_dataset
 from anydataset._runtime.parallel import iter_shard
+from anydataset._runtime.performance import PipelineWorkerStats
 from anydataset._runtime.resume import resume_dir
 
 
 class ViewMaterializerTest(unittest.TestCase):
+    def test_direct_map_style_batches_delegate_batch_reads(self):
+        dataset = mock.Mock()
+        dataset.__getitems__ = mock.Mock(
+            side_effect=lambda indexes: tuple(f"sample-{index}" for index in indexes)
+        )
+
+        batches = tuple(
+            _missing_sample_batches(
+                dataset,
+                (1, 3, 4),
+                batch_size=2,
+                use_map_style_loader=True,
+            )
+        )
+
+        self.assertEqual(
+            batches,
+            (
+                ((1, "sample-1"), (3, "sample-3")),
+                ((4, "sample-4"),),
+            ),
+        )
+        self.assertEqual(
+            [call.args[0] for call in dataset.__getitems__.call_args_list],
+            [(1, 3), (4,)],
+        )
+
     def test_materializer_permissions_respect_umask(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
@@ -78,9 +107,7 @@ class ViewMaterializerTest(unittest.TestCase):
                 os.umask(previous_umask)
 
             for path in output.rglob("*"):
-                requested = (
-                    permissions.directory if path.is_dir() else permissions.file
-                )
+                requested = permissions.directory if path.is_dir() else permissions.file
                 self.assertEqual(
                     stat.S_IMODE(path.stat().st_mode), requested & ~umask, path
                 )
@@ -263,6 +290,18 @@ class ViewMaterializerTest(unittest.TestCase):
         strategy = mock.Mock()
         strategy.uses_batch_provider.return_value = False
         strategy.materialize_sample.side_effect = lambda value, _provider: value
+        identity = mock.Mock()
+        identity.sample_ids.side_effect = lambda indexes: tuple(
+            f"source-{index}" for index in indexes
+        )
+        stats = PipelineWorkerStats(
+            worker=0,
+            operation="provider",
+            operation_name="Provider",
+            requested_batch_size=2,
+            num_workers=0,
+            prefetch_factor=None,
+        )
 
         with tempfile.TemporaryDirectory() as tmpdir:
             fragments_dir = Path(tmpdir) / "fragments"
@@ -283,6 +322,8 @@ class ViewMaterializerTest(unittest.TestCase):
                 fragments_dir=fragments_dir,
                 completed=frozenset(),
                 provider=mock.Mock(),
+                sample_identity=identity,
+                performance=stats,
             )
 
             writer.write(
@@ -293,6 +334,12 @@ class ViewMaterializerTest(unittest.TestCase):
             )
 
         self.assertEqual(strategy.materialize_sample.call_count, 4)
+        self.assertEqual(identity.sample_ids.call_count, 2)
+        identity.sample_id.assert_not_called()
+        self.assertEqual(stats.identity.calls, 2)
+        self.assertEqual(stats.identity.samples, 4)
+        self.assertEqual(stats.postprocess.calls, 2)
+        self.assertEqual(stats.postprocess.samples, 4)
 
     def test_fragment_writer_rejects_repeated_indexes_across_batches(self):
         sample = _audio_sample(torch.tensor([[1.0]]))
@@ -403,6 +450,46 @@ class ViewMaterializerTest(unittest.TestCase):
         self.assertEqual(
             [tuple(index for index, _sample in job.samples) for job in jobs],
             [(1, 3), (2,)],
+        )
+
+    def test_fragment_output_sink_resolves_only_new_identity_indexes_in_batch(self):
+        sample = _audio_sample(torch.tensor([[1.0]]))
+        identity = mock.Mock()
+        identity.sample_ids.side_effect = lambda indexes: tuple(
+            f"source-{index}" for index in indexes
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with mock.patch.object(
+                materialize_fragments,
+                "write_fragment",
+            ) as write_fragment:
+                sink = materialize_fragments.FragmentOutputSink(
+                    config=materialize_fragments.FragmentBatchConfig(
+                        dataset_id="toy-audio",
+                        split="train",
+                        provenance={},
+                        max_shard_samples=10,
+                        max_shard_bytes=None,
+                        fragment_samples=2,
+                        write_workers=0,
+                        write_prefetch=None,
+                        writer_start_method="spawn",
+                    ),
+                    fragments_dir=Path(tmpdir) / "fragments",
+                    completed=frozenset({0}),
+                    expected=4,
+                    sample_identity=identity,
+                )
+                with sink:
+                    sink.submit(((3, sample), (1, sample), (3, sample), (0, sample)))
+
+        identity.sample_ids.assert_called_once_with((3, 1))
+        identity.sample_id.assert_not_called()
+        job = write_fragment.call_args.args[0]
+        self.assertEqual(
+            job.samples,
+            ((1, "source-1", sample), (3, "source-3", sample)),
         )
 
     def test_fragment_output_sink_rejects_out_of_range_indexes(self):

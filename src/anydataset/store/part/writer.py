@@ -15,6 +15,7 @@ from ..config import DEFAULT_MAX_SHARD_BYTES, DEFAULT_MAX_SHARD_SAMPLES
 from .sample_write import (
     explicit_views,
     inherited_sample_id,
+    inherited_sample_ids,
     sample_id,
     sample_id_prefix,
     sample_manifest_entry,
@@ -307,6 +308,23 @@ def sample_record(
     if source_sample_id is None:
         return sample_index, sample
     return sample_index, source_sample_id, sample
+
+
+def sample_records(
+    source: object,
+    samples: Sequence[tuple[int, Sample]],
+) -> tuple[SampleRecord, ...]:
+    """Attach inherited lineage to one ordered materializer output batch."""
+
+    indexes = tuple(index for index, _sample in samples)
+    source_ids = inherited_sample_ids(source, indexes)
+    output: list[SampleRecord] = []
+    for (index, sample), source_id in zip(samples, source_ids, strict=True):
+        if source_id is None:
+            output.append((index, sample))
+        else:
+            output.append((index, source_id, sample))
+    return tuple(output)
 
 
 def _sample_record(record: SampleRecord) -> tuple[int, str | None, Sample]:

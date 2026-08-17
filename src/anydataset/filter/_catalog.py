@@ -22,6 +22,8 @@ from ..permissions import WritePermissions
 from ..types.item import Sample
 from .cache.generations import (
     FilterGeneration,
+    lease_filter_generation,
+    lease_current_filter_generation,
     retain_filter_generation,
 )
 from .cache.identity import (
@@ -30,8 +32,8 @@ from .cache.identity import (
     filter_path,
     metadata,
 )
-from .cache.ready import ready_filter_generation
-from .cache.storage import read_partitions
+from .cache.ready import not_ready_reason, ready_filter_generation
+from .cache.storage import load_partition_manifest, read_partitions
 from ._rule import rule_cache_key, rule_identity
 from .types import _Rule
 
@@ -68,6 +70,12 @@ class _DecisionCatalog:
     path: Path
     contract: Mapping[str, Any]
     entries: tuple[_DecisionCatalogEntry, ...]
+
+
+@dataclass(frozen=True)
+class _CompleteGeneration:
+    generation: FilterGeneration
+    sample_count: int
 
 
 @dataclass(frozen=True)
@@ -226,12 +234,25 @@ def _dataset_segment_id(dataset: MapStyleABC, *, input_id: str | None) -> str:
 
 
 def _segment_input_id(base: str | None, segment: DatasetSegment) -> str:
+    return _segment_input_id_values(
+        base,
+        segment_id=segment.segment_id,
+        sample_count=segment.sample_count,
+    )
+
+
+def _segment_input_id_values(
+    base: str | None,
+    *,
+    segment_id: str,
+    sample_count: int,
+) -> str:
     payload = json.dumps(
         {
             "schema": "anydataset-decision-segment-v2",
             "base": base,
-            "segment_id": segment.segment_id,
-            "sample_count": segment.sample_count,
+            "segment_id": segment_id,
+            "sample_count": sample_count,
         },
         sort_keys=True,
         separators=(",", ":"),
@@ -306,6 +327,66 @@ def _load_decision_catalog(
             return None
         raise FileNotFoundError(expected.path)
     return _read_decision_catalog(expected.path, expected.contract)
+
+
+def _load_referenced_decision_catalog(
+    source: Mapping[str, str | None],
+    rule: _Rule,
+    *,
+    metrics: bool,
+    max_new_samples: int,
+    missing_ok: bool,
+) -> _DecisionCatalog | None:
+    """Load one committed catalog from its stable source identity."""
+
+    expected = _decision_catalog_from_source(
+        source,
+        rule,
+        metrics=metrics,
+        max_new_samples=max_new_samples,
+        entries=(),
+    )
+    if not expected.path.is_file():
+        if missing_ok:
+            return None
+        raise FileNotFoundError(expected.path)
+    return _read_decision_catalog(expected.path, expected.contract)
+
+
+def _load_referenced_complete_generation(
+    identity: Mapping[str, object],
+    rule: _Rule,
+    *,
+    metrics: bool,
+) -> _CompleteGeneration | None:
+    """Open one existing complete filter generation from its logical identity."""
+
+    try:
+        generation = lease_current_filter_generation(filter_path(rule, identity))
+    except FileNotFoundError:
+        return None
+    try:
+        actual = read_json(generation.path / "rule.json")
+        if not isinstance(actual, Mapping):
+            raise ValueError("Complete filter generation rule metadata is invalid.")
+        base = actual.get("base")
+        if not isinstance(base, Mapping):
+            raise ValueError("Complete filter generation base metadata is invalid.")
+        sample_count = base.get("sample_count")
+        if type(sample_count) is not int or sample_count < 0:
+            raise ValueError("Complete filter generation sample count is invalid.")
+        expected = metadata(identity, sample_count, rule)
+        reason = not_ready_reason(
+            generation.path,
+            expected,
+            metrics=metrics,
+        )
+        if reason is not None:
+            raise ValueError("Complete filter generation is not ready: " + reason)
+        return _CompleteGeneration(generation, sample_count)
+    except BaseException:
+        generation.lease.close()
+        raise
 
 
 def _read_decision_catalog(
@@ -398,8 +479,23 @@ def _decision_contract(
     metrics: bool,
     max_new_samples: int,
 ) -> dict[str, Any]:
+    return _decision_contract_from_source(
+        _decision_source(dataset, input_id=input_id),
+        rule,
+        metrics=metrics,
+        max_new_samples=max_new_samples,
+    )
+
+
+def _decision_contract_from_source(
+    source: Mapping[str, str | None],
+    rule: _Rule,
+    *,
+    metrics: bool,
+    max_new_samples: int,
+) -> dict[str, Any]:
     return {
-        "source": _decision_source(dataset, input_id=input_id),
+        "source": dict(source),
         "rule": rule_identity(
             rule.name,
             rule.rule_id,
@@ -415,6 +511,31 @@ def _decision_contract(
         "metrics": metrics,
         "max_new_samples": max_new_samples,
     }
+
+
+def _decision_catalog_from_source(
+    source: Mapping[str, str | None],
+    rule: _Rule,
+    *,
+    metrics: bool,
+    max_new_samples: int,
+    entries: Sequence[_DecisionCatalogEntry],
+) -> _DecisionCatalog:
+    contract = _decision_contract_from_source(
+        source,
+        rule,
+        metrics=metrics,
+        max_new_samples=max_new_samples,
+    )
+    payload = json.dumps(
+        contract,
+        ensure_ascii=True,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    key = hashlib.sha256(payload).hexdigest()[:24]
+    path = anydataset_home() / "cache" / "decisions" / key / _DECISION_CATALOG_FILENAME
+    return _DecisionCatalog(path, contract, tuple(entries))
 
 
 def _decision_source(
@@ -604,6 +725,73 @@ def _validate_catalog_prefix(
             )
         ):
             raise ValueError("Decision catalog prefix changed between reads.")
+
+
+def _validate_referenced_catalog(
+    entries: Sequence[_DecisionCatalogEntry],
+    rule: _Rule,
+    *,
+    metrics: bool,
+    max_new_samples: int,
+) -> None:
+    """Validate committed generations without consulting source rows or length."""
+
+    expected_rule_key = rule_cache_key(
+        rule.name,
+        rule.rule_id,
+        rule.version,
+        rule.content_id,
+    )
+    for entry in entries:
+        if entry.rule_key != expected_rule_key:
+            raise ValueError("Decision catalog rule key does not match.")
+        if entry.sample_count > max_new_samples:
+            raise ValueError("Decision catalog entry exceeds max_new_samples.")
+        generation = lease_filter_generation(_generation_path(entry))
+        try:
+            actual = read_json(generation.path / "rule.json")
+            if not isinstance(actual, Mapping):
+                raise ValueError(
+                    "Decision generation is not ready: rule metadata is invalid."
+                )
+            base = actual.get("base")
+            if not isinstance(base, Mapping):
+                raise ValueError(
+                    "Decision generation is not ready: base metadata is invalid."
+                )
+            identity = base.get("identity")
+            if not isinstance(identity, Mapping):
+                raise ValueError(
+                    "Decision generation is not ready: identity metadata is invalid."
+                )
+            if (
+                base.get("identity_id") != entry.identity_key
+                or filter_identity_key(identity) != entry.identity_key
+            ):
+                raise ValueError(
+                    "Decision generation identity does not match its catalog."
+                )
+            expected = metadata(identity, entry.sample_count, rule)
+            reason = not_ready_reason(
+                generation.path,
+                expected,
+                metrics=metrics,
+            )
+            if reason is not None:
+                raise ValueError("Decision generation is not ready: " + reason)
+            manifest = load_partition_manifest(generation.path / "partitions.json")
+            counts = tuple(
+                sorted(
+                    (partition.label, partition.count)
+                    for partition in manifest.partitions
+                )
+            )
+            if counts != entry.counts:
+                raise ValueError(
+                    "Decision catalog label counts do not match its generation."
+                )
+        finally:
+            generation.lease.close()
 
 
 def _covered_samples(entries: Sequence[_DecisionCatalogEntry]) -> int:

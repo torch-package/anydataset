@@ -181,14 +181,12 @@ def test_tokenizer_codes_resolves_flat_and_structured_variants() -> None:
     }
 
     assert (
-        AudioItem(views={AudioView.LONGCAT: flat}).tokenizer_codes(
-            AudioView.LONGCAT
-        )
+        AudioItem(views={AudioView.LONGCAT: flat}).tokenizer_codes(AudioView.LONGCAT)
         is flat
     )
-    resolved = AudioItem(
-        views={AudioView.LONGCAT: structured}
-    ).tokenizer_codes(AudioView.LONGCAT, frame_aligned=True)
+    resolved = AudioItem(views={AudioView.LONGCAT: structured}).tokenizer_codes(
+        AudioView.LONGCAT, frame_aligned=True
+    )
     assert not isinstance(resolved, torch.Tensor)
     assert resolved["semantic"] is structured["semantic"]
     assert resolved["acoustic"] is structured["acoustic"]

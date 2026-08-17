@@ -11,6 +11,7 @@ from anydataset.dataset import (
     AudioWaveformView,
     DatasetSegment,
     NamespacedConcatDataset,
+    SegmentedDataset,
 )
 from anydataset.dataset.abc import DatasetGrowth, MapStyleABC
 from anydataset.dataset.morphology.utterance import AudioSource
@@ -155,7 +156,7 @@ class _GrowingAudioDataset(MapStyleABC):
 def test_namespaced_concat_routes_payload_batch_identity_cost_and_close() -> None:
     left = _Dataset(("same", "left-1"))
     right = _Dataset(("same",), sealed=False)
-    dataset = NamespacedConcatDataset((('left', left), ('right', right)))
+    dataset = NamespacedConcatDataset((("left", left), ("right", right)))
 
     assert len(dataset) == 3
     assert dataset.sample_id(0) == "left:same"
@@ -229,13 +230,15 @@ def test_audio_waveform_view_decodes_selected_roles_and_preserves_contracts() ->
     assert dataset.universe_id() == "source-v1"
     assert dataset.cost_row(1) == ("cost", 1)
     assert dataset._planning_length() == 1
-    assert tuple(dataset._shuffle(
-        shuffle=True,
-        seed=0,
-        epoch=0,
-        num_replicas=1,
-        rank=0,
-    )) == ((1, 0),)
+    assert tuple(
+        dataset._shuffle(
+            shuffle=True,
+            seed=0,
+            epoch=0,
+            num_replicas=1,
+            rank=0,
+        )
+    ) == ((1, 0),)
     assert dataset.refresh() == DatasetGrowth(1, 2)
     dataset.wait_until(2, timeout=1.5)
     assert source.waited == (2, 1.5)
@@ -287,6 +290,27 @@ def test_audio_waveform_view_pickles_ordinary_and_growing_sources() -> None:
 
     assert restored_growing.follows_segment_growth
     assert [segment.segment_id for segment in restored_growing.segments] == ["first"]
+
+
+def test_audio_waveform_view_preserves_fixed_segments() -> None:
+    source = SegmentedDataset(
+        (
+            DatasetSegment("first", 0, 1, _Dataset(("row-0",))),
+            DatasetSegment("second", 1, 1, _Dataset(("row-1",))),
+        ),
+        sealed=False,
+        universe_id="fixed-audio",
+    )
+    view = AudioWaveformView(source, (Role.SOURCE,))
+
+    assert [segment.segment_id for segment in view.segments] == ["first", "second"]
+    assert [segment.dataset.sample_id(0) for segment in view.segments] == [
+        "row-0",
+        "row-1",
+    ]
+
+    restored = pickle.loads(pickle.dumps(view))
+    assert [segment.segment_id for segment in restored.segments] == ["first", "second"]
 
 
 def test_audio_waveform_view_preserves_growing_segments_for_decisions(

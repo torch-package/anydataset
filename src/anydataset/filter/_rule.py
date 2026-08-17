@@ -92,5 +92,39 @@ def rule_identity(
     return identity
 
 
+def selection_id(
+    name: str,
+    rule_id: str | None,
+    version: str | None,
+    content_id: str | None,
+    *,
+    input_id: str,
+    labels: Sequence[str],
+) -> str:
+    """Return one stable identity for a terminal filter selection."""
+
+    if not isinstance(input_id, str):
+        raise TypeError("input_id must be a string.")
+    if not input_id:
+        raise ValueError("input_id must not be empty.")
+    normalized = tuple(sorted(set(labels)))
+    if not normalized or any(
+        not isinstance(label, str) or not label for label in normalized
+    ):
+        raise ValueError("labels must contain non-empty strings.")
+    payload = json.dumps(
+        {
+            "schema": "anydataset-filter-selection-v1",
+            "input_id": input_id,
+            "rule": rule_identity(name, rule_id, version, content_id),
+            "labels": normalized,
+        },
+        ensure_ascii=True,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return f"filter-selection-v1:{hashlib.sha256(payload).hexdigest()}"
+
+
 def label_file_id(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()

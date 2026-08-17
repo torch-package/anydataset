@@ -142,6 +142,7 @@ runtime logs、ACL、owner、UID 或 GID。完整所有权边界见
 ```bash
 python -m compileall -q src tests examples
 python -m ruff check src tests scripts examples
+python -m ruff format --check src tests scripts examples
 python -m basedpyright --pythonpath "$(python -c 'import sys; print(sys.executable)')"
 python scripts/check_type_completeness.py
 python -m pytest -q
@@ -158,6 +159,6 @@ python scripts/check_release.py
 
 包会暴露
 `anydataset.__version__`，发布检查会先确认它和 `pyproject.toml` 版本一致，
-再运行 pytest、Ruff、BasedPyright 和导出类型完整度 ratchet，然后构建
+再运行 pytest、Ruff lint/format、BasedPyright 和导出类型完整度 ratchet，然后构建
 sdist/wheel、执行 `twine check`，并在隔离虚拟环境里安装 wheel 做 smoke test。
 只想检查版本和测试门禁时，可以加 `--skip-build`。

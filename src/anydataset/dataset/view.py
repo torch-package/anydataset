@@ -20,7 +20,7 @@ from typing import Any, Protocol, cast, runtime_checkable
 
 from ..types.item import Sample
 from ._segment import GrowingSegmentPartitioned, SegmentPartitioned
-from ._identity import IndexIdentity, SampleIdentity
+from ._identity import IndexIdentity, SampleIdentity, resolve_sample_ids
 from ._selection import selected_index_groups
 from .abc import LiveMapStyleABC, MapStyleABC
 
@@ -66,7 +66,11 @@ class DatasetUniverse(MapStyleABC):
         return self.dataset[_position(index, len(self))]
 
     def __getitems__(self, indexes: Sequence[int]) -> list[Sample]:
-        positions = tuple(_position(index, len(self)) for index in indexes)
+        raw = tuple(operator.index(index) for index in indexes)
+        positions = raw
+        if any(index < 0 for index in raw):
+            length = len(self)
+            positions = tuple(_position(index, length) for index in raw)
         getitems = getattr(self.dataset, "__getitems__", None)
         if callable(getitems):
             return list(cast(Iterable[Sample], getitems(positions)))
@@ -78,6 +82,16 @@ class DatasetUniverse(MapStyleABC):
         if not isinstance(value, str) or not value:
             raise ValueError("sample_id() must return a non-empty string.")
         return value
+
+    def sample_ids(self, indexes: Sequence[int]) -> tuple[str, ...]:
+        """Resolve positive positions without refreshing a growing universe."""
+
+        raw = tuple(operator.index(index) for index in indexes)
+        positions = raw
+        if any(index < 0 for index in raw):
+            length = len(self)
+            positions = tuple(_position(index, length) for index in raw)
+        return resolve_sample_ids(self._sample_identity, positions)
 
     def global_index(self, index: int) -> int:
         position = _position(index, len(self))
@@ -188,6 +202,15 @@ class Selection(Protocol):
     def rebase(self, universe: DatasetUniverse) -> Selection: ...
 
 
+@runtime_checkable
+class IncrementalSelection(Selection, Protocol):
+    """Selection with a non-blocking append-only resolved index prefix."""
+
+    def resolved_length(self) -> int:
+        """Return the number of currently indexable selected positions."""
+        ...
+
+
 class _SelectionIndexState:
     __slots__ = ("complete_waited", "covered", "indices", "lock", "pid")
 
@@ -217,12 +240,12 @@ class _SelectionIndexState:
         complete_waited = state["complete_waited"]
         if type(covered) is not int or covered < 0:
             raise TypeError("Selection index pickle coverage must be non-negative.")
-        if not isinstance(indices, tuple) or any(type(index) is not int for index in indices):
+        if not isinstance(indices, tuple) or any(
+            type(index) is not int for index in indices
+        ):
             raise TypeError("Selection index pickle indices must be integer tuples.")
         if type(complete_waited) is not bool:
-            raise TypeError(
-                "Selection index pickle complete state must be a boolean."
-            )
+            raise TypeError("Selection index pickle complete state must be a boolean.")
         self.covered = covered
         self.indices = list(indices)
         self.complete_waited = complete_waited
@@ -394,6 +417,65 @@ class _LineageSelection:
 
 
 @dataclass(frozen=True)
+class _PrefixProjectionSelection:
+    """Apply source decisions by position over one aligned target prefix."""
+
+    source: Selection
+    universe: DatasetUniverse
+    validate: bool
+    _index_state: _SelectionIndexState = field(
+        default_factory=_SelectionIndexState,
+        init=False,
+        repr=False,
+        compare=False,
+    )
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.source, Selection):
+            raise TypeError("source must implement the Selection protocol.")
+        if not isinstance(self.universe, DatasetUniverse):
+            raise TypeError("universe must be a DatasetUniverse.")
+        if type(self.validate) is not bool:
+            raise TypeError("validate must be a boolean.")
+        if len(self.universe) > len(self.source.universe):
+            raise ValueError(
+                "prefix projection target cannot be longer than its source universe."
+            )
+
+    def contains(self, universe_index: int) -> bool | None:
+        position = _position(universe_index, len(self.universe))
+        return self.source.contains(position)
+
+    def selected_index(self, position: int) -> int:
+        universe_index = _cached_selected_index(self, self._index_state, position)
+        if self.validate:
+            source_id = self.source.universe.sample_id(universe_index)
+            target_id = self.universe.sample_id(universe_index)
+            if source_id != target_id:
+                raise ValueError(
+                    "prefix projection sample_id order changed at position "
+                    f"{universe_index}: {source_id!r} != {target_id!r}."
+                )
+        return universe_index
+
+    def __len__(self) -> int:
+        return _cached_selected_length(self, self._index_state)
+
+    def rebase(self, universe: DatasetUniverse) -> Selection:
+        return rebase_selection(self, universe)
+
+    def wait_decision(self, universe_index: int) -> bool:
+        position = _position(universe_index, len(self.universe))
+        wait = getattr(self.source, "wait_decision", None)
+        if not callable(wait):
+            state = self.source.contains(position)
+            if state is None:
+                raise UnknownDecisionError(position)
+            return state
+        return bool(wait(position))
+
+
+@dataclass(frozen=True)
 class _BorrowedSelection:
     """Delegate selection behavior without claiming ownership of its source."""
 
@@ -525,6 +607,8 @@ class SelectionView(MapStyleABC):
                 wait()
 
     def selected_index(self, position: int) -> int:
+        if not self.selections:
+            return _position(position, len(self.universe))
         if len(self.selections) == 1:
             return self.selections[0].selected_index(position)
         logical = operator.index(position)
@@ -544,6 +628,8 @@ class SelectionView(MapStyleABC):
 
     @property
     def indices(self) -> tuple[int, ...]:
+        if not self.selections:
+            return tuple(range(len(self.universe)))
         if len(self.selections) == 1:
             selection = self.selections[0]
             return tuple(
@@ -554,6 +640,8 @@ class SelectionView(MapStyleABC):
         return tuple(self._index_state.indices)
 
     def __len__(self) -> int:
+        if not self.selections:
+            return len(self.universe)
         if len(self.selections) == 1:
             return len(self.selections[0])
         self._wait_complete_index()
@@ -569,6 +657,10 @@ class SelectionView(MapStyleABC):
 
     def sample_id(self, index: int) -> str:
         return self.universe.sample_id(self.universe_index(index))
+
+    def sample_ids(self, indexes: Sequence[int]) -> tuple[str, ...]:
+        universe_indexes = tuple(self.universe_index(index) for index in indexes)
+        return self.universe.sample_ids(universe_indexes)
 
     def universe_id(self) -> str | None:
         return self.universe.universe_id()
@@ -588,6 +680,15 @@ class SelectionView(MapStyleABC):
         num_replicas: int,
         rank: int,
     ) -> Iterator[Sequence[int]]:
+        if not self.selections:
+            yield from self.universe._shuffle(
+                shuffle=shuffle,
+                seed=seed,
+                epoch=epoch,
+                num_replicas=num_replicas,
+                rank=rank,
+            )
+            return
         yield from selected_index_groups(
             self.universe,
             self.indices,
@@ -646,6 +747,29 @@ class SelectionView(MapStyleABC):
             universe,
             tuple(
                 _BorrowedSelection(project_selection(selection, universe))
+                for selection in self.selections
+            ),
+            (self,),
+        )
+
+    def project_prefix(
+        self,
+        universe: DatasetUniverse,
+        *,
+        validate: bool = True,
+    ) -> SelectionView:
+        """Project onto an aligned target prefix, validating rows when read."""
+
+        if not isinstance(universe, DatasetUniverse):
+            raise TypeError("universe must be a DatasetUniverse.")
+        if type(validate) is not bool:
+            raise TypeError("validate must be a boolean.")
+        return SelectionView(
+            universe,
+            tuple(
+                _BorrowedSelection(
+                    _PrefixProjectionSelection(selection, universe, validate)
+                )
                 for selection in self.selections
             ),
             (self,),
@@ -778,14 +902,14 @@ class _LiveSelectionView(LiveMapStyleABC):
             raise TypeError(
                 "Live selection view pickle selections and resources must be tuples."
             )
-        if not isinstance(indices, tuple) or any(type(index) is not int for index in indices):
+        if not isinstance(indices, tuple) or any(
+            type(index) is not int for index in indices
+        ):
             raise TypeError(
                 "Live selection view pickle indices must be an integer tuple."
             )
         if type(covered) is not int or covered < 0:
-            raise TypeError(
-                "Live selection view pickle coverage must be non-negative."
-            )
+            raise TypeError("Live selection view pickle coverage must be non-negative.")
         if type(sealed) is not bool or type(closed) is not bool:
             raise TypeError(
                 "Live selection view pickle lifecycle states must be boolean."
@@ -849,23 +973,30 @@ class _LiveSelectionView(LiveMapStyleABC):
             if self._sealed or self._closed:
                 return
             sample_count = len(self.universe)
-            while self._covered < sample_count:
-                position = self._covered
-                states = tuple(
-                    selection.contains(position) for selection in self.selections
-                )
-                if any(state is None for state in states):
-                    break
-                if all(states):
-                    self._indices.append(position)
-                self._covered += 1
+            direct = self._direct_selection()
+            if not self.selections:
+                self._covered = sample_count
+            elif direct is not None:
+                self._covered = direct.resolved_length()
+            else:
+                while self._covered < sample_count:
+                    position = self._covered
+                    states = tuple(
+                        selection.contains(position) for selection in self.selections
+                    )
+                    if any(state is None for state in states):
+                        break
+                    if all(states):
+                        self._indices.append(position)
+                    self._covered += 1
+            coverage_complete = direct is not None or self._covered == sample_count
             self._sealed = (
                 _sealed(self.universe.dataset, "live selection universe")
                 and all(
                     _sealed(selection, "live selection")
                     for selection in self.selections
                 )
-                and self._covered == len(self.universe)
+                and coverage_complete
             )
 
     def _refresh_impl(self) -> None:
@@ -875,17 +1006,24 @@ class _LiveSelectionView(LiveMapStyleABC):
         self._ensure_open()
         position = _position(universe_index, len(self.universe))
         self._refresh()
+        if not self.selections:
+            return True
+        direct = self._direct_selection()
+        if direct is not None:
+            return direct.contains(position)
         if position >= self._covered:
             return None
         offset = bisect_left(self._indices, position)
         return offset < len(self._indices) and self._indices[offset] == position
 
     def _wait_for(self, count: int) -> None:
-        if self.__len__() >= count:
+        self._ensure_open()
+        self._refresh()
+        if self._visible_count() >= count:
             return
         warnings.warn(
-            "Live selection position is not published yet; waiting for all "
-            f"selections to reach returned sample {count}.",
+            "Live mapped position is not committed yet; waiting for the "
+            f"universe and all selections to reach returned sample {count}.",
             RuntimeWarning,
             stacklevel=3,
         )
@@ -893,7 +1031,7 @@ class _LiveSelectionView(LiveMapStyleABC):
         while True:
             time.sleep(self._poll_interval)
             self._refresh()
-            if self.__len__() >= count or self._sealed:
+            if self._visible_count() >= count or self._sealed:
                 return
             if deadline is not None and time.monotonic() >= deadline:
                 raise TimeoutError(
@@ -954,15 +1092,24 @@ class _LiveSelectionView(LiveMapStyleABC):
             time.sleep(self._poll_interval)
 
     def selected_index(self, position: int) -> int:
+        self._ensure_open()
         logical = operator.index(position)
         if logical < 0:
-            logical += self.__len__()
+            self._refresh()
+            logical += self._visible_count()
         if logical < 0:
             raise IndexError("live selection index out of range")
-        if logical >= self.__len__():
+        if logical >= self._visible_count():
+            self._refresh()
+        if logical >= self._visible_count():
             self._wait_for(logical + 1)
-        if logical >= self.__len__():
+        if logical >= self._visible_count():
             raise IndexError("live selection index out of range")
+        if not self.selections:
+            return logical
+        direct = self._direct_selection()
+        if direct is not None:
+            return direct.selected_index(logical)
         return self._indices[logical]
 
     def universe_index(self, logical_index: int) -> int:
@@ -972,22 +1119,79 @@ class _LiveSelectionView(LiveMapStyleABC):
     def indices(self) -> tuple[int, ...]:
         self._ensure_open()
         self._refresh()
+        if not self.selections:
+            return tuple(range(len(self.universe)))
+        direct = self._direct_selection()
+        if direct is not None:
+            return tuple(
+                direct.selected_index(position)
+                for position in range(self._visible_count())
+            )
         return tuple(self._indices)
 
     def __len__(self) -> int:
         self._ensure_open()
         self._refresh()
-        return len(self._indices)
+        return self._visible_count()
 
     def __getitem__(self, index: int) -> Sample:
         return self.universe[self.universe_index(index)]
 
     def __getitems__(self, indexes: Sequence[int]) -> list[Sample]:
-        universe_indexes = tuple(self.universe_index(index) for index in indexes)
+        universe_indexes = self._universe_indexes(indexes)
         return self.universe.__getitems__(universe_indexes)
+
+    def _universe_indexes(self, indexes: Sequence[int]) -> tuple[int, ...]:
+        raw = tuple(operator.index(index) for index in indexes)
+        if not raw:
+            return ()
+        self._ensure_open()
+        visible = self._visible_count()
+        if any(index < 0 or index >= visible for index in raw):
+            self._refresh()
+            visible = self._visible_count()
+        pending = tuple(index for index in raw if index >= visible)
+        if pending:
+            self._wait_for(max(pending) + 1)
+            visible = self._visible_count()
+        result: list[int] = []
+        for index in raw:
+            logical = index + visible if index < 0 else index
+            if logical < 0 or logical >= visible:
+                raise IndexError("live selection index out of range")
+            if not self.selections:
+                result.append(logical)
+            elif (direct := self._direct_selection()) is not None:
+                result.append(direct.selected_index(logical))
+            else:
+                result.append(self._indices[logical])
+        return tuple(result)
+
+    def _visible_count(self) -> int:
+        if not self.selections or self._direct_selection() is not None:
+            return self._covered
+        return len(self._indices)
+
+    def resolved_length(self) -> int:
+        """Return the current append-only selected prefix without waiting."""
+
+        self._ensure_open()
+        self._refresh()
+        return self._visible_count()
+
+    def _direct_selection(self) -> IncrementalSelection | None:
+        if len(self.selections) != 1:
+            return None
+        selection = self.selections[0]
+        if isinstance(selection, IncrementalSelection):
+            return selection
+        return None
 
     def sample_id(self, index: int) -> str:
         return self.universe.sample_id(self.universe_index(index))
+
+    def sample_ids(self, indexes: Sequence[int]) -> tuple[str, ...]:
+        return self.universe.sample_ids(self._universe_indexes(indexes))
 
     def universe_id(self) -> str | None:
         return self.universe.universe_id()
@@ -1130,10 +1334,10 @@ class _AppendOnlyProjectedSelection:
                 "Projected selection pickle universe must be a DatasetUniverse."
             )
         if type(validated) is not int or type(resolved) is not int:
-            raise TypeError(
-                "Projected selection pickle positions must be integers."
-            )
-        if not isinstance(indices, tuple) or any(type(index) is not int for index in indices):
+            raise TypeError("Projected selection pickle positions must be integers.")
+        if not isinstance(indices, tuple) or any(
+            type(index) is not int for index in indices
+        ):
             raise TypeError(
                 "Projected selection pickle indices must be an integer tuple."
             )
@@ -1258,6 +1462,12 @@ class _AppendOnlyProjectedSelection:
         self.wait_complete()
         return len(self._indices)
 
+    def resolved_length(self) -> int:
+        """Return the currently resolved projected selection prefix."""
+
+        self._refresh()
+        return len(self._indices)
+
     def rebase(self, universe: DatasetUniverse) -> Selection:
         if universe is self.universe:
             return self
@@ -1285,6 +1495,10 @@ def _cached_selected_index(
         logical += _cached_selected_length(selection, state)
     if logical < 0:
         raise IndexError("selection index out of range")
+    state.ensure_current_process()
+    with state.lock:
+        if logical < len(state.indices):
+            return state.indices[logical]
     _fill_cached_selection(selection, state, logical + 1)
     if logical >= len(state.indices):
         raise IndexError("selection index out of range")

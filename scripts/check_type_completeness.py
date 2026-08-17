@@ -96,7 +96,10 @@ def _verifytypes(root: Path) -> tuple[str, TypeCounts]:
         raise RuntimeError("basedpyright verifytypes did not resolve anydataset.")
     expected_root = (root / "src" / "anydataset").resolve()
     package_root = completeness.get("packageRootDirectory")
-    if not isinstance(package_root, str) or Path(package_root).resolve() != expected_root:
+    if (
+        not isinstance(package_root, str)
+        or Path(package_root).resolve() != expected_root
+    ):
         raise RuntimeError(
             "basedpyright verifytypes resolved an unexpected package root."
         )
@@ -141,9 +144,7 @@ def _validate_ratchet(current: TypeCounts, baseline: TypeCounts) -> None:
 
 
 def _mapping(value: object, name: str) -> Mapping[str, object]:
-    if not isinstance(value, Mapping) or any(
-        not isinstance(key, str) for key in value
-    ):
+    if not isinstance(value, Mapping) or any(not isinstance(key, str) for key in value):
         raise RuntimeError(f"{name} must be an object.")
     return value
 

@@ -21,8 +21,8 @@ segments，私有 fragments 对读者永不可见。
 物化结果永远是独立可读的 canonical store。默认只保留 provider 输出；需要携带输入
 view/meta 时通过 `keep_schema` 显式选择。这样训练和 filter 都只读一个 store，不存在
 运行时 base/delta overlay。一对一阶段通过稳定 `sample_id` 继承 lineage，不依赖两个
-dataset 的 `sample_index` 恰好一致。需要多个派生 view 时，按阶段对上一个完整 universe
-继续物化，并显式保留下一阶段所需字段。
+dataset 的 `sample_index` 恰好一致。需要多个派生 view 时，按阶段对上一个 store 或选中
+dataset 继续物化，并显式保留下一阶段所需字段。
 
 store 的 sample/view manifest 保持 Parquet，异构或大型 payload 保持 tar shard。在线
 filter 的 decision fragment 使用 Arrow IPC，但 canonical payload 不迁移到 Arrow——只有
@@ -192,6 +192,38 @@ output = MaterializedViewBinding(
 dataset = AnyDataset(Spec(source=Source.STORE, path=str(output)))
 ```
 
+### 选择后物化
+
+`dataset_factory` 定义 provider 的精确输入。它返回 `SelectionView` 时，materializer
+只读取选中样本、只为这些样本调用 provider，并在输出 store 中把 `sample_index` 重排为
+`0..N-1`；跨阶段 lineage 继续使用继承的 `sample_id`。`selection_factory` 是独立的
+reader-only 参数，只在 `open()` / `open_live()` 时投影已经物化的结果，不能用来减少
+provider 工作量。
+
+```python
+decisions = translation_quality.bind(
+    dataset_factory=translated_text_factory,
+    input_id="translated-text-v3",
+    labels="accept",
+)
+
+speech = MaterializedModalityBinding(
+    output_dir="/data/translated-speech-v4",
+    access=MaterializedViewAccess.WRITE,
+    dataset_factory=decisions.open,
+    provider_factory=tts_provider_factory,
+    input_id=decisions.selection_id,
+    provider_id="tts-v4",
+    output=AudioView.WAVEFORM,
+    schema=speech_schema,
+)
+```
+
+`DecisionView.selection_id` 稳定组合 filter 的上游 `input_id`、rule identity 和 labels，
+不依赖 callable `repr`。selected materialization 必须提供该类 concrete `input_id`（也可
+由 `input_id_factory` 返回）；不能继续使用未筛选 universe 的 input ID。旧的 full-universe
+store/resume 不会成为该 selection ID 下的合法输入，生产切换时使用新的 output 版本目录。
+
 当输出必须携带选中的输入字段时，用现有 schema 契约声明而不是复制整个 sample：
 
 ```python
@@ -277,7 +309,8 @@ lock、fragment resume 和 segment catalog，并可显式分配到不同设备�
 source 之间采用 append-only 状态机：当前 source 的全部 branch 完成并显式 `seal()` 后才能
 `add_source()`；sealed source 不能再加语言或继续生产。这样新增 source 始终追加到 collection
 尾部，既有全局 index 不移动。每个 `lang()` 可持有独立 `selection_factory`，语言特定的
-`SelectionView` 只在 `open()` 时按 `sample_id` 投影，provider 始终覆盖完整 source universe。
+`SelectionView` 只在 `open()` 时按 `sample_id` 投影；由于这里显式使用的是 reader-only
+`selection_factory`，provider 仍覆盖完整 source universe。
 固定 collection 读取按持久化 source/branch 顺序扁平组合，并用 `source_id:branch_id` 限定
 全局 `sample_id`。完整示例和边界见
 [`../machine_translation.md`](../machine_translation.md)。
@@ -363,9 +396,11 @@ speaker 分配由调用方先组合 speaker dataset 完成。
 
 `write()` 支持按 part 并行物化：`num_shards` 控制写进程数，`num_workers` 控制每个写
 进程内部的 DataLoader workers；并行写入时调用方应提供可 pickle 的 `dataset_factory`。
-多设备 materializer 只负责为每个设备启动独立进程并按 rank 分片，不初始化
-`torch.distributed` process group；需要 collective 的 provider 负责显式创建和释放自己
-的 process group。
+多设备 materializer 为每个设备启动一个独立 provider replica，并在 AnyDataset 私有
+shard 环境中分配不同样本。每个 provider 进程只看到 `RANK=0`、`WORLD_SIZE=1`（CUDA
+worker 还只看到分配给自己的单卡），不会被 vLLM 等 runtime 误判为一个跨进程分布式
+实例。单模型内部的 tensor/stage parallel 仍由 provider 自己的 deploy config 管理；
+它不与这里的 replica 分片混用。
 
 view/modality bindings 默认使用可续跑的 fragment 流水线：
 库把完成的 provider batch 聚合到 checkpoint chunk 后写成 ready fragment，并按当前

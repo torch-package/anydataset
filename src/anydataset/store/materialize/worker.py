@@ -17,8 +17,8 @@ from ..._runtime.performance import BatchCostStats, PipelineWorkerStats
 from ..._runtime.parallel import (
     DeviceWorker,
     restore_environment,
+    set_isolated_worker_environment,
     set_torch_device,
-    set_worker_environment,
 )
 from ..._runtime.progress import Progress, ProgressWriter, put_progress
 from ..._io.permissions import use_permissions
@@ -144,7 +144,7 @@ def _materialize_worker(
             ),
             config.use_map_style_loader,
         )
-        env = set_worker_environment(
+        env = set_isolated_worker_environment(
             DeviceWorker(
                 device=config.worker_device,
                 rank=config.shard_id,

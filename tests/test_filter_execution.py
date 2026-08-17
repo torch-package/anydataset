@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import pickle
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
@@ -92,6 +93,16 @@ def _mod_three(sample: Sample) -> str:
 
 
 def _mod_three_factory():
+    return _mod_three
+
+
+def _isolated_mod_three_factory():
+    assert os.environ["RANK"] == "0"
+    assert os.environ["LOCAL_RANK"] == "0"
+    assert os.environ["WORLD_SIZE"] == "1"
+    assert os.environ["LOCAL_WORLD_SIZE"] == "1"
+    assert os.environ["ANYDATASET_SHARD_COUNT"] == "2"
+    assert os.environ["ANYDATASET_SHARD_INDEX"] in {"0", "1"}
     return _mod_three
 
 
@@ -212,6 +223,38 @@ def test_filter_rule_identity_is_immutable_and_pickleable() -> None:
     assert rule != FilterRule("display", _route_factory)
     with pytest.raises(AttributeError):
         rule.name = "changed"  # type: ignore[misc]
+
+
+def test_filter_selection_identity_is_stable_for_downstream_inputs() -> None:
+    rule = FilterRule(
+        "display",
+        _route_factory,
+        rule_id="semantic",
+        version="2",
+        content_id="sha256:test",
+    )
+    decisions = rule.bind(
+        dataset_factory=_RowsFactory((0, 1), "selection-id-rows"),
+        labels=("review", "accept"),
+        input_id="translated-text-v3",
+    )
+
+    assert decisions.selection_id == rule.selection_id(
+        input_id="translated-text-v3",
+        labels=("accept", "review"),
+    )
+    assert decisions.selection_id.startswith("filter-selection-v1:")
+    assert decisions.selection_id != decisions.select("accept").selection_id
+    assert decisions.selection_id != rule.selection_id(
+        input_id="translated-text-v4",
+        labels=("accept", "review"),
+    )
+
+    unbound_identity = rule.bind(
+        dataset_factory=_RowsFactory((0, 1), "selection-id-rows"),
+    )
+    with pytest.raises(ValueError, match="requires the filter binding input_id"):
+        _ = unbound_identity.selection_id
 
 
 def test_batch_predicate_preserves_decision_order(
@@ -394,7 +437,7 @@ def test_parallel_devices_cover_tail_samples(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("ANYDATASET_HOME", str(tmp_path / "home"))
-    decisions = FilterRule("parallel-tail", _mod_three_factory).bind(
+    decisions = FilterRule("parallel-tail", _isolated_mod_three_factory).bind(
         dataset_factory=_RowsFactory(tuple(range(7)), "parallel-tail"),
         labels=("zero", "one", "two"),
     )

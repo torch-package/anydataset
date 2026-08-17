@@ -10,9 +10,7 @@ from dataclasses import dataclass
 from ..types import AudioView
 from .audio_tokenizer import AudioTokenizerProvider, audio_view_for_tokenizer
 
-_ADAPTER_ID = (
-    "anytrain-audio-tokenizer-v1+anydataset-audio-tokenizer-provider-v1"
-)
+_ADAPTER_ID = "anytrain-audio-tokenizer-v1+anydataset-audio-tokenizer-provider-v1"
 
 
 @dataclass(frozen=True)
@@ -50,12 +48,10 @@ class AudioTokenizerSpec:
         if not isinstance(self.streams, tuple) or not self.streams:
             raise ValueError("audio tokenizer streams must be a non-empty tuple.")
         if any(
-            not isinstance(stream, AudioTokenizerStreamSpec)
-            for stream in self.streams
+            not isinstance(stream, AudioTokenizerStreamSpec) for stream in self.streams
         ):
             raise TypeError(
-                "audio tokenizer streams must contain AudioTokenizerStreamSpec "
-                "values."
+                "audio tokenizer streams must contain AudioTokenizerStreamSpec values."
             )
         names = tuple(stream.name for stream in self.streams)
         if len(set(names)) != len(names):

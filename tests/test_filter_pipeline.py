@@ -6,8 +6,15 @@ from typing import Any, cast
 
 import pytest
 
-from anydataset.dataset import MapStyleABC, SelectionView
-from anydataset.filter import FilterDecision, FilterPipeline, FilterRule, FilterStage
+from anydataset.dataset import DatasetUniverse, MapStyleABC, SelectionView
+from anydataset.filter import (
+    BoundSelection,
+    DecisionSource,
+    FilterDecision,
+    FilterPipeline,
+    FilterRule,
+    FilterStage,
+)
 from anydataset.types import Modality, Role, Sample, TextItem, TextView
 
 
@@ -37,6 +44,50 @@ class _Rows(MapStyleABC):
 
     def close(self) -> None:
         self.closed = True
+
+
+class _ProjectionRows(_Rows):
+    def __init__(
+        self,
+        values: Sequence[int],
+        *,
+        observable: bool,
+        observations: list[str],
+    ) -> None:
+        self.observable = observable
+        self.observations = observations
+        super().__init__(values)
+
+    def _observe(self, name: str) -> None:
+        if not self.observable:
+            self.observations.append(name)
+            raise AssertionError(f"pipeline projection must not call source {name}()")
+
+    def __len__(self) -> int:
+        self._observe("len")
+        return super().__len__()
+
+    def sample_id(self, index: int) -> str:
+        self._observe("sample_id")
+        return super().sample_id(index)
+
+    def universe_id(self) -> str:
+        self._observe("universe_id")
+        return super().universe_id()
+
+    def prepare(self) -> None:
+        self._observe("prepare")
+
+
+class _CloseOnceRows(_Rows):
+    def __init__(self, values: Sequence[int]) -> None:
+        super().__init__(values)
+        self.close_calls = 0
+
+    def close(self) -> None:
+        self.close_calls += 1
+        if self.close_calls > 1:
+            raise RuntimeError("dataset was closed more than once")
 
 
 def _value(sample: Sample) -> int:
@@ -154,6 +205,172 @@ def test_pipeline_opens_metrics_catalog_with_bound_input_and_window(
         ),
     ) as selected:
         assert [_value(sample) for sample in selected] == [0, 2, 4]
+
+
+def test_pipeline_opens_live_selection_over_committed_decisions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ANYDATASET_HOME", str(tmp_path / "home"))
+    rule = FilterRule("pipeline-live", _even_factory)
+    _produce_all(
+        rule.bind(
+            dataset_factory=lambda: _Rows(range(6)),
+            input_id="pipeline-live-input",
+            max_new_samples=2,
+        )
+    )
+
+    selected = (
+        FilterPipeline()
+        .append(rule)
+        .open_live(
+            dataset_factory=lambda: _Rows(range(6)),
+            input_id="pipeline-live-input",
+            max_new_samples=2,
+            timeout=1.0,
+            poll_interval=0.01,
+        )
+    )
+    try:
+        assert [_value(sample) for sample in selected] == [0, 2, 4]
+        assert selected.sealed
+    finally:
+        selected.close()
+
+
+def test_pipeline_maps_committed_intersection_without_source_reads(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ANYDATASET_HOME", str(tmp_path / "home"))
+    observations: list[str] = []
+    observable = [True]
+
+    def source() -> _ProjectionRows:
+        return _ProjectionRows(
+            range(6),
+            observable=observable[0],
+            observations=observations,
+        )
+
+    even = FilterRule("pipeline-project-even", _even_factory)
+    small = FilterRule("pipeline-project-small", _small_factory)
+    for rule in (even, small):
+        _produce_all(
+            rule.bind(
+                dataset_factory=source,
+                input_id="pipeline-project-input",
+                max_new_samples=2,
+            )
+        )
+    observable[0] = False
+    target = _Rows(range(6))
+    bound = (
+        FilterPipeline()
+        .append(even)
+        .append(small)
+        .bind(
+            source,
+            input_id="pipeline-project-input",
+            max_new_samples=2,
+            source=DecisionSource.dataset(
+                _ProjectionRows,
+                catalog_id="pipeline-project-input",
+            ),
+        )
+    )
+
+    with cast(
+        SelectionView,
+        bound.map_selection(DatasetUniverse(target), follow=False),
+    ) as selected:
+        assert len(selected.universe) == 6
+        assert selected.indices == (0, 2)
+
+    assert observations == []
+
+
+def test_bound_selection_intersects_distinct_catalog_mappers_without_source_reads(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ANYDATASET_HOME", str(tmp_path / "home"))
+    observations: list[str] = []
+    observable = [True]
+
+    def source() -> _ProjectionRows:
+        return _ProjectionRows(
+            range(6),
+            observable=observable[0],
+            observations=observations,
+        )
+
+    pipelines = []
+    for name, rule in (
+        ("even", FilterRule("bound-selection-even", _even_factory)),
+        ("small", FilterRule("bound-selection-small", _small_factory)),
+    ):
+        input_id = f"bound-selection-{name}-input"
+        _produce_all(
+            rule.bind(
+                dataset_factory=source,
+                input_id=input_id,
+                max_new_samples=2,
+            )
+        )
+        pipelines.append(
+            FilterPipeline()
+            .append(rule)
+            .bind(
+                source,
+                input_id=input_id,
+                max_new_samples=2,
+                source=DecisionSource.dataset(
+                    _ProjectionRows,
+                    catalog_id=input_id,
+                ),
+            )
+        )
+
+    observable[0] = False
+    target = _Rows(range(6))
+    with cast(
+        SelectionView,
+        BoundSelection(lambda: target, tuple(pipelines)).open(),
+    ) as selected:
+        assert selected.indices == (0, 2)
+
+    assert observations == []
+
+
+def test_pipeline_mapping_failure_leaves_borrowed_target_open(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ANYDATASET_HOME", str(tmp_path / "home"))
+    target = _CloseOnceRows(range(2))
+    bound = (
+        FilterPipeline()
+        .append(FilterRule("pipeline-project-missing", _even_factory))
+        .bind(
+            lambda: _Rows(range(2)),
+            input_id="pipeline-project-missing-input",
+            max_new_samples=2,
+            source=DecisionSource.dataset(
+                _Rows,
+                catalog_id="pipeline-project-missing-input",
+            ),
+        )
+    )
+    universe = DatasetUniverse(target)
+
+    with pytest.raises(FileNotFoundError, match="No decision prefix"):
+        bound.map_selection(universe, follow=False)
+
+    assert target.close_calls == 0
+    universe.close()
+    assert target.close_calls == 1
 
 
 def test_pipeline_forwards_one_bound_contract_to_every_stage(
@@ -280,3 +497,28 @@ def test_empty_pipeline_selection_factory_validates_bound_contract() -> None:
         FilterPipeline().selection_factory(lambda: _Rows(()), input_id="")
     with pytest.raises(ValueError, match="max_new_samples"):
         FilterPipeline().selection_factory(lambda: _Rows(()), max_new_samples=0)
+
+
+def test_pipeline_selection_identity_composes_ordered_stages() -> None:
+    even = FilterRule("pipeline-even-id", _even_factory, version="2")
+    small = FilterRule("pipeline-small-id", _small_factory, content_id="threshold-4")
+    pipeline = (
+        FilterPipeline()
+        .append(even, labels=("accept", "review"))
+        .append(small, labels="accept")
+    )
+    bound = pipeline.bind(lambda: _Rows(range(6)), input_id="rows-v3")
+
+    expected = small.selection_id(
+        input_id=even.selection_id(
+            input_id="rows-v3",
+            labels=("review", "accept"),
+        ),
+        labels="accept",
+    )
+    assert bound.selection_id == expected
+    assert pipeline.selection_id(input_id="rows-v3") == expected
+    assert FilterPipeline().selection_id(input_id="rows-v3") == "rows-v3"
+
+    with pytest.raises(ValueError, match="requires the pipeline input_id"):
+        _ = pipeline.bind(lambda: _Rows(range(6))).selection_id

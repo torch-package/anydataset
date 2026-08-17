@@ -125,9 +125,7 @@ class CacheManagerTest(unittest.TestCase):
                 os.umask(previous_umask)
 
             for path in (manager.root, *manager.root.rglob("*")):
-                requested = (
-                    permissions.directory if path.is_dir() else permissions.file
-                )
+                requested = permissions.directory if path.is_dir() else permissions.file
                 self.assertEqual(
                     stat.S_IMODE(path.stat().st_mode),
                     requested & ~umask,
@@ -151,7 +149,10 @@ class CacheManagerTest(unittest.TestCase):
                     load_options={"config_name": "en_us"},
                 )
 
-                self.assertEqual(manager.prepare(first).cache_path, manager.prepare(second).cache_path)
+                self.assertEqual(
+                    manager.prepare(first).cache_path,
+                    manager.prepare(second).cache_path,
+                )
 
     def test_anydataset_home_uses_environment_at_call_time(self):
         with tempfile.TemporaryDirectory() as tmpdir:

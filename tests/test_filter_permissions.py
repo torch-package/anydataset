@@ -72,14 +72,16 @@ class _RecordingFactory:
     path: Path
 
     def __call__(self):
+        assert os.environ["RANK"] == "0"
+        assert os.environ["WORLD_SIZE"] == "1"
         permissions = active_permissions()
         value = (
             "none"
             if permissions is None
             else f"{permissions.file:o}:{permissions.directory:o}"
         )
-        rank = os.environ.get("RANK", "unknown")
-        (self.path / f"worker-{rank}.txt").write_text(value, encoding="utf-8")
+        shard = os.environ["ANYDATASET_SHARD_INDEX"]
+        (self.path / f"worker-{shard}.txt").write_text(value, encoding="utf-8")
         return _parity
 
 

@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import re
 import sqlite3
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, cast
 
+from ...dataset._identity import SampleIdentity, resolve_sample_ids
 from ...types.item import (
     Item,
     Modality,
@@ -148,6 +149,19 @@ def inherited_sample_id(source: object, index: int) -> str | None:
     return value
 
 
+def inherited_sample_ids(
+    source: object,
+    indexes: Sequence[int],
+) -> tuple[str | None, ...]:
+    """Return one ordered source identity batch when lineage is available."""
+
+    positions = tuple(indexes)
+    identity = getattr(source, "sample_id", None)
+    if not callable(identity):
+        return (None,) * len(positions)
+    return resolve_sample_ids(cast(SampleIdentity, source), positions)
+
+
 class UniqueSampleIds:
     """Validate sample IDs with bounded memory for large store writes."""
 
@@ -183,12 +197,8 @@ class UniqueSampleIds:
             prefix=".sample-ids-",
             dir=self._root,
         )
-        self._connection = sqlite3.connect(
-            Path(self._temporary.name) / "ids.sqlite"
-        )
-        self._connection.execute(
-            "CREATE TABLE sample_ids (sample_id TEXT PRIMARY KEY)"
-        )
+        self._connection = sqlite3.connect(Path(self._temporary.name) / "ids.sqlite")
+        self._connection.execute("CREATE TABLE sample_ids (sample_id TEXT PRIMARY KEY)")
         self._connection.executemany(
             "INSERT INTO sample_ids(sample_id) VALUES (?)",
             ((value,) for value in ids),

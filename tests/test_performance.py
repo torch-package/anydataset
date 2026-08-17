@@ -127,6 +127,48 @@ class PipelineWorkerStatsMemoryTest(unittest.TestCase):
         self.assertEqual(fields["torch_cuda_peak_reserved_bytes_max"], 41)
 
 
+class PipelineWorkerStatsStageTest(unittest.TestCase):
+    def test_worker_and_run_fields_include_identity_and_postprocess_stages(self):
+        first = PipelineWorkerStats(
+            worker=0,
+            operation="provider",
+            operation_name="Provider",
+            requested_batch_size=4,
+            num_workers=0,
+            prefetch_factor=None,
+        )
+        first.record_identity(4, 2.0)
+        first.record_postprocess(4, 4.0)
+        second = PipelineWorkerStats(
+            worker=1,
+            operation="provider",
+            operation_name="Provider",
+            requested_batch_size=2,
+            num_workers=0,
+            prefetch_factor=None,
+        )
+        second.record_identity(2, 1.0)
+        second.record_postprocess(2, 2.0)
+
+        worker = first.fields(status="complete")
+        self.assertEqual(worker["identity_batches"], 1)
+        self.assertEqual(worker["identity_samples"], 4)
+        self.assertEqual(worker["identity_seconds"], 2.0)
+        self.assertEqual(worker["identity_service_samples_per_second"], 2.0)
+        self.assertEqual(worker["postprocess_seconds"], 4.0)
+
+        run = aggregate_worker_summaries(
+            (worker, second.fields(status="complete")),
+            operation="provider",
+        )
+        self.assertEqual(run["identity_batches"], 2)
+        self.assertEqual(run["identity_samples"], 6)
+        self.assertEqual(run["identity_seconds"], 3.0)
+        self.assertEqual(run["identity_service_samples_per_second"], 2.0)
+        self.assertEqual(run["postprocess_samples"], 6)
+        self.assertEqual(run["postprocess_seconds"], 6.0)
+
+
 class PipelineWorkerStatsCostTest(unittest.TestCase):
     def test_worker_fields_include_cost_aware_plan_statistics(self):
         stats = PipelineWorkerStats(

@@ -268,16 +268,12 @@ def _maybe_int(value: Any) -> int | None:
         try:
             result = int(value)
         except ValueError as exc:
-            raise TypeError(
-                "audio sampling_rate must be a positive integer."
-            ) from exc
+            raise TypeError("audio sampling_rate must be a positive integer.") from exc
     else:
         try:
             result = operator.index(value)
         except TypeError as exc:
-            raise TypeError(
-                "audio sampling_rate must be a positive integer."
-            ) from exc
+            raise TypeError("audio sampling_rate must be a positive integer.") from exc
     return positive_int("audio sampling_rate", result)
 
 

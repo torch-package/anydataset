@@ -308,9 +308,7 @@ class PayloadCacheTest(unittest.TestCase):
             write_payload_index(root, view, shard)
             index_path = view_shard_index_path(root, view, shard)
             index = read_json(index_path)
-            index["members"]["nested\\payload.pt"] = index["members"].pop(
-                "payload.pt"
-            )
+            index["members"]["nested\\payload.pt"] = index["members"].pop("payload.pt")
             write_json(index_path, index)
             entry = ViewManifestEntry(*view, 0, shard, "payload.pt")
             cache = PayloadCache()

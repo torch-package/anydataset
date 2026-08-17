@@ -10,7 +10,7 @@ from types import TracebackType
 from typing import Any, Protocol, cast, runtime_checkable
 
 from ..types.item import Sample
-from ._identity import SampleIdentity
+from ._identity import SampleIdentity, resolve_sample_ids
 from .abc import MapStyleABC
 
 
@@ -134,6 +134,11 @@ class SegmentedDataset(MapStyleABC):
             raise ValueError("segment sample_id() must return a non-empty string.")
         return value
 
+    def sample_ids(self, indexes: Sequence[int]) -> tuple[str, ...]:
+        self._ensure_open()
+        normalized = tuple(_position(index, len(self)) for index in indexes)
+        return tuple(_batch_segment_sample_ids(self._segments, self._stops, normalized))
+
     def global_index(self, index: int) -> int:
         return _position(index, len(self))
 
@@ -196,6 +201,18 @@ def dataset_segments(
     if not isinstance(fallback_segment_id, str) or not fallback_segment_id:
         raise ValueError("fallback_segment_id must be a non-empty string.")
     if isinstance(dataset, SegmentPartitioned):
+        if isinstance(dataset, GrowingSegmentPartitioned):
+            follows_growth = dataset.follows_segment_growth
+            if type(follows_growth) is not bool:
+                raise TypeError("dataset follows_segment_growth must be a boolean.")
+            if follows_growth:
+                observed_length = len(dataset)
+                segments, sample_count = _validated_segments(dataset.segments)
+                if sample_count < observed_length:
+                    raise ValueError(
+                        "segments do not cover the complete logical dataset."
+                    )
+                return segments
         segments, sample_count = _validated_segments(dataset.segments)
         if sample_count != len(dataset):
             raise ValueError("segments do not cover the complete logical dataset.")
@@ -242,6 +259,34 @@ def _batch_segment_read(
         for (output_index, _local), value in zip(selected, values):
             output[output_index] = value
     return [cast(Sample, value) for value in output]
+
+
+def _batch_segment_sample_ids(
+    segments: Sequence[DatasetSegment],
+    stops: Sequence[int],
+    positions: Sequence[int],
+) -> list[str]:
+    """Resolve normalized positions in one batch per immutable segment."""
+
+    if not positions:
+        return []
+    requests: dict[int, list[tuple[int, int]]] = {}
+    for output_index, index in enumerate(positions):
+        segment_index = bisect_right(stops, index)
+        segment = segments[segment_index]
+        requests.setdefault(segment_index, []).append(
+            (output_index, index - segment.start)
+        )
+    output: list[str | None] = [None] * len(positions)
+    for segment_index, selected in requests.items():
+        identity = cast(SampleIdentity, segments[segment_index].dataset)
+        local_indexes = tuple(local for _output, local in selected)
+        values = resolve_sample_ids(identity, local_indexes)
+        for (output_index, _local), value in zip(selected, values, strict=True):
+            output[output_index] = value
+    if any(value is None for value in output):
+        raise AssertionError("segment identity routing left an unresolved sample.")
+    return cast(list[str], output)
 
 
 def _validated_segments(

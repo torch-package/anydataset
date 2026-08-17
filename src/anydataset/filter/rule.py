@@ -9,11 +9,11 @@ from ..dataset.abc import MapStyleABC
 from ..dataset.view import SelectionView
 from ..permissions import WritePermissions
 from ..runtime import Runtime
-from ._rule import normalized_labels
+from ._rule import normalized_labels, selection_id
 from .types import FilterFactory, FilterLabel
 
 if TYPE_CHECKING:
-    from .decision import DecisionView
+    from .decision import DecisionSource, DecisionView
 
 _DEFAULT_RUNTIME = Runtime()
 
@@ -111,6 +111,24 @@ class FilterRule:
     def content_id(self) -> str | None:
         return self._content_id
 
+    def selection_id(
+        self,
+        *,
+        input_id: str,
+        labels: FilterLabel | Sequence[FilterLabel] | None = None,
+    ) -> str:
+        """Identify selected membership for use as a downstream input ID."""
+
+        selected = ("accept",) if labels is None else normalized_labels(labels)
+        return selection_id(
+            self.name,
+            self.rule_id,
+            self.version,
+            self.content_id,
+            input_id=input_id,
+            labels=selected,
+        )
+
     def apply(
         self,
         *,
@@ -172,6 +190,7 @@ class FilterRule:
         metrics: bool = False,
         max_new_samples: int = 100_000,
         permissions: WritePermissions | None = None,
+        source: DecisionSource | None = None,
     ) -> DecisionView:
         """Bind this rule to one complete decision universe."""
 
@@ -186,6 +205,7 @@ class FilterRule:
             metrics=metrics,
             max_new_samples=max_new_samples,
             permissions=validate_permissions(permissions),
+            source=source,
         )
 
 

@@ -65,9 +65,7 @@ class FileLease:
         if self._fd is not None:
             raise RuntimeError(f"File lease is already active: {self.path}")
         deadline = (
-            None
-            if self.wait_timeout is None
-            else time.monotonic() + self.wait_timeout
+            None if self.wait_timeout is None else time.monotonic() + self.wait_timeout
         )
         while True:
             try:
@@ -196,9 +194,7 @@ class FileLock:
 
     def __enter__(self) -> FileLock:
         deadline = (
-            None
-            if self.wait_timeout is None
-            else time.monotonic() + self.wait_timeout
+            None if self.wait_timeout is None else time.monotonic() + self.wait_timeout
         )
         while True:
             try:
@@ -227,9 +223,7 @@ class FileLock:
                     fcntl.LOCK_EX | fcntl.LOCK_NB,
                 )
             except BlockingIOError as exc:
-                raise FileLockError(
-                    f"File lock is already held: {self.path}"
-                ) from exc
+                raise FileLockError(f"File lock is already held: {self.path}") from exc
             return self
         except Exception:
             if self.file is not None:

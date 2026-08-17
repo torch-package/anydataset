@@ -204,9 +204,7 @@ class CoverageCoordinator:
         with self._condition:
             if self._error is None:
                 if error is None:
-                    error = CoverageAbortedError(
-                        "coverage coordination was aborted."
-                    )
+                    error = CoverageAbortedError("coverage coordination was aborted.")
                 self._error = error
             self._closed = True
             for attempt in self._inflight.values():
@@ -342,9 +340,7 @@ class CoverageCoordinator:
         if not isinstance(index, int) or isinstance(index, bool):
             raise TypeError("coverage index must be an integer.")
         if index < 0 or index >= self.expected:
-            raise IndexError(
-                f"coverage index {index} is outside [0, {self.expected})."
-            )
+            raise IndexError(f"coverage index {index} is outside [0, {self.expected}).")
 
     @staticmethod
     def _validate_require_value(require_value: bool) -> None:

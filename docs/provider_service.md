@@ -262,7 +262,8 @@ given request, or own any retry-sensitive state explicitly.
 ## Lifecycle And Errors
 
 Use `ProviderServer` as a context manager when possible. `start()` spawns the
-process and waits for a successful readiness ping until `startup_timeout`.
+process and waits for a successful readiness ping until `startup_timeout`,
+which defaults to 20 minutes.
 `stop()` sends the close command asynchronously, waits up to `shutdown_timeout`,
 and terminates the process if it does not exit. The timeout therefore still
 applies when another client has a blocked or long-running provider call.

@@ -53,6 +53,13 @@ class CatalogStore:
         self.permissions = validate_permissions(permissions)
 
     def add_source(self, source_id: str) -> CatalogSource:
+        catalog = self._load(missing_ok=True)
+        match = next(
+            (source for source in catalog.sources if source.source_id == source_id),
+            None,
+        )
+        if match is not None:
+            return match
         with use_permissions(self.permissions), self._lock():
             catalog = self._load(missing_ok=True)
             match = next(
@@ -75,25 +82,21 @@ class CatalogStore:
             )
             return match
 
+    def bind_source(self, source_id: str) -> CatalogSource:
+        """Require one existing source without acquiring the mutation lock."""
+
+        catalog = self._load(missing_ok=False)
+        return find_source(catalog, source_id)[1]
+
     def register_branch(self, source_id: str, branch: CatalogBranch) -> None:
+        catalog = self._load(missing_ok=False)
+        _, source = find_source(catalog, source_id)
+        if _branch_is_registered(source_id, source, branch):
+            return
         with use_permissions(self.permissions), self._lock():
             catalog = self._load(missing_ok=False)
             position, source = find_source(catalog, source_id)
-            existing = next(
-                (
-                    value
-                    for value in source.branches
-                    if value.branch_id == branch.branch_id
-                ),
-                None,
-            )
-            qualified_id = f"{source_id}:{branch.branch_id}"
-            if existing is not None:
-                if existing != branch:
-                    raise ValueError(
-                        f"translation branch {qualified_id!r} conflicts "
-                        "with its persisted definition."
-                    )
+            if _branch_is_registered(source_id, source, branch):
                 return
             if source.sealed:
                 raise RuntimeError(
@@ -109,6 +112,17 @@ class CatalogStore:
             sources = list(catalog.sources)
             sources[position] = updated
             self._publish(SourceCatalog(catalog.dataset_id, tuple(sources)))
+
+    def bind_branch(self, source_id: str, branch: CatalogBranch) -> None:
+        """Require one existing branch without acquiring the mutation lock."""
+
+        catalog = self._load(missing_ok=False)
+        _, source = find_source(catalog, source_id)
+        if _branch_is_registered(source_id, source, branch):
+            return
+        raise KeyError(
+            f"translation branch {source_id!r}:{branch.branch_id!r} is not registered."
+        )
 
     def seal_source(self, source_id: str, branch_ids: tuple[str, ...]) -> None:
         with use_permissions(self.permissions), self._lock():
@@ -177,6 +191,26 @@ class CatalogStore:
 
     def _publish(self, catalog: SourceCatalog) -> None:
         write_json(self.output_dir / _FILENAME, _value(catalog))
+
+
+def _branch_is_registered(
+    source_id: str,
+    source: CatalogSource,
+    branch: CatalogBranch,
+) -> bool:
+    existing = next(
+        (value for value in source.branches if value.branch_id == branch.branch_id),
+        None,
+    )
+    if existing is None:
+        return False
+    if existing != branch:
+        qualified_id = f"{source_id}:{branch.branch_id}"
+        raise ValueError(
+            f"translation branch {qualified_id!r} conflicts "
+            "with its persisted definition."
+        )
+    return True
 
 
 def find_source(

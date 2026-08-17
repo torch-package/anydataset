@@ -173,7 +173,9 @@ class DatasetWriterTest(unittest.TestCase):
                 },
             )
 
-            with tarfile.open(view_shard_path(output, view, view_entry.shard), "r") as tar:
+            with tarfile.open(
+                view_shard_path(output, view, view_entry.shard), "r"
+            ) as tar:
                 payload = tar.extractfile(view_entry.key).read()
             loaded_waveform, loaded_sample_rate = torch.load(BytesIO(payload))
             self.assertTrue(torch.equal(loaded_waveform, waveform))
@@ -192,7 +194,9 @@ class DatasetWriterTest(unittest.TestCase):
             view_entry = next(read_view_manifest(output, view))
 
             self.assertEqual(Path(view_entry.key).suffix, ".wav")
-            with tarfile.open(view_shard_path(output, view, view_entry.shard), "r") as tar:
+            with tarfile.open(
+                view_shard_path(output, view, view_entry.shard), "r"
+            ) as tar:
                 self.assertEqual(tar.extractfile(view_entry.key).read(), b"RIFF-data")
 
     def test_writer_rolls_shards_by_sample_count(self):
@@ -304,17 +308,13 @@ class DatasetWriterTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             output = Path(tmpdir) / "dataset"
             sample = {
-                (Role.DEFAULT, Modality.IMAGE): ImageItem(
-                    views={ImageView.PIXEL: None}
-                )
+                (Role.DEFAULT, Modality.IMAGE): ImageItem(views={ImageView.PIXEL: None})
             }
 
             DatasetWriter(output, dataset_id="none-payload").write([sample])
 
             with read_store_dataset(output) as dataset:
-                value = dataset[0][Role.DEFAULT, Modality.IMAGE].views[
-                    ImageView.PIXEL
-                ]
+                value = dataset[0][Role.DEFAULT, Modality.IMAGE].views[ImageView.PIXEL]
             self.assertIsNone(value)
 
     def test_writer_round_trips_none_generic_payload_with_explicit_views(self):
@@ -322,9 +322,7 @@ class DatasetWriterTest(unittest.TestCase):
             output = Path(tmpdir) / "dataset"
             view = (Role.DEFAULT, Modality.IMAGE, ImageView.PIXEL)
             sample = {
-                (Role.DEFAULT, Modality.IMAGE): ImageItem(
-                    views={ImageView.PIXEL: None}
-                )
+                (Role.DEFAULT, Modality.IMAGE): ImageItem(views={ImageView.PIXEL: None})
             }
 
             DatasetWriter(
@@ -334,9 +332,7 @@ class DatasetWriterTest(unittest.TestCase):
             ).write([sample])
 
             with read_store_dataset(output) as dataset:
-                value = dataset[0][Role.DEFAULT, Modality.IMAGE].views[
-                    ImageView.PIXEL
-                ]
+                value = dataset[0][Role.DEFAULT, Modality.IMAGE].views[ImageView.PIXEL]
             self.assertIsNone(value)
 
     def test_writer_safely_round_trips_bicodec_semantic_and_global_view(self):
@@ -673,15 +669,18 @@ class DatasetWriterTest(unittest.TestCase):
                 ]
             )
 
-            with mock.patch.object(
-                store_parts,
-                "validate_store_payloads",
-                wraps=store_parts.validate_store_payloads,
-            ) as validate, mock.patch.object(
-                store_parts,
-                "_read_fragment_info",
-                wraps=store_parts._read_fragment_info,
-            ) as read_info:
+            with (
+                mock.patch.object(
+                    store_parts,
+                    "validate_store_payloads",
+                    wraps=store_parts.validate_store_payloads,
+                ) as validate,
+                mock.patch.object(
+                    store_parts,
+                    "_read_fragment_info",
+                    wraps=store_parts._read_fragment_info,
+                ) as read_info,
+            ):
                 for run in range(2):
                     commit_store_fragments(
                         Path(tmpdir) / f"output-{run}",
@@ -978,9 +977,7 @@ class DatasetWriterTest(unittest.TestCase):
                 list(range(5)),
             )
             self.assertTrue(intermediate_provenance)
-            self.assertTrue(
-                all(item == provenance for item in intermediate_provenance)
-            )
+            self.assertTrue(all(item == provenance for item in intermediate_provenance))
             self.assertEqual(dict(read_store_manifest(output).provenance), provenance)
             self.assertFalse(any(root.glob(".dataset-merge-*")))
 
@@ -1605,9 +1602,7 @@ class DatasetWriterTest(unittest.TestCase):
                 waveform, sample_rate = dataset[index][
                     Role.DEFAULT, Modality.AUDIO
                 ].views[AudioView.WAVEFORM]
-                self.assertTrue(
-                    torch.equal(waveform, torch.tensor([[float(index)]]))
-                )
+                self.assertTrue(torch.equal(waveform, torch.tensor([[float(index)]])))
                 self.assertEqual(sample_rate, 4)
 
     def test_fragment_commit_repacks_to_target_byte_size(self):
@@ -2009,9 +2004,7 @@ class DatasetWriterTest(unittest.TestCase):
                 )
 
             source_lookups = [
-                call
-                for call in shard_path.call_args_list
-                if Path(call.args[0]) == part
+                call for call in shard_path.call_args_list if Path(call.args[0]) == part
             ]
             self.assertEqual(source_lookups, [])
             self.assertTrue(view_shard_path(target, view, entry.shard).is_file())
@@ -2027,18 +2020,16 @@ class DatasetWriterTest(unittest.TestCase):
             with mock.patch.object(store_parts.os, "link", side_effect=OSError):
                 commit_store_parts(output, parts, dataset_id="toy-audio")
 
-            self.assertTrue(
-                view_shard_index_path(output, view, entry.shard).is_file()
-            )
+            self.assertTrue(view_shard_index_path(output, view, entry.shard).is_file())
             dataset = read_store_dataset(output)
             with mock.patch.object(
                 tarfile.TarFile,
                 "getmembers",
                 side_effect=AssertionError("rebuilt payload index was ignored"),
             ):
-                waveform, sample_rate = dataset[0][
-                    Role.DEFAULT, Modality.AUDIO
-                ].views[AudioView.WAVEFORM]
+                waveform, sample_rate = dataset[0][Role.DEFAULT, Modality.AUDIO].views[
+                    AudioView.WAVEFORM
+                ]
 
             self.assertTrue(torch.equal(waveform, torch.tensor([[1.0]])))
             self.assertEqual(sample_rate, 4)
@@ -2062,15 +2053,13 @@ class DatasetWriterTest(unittest.TestCase):
                 "getmembers",
                 side_effect=AssertionError("copied payload index was ignored"),
             ):
-                waveform, sample_rate = dataset[0][
-                    Role.DEFAULT, Modality.AUDIO
-                ].views[AudioView.WAVEFORM]
+                waveform, sample_rate = dataset[0][Role.DEFAULT, Modality.AUDIO].views[
+                    AudioView.WAVEFORM
+                ]
 
             self.assertTrue(torch.equal(waveform, torch.tensor([[1.0]])))
             self.assertEqual(sample_rate, 4)
-            self.assertTrue(
-                view_shard_index_path(output, view, entry.shard).is_file()
-            )
+            self.assertTrue(view_shard_index_path(output, view, entry.shard).is_file())
 
     def test_commit_parts_compresses_interleaved_payload_groups(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -2159,9 +2148,7 @@ class DatasetWriterTest(unittest.TestCase):
                                 waveform=torch.tensor([[float(index)]]),
                                 sample_rate=4,
                                 text=(
-                                    f"text-{index}"
-                                    if index % 4 == shard_id
-                                    else None
+                                    f"text-{index}" if index % 4 == shard_id else None
                                 ),
                             ),
                         )
@@ -2292,9 +2279,7 @@ def audio_sample(
         )
     }
     if text is not None:
-        sample[(Role.DEFAULT, Modality.TEXT)] = TextItem(
-            views={TextView.TEXT: text}
-        )
+        sample[(Role.DEFAULT, Modality.TEXT)] = TextItem(views={TextView.TEXT: text})
     return sample
 
 

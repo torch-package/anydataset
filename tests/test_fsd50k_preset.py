@@ -93,7 +93,9 @@ class FSD50KPresetTest(unittest.TestCase):
         response.read.return_value = json.dumps(rows).encode("utf-8")
         response.headers = {}
 
-        with mock.patch("anydataset.dataset.source.hf_files.urlopen", return_value=response):
+        with mock.patch(
+            "anydataset.dataset.source.hf_files.urlopen", return_value=response
+        ):
             with self.assertRaisesRegex(RuntimeError, "full page without next Link"):
                 module._list_files("Fhrozen/FSD50k", "clips/dev", "main", "dataset")
 

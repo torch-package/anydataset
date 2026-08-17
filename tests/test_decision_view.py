@@ -12,6 +12,7 @@ import anydataset.filter._catalog as catalog_module
 import anydataset.filter._selection as selection_module
 
 from anydataset.dataset import (
+    AnyDataset,
     DatasetSegment,
     DatasetUniverse,
     MapStyleABC,
@@ -20,8 +21,18 @@ from anydataset.dataset import (
     SelectionView,
 )
 from anydataset.dataset.view import _LiveSelectionView
-from anydataset.filter import DecisionRecord, FilterDecision, FilterRule
-from anydataset.types import Modality, Role, Sample, TextItem, TextView
+from anydataset.filter import (
+    DecisionRecord,
+    DecisionSource,
+    DecisionView,
+    FilterDecision,
+    FilterRule,
+)
+from anydataset.filter.cache.generations import create_filter_generation
+from anydataset.filter.cache.identity import filter_identity, filter_path, metadata
+from anydataset.filter.cache.storage import PartitionWriter
+from anydataset.store.jsonio import write_json
+from anydataset.types import Modality, Role, Sample, Source, Spec, TextItem, TextView
 
 
 class _Rows(MapStyleABC):
@@ -47,6 +58,102 @@ class _Rows(MapStyleABC):
 
     def universe_id(self) -> str:
         return f"rows:{self.segment_id}"
+
+
+def test_decision_source_describes_segment_catalog() -> None:
+    source = DecisionSource.segment_catalog("catalog-v1")
+
+    assert source.type == "segment-catalog"
+    assert source.catalog_id == "catalog-v1"
+
+
+class _ProjectionSource(_Rows):
+    def __init__(
+        self,
+        values: Sequence[int],
+        *,
+        observable: bool,
+        observations: list[str],
+    ) -> None:
+        self.observable = observable
+        self.observations = observations
+        super().__init__("projection-source", values)
+
+    def _observe(self, name: str) -> None:
+        if not self.observable:
+            self.observations.append(name)
+            raise AssertionError(f"projection must not call source {name}()")
+
+    def __len__(self) -> int:
+        self._observe("len")
+        return super().__len__()
+
+    def sample_id(self, index: int) -> str:
+        self._observe("sample_id")
+        return super().sample_id(index)
+
+    def universe_id(self) -> str:
+        self._observe("universe_id")
+        return super().universe_id()
+
+    def prepare(self) -> None:
+        self._observe("prepare")
+
+
+class _PhysicalRows(AnyDataset):
+    def __init__(self, spec: Spec, values: Sequence[int]) -> None:
+        super().__init__(spec)
+        self.rows = _Rows("physical-source", values)
+
+    def prepare(self) -> _Rows:
+        return self.rows
+
+    def universe_id(self) -> None:
+        return None
+
+
+def _projection_view(
+    values: Sequence[int],
+    observations: list[str],
+) -> tuple[DecisionView, list[bool]]:
+    observable = [True]
+
+    def source() -> _ProjectionSource:
+        return _ProjectionSource(
+            values,
+            observable=observable[0],
+            observations=observations,
+        )
+
+    view = FilterRule("projection-parity", _rule_factory).bind(
+        dataset_factory=source,
+        input_id="projection-input-v1",
+        max_new_samples=2,
+        source=DecisionSource.dataset(
+            _ProjectionSource,
+            catalog_id="projection-input-v1",
+        ),
+    )
+    return view, observable
+
+
+def _produce_projection(view: DecisionView) -> None:
+    while True:
+        status = view.produce(device="cpu", write_workers=0)
+        if status.completed_samples == status.total_samples:
+            return
+
+
+def _tree_snapshot(root: Path) -> tuple[tuple[str, int, int, int], ...]:
+    return tuple(
+        (
+            str(path.relative_to(root)),
+            path.stat().st_mode,
+            path.stat().st_size,
+            path.stat().st_mtime_ns,
+        )
+        for path in (root, *sorted(root.rglob("*")))
+    )
 
 
 @dataclass
@@ -229,6 +336,197 @@ def test_decision_catalog_loads_segment_indexes_only_on_access(
         assert reads == 2
     finally:
         accepted.close()
+
+
+def test_decision_mapping_is_source_free_and_clips_mid_window(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("ANYDATASET_HOME", str(tmp_path / "home"))
+    observations: list[str] = []
+    view, observable = _projection_view(range(6), observations)
+    _produce_projection(view)
+    observable[0] = False
+
+    target = _Rows("projection-target", range(3))
+    with view.map_selection(DatasetUniverse(target), follow=False) as selected:
+        assert len(selected.universe) == 3
+        assert selected.indices == (0, 2)
+        assert [_value(sample) for sample in selected] == [0, 2]
+
+    assert observations == []
+
+
+def test_decision_mapping_reuses_complete_physical_generation_read_only(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home = tmp_path / "home"
+    monkeypatch.setenv("ANYDATASET_HOME", str(home))
+    spec = Spec(Source.HF, "example/physical", split="train")
+    physical = _PhysicalRows(spec, range(6))
+    rule = FilterRule("complete-generation", _rule_factory)
+    identity = filter_identity(physical)
+    root = filter_path(rule, identity)
+
+    def write_generation(path: Path) -> None:
+        write_json(path / "rule.json", metadata(identity, len(physical), rule))
+        writer = PartitionWriter(path, max_shard_samples=2)
+        writer.write_partitions({"accept": (0, 2, 4), "reject": (1, 3, 5)})
+        writer.close()
+        (path / ".ready").write_text("ready\n", encoding="utf-8")
+
+    generation = create_filter_generation(root, write_generation, permissions=None)
+    generation.lease.close()
+    paths = (home, *home.rglob("*"))
+    for path in reversed(paths):
+        path.chmod(0o555 if path.is_dir() else 0o444)
+    before = _tree_snapshot(home)
+    try:
+        decisions = rule.bind(
+            dataset_factory=lambda: pytest.fail(
+                "complete generation mapping must not open its source"
+            ),
+            input_id=spec.id,
+            source=DecisionSource.dataset(
+                _PhysicalRows,
+                catalog_id=spec.id,
+                spec=spec,
+            ),
+        )
+        selected = decisions.map_selection(
+            DatasetUniverse(_Rows("complete-target", range(4))),
+            follow=False,
+        )
+        try:
+            assert selected.indices == (0, 2)
+        finally:
+            selected.close()
+        after = _tree_snapshot(home)
+    finally:
+        for path in paths:
+            path.chmod(0o755 if path.is_dir() else 0o644)
+
+    assert after == before
+
+
+def test_fixed_decision_mapping_leaves_unpublished_target_suffix_unselected(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("ANYDATASET_HOME", str(tmp_path / "home"))
+    observations: list[str] = []
+    view, observable = _projection_view(range(6), observations)
+    status = view.produce(device="cpu", write_workers=0)
+    assert status.completed_samples == 2
+    observable[0] = False
+
+    target = _Rows("projection-target", range(5))
+    with view.map_selection(DatasetUniverse(target), follow=False) as selected:
+        assert len(selected.universe) == 5
+        assert selected.indices == (0,)
+        assert selected.contains(2) is False
+        assert selected.contains(4) is False
+
+    assert observations == []
+
+
+def test_decision_mapping_uses_physical_positions_without_source_lineage_reads(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("ANYDATASET_HOME", str(tmp_path / "home"))
+    observations: list[str] = []
+    view, observable = _projection_view(range(4), observations)
+    _produce_projection(view)
+    observable[0] = False
+    target = _Rows("projection-target", (10, 99, 12))
+
+    with view.map_selection(DatasetUniverse(target), follow=False) as selected:
+        assert selected.indices == (0, 2)
+        assert [_value(sample) for sample in selected] == [10, 12]
+
+    assert observations == []
+
+
+def test_decision_mapping_validates_catalog_entry_rule_key(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    home = tmp_path / "home"
+    monkeypatch.setenv("ANYDATASET_HOME", str(home))
+    observations: list[str] = []
+    view, observable = _projection_view(range(4), observations)
+    _produce_projection(view)
+    catalog = next((home / "cache" / "decisions").glob("*/catalog.json"))
+    value = json.loads(catalog.read_text(encoding="utf-8"))
+    value["entries"][0]["rule_key"] = "0" * 16
+    catalog.write_text(json.dumps(value), encoding="utf-8")
+    observable[0] = False
+    target = _Rows("projection-target", range(4))
+
+    with pytest.raises(ValueError, match="rule key does not match"):
+        view.map_selection(DatasetUniverse(target), follow=False)
+
+    assert observations == []
+
+
+def test_decision_mapping_validates_generation_readiness(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    home = tmp_path / "home"
+    monkeypatch.setenv("ANYDATASET_HOME", str(home))
+    observations: list[str] = []
+    view, observable = _projection_view(range(4), observations)
+    view.produce(device="cpu", write_workers=0)
+    generation = next((home / "cache" / "filters").glob("*/*/generations/*"))
+    (generation / "rule.json").write_text("{}", encoding="utf-8")
+    observable[0] = False
+    target = _Rows("projection-target", range(2))
+
+    with pytest.raises(ValueError, match="generation is not ready"):
+        view.map_selection(DatasetUniverse(target), follow=False)
+
+    assert observations == []
+
+
+def test_fixed_mapping_freezes_while_live_mapping_follows_resumed_decisions(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("ANYDATASET_HOME", str(tmp_path / "home"))
+    observations: list[str] = []
+    view, observable = _projection_view(range(6), observations)
+
+    first = view.produce(device="cpu", write_workers=0)
+    assert first.completed_samples == 2
+    observable[0] = False
+    fixed = view.map_selection(
+        DatasetUniverse(_Rows("fixed-target", range(6))),
+        follow=False,
+    )
+    live = view.map_selection(
+        DatasetUniverse(_Rows("live-target", range(6))),
+        follow=True,
+        poll_interval=0.005,
+    )
+    try:
+        assert fixed.indices == (0,)
+        assert live.indices == (0,)
+
+        observable[0] = True
+        second = view.produce(device="cpu", write_workers=0)
+        assert second.completed_samples == 4
+        observable[0] = False
+
+        assert fixed.indices == (0,)
+        assert live.indices == (0, 2)
+    finally:
+        fixed.close()
+        live.close()
+
+    assert observations == []
 
 
 def test_produce_explicitly_backfills_ready_generations_into_catalog(
@@ -564,7 +862,7 @@ def test_open_live_warns_and_times_out_on_unpublished_position(
     live = view.open_live(timeout=0.2, poll_interval=0.01)
     try:
         assert len(live) == 2
-        with pytest.warns(RuntimeWarning, match="not published yet"):
+        with pytest.warns(RuntimeWarning, match="not committed yet"):
             with pytest.raises(TimeoutError):
                 live[2]
     finally:
@@ -589,7 +887,7 @@ def test_open_live_warns_and_waits_until_publication(
     thread = threading.Thread(target=publish)
     thread.start()
     try:
-        with pytest.warns(RuntimeWarning, match="not published yet"):
+        with pytest.warns(RuntimeWarning, match="not committed yet"):
             sample = live[2]
         assert _value(sample) == 4
     finally:

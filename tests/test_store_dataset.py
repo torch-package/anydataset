@@ -264,9 +264,7 @@ class StoreSourceTest(unittest.TestCase):
         )
         self.assertEqual(
             [
-                sample[Role.DEFAULT, Modality.AUDIO]
-                .views[AudioView.WAVEFORM][0]
-                .item()
+                sample[Role.DEFAULT, Modality.AUDIO].views[AudioView.WAVEFORM][0].item()
                 for sample in batch
             ],
             [2.0, 0.0, 2.0, 3.0, 1.0],
@@ -553,14 +551,17 @@ class StoreSourceTest(unittest.TestCase):
             )
             dataset.prepare()
 
-            with mock.patch(
-                "anydataset._io.files.os.replace",
-                wraps=os.replace,
-            ) as replace, mock.patch.object(
-                store_reader,
-                "atomic_write_bytes",
-                wraps=store_reader.atomic_write_bytes,
-            ) as atomic_write:
+            with (
+                mock.patch(
+                    "anydataset._io.files.os.replace",
+                    wraps=os.replace,
+                ) as replace,
+                mock.patch.object(
+                    store_reader,
+                    "atomic_write_bytes",
+                    wraps=store_reader.atomic_write_bytes,
+                ) as atomic_write,
+            ):
                 file_view = Path(
                     dataset[0][Role.DEFAULT, Modality.AUDIO].views[AudioView.FILE]
                 )
@@ -665,9 +666,7 @@ class StoreSourceTest(unittest.TestCase):
                 side_effect=AssertionError("bytes mode acquired a file lease"),
             ):
                 dataset = read_store_dataset(output)
-                value = dataset[0][Role.DEFAULT, Modality.AUDIO].views[
-                    AudioView.FILE
-                ]
+                value = dataset[0][Role.DEFAULT, Modality.AUDIO].views[AudioView.FILE]
 
             self.assertEqual(value, FileBytes(b"fLaC-data", ".flac"))
             self.assertIsNone(dataset._file_lease)
@@ -684,9 +683,7 @@ class StoreSourceTest(unittest.TestCase):
                 [_audio_sample(file=str(source), sample_rate=16000)]
             )
 
-            direct = AnyDataset(
-                Spec(source=Source.STORE, path=str(output))
-            )
+            direct = AnyDataset(Spec(source=Source.STORE, path=str(output)))
             from_store = AnyDataset.from_store(output)
 
             self.assertEqual(
@@ -736,11 +733,14 @@ class StoreSourceTest(unittest.TestCase):
                 [_audio_sample(file=str(source), sample_rate=16000)]
             )
 
-            with mock.patch.object(
-                store_reader,
-                "lease_store_files",
-                side_effect=PermissionError("read-only extraction cache"),
-            ), self.assertRaisesRegex(PermissionError, "read-only extraction cache"):
+            with (
+                mock.patch.object(
+                    store_reader,
+                    "lease_store_files",
+                    side_effect=PermissionError("read-only extraction cache"),
+                ),
+                self.assertRaisesRegex(PermissionError, "read-only extraction cache"),
+            ):
                 read_store_dataset(output, file_mode="path")
 
     def test_read_store_dataset_validates_file_mode(self):
@@ -820,9 +820,9 @@ class StoreSourceTest(unittest.TestCase):
                 [_audio_sample(file=str(source), sample_rate=16000)]
             )
             first = Path(
-                read_store_dataset(output, file_mode="path")[0][Role.DEFAULT, Modality.AUDIO].views[
-                    AudioView.FILE
-                ]
+                read_store_dataset(output, file_mode="path")[0][
+                    Role.DEFAULT, Modality.AUDIO
+                ].views[AudioView.FILE]
             )
 
             shutil.rmtree(output)
@@ -831,9 +831,9 @@ class StoreSourceTest(unittest.TestCase):
                 [_audio_sample(file=str(source), sample_rate=16000)]
             )
             second = Path(
-                read_store_dataset(output, file_mode="path")[0][Role.DEFAULT, Modality.AUDIO].views[
-                    AudioView.FILE
-                ]
+                read_store_dataset(output, file_mode="path")[0][
+                    Role.DEFAULT, Modality.AUDIO
+                ].views[AudioView.FILE]
             )
 
             self.assertNotEqual(first, second)
@@ -962,9 +962,9 @@ class StoreSourceTest(unittest.TestCase):
             restored = StoreDataset.__new__(StoreDataset)
             restored.__setstate__(dataset_state)
 
-            waveform, sample_rate = restored[0][
-                Role.DEFAULT, Modality.AUDIO
-            ].views[AudioView.WAVEFORM]
+            waveform, sample_rate = restored[0][Role.DEFAULT, Modality.AUDIO].views[
+                AudioView.WAVEFORM
+            ]
 
             self.assertTrue(torch.equal(waveform, torch.tensor([[1.0]])))
             self.assertEqual(sample_rate, 4)
@@ -1139,14 +1139,17 @@ class StoreSourceTest(unittest.TestCase):
                     "__getstate__": _empty_pickle_state,
                 },
             )
-            with mock.patch.object(
-                store_reader,
-                "_PayloadGroupCache",
-                legacy_cache_type,
-            ), mock.patch.object(
-                StoreDataset,
-                "__getstate__",
-                _legacy_store_dataset_pickle_state,
+            with (
+                mock.patch.object(
+                    store_reader,
+                    "_PayloadGroupCache",
+                    legacy_cache_type,
+                ),
+                mock.patch.object(
+                    StoreDataset,
+                    "__getstate__",
+                    _legacy_store_dataset_pickle_state,
+                ),
             ):
                 legacy = replace(
                     dataset,
@@ -1265,8 +1268,7 @@ class StoreSourceTest(unittest.TestCase):
             )
             for batch in batches:
                 shards = {
-                    store.views[view].entries_by_index[index].shard
-                    for index in batch
+                    store.views[view].entries_by_index[index].shard for index in batch
                 }
                 self.assertEqual(len(shards), 1)
 
@@ -1649,12 +1651,7 @@ class StoreSourceTest(unittest.TestCase):
             dataset = read_store_dataset(output)
 
             with self.assertRaisesRegex(ValueError, "owns loader kwargs"):
-                (
-                    dataset.loading()
-                    .batching(batch_size=1)
-                    .runtime(batch_size=1)
-                    .build()
-                )
+                (dataset.loading().batching(batch_size=1).runtime(batch_size=1).build())
 
     def test_reader_discovers_all_views_without_preloading_indexes(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -1828,8 +1825,9 @@ class StoreSourceTest(unittest.TestCase):
             self.assertEqual(dict(dataset.manifest.provenance), provenance)
             values = [
                 float(
-                    dataset[index][Role.DEFAULT, Modality.AUDIO]
-                    .views[AudioView.WAVEFORM][0][0, 0]
+                    dataset[index][Role.DEFAULT, Modality.AUDIO].views[
+                        AudioView.WAVEFORM
+                    ][0][0, 0]
                 )
                 for index in range(len(dataset))
             ]
@@ -1853,8 +1851,9 @@ class StoreSourceTest(unittest.TestCase):
             dataset = read_store_dataset(output)
             values = [
                 float(
-                    dataset[index][Role.DEFAULT, Modality.AUDIO]
-                    .views[AudioView.WAVEFORM][0][0, 0]
+                    dataset[index][Role.DEFAULT, Modality.AUDIO].views[
+                        AudioView.WAVEFORM
+                    ][0][0, 0]
                 )
                 for index in range(len(dataset))
             ]
@@ -1910,14 +1909,18 @@ class StoreSourceTest(unittest.TestCase):
 
             resolved = AnyDataset.resolve_sample(dataset[0], schema)
 
-        self.assertEqual(set(resolved[Role.DEFAULT, Modality.AUDIO].views), {AudioView.FILE})
+        self.assertEqual(
+            set(resolved[Role.DEFAULT, Modality.AUDIO].views), {AudioView.FILE}
+        )
 
     def test_reader_rejects_incomplete_view_directory(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
             output = root / "dataset"
             _write_empty_dataset(output)
-            view_path = view_dir(output, (Role.DEFAULT, Modality.AUDIO, AudioView.WAVEFORM))
+            view_path = view_dir(
+                output, (Role.DEFAULT, Modality.AUDIO, AudioView.WAVEFORM)
+            )
             view_path.mkdir(parents=True)
             (view_path / ".ready").touch()
 
@@ -2028,17 +2031,13 @@ class StoreSourceTest(unittest.TestCase):
                 os.umask(previous_umask)
 
             validation = (
-                Path(os.environ["ANYDATASET_HOME"])
-                / "cache"
-                / "store-validation"
+                Path(os.environ["ANYDATASET_HOME"]) / "cache" / "store-validation"
             )
             paths = (validation, *validation.rglob("*"))
             self.assertTrue(any(path.suffix == ".ready" for path in paths))
             self.assertTrue(any(path.name.endswith(".ready.lock") for path in paths))
             for path in paths:
-                requested = (
-                    permissions.directory if path.is_dir() else permissions.file
-                )
+                requested = permissions.directory if path.is_dir() else permissions.file
                 self.assertEqual(
                     stat.S_IMODE(path.stat().st_mode),
                     requested & ~umask,
@@ -2201,9 +2200,7 @@ def _audio_sample(
         )
     }
     if text is not None:
-        sample[(Role.DEFAULT, Modality.TEXT)] = TextItem(
-            views={TextView.TEXT: text}
-        )
+        sample[(Role.DEFAULT, Modality.TEXT)] = TextItem(views={TextView.TEXT: text})
     return sample
 
 

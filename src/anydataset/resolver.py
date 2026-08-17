@@ -70,8 +70,5 @@ def split_name_and_split(value: str) -> tuple[str, str | None]:
 
 def windows_drive_colon(value: str, index: int) -> bool:
     return (
-        index == 1
-        and len(value) > 2
-        and value[0].isalpha()
-        and value[2] in {"/", "\\"}
+        index == 1 and len(value) > 2 and value[0].isalpha() and value[2] in {"/", "\\"}
     )

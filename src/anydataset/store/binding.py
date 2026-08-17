@@ -138,7 +138,9 @@ class _MaterializedBinding:
     ) -> _MaterializerT:
         selected = ViewMaterializationOptions() if options is None else options
         if not isinstance(selected, ViewMaterializationOptions):
-            raise TypeError("materialization options must be ViewMaterializationOptions.")
+            raise TypeError(
+                "materialization options must be ViewMaterializationOptions."
+            )
         return materializer(
             self.output_dir,
             split=self.split,
@@ -179,6 +181,11 @@ class _MaterializedBinding:
             selection_factory=self.selection_factory,
         )
 
+    def segment_catalog_id(self) -> str | None:
+        """Identify the bound append-only catalog without opening its store."""
+
+        return self._materializer().segment_catalog_id()
+
     def open_live(
         self,
         options: ViewMaterializationOptions | None = None,
@@ -199,9 +206,7 @@ class _MaterializedBinding:
         options: ViewMaterializationOptions | None = None,
     ) -> MaterializationStatus:
         if self.access is MaterializedViewAccess.READ:
-            return self._materializer(options).status(
-                dataset_factory=self.dataset_factory
-            )
+            return self._materializer(options).status()
         with self._lease():
             return self._materializer(options).status(
                 dataset_factory=self.dataset_factory
@@ -263,9 +268,7 @@ class _MaterializedBinding:
         return FileLease(
             _access_lock_path(self.output_dir, self.access),
             mode=(
-                "shared"
-                if self.access is MaterializedViewAccess.READ
-                else "exclusive"
+                "shared" if self.access is MaterializedViewAccess.READ else "exclusive"
             ),
             wait_timeout=self.access_wait_timeout,
             poll_interval=self.access_poll_interval,

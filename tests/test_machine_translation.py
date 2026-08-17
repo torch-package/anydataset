@@ -21,6 +21,7 @@ from anydataset.dataset import (
     MapStyleABC,
     SelectionView,
 )
+from anydataset.filter import DecisionSource, FilterPipeline, FilterRule
 from anydataset.provider import TranslationProviderFactory
 from anydataset.runtime import Runtime
 from anydataset.store import MaterializationStatus
@@ -262,6 +263,105 @@ def test_source_projects_wmt_roles_and_runs_languages_concurrently(
         dataset.close()
 
 
+def test_branch_fixed_read_maps_decisions_without_opening_source(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ANYDATASET_HOME", str(tmp_path / "anydataset"))
+    factory = _ParallelFactory((("one", "one"), ("two", "two")))
+    input_id = "machine-translation-selection-input"
+    source_available = [True]
+
+    def selection_source() -> _ParallelTextDataset:
+        if not source_available[0]:
+            pytest.fail("fixed decision mapping opened the source dataset")
+        return factory()
+
+    rule = FilterRule(
+        "machine-translation-first-row",
+        lambda: (
+            lambda sample: "accept" if _text(sample, Role.SOURCE) == "one" else "reject"
+        ),
+    )
+    decisions = rule.bind(
+        dataset_factory=selection_source,
+        input_id=input_id,
+        max_new_samples=2,
+    )
+    status = decisions.produce(device="cpu", write_workers=0)
+    assert status.completed_samples == status.total_samples == 2
+
+    selection = (
+        FilterPipeline()
+        .append(rule)
+        .bind(
+            selection_source,
+            input_id=input_id,
+            max_new_samples=2,
+            source=DecisionSource.dataset(
+                _ParallelTextDataset,
+                catalog_id=input_id,
+            ),
+        )
+    )
+    translations = _translations(tmp_path)
+    source = translations.add_source("wmt19", factory)
+    source.lang(
+        Lang.EN,
+        from_role=Role.SOURCE,
+        into=Role.TARGET,
+        selection_factory=selection,
+    )
+    source.branch(Lang.EN).produce(device="cpu")
+    source_available[0] = False
+
+    def fail_source() -> MapStyleABC:
+        pytest.fail("fixed target projection opened the source dataset")
+
+    reopened = _translations(tmp_path)
+    rebound = reopened.add_source("wmt19", fail_source)
+    rebound.lang(
+        Lang.EN,
+        from_role=Role.SOURCE,
+        into=Role.TARGET,
+        selection_factory=selection,
+    )
+
+    with rebound.branch(Lang.EN).open() as selected:
+        assert len(selected) == 1
+        assert _text(selected[0], Role.TARGET).startswith("zh>en:one")
+
+    unfiltered = _translations(tmp_path)
+    complete = unfiltered.add_source("wmt19", fail_source)
+    complete.lang(
+        Lang.EN,
+        from_role=Role.SOURCE,
+        into=Role.TARGET,
+    )
+    with complete.branch(Lang.EN).open() as dataset:
+        assert len(dataset) == 2
+
+
+def test_branch_production_status_resolves_exact_source_coverage(
+    tmp_path: Path,
+) -> None:
+    translations = _translations(tmp_path)
+    source = translations.add_source(
+        "mono",
+        _UnsupervisedFactory(("one", "two")),
+    )
+    source.lang(Lang.EN)
+    branch = source.branch(Lang.EN)
+
+    consumer = branch.status()
+    production = branch.production_status()
+
+    assert consumer.expected_samples is None
+    assert consumer.completed_samples == 0
+    assert production.expected_samples == 2
+    assert production.completed_samples == 0
+
+
 def test_later_branch_failure_terminates_an_earlier_blocked_branch(
     tmp_path: Path,
 ) -> None:
@@ -381,9 +481,7 @@ def test_branch_passes_named_cost_and_work_metrics_to_binding_options(
         expected_samples=1,
         completed_samples=0,
     )
-    with patch(
-        "anydataset.store.binding.SampleMaterializer"
-    ) as materializer_cls:
+    with patch("anydataset.store.binding.SampleMaterializer") as materializer_cls:
         materializer_cls.return_value.status.return_value = expected
         assert source.branch(Lang.EN).status() is expected
 
@@ -402,6 +500,7 @@ def test_collection_and_branch_propagate_write_permissions(tmp_path: Path) -> No
     try:
         translations = machine_translation(
             output_dir=output,
+            provider_factory=TranslationProviderFactory(_BackendFactory()),
             provider_id="translator-v1",
             permissions=permissions,
             cache_permissions=cache_permissions,
@@ -493,6 +592,56 @@ def test_catalog_can_be_rebound_in_a_later_process_configuration(
         dataset.close()
 
 
+def test_catalog_rebind_of_existing_definitions_does_not_lock(tmp_path: Path) -> None:
+    factory = _UnsupervisedFactory(("\u4f60\u597d",))
+    translations = _translations(tmp_path)
+    source = translations.add_source("mono", factory)
+    source.lang(Lang.EN)
+
+    reopened = _translations(tmp_path)
+    with patch(
+        "anydataset._translation.catalog.CatalogStore._lock",
+        side_effect=AssertionError("catalog rebind must not acquire the write lock"),
+    ):
+        rebound = reopened.add_source("mono", factory)
+        rebound.lang(Lang.EN)
+
+
+def test_catalog_rebind_rejects_conflicts_without_lock(tmp_path: Path) -> None:
+    factory = _UnsupervisedFactory(("\u4f60\u597d",))
+    translations = _translations(tmp_path)
+    source = translations.add_source("mono", factory)
+    source.lang(Lang.EN)
+
+    reopened = _translations(tmp_path)
+    with patch(
+        "anydataset._translation.catalog.CatalogStore._lock",
+        side_effect=AssertionError("catalog conflict check must not acquire the lock"),
+    ):
+        rebound = reopened.add_source("mono", factory)
+        with pytest.raises(ValueError, match="conflicts with its persisted definition"):
+            rebound.lang(
+                Lang.EN,
+                from_role=Role.SOURCE,
+                branch_id="en",
+            )
+
+
+def test_catalog_mutations_still_acquire_the_write_lock(tmp_path: Path) -> None:
+    translations = _translations(tmp_path)
+    catalog = translations._catalog
+    original_lock = catalog._lock
+
+    with patch.object(catalog, "_lock", wraps=original_lock) as lock:
+        source = translations.add_source(
+            "mono",
+            _UnsupervisedFactory(("\u4f60\u597d",)),
+        )
+        assert lock.call_count == 1
+        source.lang(Lang.EN)
+        assert lock.call_count == 2
+
+
 def test_catalog_can_be_read_without_provider_factory(tmp_path: Path) -> None:
     factory = _UnsupervisedFactory(("你好",))
     translations = _translations(tmp_path)
@@ -518,26 +667,62 @@ def test_catalog_can_be_read_without_provider_factory(tmp_path: Path) -> None:
         branch.produce(device="cpu")
 
 
-def test_catalog_can_be_attached_without_catalog_writes(tmp_path: Path) -> None:
-    factory = _UnsupervisedFactory(("你好",))
-    translations = _translations(tmp_path)
-    source = translations.add_source("mono", factory)
-    source.lang(Lang.EN)
-    source.produce(assignments={Lang.EN: "cpu"})
-    source.seal()
+def test_read_only_catalog_rejects_missing_definitions_without_lock(
+    tmp_path: Path,
+) -> None:
+    output = tmp_path / "translations"
+    factory = _UnsupervisedFactory(("hello",))
+    missing = machine_translation(
+        output_dir=output,
+        provider_id="translator-v1",
+        write_workers=0,
+    )
 
-    reopened = _translations(tmp_path)
     with patch(
         "anydataset._translation.catalog.CatalogStore._lock",
-        side_effect=AssertionError("read-only attachment must not acquire a catalog lock"),
+        side_effect=AssertionError("read-only catalog binding must not lock"),
     ):
-        rebound = reopened.attach_source("mono", factory)
-        rebound.attach_lang(Lang.EN)
+        with pytest.raises(FileNotFoundError, match="source catalog does not exist"):
+            missing.add_source("mono", factory)
 
-    branch = rebound.branch(Lang.EN)
-    assert branch.status().sealed
-    with branch.open() as dataset:
-        assert _text(dataset[0], Role.TARGET) == "zh>en:你好:n1:cpu"
+    assert not output.exists()
+
+    writer = _translations(tmp_path)
+    writer.add_source("mono", factory)
+    read_only = machine_translation(
+        output_dir=output,
+        provider_id="translator-v1",
+        write_workers=0,
+    )
+    with patch(
+        "anydataset._translation.catalog.CatalogStore._lock",
+        side_effect=AssertionError("read-only catalog binding must not lock"),
+    ):
+        source = read_only.add_source("mono", factory)
+        with pytest.raises(KeyError, match="translation branch .* is not registered"):
+            source.lang(Lang.EN)
+
+
+def test_read_only_catalog_cannot_seal_or_mutate_catalog(tmp_path: Path) -> None:
+    factory = _UnsupervisedFactory(("hello",))
+    writer = _translations(tmp_path)
+    source = writer.add_source("mono", factory)
+    source.lang(Lang.EN)
+    source.branch(Lang.EN).produce(device="cpu")
+
+    read_only = machine_translation(
+        output_dir=tmp_path / "translations",
+        provider_id="translator-v1",
+        write_workers=0,
+    )
+    rebound = read_only.add_source("mono", factory)
+    rebound.lang(Lang.EN)
+    with patch(
+        "anydataset._translation.catalog.CatalogStore._lock",
+        side_effect=AssertionError("read-only catalog binding must not lock"),
+    ):
+        with pytest.raises(RuntimeError, match="read-only.*cannot seal"):
+            rebound.seal()
 
 
 def test_source_validates_languages_and_assignments(tmp_path: Path) -> None:

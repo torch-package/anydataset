@@ -15,8 +15,8 @@ add_source -> add lang branches -> produce concurrently -> seal -> add_source
 The lifecycle has the following invariants:
 
 - one `source_id` is bound once per runtime configuration to one factory;
-- the factory must be replayable because workers, `status()`, and `open()` may
-  call it independently;
+- the factory must be replayable because production workers and
+  `production_status()` may call it independently;
 - only the last source may be unsealed;
 - an unsealed source blocks `add_source()`;
 - a sealed source cannot add languages or produce more samples;
@@ -26,14 +26,19 @@ The lifecycle has the following invariants:
 The durable `sources.json` catalog records source and branch order. It does not
 serialize Python factories and is not a dataset snapshot. Reconstructing a
 process binds the same source IDs and branches again; each materializer still
-validates its physical universe and lineage.
+validates its physical catalog identity and provenance.
 
-Read-only reconstruction may omit `provider_factory`. `provider_id` remains
-required because it validates published branch provenance; only
-`TranslationBranch.produce()` requires a concrete `TranslationProviderFactory`.
-Use `attach_source()` and `attach_lang()` when reconstructing an existing
-catalog for read-only access; unlike `add_source()` and `lang()`, these methods
-do not acquire or create the collection catalog lock.
+Read-only reconstruction omits `provider_factory`. In that mode `add_source()`
+and `lang()` only bind and validate definitions already present in
+`sources.json`; missing definitions fail without creating `.sources.lock` or
+modifying the catalog. `provider_id` remains required because it validates
+published branch provenance. Supplying `provider_factory` enables catalog
+registration and production; only that write-capable configuration may seal a
+source.
+`TranslationBranch.status()` reads only the committed branch store. An
+unsealed branch therefore reports `expected_samples=None`; a producer that
+needs the exact remaining source count uses `production_status()`, which
+requires the configured provider and deliberately opens the source factory.
 
 ## WMT19 in both directions
 
@@ -138,12 +143,26 @@ metadata.
 ## Selection and costs
 
 Each `lang()` may provide its own `selection_factory`, allowing different role-
-or language-specific quality rules over the same source. Every language branch
-unwraps that selection for production and covers the complete source universe.
-Fixed `open()` projects it back by stable `sample_id`, so changing accepted
-labels does not invalidate generated translations. A source factory may itself
-return a `SelectionView`, but branch-specific selections are preferred when its
-languages use different rules.
+or language-specific quality rules over the same source. Production ignores
+this consumer-only map and covers the complete source universe, so changing
+accepted labels does not invalidate generated translations. Both fixed
+`open()` and `open_live()` apply the same optional map to the materialized
+branch; omitting it is an identity map.
+
+`BoundFilterPipeline` implements the generic `map_selection(universe,
+follow=...)` contract. Its `DecisionSource` locates committed decision metadata
+without reopening the original dataset factory, and its accepted physical
+indexes map directly onto the aligned translation output. A fixed reader freezes
+both physical and decision metadata at open time; a live reader follows both
+append-only catalogs. Decision coverage may be shorter than translation
+coverage while a filter producer is stopped or resuming.
+
+If the source factory itself returns a `SelectionView`, that view is instead the
+branch materializer's exact provider input and only selected rows are translated.
+Its `source_id` must therefore be versioned with the selected-input identity;
+do not reuse a full-universe source ID or output root. Branch-specific reader
+selections remain preferable when languages use different rules or translation
+generation should stay complete.
 
 Role projection delegates source `sample_id`, `global_index`, `cost_row`, and
 dataset-owned shuffle ordering. `costs` receives the lightweight
@@ -205,9 +224,9 @@ with wmt.branch(Lang.EN).open() as zh_to_en:
 ```
 
 An already opened dataset remains a fixed prefix when another source is later
-registered. `TranslationBranch.open_live()` exposes the complete growing
-unselected universe of one language branch. There is no flat collection live
-view.
+registered. `TranslationBranch.open_live()` exposes the growing branch through
+the same optional selection configured for `open()`. There is no flat
+collection live view.
 
 ## Materialization reuse
 

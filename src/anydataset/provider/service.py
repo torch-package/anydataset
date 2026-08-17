@@ -64,6 +64,7 @@ class RemoteProvider:
             request(self.address, self.authkey, _ProviderCommand.CALL_BATCH, batch)
         )
 
+
 @dataclass(frozen=True)
 class RemoteProviderFactory:
     output: View
@@ -90,7 +91,10 @@ class RemoteFilterPredicate:
     authkey: bytes | None = field(default_factory=_default_authkey, repr=False)
 
     def __call__(self, sample: Any) -> Any:
-        return _value(request(self.address, self.authkey, _ProviderCommand.CALL, sample))
+        return _value(
+            request(self.address, self.authkey, _ProviderCommand.CALL, sample)
+        )
+
 
 @dataclass(frozen=True)
 class RemoteFilterFactory:
@@ -121,7 +125,7 @@ class ProviderServer:
     device: str
     authkey: bytes | None = field(default_factory=_default_authkey, repr=False)
     start_method: StartMethod = "spawn"
-    startup_timeout: float | None = 120.0
+    startup_timeout: float | None = 1200.0
     shutdown_timeout: float = 10.0
     _process: BaseProcess | None = field(default=None, init=False, repr=False)
 

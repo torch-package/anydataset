@@ -4,10 +4,12 @@ import os
 import pickle
 import multiprocessing
 import unittest
+from collections.abc import Sequence
 from dataclasses import dataclass
 from unittest import mock
 
 from anydataset._runtime.parallel import (
+    DeviceWorker,
     GlobalIndexSampler,
     MapStyleSampleIndexDataset,
     SelectedIndexSampler,
@@ -16,9 +18,11 @@ from anydataset._runtime.parallel import (
     iter_shard,
     map_style_sample_index_loader,
     restore_environment,
+    set_isolated_worker_environment,
     set_single_worker_environment,
     validate_process_parent,
 )
+from anydataset._runtime.sharding import runtime_rank
 from anydataset._runtime.resume import missing_indexes
 
 
@@ -52,9 +56,7 @@ class ParallelRuntimeTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "extra index 5"):
             list(
                 iter_shard(
-                    _SizedShardedDataset(
-                        ((1, "one"), (3, "three"), (5, "five"))
-                    ),
+                    _SizedShardedDataset(((1, "one"), (3, "three"), (5, "five"))),
                     2,
                     1,
                 )
@@ -142,6 +144,24 @@ class ParallelRuntimeTest(unittest.TestCase):
         self.assertEqual(rows, [(2, 2), (5, 5)])
         self.assertEqual(dataset.calls, [2, 5])
 
+    def test_map_style_loader_delegates_one_batch_read(self):
+        dataset = _BatchTrackedDataset(6)
+
+        loader = map_style_sample_index_loader(
+            _DatasetFactory(6),
+            sample_count=6,
+            sample_indexes=(2, 5),
+            batch_size=2,
+            num_workers=0,
+            dataset=dataset,
+        )
+
+        rows = [row for batch in loader for row in batch]
+
+        self.assertEqual(rows, [(2, 2), (5, 5)])
+        self.assertEqual(dataset.batch_calls, [(2, 5)])
+        self.assertEqual(dataset.calls, [])
+
     def test_single_worker_environment_does_not_bind_free_port(self):
         with mock.patch.dict(os.environ, {}, clear=True):
             with mock.patch(
@@ -158,6 +178,31 @@ class ParallelRuntimeTest(unittest.TestCase):
                 self.assertEqual(os.environ["ANYDATASET_TEST_DEVICE"], "cpu")
             finally:
                 restore_environment(previous)
+
+    def test_isolated_worker_hides_dataset_shards_from_model_runtime(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            previous = set_isolated_worker_environment(
+                DeviceWorker(
+                    device="cuda:0",
+                    rank=2,
+                    world_size=4,
+                    master_addr="127.0.0.1",
+                    master_port="12345",
+                ),
+                device_env="ANYDATASET_TEST_DEVICE",
+            )
+            try:
+                self.assertEqual(os.environ["RANK"], "0")
+                self.assertEqual(os.environ["LOCAL_RANK"], "0")
+                self.assertEqual(os.environ["WORLD_SIZE"], "1")
+                self.assertEqual(os.environ["LOCAL_WORLD_SIZE"], "1")
+                self.assertEqual(os.environ["MASTER_PORT"], "0")
+                self.assertEqual(runtime_rank(), (4, 2))
+            finally:
+                restore_environment(previous)
+
+            self.assertNotIn("ANYDATASET_SHARD_COUNT", os.environ)
+            self.assertNotIn("ANYDATASET_SHARD_INDEX", os.environ)
 
     def test_cuda_worker_visibility_maps_numeric_and_uuid_tokens(self):
         visibility = "6, GPU-aaaaaaaa, MIG-bbbbbbbb"
@@ -291,6 +336,17 @@ class _TrackedDataset:
     def __getitem__(self, index: int) -> int:
         self.calls.append(index)
         return index
+
+
+class _BatchTrackedDataset(_TrackedDataset):
+    def __init__(self, count: int) -> None:
+        super().__init__(count)
+        self.batch_calls: list[tuple[int, ...]] = []
+
+    def __getitems__(self, indexes: Sequence[int]) -> list[int]:
+        positions = tuple(indexes)
+        self.batch_calls.append(positions)
+        return list(positions)
 
 
 @dataclass(frozen=True)

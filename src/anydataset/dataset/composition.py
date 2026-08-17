@@ -17,8 +17,8 @@ from types import TracebackType
 from typing import Any, cast
 
 from ..types import AudioItem, AudioMeta, AudioView, Modality, Role, Sample
-from ._identity import SampleIdentity
-from ._segment import DatasetSegment, GrowingSegmentPartitioned
+from ._identity import SampleIdentity, resolve_sample_ids
+from ._segment import DatasetSegment, GrowingSegmentPartitioned, SegmentPartitioned
 from .abc import DatasetGrowth, MapStyleABC
 from .morphology import AudioLoader, load_audio_file, prepare_audio
 
@@ -33,7 +33,9 @@ class NamespacedConcatDataset(MapStyleABC):
         if isinstance(branches, (str, bytes, bytearray)) or not isinstance(
             branches, Sequence
         ):
-            raise TypeError("branches must be a sequence of (namespace, dataset) pairs.")
+            raise TypeError(
+                "branches must be a sequence of (namespace, dataset) pairs."
+            )
         if not branches:
             raise ValueError("branches must contain at least one dataset.")
 
@@ -124,6 +126,26 @@ class NamespacedConcatDataset(MapStyleABC):
             raise ValueError("branch sample_id() must return a non-empty string.")
         return f"{namespace}:{value}"
 
+    def sample_ids(self, indexes: Sequence[int]) -> tuple[str, ...]:
+        positions = tuple(_position(index, self._sample_count) for index in indexes)
+        requests: dict[int, list[tuple[int, int]]] = {}
+        for output_index, index in enumerate(positions):
+            branch_index = bisect_right(self._stops, index)
+            start = 0 if branch_index == 0 else self._stops[branch_index - 1]
+            requests.setdefault(branch_index, []).append((output_index, index - start))
+        output: list[str | None] = [None] * len(positions)
+        for branch_index, selected in requests.items():
+            namespace, dataset = self._branches[branch_index]
+            local_indexes = tuple(index for _output, index in selected)
+            values = resolve_sample_ids(cast(SampleIdentity, dataset), local_indexes)
+            for (output_index, _local), value in zip(selected, values, strict=True):
+                output[output_index] = f"{namespace}:{value}"
+        if any(value is None for value in output):
+            raise AssertionError(
+                "namespaced identity routing left an unresolved sample."
+            )
+        return cast(tuple[str, ...], tuple(output))
+
     def global_index(self, index: int) -> int:
         return _position(index, len(self))
 
@@ -194,11 +216,12 @@ class AudioWaveformView(MapStyleABC):
         **kwargs: Any,
     ) -> AudioWaveformView:
         del roles, kwargs
-        resolved = (
-            _GrowingAudioWaveformView
-            if cls is AudioWaveformView and isinstance(dataset, GrowingSegmentPartitioned)
-            else cls
-        )
+        resolved = cls
+        if cls is AudioWaveformView:
+            if isinstance(dataset, GrowingSegmentPartitioned):
+                resolved = _GrowingAudioWaveformView
+            elif isinstance(dataset, SegmentPartitioned):
+                resolved = _SegmentedAudioWaveformView
         return object.__new__(resolved)
 
     def __init__(
@@ -288,6 +311,10 @@ class AudioWaveformView(MapStyleABC):
         if not isinstance(value, str) or not value:
             raise ValueError("sample_id() must return a non-empty string.")
         return value
+
+    def sample_ids(self, indexes: Sequence[int]) -> tuple[str, ...]:
+        positions = tuple(_position(index, len(self)) for index in indexes)
+        return resolve_sample_ids(cast(SampleIdentity, self.dataset), positions)
 
     def global_index(self, index: int) -> int:
         position = _position(index, len(self))
@@ -382,7 +409,9 @@ class AudioWaveformView(MapStyleABC):
             if payload is None:
                 raise ValueError(f"audio item at {ref!r} has no FILE view.")
             waveform, source_rate = self._audio_loader(payload)
-            target_rate = source_rate if self._sample_rate is None else self._sample_rate
+            target_rate = (
+                source_rate if self._sample_rate is None else self._sample_rate
+            )
             target_channels = (
                 _waveform_channels(waveform)
                 if self._channels is None
@@ -406,20 +435,12 @@ class AudioWaveformView(MapStyleABC):
             raise RuntimeError("AudioWaveformView is closed.")
 
 
-class _GrowingAudioWaveformView(AudioWaveformView):
-    """Preserve an append-only source catalog through waveform decoding."""
-
-    @property
-    def follows_segment_growth(self) -> bool:
-        source = cast(GrowingSegmentPartitioned, self.dataset)
-        value = source.follows_segment_growth
-        if type(value) is not bool:
-            raise TypeError("dataset follows_segment_growth must be a boolean.")
-        return value
+class _SegmentedAudioWaveformView(AudioWaveformView):
+    """Preserve immutable source segments through waveform decoding."""
 
     @property
     def segments(self) -> tuple[DatasetSegment, ...]:
-        source = cast(GrowingSegmentPartitioned, self.dataset)
+        source = cast(SegmentPartitioned, self.dataset)
         return tuple(
             DatasetSegment(
                 segment_id=segment.segment_id,
@@ -439,6 +460,18 @@ class _GrowingAudioWaveformView(AudioWaveformView):
             raise ValueError(
                 "segment_catalog_id() must return a non-empty string or None."
             )
+        return value
+
+
+class _GrowingAudioWaveformView(_SegmentedAudioWaveformView):
+    """Preserve an append-only source catalog through waveform decoding."""
+
+    @property
+    def follows_segment_growth(self) -> bool:
+        source = cast(GrowingSegmentPartitioned, self.dataset)
+        value = source.follows_segment_growth
+        if type(value) is not bool:
+            raise TypeError("dataset follows_segment_growth must be a boolean.")
         return value
 
 
@@ -479,7 +512,9 @@ class _AudioWaveformSegment(MapStyleABC):
         else:
             samples = [self._dataset[index] for index in positions]
         if len(samples) != len(positions):
-            raise ValueError("segment dataset batch read returned the wrong sample count.")
+            raise ValueError(
+                "segment dataset batch read returned the wrong sample count."
+            )
         return [self._view._transform(sample) for sample in samples]
 
     def sample_id(self, index: int) -> str:
@@ -490,6 +525,11 @@ class _AudioWaveformSegment(MapStyleABC):
         if not isinstance(value, str) or not value:
             raise ValueError("segment sample_id() must return a non-empty string.")
         return value
+
+    def sample_ids(self, indexes: Sequence[int]) -> tuple[str, ...]:
+        self._view._ensure_open()
+        positions = tuple(_position(index, len(self)) for index in indexes)
+        return resolve_sample_ids(cast(SampleIdentity, self._dataset), positions)
 
     def global_index(self, index: int) -> int:
         self._view._ensure_open()

@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import torch
 from torch import Tensor
 
+
 @dataclass(eq=False)
 class AudioBatch:
     """Padded generic audio utterances without speaker or text identity."""

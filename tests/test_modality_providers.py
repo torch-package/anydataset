@@ -55,7 +55,9 @@ class ModalityProviderTest(unittest.TestCase):
                 )
             ],
         )
-        self.assertEqual(FakeMossTTS.loaded.synthesize_calls, [("hello", options, None)])
+        self.assertEqual(
+            FakeMossTTS.loaded.synthesize_calls, [("hello", options, None)]
+        )
         self.assertIsInstance(output, AudioItem)
         waveform, sample_rate = output.views[AudioView.WAVEFORM]
         self.assertTrue(torch.equal(waveform, torch.tensor([[1.0, 2.0]])))
@@ -117,10 +119,14 @@ class ModalityProviderTest(unittest.TestCase):
         )
         self.assertEqual(len(outputs), 2)
         self.assertTrue(
-            torch.equal(outputs[0].views[AudioView.WAVEFORM][0], torch.tensor([[0.0, 1.0]]))
+            torch.equal(
+                outputs[0].views[AudioView.WAVEFORM][0], torch.tensor([[0.0, 1.0]])
+            )
         )
         self.assertTrue(
-            torch.equal(outputs[1].views[AudioView.WAVEFORM][0], torch.tensor([[2.0, 3.0]]))
+            torch.equal(
+                outputs[1].views[AudioView.WAVEFORM][0], torch.tensor([[2.0, 3.0]])
+            )
         )
         self.assertEqual(
             [output.views[AudioView.WAVEFORM][1] for output in outputs],
@@ -167,10 +173,14 @@ class ModalityProviderTest(unittest.TestCase):
         source = outputs[(Role.SOURCE, Modality.TEXT)]
         target = outputs[(Role.TARGET, Modality.TEXT)]
         self.assertTrue(
-            torch.equal(source[0].views[AudioView.WAVEFORM][0], torch.tensor([[0.0, 1.0]]))
+            torch.equal(
+                source[0].views[AudioView.WAVEFORM][0], torch.tensor([[0.0, 1.0]])
+            )
         )
         self.assertTrue(
-            torch.equal(target[0].views[AudioView.WAVEFORM][0], torch.tensor([[0.0, 1.0]]))
+            torch.equal(
+                target[0].views[AudioView.WAVEFORM][0], torch.tensor([[0.0, 1.0]])
+            )
         )
         self.assertEqual(
             [output.views[AudioView.WAVEFORM][1] for output in source],
@@ -192,9 +202,7 @@ class ModalityProviderTest(unittest.TestCase):
 
         batch = collate_fn(
             {
-                (Role.TARGET, Modality.TEXT): TextReq(
-                    views=frozenset({TextView.TEXT})
-                ),
+                (Role.TARGET, Modality.TEXT): TextReq(views=frozenset({TextView.TEXT})),
                 (Role.SOURCE, Modality.AUDIO): AudioReq(
                     views=frozenset({AudioView.WAVEFORM})
                 ),
@@ -239,7 +247,9 @@ class ModalityProviderTest(unittest.TestCase):
             torch.equal(references[0].waveform, torch.tensor([[1.0, 2.0, 3.0]]))
         )
         self.assertTrue(torch.equal(references[1].waveform, torch.tensor([[4.0]])))
-        self.assertEqual([reference.sample_rate for reference in references], [16000, 16000])
+        self.assertEqual(
+            [reference.sample_rate for reference in references], [16000, 16000]
+        )
         self.assertEqual(len(outputs), 2)
 
     def test_moss_tts_provider_accepts_call_local_reference_role(self):
@@ -250,9 +260,7 @@ class ModalityProviderTest(unittest.TestCase):
 
         batch = collate_fn(
             {
-                (Role.TARGET, Modality.TEXT): TextReq(
-                    views=frozenset({TextView.TEXT})
-                ),
+                (Role.TARGET, Modality.TEXT): TextReq(views=frozenset({TextView.TEXT})),
                 (Role.SOURCE, Modality.AUDIO): AudioReq(
                     views=frozenset({AudioView.WAVEFORM})
                 ),
@@ -280,9 +288,7 @@ class ModalityProviderTest(unittest.TestCase):
         self.assertIsNone(provider.reference_role)
         _, _, references = FakeMossTTS.loaded.synthesize_calls[0]
         self.assertEqual(len(references), 1)
-        self.assertTrue(
-            torch.equal(references[0].waveform, torch.tensor([[1.0, 2.0]]))
-        )
+        self.assertTrue(torch.equal(references[0].waveform, torch.tensor([[1.0, 2.0]])))
 
     def test_moss_tts_provider_preserves_file_bytes_reference_suffixes(self):
         FakeMossTTS.calls = []
@@ -295,9 +301,7 @@ class ModalityProviderTest(unittest.TestCase):
 
         batch = collate_fn(
             {
-                (Role.TARGET, Modality.TEXT): TextReq(
-                    views=frozenset({TextView.TEXT})
-                ),
+                (Role.TARGET, Modality.TEXT): TextReq(views=frozenset({TextView.TEXT})),
                 (Role.SOURCE, Modality.AUDIO): AudioReq(
                     views=frozenset({AudioView.FILE})
                 ),
@@ -326,8 +330,12 @@ class ModalityProviderTest(unittest.TestCase):
         provider.call_batch(batch)
 
         _, _, references = FakeMossTTS.loaded.synthesize_calls[0]
-        self.assertEqual([reference.suffix for reference in references], [".flac", ".ogg"])
-        self.assertEqual([reference.data for reference in references], [b"flac", b"ogg"])
+        self.assertEqual(
+            [reference.suffix for reference in references], [".flac", ".ogg"]
+        )
+        self.assertEqual(
+            [reference.data for reference in references], [b"flac", b"ogg"]
+        )
 
     def test_qwen_tts_provider_synthesizes_text_batch_with_speaker_ids(self):
         FakeQwenCustomVoiceTTS.calls = []
@@ -388,7 +396,11 @@ class ModalityProviderTest(unittest.TestCase):
             ],
         )
         self.assertEqual(len(outputs), 2)
-        self.assertTrue(torch.equal(outputs[0].views[AudioView.WAVEFORM][0], torch.tensor([[0.0, 1.0]])))
+        self.assertTrue(
+            torch.equal(
+                outputs[0].views[AudioView.WAVEFORM][0], torch.tensor([[0.0, 1.0]])
+            )
+        )
         self.assertEqual(outputs[0].meta[AudioMeta.SPEAKER_ID], "Vivian")
         self.assertEqual(outputs[1].meta[AudioMeta.SPEAKER_ID], "Ryan")
 
@@ -469,9 +481,7 @@ class ModalityProviderTest(unittest.TestCase):
                 load_options={"in_memory": True},
             )
 
-        text = provider(
-            {AudioView.WAVEFORM: (torch.tensor([[1.0, 2.0]]), 16000)}
-        )
+        text = provider({AudioView.WAVEFORM: (torch.tensor([[1.0, 2.0]]), 16000)})
 
         self.assertEqual(text, "hello-1")
         self.assertEqual(
@@ -962,7 +972,9 @@ class _fake_anytrain_asr:
             "anytrain.evaluator": types.ModuleType("anytrain.evaluator"),
             "anytrain.evaluator.speech": types.ModuleType("anytrain.evaluator.speech"),
         }
-        modules["anytrain.evaluator.speech"].WhisperASREvaluator = FakeWhisperASREvaluator
+        modules[
+            "anytrain.evaluator.speech"
+        ].WhisperASREvaluator = FakeWhisperASREvaluator
         self.previous = {name: sys.modules.get(name) for name in modules}
         sys.modules.update(modules)
         return self

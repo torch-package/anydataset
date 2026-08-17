@@ -324,7 +324,10 @@ class TranslationQualityTest(unittest.TestCase):
             "target_lang": Lang.ZH,
         }
 
-        with tempfile.TemporaryDirectory() as first, tempfile.TemporaryDirectory() as second:
+        with (
+            tempfile.TemporaryDirectory() as first,
+            tempfile.TemporaryDirectory() as second,
+        ):
             first_scorer = BicleanerAIScorer(model_path=first, **values)
             second_scorer = BicleanerAIScorer(model_path=second, **values)
 
@@ -955,7 +958,9 @@ class TranslationQualityTest(unittest.TestCase):
                         )
                     ),
                 ),
-                Rule("model", Bicleaner(lambda _source, _target: 0.1, Lang.EN, Lang.FR)),
+                Rule(
+                    "model", Bicleaner(lambda _source, _target: 0.1, Lang.EN, Lang.FR)
+                ),
             )
         )
 
