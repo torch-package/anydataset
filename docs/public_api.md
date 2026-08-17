@@ -307,6 +307,17 @@ sample prefix. Repeated explicit calls advance coverage. An optional logical
 `dataset_id` decouples catalog and universe identity from the physical
 `output_dir` basename.
 
+A READ binding may explicitly set
+`identity_ignore_keys=frozenset({"dataset_id"})` for a caller-proven,
+read-only compatibility case. Supported keys are `dataset_id`, `split`,
+`input_id`, and `provider_id`. The `output_id` is the sole persisted digest of
+the output view and schema contract, so it remains strict and cannot be
+ignored. Non-ignored failures report each expected and observed field. A
+successful compatible reader retains the complete identity stored on disk for
+universe and decision-cache hashes; before that identity exists, compatibility
+readers return no identity hash. WRITE bindings reject ignored identity keys
+and require an explicit migration instead.
+
 Application and workspace descriptors use `MaterializedViewBinding`,
 `MaterializedSampleBinding`, or `MaterializedModalityBinding` and declare their permission role explicitly with
 `MaterializedViewAccess.READ` or `MaterializedViewAccess.WRITE`. Read bindings

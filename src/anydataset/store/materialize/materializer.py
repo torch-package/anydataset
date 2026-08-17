@@ -75,7 +75,12 @@ from ...types.item import (
     Schema,
     View,
 )
-from .._identity import materialized_catalog_id
+from .._identity import (
+    materialized_catalog_id,
+    materialized_identity_error,
+    materialized_identity_mismatches,
+    normalize_identity_ignore_keys,
+)
 from ...view import BatchSampleProvider, Provider, SampleProvider
 from .batch import (
     sample_index_batches,
@@ -107,6 +112,7 @@ from .resume import (
 )
 from .segments import (
     SegmentPublisher,
+    load_catalog,
     open_live_segmented_dataset,
     open_segmented_dataset,
     producer_lock_path,
@@ -226,6 +232,7 @@ class ViewMaterializer:
     dataset_id: str | None = None
     permissions: WritePermissions | None = None
     cache_permissions: WritePermissions | None = None
+    identity_ignore_keys: Collection[str] = ()
 
     def __post_init__(self) -> None:
         self.max_shard_samples = positive_int(
@@ -288,6 +295,9 @@ class ViewMaterializer:
         self.dataset_id = optional_semantic_id("dataset_id", self.dataset_id)
         self.permissions = validate_permissions(self.permissions)
         self.cache_permissions = validate_permissions(self.cache_permissions)
+        self.identity_ignore_keys = normalize_identity_ignore_keys(
+            self.identity_ignore_keys
+        )
         self.staging_dir = _staging_dir(self.output_dir, self.staging_dir)
         self.output, self.schema = _output_contract(self.output, self.schema)
 
@@ -324,15 +334,61 @@ class ViewMaterializer:
         return f"view-v1:{digest}"
 
     def segment_catalog_id(self) -> str | None:
-        """Identify this append-only materialization without opening its store."""
+        """Identify this append-only materialization without opening payloads."""
 
         if self.schema is None:
+            return None
+        views = _schema_views(self.schema)
+        if self.identity_ignore_keys:
+            if self.input_id is None and "input_id" not in self.identity_ignore_keys:
+                return None
+            root = Path(self.output_dir).expanduser()
+            from ..paths import dataset_ready_path
+
+            if dataset_ready_path(root).is_file():
+                from .._discovery import read_store_manifest
+
+                manifest = read_store_manifest(root, legacy_policy="reject")
+                mismatches = materialized_identity_mismatches(
+                    expected_dataset_id=self._dataset_id,
+                    observed_dataset_id=manifest.dataset_id,
+                    expected_split=self.split,
+                    observed_split=manifest.split,
+                    expected_provenance=self._provenance,
+                    observed_provenance=manifest.provenance,
+                    ignore_keys=self.identity_ignore_keys,
+                )
+                if mismatches:
+                    raise ValueError(
+                        materialized_identity_error("Canonical store", mismatches)
+                    )
+                return materialized_catalog_id(
+                    manifest.dataset_id,
+                    manifest.split,
+                    manifest.provenance,
+                    views,
+                )
+            catalog = load_catalog(
+                root,
+                dataset_id=self._dataset_id,
+                split=self.split,
+                provenance=self._provenance,
+                missing_ok=True,
+                identity_ignore_keys=self.identity_ignore_keys,
+            )
+            if catalog is not None:
+                return materialized_catalog_id(
+                    catalog.dataset_id,
+                    catalog.split,
+                    catalog.provenance,
+                    views,
+                )
             return None
         return materialized_catalog_id(
             self._dataset_id,
             self.split,
             self._provenance,
-            _schema_views(self.schema),
+            views,
         )
 
     def _resolve_input_id(self, dataset: Any) -> None:
@@ -509,11 +565,17 @@ class ViewMaterializer:
         if self.input_id is None:
             raise RuntimeError("ready input identity was not resolved.")
         manifest = cast(Any, ready).manifest
-        stored_input_id = manifest.provenance.get("input_id")
-        if stored_input_id != self.input_id:
-            raise ValueError(
-                "Canonical store input_id does not match the materializer."
-            )
+        mismatches = materialized_identity_mismatches(
+            expected_dataset_id=manifest.dataset_id,
+            observed_dataset_id=manifest.dataset_id,
+            expected_split=manifest.split,
+            observed_split=manifest.split,
+            expected_provenance={**manifest.provenance, "input_id": self.input_id},
+            observed_provenance=manifest.provenance,
+            ignore_keys=self.identity_ignore_keys,
+        )
+        if mismatches:
+            raise ValueError(materialized_identity_error("Canonical store", mismatches))
 
     def _validate_online_contract(self) -> None:
         if self._materializer_mode not in {"view", "modality", "sample"}:
@@ -525,6 +587,14 @@ class ViewMaterializer:
         if self.input_id is None and self.input_id_factory is None:
             raise ValueError(
                 "Online materialization requires input_id or input_id_factory."
+            )
+
+    def _require_strict_output_identity(self, operation: str) -> None:
+        if self.identity_ignore_keys:
+            ignored = ", ".join(sorted(self.identity_ignore_keys))
+            raise ValueError(
+                f"materialization {operation} does not accept identity_ignore_keys; "
+                f"configured keys: {ignored}."
             )
 
     def _ready_dataset(self) -> MapStyleABC | None:
@@ -550,29 +620,19 @@ class ViewMaterializer:
                 cache_permissions=self.cache_permissions,
             )
             manifest = dataset.manifest
-            if manifest.dataset_id != self._dataset_id:
-                raise ValueError(
-                    "Canonical store dataset_id does not match the materializer."
-                )
-            if manifest.split != self.split:
-                raise ValueError(
-                    "Canonical store split does not match the materializer."
-                )
             provenance = manifest.provenance
-            if provenance.get("provider_id") != self.provider_id:
+            mismatches = materialized_identity_mismatches(
+                expected_dataset_id=self._dataset_id,
+                observed_dataset_id=manifest.dataset_id,
+                expected_split=self.split,
+                observed_split=manifest.split,
+                expected_provenance=self._provenance,
+                observed_provenance=provenance,
+                ignore_keys=self.identity_ignore_keys,
+            )
+            if mismatches:
                 raise ValueError(
-                    "Canonical store provider_id does not match the materializer."
-                )
-            if provenance.get("output_id") != self._output_id:
-                raise ValueError(
-                    "Canonical store output contract does not match the materializer."
-                )
-            stored_input_id = provenance.get("input_id")
-            if stored_input_id is None:
-                raise ValueError("Canonical store is missing input_id provenance.")
-            if self.input_id is not None and stored_input_id != self.input_id:
-                raise ValueError(
-                    "Canonical store input_id does not match the materializer."
+                    materialized_identity_error("Canonical store", mismatches)
                 )
             return dataset
         except BaseException:
@@ -610,6 +670,7 @@ class ViewMaterializer:
                 timeout=timeout,
                 poll_interval=poll_interval,
                 cache_permissions=self.cache_permissions,
+                identity_ignore_keys=self.identity_ignore_keys,
             )
         return open_segmented_dataset(
             root,
@@ -618,6 +679,7 @@ class ViewMaterializer:
             provenance=self._provenance,
             schema=schema,
             cache_permissions=self.cache_permissions,
+            identity_ignore_keys=self.identity_ignore_keys,
         )
 
     def produce(
@@ -630,6 +692,7 @@ class ViewMaterializer:
     ) -> MaterializationStatus:
         """Materialize a bounded sample prefix under one producer lease."""
 
+        self._require_strict_output_identity("produce")
         self._validate_online_contract()
         devices = resolve_devices(device)
         if max_new_samples is None:
@@ -918,6 +981,7 @@ class ViewMaterializer:
         max_new_samples: int | None = None,
         finalize: bool = True,
     ) -> Path | MaterializationStatus:
+        self._require_strict_output_identity("write")
         if not isinstance(finalize, bool):
             raise TypeError("finalize must be a boolean.")
         if sample_indexes is not None and max_new_samples is not None:
@@ -957,6 +1021,7 @@ class ViewMaterializer:
     ) -> Path:
         """Commit the currently completed dense prefix without closing the run."""
 
+        self._require_strict_output_identity("preview")
         target = Path(output_dir).expanduser()
         source = Path(self.output_dir).expanduser()
         if target.resolve() == source.resolve():

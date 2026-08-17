@@ -668,6 +668,15 @@ endpoint、segment size 和 writer 并发是执行细节，不进入语义 ident
 semantic ID 时，resume 兼容性对相应 factory 做 fingerprint；提供 ID 后该 ID 是权威，
 调用方必须在 source 或 provider 语义变化时更新。
 
+READ binding 可以显式设置 `identity_ignore_keys=frozenset({...})`，用于已经由调用方证明
+lineage 等价、但历史 catalog 中个别 identity 字段名称不同的只读兼容。允许的 key 是
+`dataset_id`、`split`、`input_id` 和 `provider_id`；未列出的差异仍逐字段报出
+expected/observed。`output_id` 是输出 view 与 schema contract 的唯一持久化摘要，始终严格且
+不能忽略。校验通过后，dataset、universe identity 和 decision cache key 继续使用磁盘
+catalog 的真实完整 identity，而不是删除字段后重新计算 hash。磁盘 identity 尚不可见时，
+兼容 reader 不提前构造 hash。WRITE binding 不接受该参数；生产侧必须使用完全一致的
+identity 或先完成显式迁移。
+
 `sample_id` 是稳定的跨阶段 lineage key；`sample_index` 只是 universe 内或单个物理
 delta store 内的 dense ordinal。每次 commit 在每个 segment 本地重新编号，同时保留每个
 source `sample_id`。输入是 `SelectionView` 时，其有序 `sample_id` lineage 只在消费者
