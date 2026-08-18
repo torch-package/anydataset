@@ -173,6 +173,7 @@ def test_rejects_reserved_huggingface_options(option: str) -> None:
         ("source_glm", [-1], ValueError, "non-negative"),
         ("source_glm", [1, 2], ValueError, "source_glm_len"),
         ("src_lang", "deu", ValueError, "src_lang"),
+        ("src_lang", Lang.DE, ValueError, "src_lang"),
         ("transcription", 1, TypeError, "transcription"),
     ],
 )

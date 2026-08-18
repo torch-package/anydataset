@@ -191,6 +191,8 @@ def _codes(row: Mapping[str, Any], name: str) -> torch.Tensor:
 
 def _language(name: str, value: Any) -> Lang:
     if isinstance(value, Lang):
+        if value not in _LANGUAGES.values():
+            raise ValueError(f"UniST {name} must be 'eng' or 'cmn'.")
         return value
     if not isinstance(value, str):
         raise TypeError(f"UniST {name} must be 'eng' or 'cmn'.")

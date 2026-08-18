@@ -108,8 +108,9 @@ def test_rejects_invalid_repository(repository: object) -> None:
 
 
 def test_rejects_reserved_and_conflicting_language_options() -> None:
-    with pytest.raises(ValueError, match="reserve config_name"):
-        Preset.CVSS_T.spec(config_name="override")
+    for option in ("config_name", "name"):
+        with pytest.raises(ValueError, match=f"reserve {option}"):
+            Preset.CVSS_T.spec(**{option: "override"})
     with pytest.raises(ValueError, match="either source_lang or languages"):
         Preset.CVSS_T.spec(source_lang="de", languages=("zh",))
 
