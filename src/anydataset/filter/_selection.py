@@ -16,6 +16,7 @@ from ..dataset.abc import MapStyleABC
 from ..dataset.universe import DatasetUniverse
 from ..dataset.view import Selection, rebase_selection
 from ._catalog import (
+    _DecisionCatalog,
     _DecisionCatalogEntry,
     _covered_samples,
     _generation_path,
@@ -139,6 +140,36 @@ class _DecisionIndex:
 
     def selected_index(self, position: int) -> int:
         logical = _position(position, len(self))
+        entry_index = bisect_left(self._selected_stops, logical + 1)
+        previous = 0 if entry_index == 0 else self._selected_stops[entry_index - 1]
+        entry = self._entries[entry_index]
+        return entry.start + self._indices(entry_index)[logical - previous]
+
+    def selected_count_before(self, covered_samples: int) -> int:
+        """Count selected positions in the prefix ``[0, covered_samples)``."""
+
+        if type(covered_samples) is not int:
+            raise TypeError("decision prefix coverage must be an integer.")
+        if covered_samples <= 0 or not self._entries:
+            return 0
+        covered = min(covered_samples, self.covered_samples)
+        if covered >= self.covered_samples:
+            return len(self)
+        entry_index = bisect_left(self._segment_stops, covered)
+        previous = 0 if entry_index == 0 else self._selected_stops[entry_index - 1]
+        entry = self._entries[entry_index]
+        if covered <= entry.start:
+            return previous
+        return previous + bisect_left(
+            self._indices(entry_index),
+            covered - entry.start,
+        )
+
+    def selected_index_before(self, position: int, covered_samples: int) -> int:
+        """Map a selected ordinal within a bounded prefix to its source index."""
+
+        count = self.selected_count_before(covered_samples)
+        logical = _position(position, count)
         entry_index = bisect_left(self._selected_stops, logical + 1)
         previous = 0 if entry_index == 0 else self._selected_stops[entry_index - 1]
         entry = self._entries[entry_index]
@@ -270,18 +301,44 @@ class _ReferencedDecisionSelection:
         self._timeout = timeout
         self._poll_interval = poll_interval
         self._entries: tuple[_DecisionCatalogEntry, ...] = ()
-        self._index = _DecisionIndex((), labels, covered_samples=0)
+        # Referenced catalogs grow by appending complete entries, so let the
+        # index derive coverage from its entry prefix as it is updated.
+        self._index = _DecisionIndex((), labels)
         self._covered = 0
-        self._source_positions: dict[str, int] = {}
-        self._target_ids: list[str] = []
-        self._target_source_positions: list[int | None] = []
+        self._catalog: _DecisionCatalog | None = None
+        self._catalog_signature: tuple[int, int, int] | None = None
+        # Most downstream views preserve the source order exactly.  Keep that
+        # common case as a positional projection and allocate the ID maps only
+        # after an actual sparse/reordered target is observed.
+        self._mapping_mode = "aligned"
+        self._alignment_checked = 0
+        self._aligned_target_count = 0
+        self._aligned_target_ids: set[str] = set()
+        self._aligned_source_ids: set[str] = set()
+        self._source_positions: dict[str, int] | None = None
+        self._target_ids: list[str] | None = None
+        self._target_source_positions: list[int | None] | None = None
         self._selected_targets: tuple[int, ...] = ()
+        self._mapped_covered = -1
+        self._mapped_target_count = -1
+        self._fixed_target_count: int | None = None
         self._loaded = False
         self._closed = False
         self._pid = os.getpid()
         self._lock = Lock()
         self._refresh()
-        if not follow and len(universe) > 0 and self._covered == 0:
+        if not follow:
+            self._fixed_target_count = (
+                self._mapped_target_count
+                if self._mapping_mode == "mapped"
+                else self._aligned_target_count
+            )
+        if (
+            not follow
+            and self._fixed_target_count is not None
+            and self._fixed_target_count > 0
+            and self._covered == 0
+        ):
             raise FileNotFoundError(
                 f"No decision prefix is published for filter {rule.name!r}."
             )
@@ -297,13 +354,7 @@ class _ReferencedDecisionSelection:
         with self._lock:
             if self._closed or (not self._follow and self._loaded):
                 return
-            catalog = _load_referenced_decision_catalog(
-                self._source,
-                self._rule,
-                metrics=self._metrics,
-                max_new_samples=self._max_new_samples,
-                missing_ok=True,
-            )
+            catalog = self._cached_catalog()
             available = () if catalog is None else catalog.entries
             if available[: len(self._entries)] != self._entries:
                 raise ValueError("Decision catalog prefix changed between reads.")
@@ -315,60 +366,308 @@ class _ReferencedDecisionSelection:
                 metrics=self._metrics,
                 max_new_samples=self._max_new_samples,
             )
-            if catalog is not None:
-                for entry in entries[len(self._entries) :]:
-                    for offset, sample_id in enumerate(
-                        _read_decision_lineage(catalog, entry)
-                    ):
-                        position = entry.start + offset
-                        previous = self._source_positions.get(sample_id)
-                        if previous is not None and previous != position:
-                            raise ValueError(
-                                f"duplicate decision sample_id {sample_id!r}."
-                            )
-                        self._source_positions[sample_id] = position
-            self._entries = entries
-            self._covered = covered
-            self._index = _DecisionIndex(
-                entries,
-                self._labels,
-                covered_samples=covered,
-            )
-            self._refresh_target_mapping()
+            entries_changed = entries != self._entries
+            lineages: dict[int, tuple[str, ...]] | None = None
+            if catalog is not None and entries_changed:
+                new_entries = entries[len(self._entries) :]
+                if self._mapping_mode == "mapped":
+                    assert self._source_positions is not None
+                    for entry in new_entries:
+                        for offset, sample_id in enumerate(
+                            _read_decision_lineage(catalog, entry)
+                        ):
+                            position = entry.start + offset
+                            previous = self._source_positions.get(sample_id)
+                            if previous is not None and previous != position:
+                                raise ValueError(
+                                    f"duplicate decision sample_id {sample_id!r}."
+                                )
+                            self._source_positions[sample_id] = position
+                else:
+                    lineages = self._load_aligned_source_lineages(
+                        catalog,
+                        new_entries,
+                    )
+            if entries_changed:
+                self._entries = entries
+                self._covered = covered
+                self._index.update(entries)
+            elif covered != self._covered:
+                # A catalog is append-only, so this is defensive rather than
+                # expected.  Keep the index and coverage in sync if a custom
+                # reader supplies an equivalent entry prefix.
+                self._covered = covered
+            self._refresh_target_mapping(catalog, lineages=lineages)
             self._loaded = True
 
-    def _refresh_target_mapping(self) -> None:
-        target_count = len(self.universe)
-        if target_count < len(self._target_ids):
-            raise ValueError("decision target sample universe shrank between reads.")
-        if target_count > len(self._target_ids):
-            new_ids = self.universe.sample_ids(
-                tuple(range(len(self._target_ids), target_count))
-            )
-            if len(set(new_ids)) != len(new_ids):
-                raise ValueError("decision target sample_ids must be unique.")
-            if set(new_ids).intersection(self._target_ids):
-                raise ValueError("decision target sample_ids must be append-only.")
-            self._target_ids.extend(new_ids)
-            self._target_source_positions.extend(None for _ in new_ids)
-        for position, sample_id in enumerate(self._target_ids):
-            if self._target_source_positions[position] is None:
-                self._target_source_positions[position] = self._source_positions.get(
-                    sample_id
+    def _cached_catalog(self):
+        """Reuse an immutable catalog while its publication file is unchanged."""
+
+        cached = self._catalog
+        if cached is not None:
+            path = cached.path
+            try:
+                stat = path.stat()
+            except FileNotFoundError:
+                cached = None
+            else:
+                signature = (stat.st_ino, stat.st_size, stat.st_mtime_ns)
+                if signature == self._catalog_signature:
+                    return cached
+        catalog = _load_referenced_decision_catalog(
+            self._source,
+            self._rule,
+            metrics=self._metrics,
+            max_new_samples=self._max_new_samples,
+            missing_ok=True,
+        )
+        self._catalog = catalog
+        if catalog is None:
+            self._catalog_signature = None
+        else:
+            try:
+                stat = catalog.path.stat()
+            except FileNotFoundError:
+                # Test doubles and non-filesystem catalog providers may return
+                # an in-memory catalog.  It remains usable, but cannot be
+                # invalidated by a file signature.
+                self._catalog_signature = None
+            else:
+                self._catalog_signature = (
+                    stat.st_ino,
+                    stat.st_size,
+                    stat.st_mtime_ns,
                 )
+        return catalog
+
+    def _refresh_target_mapping(
+        self,
+        catalog: _DecisionCatalog | None = None,
+        *,
+        lineages: Mapping[int, tuple[str, ...]] | None = None,
+    ) -> None:
+        if catalog is None:
+            catalog = self._catalog
+        if self._mapping_mode == "aligned":
+            self._refresh_aligned_mapping(catalog, lineages=lineages)
+            return
+        self._refresh_mapped_mapping()
+
+    def _load_aligned_source_lineages(
+        self,
+        catalog: _DecisionCatalog,
+        entries: Sequence[_DecisionCatalogEntry],
+    ) -> dict[int, tuple[str, ...]]:
+        """Validate the full published source lineage without position maps."""
+
+        seen = set(self._aligned_source_ids)
+        lineages: dict[int, tuple[str, ...]] = {}
+        for entry in entries:
+            sample_ids = _read_decision_lineage(catalog, entry)
+            for sample_id in sample_ids:
+                if sample_id in seen:
+                    raise ValueError(f"duplicate decision sample_id {sample_id!r}.")
+                seen.add(sample_id)
+            lineages[entry.revision] = sample_ids
+        self._aligned_source_ids = seen
+        return lineages
+
+    def _refresh_aligned_mapping(
+        self,
+        catalog: _DecisionCatalog | None,
+        *,
+        lineages: Mapping[int, tuple[str, ...]] | None,
+    ) -> None:
+        """Validate only the newly available aligned prefix.
+
+        An aligned target has the same stable ID at each source position.  The
+        decision index already stores membership by that position, so retaining
+        a source dictionary and a second target-position array would only add
+        memory and work.  Lineage sidecars are immutable; rereading the small
+        range that was temporarily unavailable is preferable to retaining all
+        IDs while a growing target catches up.
+        """
+
+        target_count = len(self.universe)
+        if target_count < self._aligned_target_count:
+            raise ValueError("decision target sample universe shrank between reads.")
+        target_sealed = getattr(self.universe.dataset, "sealed", True)
+        if type(target_sealed) is not bool:
+            raise TypeError("decision target sealed must be a boolean.")
+        if target_count > self._aligned_target_count and (
+            self._aligned_target_ids
+            or not target_sealed
+            or target_count > self._covered
+        ):
+            self._track_aligned_target_ids(target_count)
+        stop = min(target_count, self._covered)
+        if stop <= self._alignment_checked:
+            self._aligned_target_count = target_count
+            return
+        if catalog is None:
+            raise ValueError("decision catalog coverage has no catalog lineage.")
+        start = self._alignment_checked
+        source_ids = self._lineage_slice(catalog, start, stop, lineages=lineages)
+        target_ids = self.universe.sample_ids(tuple(range(start, stop)))
+        if len(source_ids) != len(target_ids):
+            raise ValueError("decision lineage and target IDs have different lengths.")
+        for position, (source_id, target_id) in enumerate(
+            zip(source_ids, target_ids, strict=True),
+            start=start,
+        ):
+            if source_id != target_id:
+                self._switch_to_mapped(catalog)
+                return
+        self._alignment_checked = stop
+        self._aligned_target_count = target_count
+        if target_sealed and stop == target_count:
+            self._aligned_target_ids.clear()
+
+    def _track_aligned_target_ids(self, target_count: int) -> None:
+        """Retain target IDs only while append validation needs them."""
+
+        previous_count = self._aligned_target_count
+        if not self._aligned_target_ids and previous_count:
+            previous_ids = self.universe.sample_ids(tuple(range(previous_count)))
+            previous_id_set = set(previous_ids)
+            if len(previous_id_set) != len(previous_ids):
+                raise ValueError("decision target sample_ids must be unique.")
+            self._aligned_target_ids = previous_id_set
+        new_ids = self.universe.sample_ids(tuple(range(previous_count, target_count)))
+        new_id_set = set(new_ids)
+        if len(new_id_set) != len(new_ids):
+            raise ValueError("decision target sample_ids must be unique.")
+        if self._aligned_target_ids.intersection(new_id_set):
+            raise ValueError("decision target sample_ids must be append-only.")
+        self._aligned_target_ids.update(new_id_set)
+
+    def _lineage_slice(
+        self,
+        catalog: _DecisionCatalog,
+        start: int,
+        stop: int,
+        *,
+        lineages: Mapping[int, tuple[str, ...]] | None,
+    ) -> tuple[str, ...]:
+        values: list[str] = []
+        for entry in self._entries:
+            if entry.stop <= start:
+                continue
+            if entry.start >= stop:
+                break
+            sample_ids = (
+                _read_decision_lineage(catalog, entry)
+                if lineages is None or entry.revision not in lineages
+                else lineages[entry.revision]
+            )
+            local_start = max(start - entry.start, 0)
+            local_stop = min(stop - entry.start, len(sample_ids))
+            values.extend(sample_ids[local_start:local_stop])
+        return tuple(values)
+
+    def _switch_to_mapped(self, catalog: _DecisionCatalog) -> None:
+        source_positions: dict[str, int] = {}
+        for entry in self._entries:
+            for offset, sample_id in enumerate(_read_decision_lineage(catalog, entry)):
+                position = entry.start + offset
+                previous = source_positions.get(sample_id)
+                if previous is not None and previous != position:
+                    raise ValueError(f"duplicate decision sample_id {sample_id!r}.")
+                source_positions[sample_id] = position
+        target_count = len(self.universe)
+        target_ids = list(self.universe.sample_ids(tuple(range(target_count))))
+        if len(set(target_ids)) != len(target_ids):
+            raise ValueError("decision target sample_ids must be unique.")
+        target_source_positions = [
+            source_positions.get(sample_id) for sample_id in target_ids
+        ]
+        self._mapping_mode = "mapped"
+        self._aligned_target_ids.clear()
+        self._aligned_source_ids.clear()
+        self._source_positions = source_positions
+        self._target_ids = target_ids
+        self._target_source_positions = target_source_positions
         self._selected_targets = tuple(
             position
-            for position, source_position in enumerate(self._target_source_positions)
+            for position, source_position in enumerate(target_source_positions)
             if source_position is not None
             and source_position < self._covered
             and self._index.contains(source_position)
         )
+        self._mapped_covered = self._covered
+        self._mapped_target_count = target_count
+
+    def _refresh_mapped_mapping(self) -> None:
+        source_positions = self._source_positions
+        target_ids = self._target_ids
+        target_source_positions = self._target_source_positions
+        if (
+            source_positions is None
+            or target_ids is None
+            or target_source_positions is None
+        ):
+            raise RuntimeError("mapped decision selection state is incomplete.")
+        target_count = len(self.universe)
+        if target_count < len(target_ids):
+            raise ValueError("decision target sample universe shrank between reads.")
+        if target_count > len(target_ids):
+            new_ids = self.universe.sample_ids(
+                tuple(range(len(target_ids), target_count))
+            )
+            if len(set(new_ids)) != len(new_ids):
+                raise ValueError("decision target sample_ids must be unique.")
+            if set(new_ids).intersection(target_ids):
+                raise ValueError("decision target sample_ids must be append-only.")
+            target_ids.extend(new_ids)
+            target_source_positions.extend(None for _ in new_ids)
+
+        source_changed = self._mapped_covered != self._covered
+        target_changed = self._mapped_target_count != target_count
+        if not source_changed and not target_changed:
+            return
+        start = 0 if source_changed else self._mapped_target_count
+        for position in range(start, target_count):
+            sample_id = target_ids[position]
+            if target_source_positions[position] is None:
+                target_source_positions[position] = source_positions.get(sample_id)
+        self._selected_targets = tuple(
+            position
+            for position, source_position in enumerate(target_source_positions)
+            if source_position is not None
+            and source_position < self._covered
+            and self._index.contains(source_position)
+        )
+        self._mapped_covered = self._covered
+        self._mapped_target_count = target_count
+
+    def _target_count(self) -> int:
+        """Return the target extent allowed by this selection's lifecycle."""
+
+        current = len(self.universe)
+        if self._follow:
+            return current
+        fixed = self._fixed_target_count
+        if fixed is None:
+            # The constructor records this before exposing the selection.  Keep
+            # this fallback for deserialized/legacy instances.
+            self._fixed_target_count = current
+            return current
+        if current != fixed:
+            raise ValueError(
+                "fixed decision target universe changed after mapping was opened."
+            )
+        return fixed
 
     def contains(self, universe_index: int) -> bool | None:
         self._ensure_open()
-        position = _position(universe_index, len(self.universe))
+        position = _position(universe_index, self._target_count())
         if self._follow:
             self._refresh()
+        if self._mapping_mode == "aligned":
+            if position >= min(self._covered, len(self.universe)):
+                return None if self._follow else False
+            return self._index.contains(position)
+        assert self._target_source_positions is not None
         source_position = self._target_source_positions[position]
         if source_position is None or source_position >= self._covered:
             return None if self._follow else False
@@ -378,12 +677,18 @@ class _ReferencedDecisionSelection:
         self._ensure_open()
         if self._follow:
             self._refresh()
+        target_count = self._target_count()
+        if self._mapping_mode == "aligned":
+            return self._index.selected_index_before(position, target_count)
         return self._selected_targets[_position(position, len(self._selected_targets))]
 
     def __len__(self) -> int:
         self._ensure_open()
         if self._follow:
             self._refresh()
+        target_count = self._target_count()
+        if self._mapping_mode == "aligned":
+            return self._index.selected_count_before(target_count)
         return len(self._selected_targets)
 
     def resolved_length(self) -> int:
@@ -402,6 +707,9 @@ class _ReferencedDecisionSelection:
         source_sealed = getattr(source, "sealed", True)
         if type(source_sealed) is not bool:
             raise TypeError("decision target sealed must be a boolean.")
+        if self._mapping_mode == "aligned":
+            return source_sealed and self._covered >= len(self.universe)
+        assert self._target_source_positions is not None
         return (
             source_sealed
             and self._covered >= len(self.universe)
@@ -409,16 +717,21 @@ class _ReferencedDecisionSelection:
         )
 
     def wait_decision(self, universe_index: int) -> bool:
-        position = _position(universe_index, len(self.universe))
+        position = _position(universe_index, self._target_count())
         deadline = None if self._timeout is None else time.monotonic() + self._timeout
         while True:
             state = self.contains(position)
             if state is not None:
                 return state
             if self.sealed:
+                if self._mapping_mode == "aligned":
+                    sample_id = self.universe.sample_id(position)
+                else:
+                    assert self._target_ids is not None
+                    sample_id = self._target_ids[position]
                 raise IndexError(
                     "Decision selection is sealed before target sample_id "
-                    f"{self._target_ids[position]!r}."
+                    f"{sample_id!r}."
                 )
             if deadline is not None and time.monotonic() >= deadline:
                 raise TimeoutError(
