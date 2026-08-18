@@ -23,21 +23,7 @@ from ..types.item import Sample, Transforms
 
 
 _DEFAULT_REPOSITORY = "cmots/UniST"
-_SPLITS = frozenset(
-    {
-        "train",
-        "dev",
-        "test",
-        "clean_dev",
-        "clean_test",
-        "dev_clean",
-        "dev_other",
-        "other_dev",
-        "other_test",
-        "test_clean",
-        "test_other",
-    }
-)
+_SPLITS = frozenset({"train", "validation", "test"})
 _LANGUAGES = {"eng": Lang.EN, "cmn": Lang.ZH}
 
 

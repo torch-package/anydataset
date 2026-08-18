@@ -94,4 +94,8 @@ with the role-specific semantic stream; no waveform view is inferred.
 from anydataset.presets import UniST
 
 train = UniST(split="train")
+validation = UniST(split="validation")
+test = UniST(split="test")
 ```
+
+The official distribution exposes exactly `train`, `validation`, and `test`.

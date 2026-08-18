@@ -51,15 +51,16 @@ def test_default_spec_owns_distribution_and_split() -> None:
     assert spec.load_options == {"revision": "revision-1"}
 
 
-def test_explicit_split_and_repository_are_preserved() -> None:
+@pytest.mark.parametrize("split", ["validation", "test"])
+def test_explicit_split_and_repository_are_preserved(split: str) -> None:
     spec = Preset.UNIST.spec(
-        split="dev",
+        split=split,
         repository="example/unist",
         revision="revision-2",
     )
 
     assert spec.path == "example/unist"
-    assert spec.split == "dev"
+    assert spec.split == split
     assert spec.load_options == {"revision": "revision-2"}
 
 
@@ -138,7 +139,7 @@ def test_concrete_preset_is_map_style() -> None:
     assert isinstance(UniST(), AnyDataset)
 
 
-@pytest.mark.parametrize("split", ["validation", "", 3])
+@pytest.mark.parametrize("split", ["dev", "clean_test", "", 3])
 def test_rejects_invalid_split(split: object) -> None:
     error = TypeError if not isinstance(split, str) else ValueError
     with pytest.raises(error, match="UniST split"):
