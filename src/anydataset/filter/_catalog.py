@@ -5,8 +5,10 @@ from __future__ import annotations
 import hashlib
 import json
 import operator
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass, field
+from functools import lru_cache
+from itertools import chain
 from pathlib import Path
 from typing import Any, cast
 
@@ -75,21 +77,29 @@ class _DecisionCatalog:
     entries: tuple[_DecisionCatalogEntry, ...]
 
 
+@dataclass(frozen=True)
+class _DecisionLineageSync:
+    """The immutable lineage sidecars loaded by one index refresh."""
+
+    previous_count: int
+    lineages: tuple[tuple[str, ...], ...]
+
+
 @dataclass
 class _DecisionLineageIndex:
     """Process-local index over immutable published lineage sidecars."""
 
     path: Path | None = None
     entries: tuple[_DecisionCatalogEntry, ...] = ()
-    positions: dict[str, int] = field(default_factory=dict)
+    sample_ids: set[str] = field(default_factory=set)
 
     def clear(self) -> None:
         self.path = None
         self.entries = ()
-        self.positions.clear()
+        self.sample_ids.clear()
 
-    def sync(self, catalog: _DecisionCatalog) -> int:
-        """Load only newly published sidecars and return the old entry count."""
+    def sync(self, catalog: _DecisionCatalog) -> _DecisionLineageSync:
+        """Load only newly published sidecars and return that read snapshot."""
 
         if self.path != catalog.path:
             self.clear()
@@ -97,22 +107,26 @@ class _DecisionLineageIndex:
         if catalog.entries[: len(self.entries)] != self.entries:
             raise ValueError("Decision lineage catalog prefix changed between reads.")
         previous_count = len(self.entries)
-        for entry in catalog.entries[previous_count:]:
-            for offset, sample_id in enumerate(_read_decision_lineage(catalog, entry)):
-                position = entry.start + offset
-                previous = self.positions.get(sample_id)
-                if previous is not None and previous != position:
+        lineages = tuple(
+            _read_decision_lineage(catalog, entry)
+            for entry in catalog.entries[previous_count:]
+        )
+        seen = set(self.sample_ids)
+        for lineage_ids in lineages:
+            for sample_id in lineage_ids:
+                if sample_id in seen:
                     raise ValueError(
                         f"duplicate decision sample_id {sample_id!r} "
                         "across catalog entries."
                     )
-                self.positions[sample_id] = position
+                seen.add(sample_id)
+        self.sample_ids = seen
         self.entries = catalog.entries
-        return previous_count
+        return _DecisionLineageSync(previous_count, lineages)
 
     def validate_append(self, sample_ids: Sequence[str]) -> None:
         duplicates = tuple(
-            dict.fromkeys(value for value in sample_ids if value in self.positions)
+            dict.fromkeys(value for value in sample_ids if value in self.sample_ids)
         )
         if duplicates:
             rendered = ", ".join(repr(value) for value in duplicates)
@@ -731,13 +745,14 @@ def _ensure_decision_lineage(
     catalog: _DecisionCatalog,
     entry: _DecisionCatalogEntry,
     sample_ids: Sequence[str],
+    *,
+    sidecars: MutableMapping[int, list[Path]] | None = None,
 ) -> None:
     """Create or verify one immutable lineage sidecar without touching payloads."""
 
     expected = _lineage_payload(entry, sample_ids)
     path = _decision_lineage_path(catalog, entry, expected)
-    prefix = _decision_lineage_prefix(catalog, entry)
-    existing = tuple(sorted(prefix.parent.glob(f"{prefix.name}*.json")))
+    existing = _decision_lineage_paths(catalog, entry, sidecars=sidecars)
     conflicts = tuple(item for item in existing if item != path)
     if conflicts:
         raise ValueError("Decision lineage sidecar conflicts with its catalog entry.")
@@ -747,9 +762,13 @@ def _ensure_decision_lineage(
             raise ValueError(
                 "Decision lineage sidecar conflicts with its catalog entry."
             )
+        if sidecars is not None and path not in sidecars.get(entry.revision, ()):
+            sidecars.setdefault(entry.revision, []).append(path)
         return
     make_directory(path.parent, parents=True, exist_ok=True)
     write_json(path, expected)
+    if sidecars is not None and path not in sidecars.get(entry.revision, ()):
+        sidecars.setdefault(entry.revision, []).append(path)
 
 
 def _read_decision_lineage(
@@ -758,8 +777,8 @@ def _read_decision_lineage(
 ) -> tuple[str, ...]:
     """Read one published segment's stable IDs for source-free joins."""
 
-    prefix = _decision_lineage_prefix(catalog, entry)
-    paths = tuple(sorted(prefix.parent.glob(f"{prefix.name}*.json")))
+    sidecars = _decision_lineage_sidecars(catalog)
+    paths = _decision_lineage_paths(catalog, entry, sidecars=sidecars)
     if not paths:
         raise ValueError(
             "Decision catalog entry has no sample lineage sidecar; "
@@ -803,24 +822,89 @@ def _read_decision_lineage(
 def _decision_lineage_exists(
     catalog: _DecisionCatalog,
     entry: _DecisionCatalogEntry,
+    *,
+    sidecars: Mapping[int, Sequence[Path]] | None = None,
 ) -> bool:
-    prefix = _decision_lineage_prefix(catalog, entry)
-    paths = tuple(sorted(prefix.parent.glob(f"{prefix.name}*.json")))
+    paths = _decision_lineage_paths(catalog, entry, sidecars=sidecars)
     if len(paths) > 1:
         raise ValueError("Decision catalog entry has conflicting lineage sidecars.")
     return bool(paths)
+
+
+def _decision_lineage_paths(
+    catalog: _DecisionCatalog,
+    entry: _DecisionCatalogEntry,
+    *,
+    sidecars: Mapping[int, Sequence[Path]] | None,
+) -> tuple[Path, ...]:
+    prefix = _decision_lineage_prefix(catalog, entry)
+    if sidecars is None:
+        return tuple(sorted(prefix.parent.glob(f"{prefix.name}*.json")))
+    return tuple(
+        path
+        for path in sidecars.get(entry.revision, ())
+        if path.name.startswith(prefix.name)
+    )
+
+
+def _decision_lineage_sidecars(
+    catalog: _DecisionCatalog,
+) -> dict[int, tuple[Path, ...]]:
+    """Index published lineage files once by catalog revision."""
+
+    directory = catalog.path.parent / _DECISION_LINEAGE_DIRNAME
+    if not directory.is_dir():
+        return {}
+    try:
+        stat = directory.stat()
+    except FileNotFoundError:
+        return {}
+    return _scan_decision_lineage_sidecars(
+        directory,
+        (
+            stat.st_ino,
+            stat.st_size,
+            stat.st_mtime_ns,
+            len(catalog.entries),
+        ),
+    )
+
+
+@lru_cache(maxsize=4)
+def _scan_decision_lineage_sidecars(
+    directory: Path,
+    signature: tuple[int, int, int, int],
+) -> dict[int, tuple[Path, ...]]:
+    """Scan one immutable directory snapshot; the signature invalidates it."""
+
+    grouped: dict[int, list[Path]] = {}
+    for path in directory.glob("*.json"):
+        try:
+            revision = int(path.name.split("-", 1)[0])
+        except (ValueError, IndexError):
+            continue
+        grouped.setdefault(revision, []).append(path)
+    return {revision: tuple(sorted(paths)) for revision, paths in grouped.items()}
 
 
 def _validate_decision_lineage_prefix(
     catalog: _DecisionCatalog,
     entries: Sequence[_DecisionCatalogEntry],
     segments: Sequence[DatasetSegment],
+    *,
+    stored_lineages: Sequence[Sequence[str]] | None = None,
 ) -> None:
     if len(entries) > len(segments):
         raise ValueError("Decision lineage exceeds the source segment prefix.")
+    if stored_lineages is not None and len(stored_lineages) != len(entries):
+        raise ValueError("Decision lineage snapshot does not match catalog entries.")
     seen: set[str] = set()
-    for entry, segment in zip(entries, segments):
-        stored = _read_decision_lineage(catalog, entry)
+    for index, (entry, segment) in enumerate(zip(entries, segments)):
+        stored = (
+            _read_decision_lineage(catalog, entry)
+            if stored_lineages is None
+            else stored_lineages[index]
+        )
         current = _segment_sample_ids(segment)
         for offset, (stored_id, current_id) in enumerate(zip(stored, current)):
             source_position = entry.start + offset
@@ -835,6 +919,48 @@ def _validate_decision_lineage_prefix(
                     f"duplicate decision sample_id {stored_id!r} across catalog entries."
                 )
             seen.add(stored_id)
+
+
+def _backfill_decision_lineages(
+    catalog: _DecisionCatalog,
+    lineages: Iterable[tuple[_DecisionCatalogEntry, Sequence[str]]],
+    *,
+    permissions: WritePermissions | None = None,
+) -> None:
+    """Backfill several missing immutable sidecars from one directory snapshot."""
+
+    iterator = iter(lineages)
+    try:
+        first = next(iterator)
+    except StopIteration:
+        return
+    pending = chain((first,), iterator)
+    root = catalog.path.parent
+    with (
+        use_permissions(permissions),
+        FileLock(
+            root / _DECISION_CATALOG_LOCK_FILENAME,
+            wait_timeout=_CATALOG_LOCK_TIMEOUT,
+            poll_interval=_CATALOG_LOCK_POLL,
+        ),
+    ):
+        _scan_decision_lineage_sidecars.cache_clear()
+        sidecars = {
+            revision: list(paths)
+            for revision, paths in _decision_lineage_sidecars(catalog).items()
+        }
+        try:
+            for entry, sample_ids in pending:
+                if _decision_lineage_exists(catalog, entry, sidecars=sidecars):
+                    continue
+                _ensure_decision_lineage(
+                    catalog,
+                    entry,
+                    sample_ids,
+                    sidecars=sidecars,
+                )
+        finally:
+            _scan_decision_lineage_sidecars.cache_clear()
 
 
 def _publish_decision_entry(

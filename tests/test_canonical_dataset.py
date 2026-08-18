@@ -25,6 +25,7 @@ from anydataset.presets import (
     CIFAR10,
     CommonVoice,
     CoVoST2,
+    CVSST,
     ESC50,
     FSD50K,
     Fleurs,
@@ -32,6 +33,7 @@ from anydataset.presets import (
     LibriTTS,
     MNIST,
     NSynth,
+    UniST,
     WMT19,
 )
 from anydataset.types import (
@@ -614,6 +616,7 @@ class CanonicalDatasetTest(unittest.TestCase):
             MNIST,
             CIFAR10,
             CoVoST2,
+            CVSST,
             Fleurs,
             LibriSpeechASR,
             LibriTTS,
@@ -621,6 +624,7 @@ class CanonicalDatasetTest(unittest.TestCase):
             ESC50,
             NSynth,
             FSD50K,
+            UniST,
             WMT19,
         )
 

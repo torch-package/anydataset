@@ -157,6 +157,23 @@ def _tree_snapshot(root: Path) -> tuple[tuple[str, int, int, int], ...]:
     )
 
 
+def _rewrite_lineage(
+    catalog: catalog_module._DecisionCatalog,
+    entry: catalog_module._DecisionCatalogEntry,
+    sample_ids: Sequence[str],
+) -> Path:
+    prefix = catalog_module._decision_lineage_prefix(catalog, entry)
+    paths = tuple(prefix.parent.glob(f"{prefix.name}*.json"))
+    if len(paths) != 1:
+        raise AssertionError("expected one published lineage sidecar")
+    paths[0].unlink()
+    payload = catalog_module._lineage_payload(entry, sample_ids)
+    path = catalog_module._decision_lineage_path(catalog, entry, payload)
+    write_json(path, payload)
+    catalog_module._scan_decision_lineage_sidecars.cache_clear()
+    return path
+
+
 @dataclass
 class _GrowingSourceState:
     segments: list[tuple[str, tuple[int, ...]]]
@@ -577,6 +594,181 @@ def test_repeated_status_does_not_rescan_published_lineage(
     assert lineage_reads == [0, 1, 2]
 
 
+def test_first_status_reuses_its_lineage_read_for_source_validation(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("ANYDATASET_HOME", str(tmp_path / "home"))
+    view, _observable = _projection_view(range(6), [])
+    _produce_projection(view)
+    reads: list[int] = []
+    original = catalog_module._read_decision_lineage
+
+    def counted(catalog, entry):
+        reads.append(entry.revision)
+        return original(catalog, entry)
+
+    monkeypatch.setattr(catalog_module, "_read_decision_lineage", counted)
+    fresh, _observable = _projection_view(range(6), [])
+
+    assert fresh.status().completed_samples == 6
+    assert reads == [0, 1, 2]
+
+
+def test_aligned_source_free_mapping_keeps_a_positional_projection(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("ANYDATASET_HOME", str(tmp_path / "home"))
+    view, observable = _projection_view(range(6), [])
+    _produce_projection(view)
+    observable[0] = False
+
+    selection = view.selection(
+        DatasetUniverse(_Rows("aligned-target", range(6))),
+        follow=True,
+    )
+    try:
+        assert selection._mapping_mode == "aligned"
+        assert selection._source_positions is None
+        assert selection._target_ids is None
+        assert tuple(
+            selection.selected_index(index) for index in range(len(selection))
+        ) == (0, 2, 4)
+    finally:
+        selection.close()
+
+
+def test_aligned_source_free_mapping_rejects_duplicate_target_lineage(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("ANYDATASET_HOME", str(tmp_path / "home"))
+    view, observable = _projection_view(range(4), [])
+    _produce_projection(view)
+    observable[0] = False
+
+    with pytest.raises(ValueError, match="target sample_ids must be unique"):
+        view.selection(
+            DatasetUniverse(_Rows("duplicate-target", (0, 1, 0, 3))),
+            follow=True,
+        )
+
+
+def test_aligned_source_free_mapping_rejects_duplicate_decision_lineage(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("ANYDATASET_HOME", str(tmp_path / "home"))
+    view, observable = _projection_view(range(4), [])
+    _produce_projection(view)
+    source = view.source
+    assert source is not None
+    catalog = catalog_module._load_referenced_decision_catalog(
+        source.contract(input_id=view.input_id),
+        view.rule,
+        metrics=view.metrics,
+        max_new_samples=view.max_new_samples,
+        missing_ok=False,
+    )
+    assert catalog is not None
+    _rewrite_lineage(catalog, catalog.entries[1], ("sample-0", "sample-3"))
+    observable[0] = False
+
+    with pytest.raises(ValueError, match="duplicate decision sample_id 'sample-0'"):
+        view.selection(
+            DatasetUniverse(_Rows("aligned-target", range(4))),
+            follow=True,
+        )
+
+
+def test_decision_lineage_sync_recovers_after_repaired_duplicate(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("ANYDATASET_HOME", str(tmp_path / "home"))
+    view, _observable = _projection_view(range(4), [])
+    _produce_projection(view)
+    source = view.source
+    assert source is not None
+    catalog = catalog_module._load_referenced_decision_catalog(
+        source.contract(input_id=view.input_id),
+        view.rule,
+        metrics=view.metrics,
+        max_new_samples=view.max_new_samples,
+        missing_ok=False,
+    )
+    assert catalog is not None
+    entry = catalog.entries[1]
+    _rewrite_lineage(catalog, entry, ("sample-0", "sample-3"))
+    fresh, _observable = _projection_view(range(4), [])
+
+    with pytest.raises(ValueError, match="duplicate decision sample_id 'sample-0'"):
+        fresh.status()
+
+    _rewrite_lineage(catalog, entry, ("sample-2", "sample-3"))
+
+    assert fresh.status().completed_samples == 4
+
+
+def test_aligned_source_free_mapping_rejects_unresolved_target_shrink(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("ANYDATASET_HOME", str(tmp_path / "home"))
+    view, observable = _projection_view(range(4), [])
+    assert view.produce(device="cpu", write_workers=0).completed_samples == 2
+    observable[0] = False
+    state = _GrowingSourceState([("target", (0, 1, 2, 3))])
+    selection = view.selection(
+        DatasetUniverse(_GrowingRows(state)),
+        follow=True,
+    )
+    try:
+        state.segments[0] = ("target", (0, 1, 2))
+
+        with pytest.raises(ValueError, match="target sample universe shrank"):
+            selection.contains(0)
+    finally:
+        selection.close()
+
+
+def test_live_mapping_reuses_partition_indexes_when_catalog_is_unchanged(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("ANYDATASET_HOME", str(tmp_path / "home"))
+    view, observable = _projection_view(range(6), [])
+    _produce_projection(view)
+    observable[0] = False
+    reads = 0
+    original = selection_module.read_partitions
+
+    def counted(path):
+        nonlocal reads
+        reads += 1
+        return original(path)
+
+    monkeypatch.setattr(selection_module, "read_partitions", counted)
+    selection = view.selection(
+        DatasetUniverse(_Rows("stable-target", range(6))),
+        follow=True,
+    )
+    try:
+        first = len(selection)
+        assert selection.selected_index(0) == 0
+        reads_after_first = reads
+        assert first == 3
+        assert reads_after_first > 0
+        assert selection.selected_index(1) == 2
+        reads_after_second = reads
+        assert reads_after_second > reads_after_first
+        assert selection.selected_index(1) == 2
+        assert reads == reads_after_second
+    finally:
+        selection.close()
+
+
 def test_decision_status_reports_changed_sample_id_position(
     tmp_path: Path,
     monkeypatch,
@@ -684,6 +876,39 @@ def test_fixed_mapping_freezes_while_live_mapping_follows_resumed_decisions(
         live.close()
 
     assert observations == []
+
+
+def test_fixed_aligned_mapping_rejects_target_growth_after_open(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("ANYDATASET_HOME", str(tmp_path / "home"))
+    view, observable = _projection_view(range(6), [])
+    _produce_projection(view)
+    observable[0] = False
+    state = _GrowingSourceState([("target", (0, 1))])
+    selection = view.map_selection(
+        DatasetUniverse(_GrowingRows(state)),
+        follow=False,
+    )
+    try:
+        assert len(selection) == 1
+        state.segments[0] = ("target", (0, 1, 2))
+
+        with pytest.raises(
+            ValueError,
+            match="fixed decision target universe changed",
+        ):
+            selection.contains(2)
+        with pytest.raises(
+            ValueError,
+            match="fixed decision target universe changed",
+        ):
+            len(selection)
+    finally:
+        selection.close()
+
+    assert observable == [False]
 
 
 def test_produce_explicitly_backfills_ready_generations_into_catalog(

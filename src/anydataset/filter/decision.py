@@ -21,13 +21,15 @@ from ..runtime import Runtime
 from ..permissions import WritePermissions
 from ..types import Spec
 from ._catalog import (
+    _DecisionCatalog,
     _DecisionCatalogEntry,
     _DecisionLineageIndex,
+    _backfill_decision_lineages,
     _catalog_entry,
     _covered_samples,
     _decision_catalog,
     _decision_lineage_exists,
-    _ensure_decision_lineage,
+    _decision_lineage_sidecars,
     _generation_path,
     _load_decision_catalog,
     _load_referenced_complete_generation,
@@ -148,6 +150,18 @@ class DecisionView:
         compare=False,
         default_factory=_DecisionLineageIndex,
     )
+    _catalog_snapshot: _DecisionCatalog | None = field(
+        init=False,
+        repr=False,
+        compare=False,
+        default=None,
+    )
+    _catalog_signature: tuple[int, int, int] | None = field(
+        init=False,
+        repr=False,
+        compare=False,
+        default=None,
+    )
 
     def __post_init__(self) -> None:
         if not isinstance(self.rule, _Rule):
@@ -212,6 +226,56 @@ class DecisionView:
             return None
         return self.source.contract(input_id=self.input_id)
 
+    def _load_catalog(self, universe: MapStyleABC) -> _DecisionCatalog | None:
+        """Reuse an unchanged catalog file across status/produce polls."""
+
+        cached = self._catalog_snapshot
+        if cached is not None:
+            expected = _decision_catalog(
+                universe,
+                self.rule,
+                input_id=self.input_id,
+                metrics=self.metrics,
+                max_new_samples=self.max_new_samples,
+                entries=(),
+                source=self._catalog_source(),
+            )
+            if cached.path != expected.path or cached.contract != expected.contract:
+                cached = None
+            else:
+                try:
+                    stat = cached.path.stat()
+                except FileNotFoundError:
+                    cached = None
+                else:
+                    signature = (stat.st_ino, stat.st_size, stat.st_mtime_ns)
+                    if signature == self._catalog_signature:
+                        return cached
+        catalog = _load_decision_catalog(
+            universe,
+            self.rule,
+            input_id=self.input_id,
+            metrics=self.metrics,
+            max_new_samples=self.max_new_samples,
+            missing_ok=True,
+            source=self._catalog_source(),
+        )
+        self._catalog_snapshot = catalog
+        if catalog is None:
+            self._catalog_signature = None
+        else:
+            try:
+                stat = catalog.path.stat()
+            except FileNotFoundError:
+                self._catalog_signature = None
+            else:
+                self._catalog_signature = (
+                    stat.st_ino,
+                    stat.st_size,
+                    stat.st_mtime_ns,
+                )
+        return catalog
+
     def status(self) -> DecisionStatus:
         """Inspect published decisions without running the rule."""
 
@@ -222,15 +286,7 @@ class DecisionView:
                 input_id=self.input_id,
                 max_new_samples=self.max_new_samples,
             )
-            catalog = _load_decision_catalog(
-                universe,
-                self.rule,
-                input_id=self.input_id,
-                metrics=self.metrics,
-                max_new_samples=self.max_new_samples,
-                missing_ok=True,
-                source=self._catalog_source(),
-            )
+            catalog = self._load_catalog(universe)
             if catalog is None:
                 self._lineage.clear()
             entries = () if catalog is None else catalog.entries
@@ -241,11 +297,12 @@ class DecisionView:
                 input_id=self.input_id,
             )
             if catalog is not None:
-                previous_count = self._lineage.sync(catalog)
+                synced = self._lineage.sync(catalog)
                 _validate_decision_lineage_prefix(
                     catalog,
-                    entries[previous_count:],
-                    segments[previous_count:],
+                    entries[synced.previous_count :],
+                    segments[synced.previous_count :],
+                    stored_lineages=synced.lineages,
                 )
             return _decision_status(len(universe), entries)
         finally:
@@ -303,15 +360,7 @@ class DecisionView:
                 input_id=self.input_id,
                 max_new_samples=self.max_new_samples,
             )
-            catalog = _load_decision_catalog(
-                universe,
-                self.rule,
-                input_id=self.input_id,
-                metrics=self.metrics,
-                max_new_samples=self.max_new_samples,
-                missing_ok=True,
-                source=self._catalog_source(),
-            )
+            catalog = self._load_catalog(universe)
             if catalog is None:
                 self._lineage.clear()
                 catalog = _decision_catalog(
@@ -330,18 +379,27 @@ class DecisionView:
                 rule=self.rule,
                 input_id=self.input_id,
             )
-            for index, entry in enumerate(entries):
-                if not _decision_lineage_exists(catalog, entry):
-                    _ensure_decision_lineage(
-                        catalog,
-                        entry,
-                        _segment_sample_ids(segments[index]),
-                    )
-            validated_count = self._lineage.sync(catalog)
+            lineage_sidecars = _decision_lineage_sidecars(catalog)
+            missing_lineages = (
+                (entry, _segment_sample_ids(segments[index]))
+                for index, entry in enumerate(entries)
+                if not _decision_lineage_exists(
+                    catalog,
+                    entry,
+                    sidecars=lineage_sidecars,
+                )
+            )
+            _backfill_decision_lineages(
+                catalog,
+                missing_lineages,
+                permissions=self.permissions,
+            )
+            synced = self._lineage.sync(catalog)
             _validate_decision_lineage_prefix(
                 catalog,
-                entries[validated_count:],
-                segments[validated_count:],
+                entries[synced.previous_count :],
+                segments[synced.previous_count :],
+                stored_lineages=synced.lineages,
             )
             while len(catalog.entries) < len(segments):
                 target = segments[len(catalog.entries)]
@@ -445,11 +503,12 @@ class DecisionView:
                 input_id=self.input_id,
             )
             if catalog is not None:
-                previous_count = self._lineage.sync(catalog)
+                synced = self._lineage.sync(catalog)
                 _validate_decision_lineage_prefix(
                     catalog,
-                    entries[previous_count:],
-                    segments[previous_count:],
+                    entries[synced.previous_count :],
+                    segments[synced.previous_count :],
+                    stored_lineages=synced.lineages,
                 )
             for entry in entries:
                 if catalog is None:
@@ -528,11 +587,12 @@ class DecisionView:
                 input_id=self.input_id,
             )
             if catalog is not None:
-                previous_count = self._lineage.sync(catalog)
+                synced = self._lineage.sync(catalog)
                 _validate_decision_lineage_prefix(
                     catalog,
-                    entries[previous_count:],
-                    segments[previous_count:],
+                    entries[synced.previous_count :],
+                    segments[synced.previous_count :],
+                    stored_lineages=synced.lineages,
                 )
             covered_samples = _covered_samples(entries)
             if segments and covered_samples == 0:

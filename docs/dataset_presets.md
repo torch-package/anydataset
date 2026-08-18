@@ -45,3 +45,32 @@ validation = LibriTTS(split="dev-clean", revision="<pinned mirror revision>")
 Both presets are map-style and lazy: source preparation occurs on the first
 length, index, or iteration access. Every decoded waveform mapping derives a
 finite positive `AudioMeta.DURATION` from its time dimension and sample rate.
+
+## CVSS-T
+
+`CVSST` exposes the target side published by the `google/cvss` Hugging Face
+loader: synthesized English target waveform and normalized target text. The
+source Common Voice recording is not present in a CVSS-T row and is therefore
+not fabricated as a canonical item; applications that need both sides should
+join it separately by the upstream file id. `source_lang` selects one source
+language, while `languages` can select an ordered set of source languages for
+the physical loader.
+
+```python
+from anydataset.presets import CVSST
+
+target = CVSST(split="train", source_lang="zh")
+```
+
+## UniST
+
+`UniST` is a codec-token dataset rather than a waveform dataset. Its samples
+contain source and target text plus `AudioView.GLM4` and
+`AudioView.BICODEC` views. The latter uses the shared `bicodec_global` stream
+with the role-specific semantic stream; no waveform view is inferred.
+
+```python
+from anydataset.presets import UniST
+
+train = UniST(split="train")
+```

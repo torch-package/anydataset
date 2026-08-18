@@ -12,6 +12,7 @@ from ._spec import Spec
 class Preset(_StrEnum):
     MNIST = auto()
     CIFAR10 = auto()
+    CVSS_T = auto()
     COVOST2 = auto()
     FLEURS = auto()
     LIBRISPEECH_ASR = auto()
@@ -20,6 +21,7 @@ class Preset(_StrEnum):
     ESC50 = auto()
     NSYNTH = auto()
     FSD50K = auto()
+    UNIST = auto()
     WMT19 = auto()
 
     def spec(self, split: str | None = None, **load_options: Any) -> Spec:
