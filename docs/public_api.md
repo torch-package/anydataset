@@ -31,7 +31,8 @@ Use these paths for application code:
 - `anydataset.dataset`: dataset base classes including `AppendOnlyMapStyleABC`
   and `LiveMapStyleABC`, plus `DatasetGrowth`, the `LoadingPlan` builder and immutable `CostBatching`
   planner configuration, index selection, explicit-order `OrderedIndexView`,
-  generic collate helpers, fixed `SelectionView`, and morphology
+  ordered lineage lookup through `select_sample_ids(...)` /
+  `MissingSampleIdsError`, generic collate helpers, fixed `SelectionView`, and morphology
   collate/view contracts, plus `SegmentedDataset` / `DatasetSegment` for
   composing immutable dense segment prefixes. Focused universe and selection
   extension contracts are listed below.
@@ -238,6 +239,19 @@ returning `open_live()` lets the live decision reader follow newly committed
 source segments as well as decision publications. It seals only when that live
 source is sealed and all committed segments have decisions.
 
+For a source that is initially empty or whose physical catalog identity may be
+published later, bind one explicit `DecisionSource`. That logical source contract
+anchors `status()`, `produce()`, `open()`, `open_live()`, and source-free mapping
+to the same decision catalog. Each catalog entry publishes a separate immutable
+lineage sidecar before the entry becomes visible. `selection()` and
+`map_selection()` join a target universe to those persisted `sample_id` values,
+so a target may be a sparse subset and may reorder IDs; dense positions are never
+used as cross-store lineage. A fixed mapping leaves an unpublished target ID
+unselected, while a live mapping can resolve it after a later catalog publication.
+Legacy complete filter generations without persisted sample lineage are not
+interpreted positionally; publish a decision catalog before using source-free
+mapping.
+
 The live selection view returned by incremental readers composes multiple
 selections without blocking `len()` and publishes only their common resolved
 universe prefix, so returned indexes are append-only.
@@ -349,6 +363,17 @@ These paths are intended for users extending anydataset:
   `sample_ids(indexes)` extension lets composed views resolve an ordered identity
   batch without repeated scalar metadata refreshes; callers retain a scalar
   compatibility fallback.
+- `anydataset.dataset.select_sample_ids(dataset, sample_ids)` scans a fixed
+  map-style dataset's stable lineage and returns an `OrderedIndexView` in exact
+  caller order. Requested IDs must be unique. Missing IDs are collected before
+  `MissingSampleIdsError` is raised and remain available as
+  `error.sample_ids` in request order; duplicate IDs in the source dataset are
+  a structural error. An empty request returns an empty view without scanning.
+  `follow=True` requires a live reader with append-only `sample_id`, `sealed`,
+  and `wait_until(...)` contracts. It incrementally indexes newly visible
+  suffixes until every requested ID appears. A sealed reader reports every ID
+  still missing through `MissingSampleIdsError`; a timeout raises
+  `TimeoutError` whose message names the same pending IDs.
 - `anydataset.dataset.SegmentedDataset` and `DatasetSegment` compose a
   fixed dense prefix from immutable map-style datasets. Dataset-specific
   catalog schemas, generation stages and publication policies remain in the

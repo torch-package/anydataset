@@ -6,7 +6,7 @@ import hashlib
 import json
 import operator
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
 
@@ -15,6 +15,7 @@ from ..cache import anydataset_home
 from ..dataset._segment import DatasetSegment, GrowingSegmentPartitioned
 from ..dataset._segment import dataset_segments as owned_dataset_segments
 from ..dataset.abc import MapStyleABC
+from ..dataset._identity import resolve_sample_ids
 from ..dataset.universe import SampleIdentity
 from ..store.jsonio import read_json, write_json
 from .._io.permissions import make_directory, use_permissions
@@ -41,6 +42,8 @@ from .types import _Rule
 _DECISION_CATALOG_SCHEMA_VERSION = 1
 _DECISION_CATALOG_FILENAME = "catalog.json"
 _DECISION_CATALOG_LOCK_FILENAME = ".catalog.lock"
+_DECISION_LINEAGE_SCHEMA_VERSION = 1
+_DECISION_LINEAGE_DIRNAME = "lineage"
 _CATALOG_LOCK_TIMEOUT = 3600.0
 _CATALOG_LOCK_POLL = 0.2
 
@@ -70,6 +73,53 @@ class _DecisionCatalog:
     path: Path
     contract: Mapping[str, Any]
     entries: tuple[_DecisionCatalogEntry, ...]
+
+
+@dataclass
+class _DecisionLineageIndex:
+    """Process-local index over immutable published lineage sidecars."""
+
+    path: Path | None = None
+    entries: tuple[_DecisionCatalogEntry, ...] = ()
+    positions: dict[str, int] = field(default_factory=dict)
+
+    def clear(self) -> None:
+        self.path = None
+        self.entries = ()
+        self.positions.clear()
+
+    def sync(self, catalog: _DecisionCatalog) -> int:
+        """Load only newly published sidecars and return the old entry count."""
+
+        if self.path != catalog.path:
+            self.clear()
+            self.path = catalog.path
+        if catalog.entries[: len(self.entries)] != self.entries:
+            raise ValueError("Decision lineage catalog prefix changed between reads.")
+        previous_count = len(self.entries)
+        for entry in catalog.entries[previous_count:]:
+            for offset, sample_id in enumerate(_read_decision_lineage(catalog, entry)):
+                position = entry.start + offset
+                previous = self.positions.get(sample_id)
+                if previous is not None and previous != position:
+                    raise ValueError(
+                        f"duplicate decision sample_id {sample_id!r} "
+                        "across catalog entries."
+                    )
+                self.positions[sample_id] = position
+        self.entries = catalog.entries
+        return previous_count
+
+    def validate_append(self, sample_ids: Sequence[str]) -> None:
+        duplicates = tuple(
+            dict.fromkeys(value for value in sample_ids if value in self.positions)
+        )
+        if duplicates:
+            rendered = ", ".join(repr(value) for value in duplicates)
+            raise ValueError(
+                "decision sample_ids must be unique across catalog entries; "
+                f"repeated ID(s): {rendered}."
+            )
 
 
 @dataclass(frozen=True)
@@ -286,6 +336,7 @@ def _decision_catalog(
     metrics: bool,
     max_new_samples: int,
     entries: Sequence[_DecisionCatalogEntry],
+    source: Mapping[str, str | None] | None = None,
 ) -> _DecisionCatalog:
     contract = _decision_contract(
         dataset,
@@ -293,6 +344,7 @@ def _decision_catalog(
         input_id=input_id,
         metrics=metrics,
         max_new_samples=max_new_samples,
+        source=source,
     )
     payload = json.dumps(
         contract,
@@ -313,6 +365,7 @@ def _load_decision_catalog(
     metrics: bool,
     max_new_samples: int,
     missing_ok: bool,
+    source: Mapping[str, str | None] | None = None,
 ) -> _DecisionCatalog | None:
     expected = _decision_catalog(
         dataset,
@@ -321,6 +374,7 @@ def _load_decision_catalog(
         metrics=metrics,
         max_new_samples=max_new_samples,
         entries=(),
+        source=source,
     )
     if not expected.path.is_file():
         if missing_ok:
@@ -478,9 +532,10 @@ def _decision_contract(
     input_id: str | None,
     metrics: bool,
     max_new_samples: int,
+    source: Mapping[str, str | None] | None = None,
 ) -> dict[str, Any]:
     return _decision_contract_from_source(
-        _decision_source(dataset, input_id=input_id),
+        (_decision_source(dataset, input_id=input_id) if source is None else source),
         rule,
         metrics=metrics,
         max_new_samples=max_new_samples,
@@ -596,10 +651,198 @@ def _catalog_entry(
     )
 
 
+def _segment_sample_ids(segment: DatasetSegment) -> tuple[str, ...]:
+    """Resolve and validate the stable IDs owned by one decision segment."""
+
+    dataset = segment.dataset
+    if not isinstance(dataset, SampleIdentity):
+        raise TypeError("decision segment dataset must provide sample_id().")
+    values = resolve_sample_ids(
+        dataset,
+        tuple(range(segment.sample_count)),
+    )
+    if len(set(values)) != len(values):
+        raise ValueError("decision segment sample_ids must be unique.")
+    return values
+
+
+def _decision_lineage_path(
+    catalog: _DecisionCatalog,
+    entry: _DecisionCatalogEntry,
+    payload: Mapping[str, Any],
+) -> Path:
+    prefix = _decision_lineage_prefix(catalog, entry)
+    encoded = json.dumps(
+        payload,
+        ensure_ascii=True,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    digest = hashlib.sha256(encoded).hexdigest()[:32]
+    return prefix.parent / f"{prefix.name}{digest}.json"
+
+
+def _decision_lineage_prefix(
+    catalog: _DecisionCatalog,
+    entry: _DecisionCatalogEntry,
+) -> Path:
+    encoded = json.dumps(
+        {
+            "revision": entry.revision,
+            "segment_id": entry.segment_id,
+            "start": entry.start,
+            "sample_count": entry.sample_count,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    digest = hashlib.sha256(encoded).hexdigest()[:32]
+    return (
+        catalog.path.parent
+        / _DECISION_LINEAGE_DIRNAME
+        / f"{entry.revision:08d}-{digest}-"
+    )
+
+
+def _lineage_payload(
+    entry: _DecisionCatalogEntry,
+    sample_ids: Sequence[str],
+) -> dict[str, Any]:
+    values = tuple(sample_ids)
+    if len(values) != entry.sample_count:
+        raise ValueError(
+            "decision lineage sample count does not match its catalog entry."
+        )
+    if any(not isinstance(value, str) or not value for value in values):
+        raise ValueError("decision lineage sample_ids must be non-empty strings.")
+    if len(set(values)) != len(values):
+        raise ValueError("decision lineage sample_ids must be unique.")
+    return {
+        "schema_version": _DECISION_LINEAGE_SCHEMA_VERSION,
+        "revision": entry.revision,
+        "segment_id": entry.segment_id,
+        "start": entry.start,
+        "sample_count": entry.sample_count,
+        "sample_ids": list(values),
+    }
+
+
+def _ensure_decision_lineage(
+    catalog: _DecisionCatalog,
+    entry: _DecisionCatalogEntry,
+    sample_ids: Sequence[str],
+) -> None:
+    """Create or verify one immutable lineage sidecar without touching payloads."""
+
+    expected = _lineage_payload(entry, sample_ids)
+    path = _decision_lineage_path(catalog, entry, expected)
+    prefix = _decision_lineage_prefix(catalog, entry)
+    existing = tuple(sorted(prefix.parent.glob(f"{prefix.name}*.json")))
+    conflicts = tuple(item for item in existing if item != path)
+    if conflicts:
+        raise ValueError("Decision lineage sidecar conflicts with its catalog entry.")
+    if path.is_file():
+        actual = read_json(path)
+        if actual != expected:
+            raise ValueError(
+                "Decision lineage sidecar conflicts with its catalog entry."
+            )
+        return
+    make_directory(path.parent, parents=True, exist_ok=True)
+    write_json(path, expected)
+
+
+def _read_decision_lineage(
+    catalog: _DecisionCatalog,
+    entry: _DecisionCatalogEntry,
+) -> tuple[str, ...]:
+    """Read one published segment's stable IDs for source-free joins."""
+
+    prefix = _decision_lineage_prefix(catalog, entry)
+    paths = tuple(sorted(prefix.parent.glob(f"{prefix.name}*.json")))
+    if not paths:
+        raise ValueError(
+            "Decision catalog entry has no sample lineage sidecar; "
+            "republish the decision prefix before using a source-free read."
+        )
+    if len(paths) != 1:
+        raise ValueError("Decision catalog entry has conflicting lineage sidecars.")
+    path = paths[0]
+    value = read_json(path)
+    if not isinstance(value, Mapping):
+        raise TypeError("Decision lineage sidecar must be a mapping.")
+    expected = {
+        "schema_version",
+        "revision",
+        "segment_id",
+        "start",
+        "sample_count",
+        "sample_ids",
+    }
+    if set(value) != expected:
+        raise ValueError("Decision lineage sidecar fields are invalid.")
+    if value["schema_version"] != _DECISION_LINEAGE_SCHEMA_VERSION:
+        raise ValueError("Unsupported decision lineage schema_version.")
+    if (
+        value["revision"] != entry.revision
+        or value["segment_id"] != entry.segment_id
+        or value["start"] != entry.start
+        or value["sample_count"] != entry.sample_count
+    ):
+        raise ValueError("Decision lineage sidecar does not match its catalog entry.")
+    raw_ids = value["sample_ids"]
+    if not isinstance(raw_ids, list):
+        raise TypeError("Decision lineage sample_ids must be a list.")
+    values = tuple(raw_ids)
+    expected = _lineage_payload(entry, values)
+    if path != _decision_lineage_path(catalog, entry, expected):
+        raise ValueError("Decision lineage sidecar content digest does not match.")
+    return values
+
+
+def _decision_lineage_exists(
+    catalog: _DecisionCatalog,
+    entry: _DecisionCatalogEntry,
+) -> bool:
+    prefix = _decision_lineage_prefix(catalog, entry)
+    paths = tuple(sorted(prefix.parent.glob(f"{prefix.name}*.json")))
+    if len(paths) > 1:
+        raise ValueError("Decision catalog entry has conflicting lineage sidecars.")
+    return bool(paths)
+
+
+def _validate_decision_lineage_prefix(
+    catalog: _DecisionCatalog,
+    entries: Sequence[_DecisionCatalogEntry],
+    segments: Sequence[DatasetSegment],
+) -> None:
+    if len(entries) > len(segments):
+        raise ValueError("Decision lineage exceeds the source segment prefix.")
+    seen: set[str] = set()
+    for entry, segment in zip(entries, segments):
+        stored = _read_decision_lineage(catalog, entry)
+        current = _segment_sample_ids(segment)
+        for offset, (stored_id, current_id) in enumerate(zip(stored, current)):
+            source_position = entry.start + offset
+            if stored_id != current_id:
+                raise ValueError(
+                    "Decision sample lineage changed at source position "
+                    f"{source_position}: catalog sample_id={stored_id!r}, "
+                    f"current sample_id={current_id!r}."
+                )
+            if stored_id in seen:
+                raise ValueError(
+                    f"duplicate decision sample_id {stored_id!r} across catalog entries."
+                )
+            seen.add(stored_id)
+
+
 def _publish_decision_entry(
     catalog: _DecisionCatalog,
     entry: _DecisionCatalogEntry,
     *,
+    sample_ids: Sequence[str],
+    lineage: _DecisionLineageIndex,
     permissions: WritePermissions | None = None,
 ) -> _DecisionCatalog:
     root = catalog.path.parent
@@ -615,6 +858,7 @@ def _publish_decision_entry(
             current = _read_decision_catalog(catalog.path, catalog.contract)
         else:
             current = _DecisionCatalog(catalog.path, catalog.contract, ())
+        lineage.sync(current)
         covered = _covered_samples(current.entries)
         if entry.start < covered:
             existing = next(
@@ -631,12 +875,14 @@ def _publish_decision_entry(
                 generation=entry.generation,
                 counts=entry.counts,
             ):
+                _ensure_decision_lineage(catalog, existing, sample_ids)
                 return current
             raise ValueError("Decision catalog publication conflicts with its prefix.")
         if entry.start != covered:
             raise ValueError(
                 "Decision catalog publication is not the next dense segment."
             )
+        lineage.validate_append(sample_ids)
         published = _DecisionCatalogEntry(
             revision=len(current.entries),
             segment_id=entry.segment_id,
@@ -647,6 +893,7 @@ def _publish_decision_entry(
             generation=entry.generation,
             counts=entry.counts,
         )
+        _ensure_decision_lineage(catalog, published, sample_ids)
         retain_filter_generation(
             _generation_path(published),
             permissions=permissions,
@@ -658,6 +905,7 @@ def _publish_decision_entry(
         )
         make_directory(root, parents=True, exist_ok=True)
         write_json(updated.path, _decision_catalog_dict(updated))
+        lineage.sync(updated)
         return updated
 
 

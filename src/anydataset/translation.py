@@ -226,6 +226,11 @@ class TranslationBranch:
             )
         return binding.open(self._options())
 
+    def segment_catalog_id(self) -> str | None:
+        """Identify the append-only branch catalog without opening payloads."""
+
+        return self._binding(MaterializedViewAccess.READ).segment_catalog_id()
+
     def status(self) -> MaterializationStatus:
         return self._binding(MaterializedViewAccess.READ).status(self._options())
 

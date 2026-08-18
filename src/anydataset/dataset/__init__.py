@@ -10,7 +10,7 @@ from .abc import (
 from .batching import CostBatching
 from .collate import FieldGroup, FieldRef, SchemaBatch, collate_fn
 from .composition import AudioWaveformView, NamespacedConcatDataset
-from .index_view import OrderedIndexView
+from .index_view import MissingSampleIdsError, OrderedIndexView, select_sample_ids
 from .loading import LoadingPlan
 from .morphology import (
     AudioBatch,
@@ -59,6 +59,7 @@ __all__ = [
     "LoadingPlan",
     "LiveMapStyleABC",
     "MapStyleABC",
+    "MissingSampleIdsError",
     "NamespacedConcatDataset",
     "OrderedIndexView",
     "SampleIdentity",
@@ -79,4 +80,5 @@ __all__ = [
     "prepare_audio",
     "speech_collate",
     "speech_grid_collate",
+    "select_sample_ids",
 ]

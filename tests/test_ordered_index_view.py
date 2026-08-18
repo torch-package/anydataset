@@ -6,7 +6,12 @@ from collections.abc import Iterator, Sequence
 import pytest
 from torch.utils.data import Dataset
 
-from anydataset.dataset import MapStyleABC, OrderedIndexView
+from anydataset.dataset import (
+    MapStyleABC,
+    MissingSampleIdsError,
+    OrderedIndexView,
+    select_sample_ids,
+)
 from anydataset.types import AudioItem, AudioView, Modality, Role, Sample
 
 
@@ -50,6 +55,43 @@ class _Dataset(MapStyleABC):
             raise AssertionError("view must request the complete base ordering")
         groups = ((2, 3), (0, 1), (4,)) if shuffle else ((0, 1), (2, 3), (4,))
         yield from groups
+
+
+class _LiveDataset(MapStyleABC):
+    def __init__(
+        self,
+        sample_ids: Sequence[str],
+        pending: Sequence[str] = (),
+        *,
+        sealed: bool = False,
+    ) -> None:
+        self.ids = list(sample_ids)
+        self.pending = list(pending)
+        self.sealed = sealed
+        self.waits: list[tuple[int, float | None]] = []
+
+    def __len__(self) -> int:
+        return len(self.ids)
+
+    def __getitem__(self, index: int) -> Sample:
+        return _Dataset(range(len(self)))[index]
+
+    def sample_id(self, index: int) -> str:
+        return self.ids[index]
+
+    def sample_ids(self, indexes: Sequence[int]) -> tuple[str, ...]:
+        return tuple(self.ids[index] for index in indexes)
+
+    def wait_until(self, count: int, *, timeout: float | None = None) -> None:
+        self.waits.append((count, timeout))
+        if len(self) >= count:
+            return
+        if self.pending:
+            self.ids.append(self.pending.pop(0))
+            return
+        if self.sealed:
+            raise IndexError("sealed")
+        raise TimeoutError("not published")
 
 
 def _values(dataset: OrderedIndexView) -> list[int]:
@@ -169,3 +211,123 @@ def test_context_manager_forwards_lifecycle_once() -> None:
         len(selected)
     with pytest.raises(RuntimeError, match="closed"):
         selected[0]
+
+
+def test_select_sample_ids_preserves_request_order_and_uses_batch_identity() -> None:
+    class _BatchIdentityDataset(_Dataset):
+        def __init__(self) -> None:
+            super().__init__(range(5))
+            self.requests: list[tuple[int, ...]] = []
+
+        def sample_ids(self, indexes: Sequence[int]) -> tuple[str, ...]:
+            positions = tuple(indexes)
+            self.requests.append(positions)
+            return tuple(self.sample_id(index) for index in positions)
+
+    source = _BatchIdentityDataset()
+
+    selected = select_sample_ids(source, ("sample-4", "sample-1"))
+
+    assert selected.indices == (4, 1)
+    assert _values(selected) == [4, 1]
+    assert source.requests == [(0, 1, 2, 3, 4)]
+
+
+def test_select_sample_ids_rejects_duplicate_requests_before_scanning() -> None:
+    class _ObservedDataset(_Dataset):
+        calls = 0
+
+        def sample_id(self, index: int) -> str:
+            self.calls += 1
+            return super().sample_id(index)
+
+    source = _ObservedDataset(range(3))
+
+    with pytest.raises(ValueError, match="sample_ids must be unique"):
+        select_sample_ids(source, ("sample-1", "sample-2", "sample-1"))
+
+    assert source.calls == 0
+
+
+def test_select_sample_ids_reports_every_missing_id_in_request_order() -> None:
+    with pytest.raises(MissingSampleIdsError) as raised:
+        select_sample_ids(
+            _Dataset(range(3)),
+            ("missing-z", "sample-1", "missing-a"),
+        )
+
+    assert raised.value.sample_ids == ("missing-z", "missing-a")
+    assert raised.value.missing_sample_ids == ("missing-z", "missing-a")
+
+
+def test_select_sample_ids_accepts_an_empty_request_without_scanning() -> None:
+    class _ObservedDataset(_Dataset):
+        calls = 0
+
+        def sample_id(self, index: int) -> str:
+            self.calls += 1
+            return super().sample_id(index)
+
+    source = _ObservedDataset(range(3))
+
+    selected = select_sample_ids(source, ())
+
+    assert selected.indices == ()
+    assert len(selected) == 0
+    assert source.calls == 0
+
+
+def test_select_sample_ids_rejects_duplicate_source_lineage() -> None:
+    class _DuplicateIdentityDataset(_Dataset):
+        def sample_id(self, index: int) -> str:
+            return "same" if index < 2 else f"sample-{index}"
+
+    with pytest.raises(ValueError, match="dataset contains duplicate sample_id"):
+        select_sample_ids(_DuplicateIdentityDataset(range(3)), ("sample-2",))
+
+
+def test_select_sample_ids_follows_new_ids_and_preserves_request_order() -> None:
+    source = _LiveDataset(("sample-0",), ("sample-5", "sample-1"))
+
+    selected = select_sample_ids(
+        source,
+        ("sample-1", "sample-5"),
+        follow=True,
+        poll_interval=0.01,
+    )
+
+    assert selected.indices == (2, 1)
+    assert selected.sample_ids((0, 1)) == ("sample-1", "sample-5")
+    assert [count for count, _timeout in source.waits] == [2, 3]
+
+
+def test_select_sample_ids_reports_missing_ids_after_live_source_seals() -> None:
+    source = _LiveDataset(("sample-0",), sealed=True)
+
+    with pytest.raises(MissingSampleIdsError) as raised:
+        select_sample_ids(
+            source,
+            ("missing-z", "sample-0", "missing-a"),
+            follow=True,
+        )
+
+    assert raised.value.sample_ids == ("missing-z", "missing-a")
+
+
+def test_select_sample_ids_timeout_names_every_still_missing_id() -> None:
+    source = _LiveDataset(("sample-0",))
+
+    with pytest.raises(TimeoutError) as raised:
+        select_sample_ids(
+            source,
+            ("missing-z", "sample-0", "missing-a"),
+            follow=True,
+            timeout=0,
+        )
+
+    assert "'missing-z', 'missing-a'" in str(raised.value)
+
+
+def test_select_sample_ids_follow_requires_live_reader_contract() -> None:
+    with pytest.raises(TypeError, match="live dataset with sealed and wait_until"):
+        select_sample_ids(_Dataset(range(3)), ("sample-1",), follow=True)

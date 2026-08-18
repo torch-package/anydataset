@@ -267,8 +267,8 @@ waits for, signals, or releases a producer.
 - Provider startup or execution failure is returned only by the producer.
 - Partial fragments are never exposed to consumers.
 - A producer lease is exclusive per physical root.
-- A positional selection map must target the one-to-one physical universe for
-  which its decisions were produced.
+- A selection map joins target rows to persisted decision lineage by stable
+  `sample_id`; it never infers cross-store lineage from dense positions.
 
 ## Offline boundary
 
