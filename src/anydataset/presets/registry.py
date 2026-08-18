@@ -20,6 +20,7 @@ class _PresetRegistration:
 _PRESETS: dict[Preset, _PresetRegistration] = {
     Preset.MNIST: _PresetRegistration("mnist", "MNIST"),
     Preset.CIFAR10: _PresetRegistration("cifar10", "CIFAR10"),
+    Preset.CVSS_T: _PresetRegistration("cvss_t", "CVSST"),
     Preset.COVOST2: _PresetRegistration("covost2", "CoVoST2"),
     Preset.FLEURS: _PresetRegistration("fleurs", "Fleurs"),
     Preset.LIBRISPEECH_ASR: _PresetRegistration(
@@ -31,6 +32,7 @@ _PRESETS: dict[Preset, _PresetRegistration] = {
     Preset.ESC50: _PresetRegistration("esc50", "ESC50"),
     Preset.NSYNTH: _PresetRegistration("nsynth", "NSynth"),
     Preset.FSD50K: _PresetRegistration("fsd50k", "FSD50K"),
+    Preset.UNIST: _PresetRegistration("unist", "UniST"),
     Preset.WMT19: _PresetRegistration("wmt19", "WMT19"),
 }
 

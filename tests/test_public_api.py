@@ -159,6 +159,7 @@ def test_presets_public_api_boundary() -> None:
             "CIFAR10",
             "CommonVoice",
             "CoVoST2",
+            "CVSST",
             "ESC50",
             "FSD50K",
             "Fleurs",
@@ -166,6 +167,7 @@ def test_presets_public_api_boundary() -> None:
             "LibriTTS",
             "MNIST",
             "NSynth",
+            "UniST",
             "WMT19",
         ],
     )

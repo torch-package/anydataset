@@ -92,8 +92,8 @@ audio、target audio、source text 和 target text。是否把这些字段用于
 决定。
 
 当前内置 preset 是 `MNIST`、`CIFAR10`、`FLEURS`、`LIBRISPEECH_ASR`、
-`LIBRITTS`、`COMMON_VOICE`、`COVOST2`、`ESC50`、`NSYNTH`、`FSD50K` 和
-`WMT19`，全部为 map-style，通过 `AnyDataset.preset()` 创建。新增 preset 时只把物理
+`LIBRITTS`、`COMMON_VOICE`、`COVOST2`、`CVSS_T`、`ESC50`、`NSYNTH`、`FSD50K`、
+`UNIST` 和 `WMT19`，全部为 map-style，通过 `AnyDataset.preset()` 创建。新增 preset 时只把物理
 `Spec` 和 raw row 到 canonical `Sample` 的映射放进 preset；过滤、模型编码、训练采样
 权重等业务规则留在调用方或更高层模块。Hugging Face `streaming=True` 被显式拒绝。
 

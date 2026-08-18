@@ -8,6 +8,7 @@ if TYPE_CHECKING:
     from .cifar10 import CIFAR10 as CIFAR10
     from .common_voice import CommonVoice as CommonVoice
     from .covost2 import CoVoST2 as CoVoST2
+    from .cvss_t import CVSST as CVSST
     from .esc50 import ESC50 as ESC50
     from .fleurs import Fleurs as Fleurs
     from .fsd50k import FSD50K as FSD50K
@@ -15,12 +16,14 @@ if TYPE_CHECKING:
     from .libritts import LibriTTS as LibriTTS
     from .mnist import MNIST as MNIST
     from .nsynth import NSynth as NSynth
+    from .unist import UniST as UniST
     from .wmt19 import WMT19 as WMT19
 
 __all__ = [
     "CIFAR10",
     "CommonVoice",
     "CoVoST2",
+    "CVSST",
     "ESC50",
     "FSD50K",
     "Fleurs",
@@ -28,6 +31,7 @@ __all__ = [
     "LibriTTS",
     "MNIST",
     "NSynth",
+    "UniST",
     "WMT19",
 ]
 

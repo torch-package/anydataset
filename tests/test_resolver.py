@@ -15,6 +15,8 @@ class ResolverTest(unittest.TestCase):
         self.assertEqual(Preset.FSD50K.value, "fsd50k")
         self.assertEqual(Preset.COVOST2.value, "covost2")
         self.assertEqual(Preset.LIBRITTS.value, "libritts")
+        self.assertEqual(Preset.CVSS_T.value, "cvss_t")
+        self.assertEqual(Preset.UNIST.value, "unist")
 
     def test_source_uses_auto_str_value(self):
         self.assertEqual(Source.HF.value, "hf")
