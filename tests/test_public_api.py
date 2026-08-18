@@ -219,6 +219,7 @@ def test_dataset_public_api_boundary() -> None:
             "LoadingPlan",
             "LiveMapStyleABC",
             "MapStyleABC",
+            "MissingSampleIdsError",
             "NamespacedConcatDataset",
             "OrderedIndexView",
             "SampleIdentity",
@@ -239,6 +240,7 @@ def test_dataset_public_api_boundary() -> None:
             "prepare_audio",
             "speech_collate",
             "speech_grid_collate",
+            "select_sample_ids",
         ],
     )
     _assert_not_exported(

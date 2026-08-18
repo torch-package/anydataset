@@ -22,21 +22,27 @@ from ..permissions import WritePermissions
 from ..types import Spec
 from ._catalog import (
     _DecisionCatalogEntry,
+    _DecisionLineageIndex,
     _catalog_entry,
     _covered_samples,
     _decision_catalog,
+    _decision_lineage_exists,
+    _ensure_decision_lineage,
     _generation_path,
     _load_decision_catalog,
+    _load_referenced_complete_generation,
     _load_referenced_decision_catalog,
     _partition_counts,
     _publish_decision_entry,
+    _read_decision_lineage,
     _ready_generation,
     _segment_input_id,
+    _segment_sample_ids,
     _segments,
     _validate_catalog_prefix,
+    _validate_decision_lineage_prefix,
 )
 from ._selection import (
-    _complete_generation_selection,
     _DecisionSelection,
     _LiveDecisionSelection,
     _ReferencedDecisionSelection,
@@ -62,7 +68,7 @@ class DecisionStatus:
 
 @dataclass(frozen=True)
 class DecisionSource:
-    """Stable identity needed to read a decision catalog without its dataset."""
+    """Stable identity shared by decision production and source-free readers."""
 
     type: str
     catalog_id: str
@@ -136,6 +142,12 @@ class DecisionView:
     permissions: WritePermissions | None = None
     source: DecisionSource | None = None
     _session: FilterExecutionSession = field(init=False, repr=False, compare=False)
+    _lineage: _DecisionLineageIndex = field(
+        init=False,
+        repr=False,
+        compare=False,
+        default_factory=_DecisionLineageIndex,
+    )
 
     def __post_init__(self) -> None:
         if not isinstance(self.rule, _Rule):
@@ -195,6 +207,11 @@ class DecisionView:
             labels=self.labels,
         )
 
+    def _catalog_source(self) -> Mapping[str, str | None] | None:
+        if self.source is None:
+            return None
+        return self.source.contract(input_id=self.input_id)
+
     def status(self) -> DecisionStatus:
         """Inspect published decisions without running the rule."""
 
@@ -212,7 +229,10 @@ class DecisionView:
                 metrics=self.metrics,
                 max_new_samples=self.max_new_samples,
                 missing_ok=True,
+                source=self._catalog_source(),
             )
+            if catalog is None:
+                self._lineage.clear()
             entries = () if catalog is None else catalog.entries
             _validate_catalog_prefix(
                 entries,
@@ -220,6 +240,13 @@ class DecisionView:
                 rule=self.rule,
                 input_id=self.input_id,
             )
+            if catalog is not None:
+                previous_count = self._lineage.sync(catalog)
+                _validate_decision_lineage_prefix(
+                    catalog,
+                    entries[previous_count:],
+                    segments[previous_count:],
+                )
             return _decision_status(len(universe), entries)
         finally:
             _close(source)
@@ -283,21 +310,38 @@ class DecisionView:
                 metrics=self.metrics,
                 max_new_samples=self.max_new_samples,
                 missing_ok=True,
+                source=self._catalog_source(),
             )
-            entries = () if catalog is None else catalog.entries
+            if catalog is None:
+                self._lineage.clear()
+                catalog = _decision_catalog(
+                    universe,
+                    self.rule,
+                    input_id=self.input_id,
+                    metrics=self.metrics,
+                    max_new_samples=self.max_new_samples,
+                    entries=(),
+                    source=self._catalog_source(),
+                )
+            entries = catalog.entries
             _validate_catalog_prefix(
                 entries,
                 segments,
                 rule=self.rule,
                 input_id=self.input_id,
             )
-            catalog = _decision_catalog(
-                universe,
-                self.rule,
-                input_id=self.input_id,
-                metrics=self.metrics,
-                max_new_samples=self.max_new_samples,
-                entries=entries,
+            for index, entry in enumerate(entries):
+                if not _decision_lineage_exists(catalog, entry):
+                    _ensure_decision_lineage(
+                        catalog,
+                        entry,
+                        _segment_sample_ids(segments[index]),
+                    )
+            validated_count = self._lineage.sync(catalog)
+            _validate_decision_lineage_prefix(
+                catalog,
+                entries[validated_count:],
+                segments[validated_count:],
             )
             while len(catalog.entries) < len(segments):
                 target = segments[len(catalog.entries)]
@@ -320,6 +364,8 @@ class DecisionView:
                 catalog = _publish_decision_entry(
                     catalog,
                     entry,
+                    sample_ids=_segment_sample_ids(target),
+                    lineage=self._lineage,
                     permissions=self.permissions,
                 )
             if len(catalog.entries) < len(segments):
@@ -355,6 +401,8 @@ class DecisionView:
                     catalog = _publish_decision_entry(
                         catalog,
                         entry,
+                        sample_ids=_segment_sample_ids(target),
+                        lineage=self._lineage,
                         permissions=self.permissions,
                     )
                 finally:
@@ -372,11 +420,6 @@ class DecisionView:
 
     def _iter_metrics(self) -> Iterator[DecisionRecord]:
         source, dataset = _source(self.dataset_factory())
-        universe = (
-            source.universe
-            if isinstance(source, SelectionView)
-            else DatasetUniverse(dataset)
-        )
         try:
             segments = _segments(
                 dataset,
@@ -390,7 +433,10 @@ class DecisionView:
                 metrics=True,
                 max_new_samples=self.max_new_samples,
                 missing_ok=True,
+                source=self._catalog_source(),
             )
+            if catalog is None:
+                self._lineage.clear()
             entries = () if catalog is None else catalog.entries
             _validate_catalog_prefix(
                 entries,
@@ -398,7 +444,19 @@ class DecisionView:
                 rule=self.rule,
                 input_id=self.input_id,
             )
+            if catalog is not None:
+                previous_count = self._lineage.sync(catalog)
+                _validate_decision_lineage_prefix(
+                    catalog,
+                    entries[previous_count:],
+                    segments[previous_count:],
+                )
             for entry in entries:
+                if catalog is None:
+                    raise RuntimeError(
+                        "decision catalog disappeared while reading metrics."
+                    )
+                sample_ids = _read_decision_lineage(catalog, entry)
                 generation = lease_filter_generation(_generation_path(entry))
                 try:
                     count = 0
@@ -421,7 +479,7 @@ class DecisionView:
                                 "decision metric payload must be a mapping."
                             )
                         yield DecisionRecord(
-                            sample_id=universe.sample_id(entry.start + local_index),
+                            sample_id=sample_ids[local_index],
                             label=label,
                             metrics=cast(Mapping[str, JsonValue], metrics),
                         )
@@ -458,7 +516,10 @@ class DecisionView:
                 metrics=self.metrics,
                 max_new_samples=self.max_new_samples,
                 missing_ok=True,
+                source=self._catalog_source(),
             )
+            if catalog is None:
+                self._lineage.clear()
             entries = () if catalog is None else catalog.entries
             _validate_catalog_prefix(
                 entries,
@@ -466,6 +527,13 @@ class DecisionView:
                 rule=self.rule,
                 input_id=self.input_id,
             )
+            if catalog is not None:
+                previous_count = self._lineage.sync(catalog)
+                _validate_decision_lineage_prefix(
+                    catalog,
+                    entries[previous_count:],
+                    segments[previous_count:],
+                )
             covered_samples = _covered_samples(entries)
             if segments and covered_samples == 0:
                 raise FileNotFoundError(
@@ -507,30 +575,37 @@ class DecisionView:
             raise ValueError(
                 "source-free decision mapping requires a stable DecisionSource."
             )
-        identity = self.source.complete_generation_identity()
-        catalog = _load_referenced_decision_catalog(
-            self.source.contract(input_id=self.input_id),
-            self.rule,
-            metrics=self.metrics,
-            max_new_samples=self.max_new_samples,
-            missing_ok=True,
-        )
-        if catalog is None and identity is not None:
-            complete = _complete_generation_selection(
-                universe=universe,
-                identity=identity,
-                rule=self.rule,
-                labels=self.labels,
+        source = self.source.contract(input_id=self.input_id)
+        if (
+            not follow
+            and _load_referenced_decision_catalog(
+                source,
+                self.rule,
                 metrics=self.metrics,
-                follow=follow,
-                timeout=timeout,
-                poll_interval=poll_interval,
+                max_new_samples=self.max_new_samples,
+                missing_ok=True,
             )
-            if complete is not None:
-                return complete
+            is None
+        ):
+            identity = self.source.complete_generation_identity()
+            legacy = (
+                None
+                if identity is None
+                else _load_referenced_complete_generation(
+                    identity,
+                    self.rule,
+                    metrics=self.metrics,
+                )
+            )
+            if legacy is not None:
+                legacy.generation.lease.close()
+                raise ValueError(
+                    "Complete filter generation has no persisted sample_id lineage; "
+                    "publish a DecisionView catalog before source-free mapping."
+                )
         return _ReferencedDecisionSelection(
             universe=universe,
-            source=self.source.contract(input_id=self.input_id),
+            source=source,
             rule=self.rule,
             labels=self.labels,
             metrics=self.metrics,
@@ -579,6 +654,7 @@ class DecisionView:
             input_id=self.input_id,
             metrics=self.metrics,
             max_new_samples=self.max_new_samples,
+            catalog_source=self._catalog_source(),
             timeout=timeout,
             poll_interval=poll_interval,
         )
@@ -600,6 +676,7 @@ def _open_live_view(
     input_id: str | None,
     metrics: bool,
     max_new_samples: int,
+    catalog_source: Mapping[str, str | None] | None,
     timeout: float | None,
     poll_interval: float,
 ) -> LiveMapStyleABC:
@@ -631,6 +708,7 @@ def _open_live_view(
             input_id=input_id,
             metrics=metrics,
             max_new_samples=max_new_samples,
+            source=catalog_source,
             timeout=timeout,
             poll_interval=poll_interval,
         )

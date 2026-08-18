@@ -152,10 +152,16 @@ branch; omitting it is an identity map.
 `BoundFilterPipeline` implements the generic `map_selection(universe,
 follow=...)` contract. Its `DecisionSource` locates committed decision metadata
 without reopening the original dataset factory, and its accepted physical
-indexes map directly onto the aligned translation output. A fixed reader freezes
+IDs join onto the translation output by stable `sample_id`, so the target may be
+a sparse or reordered subset. A fixed reader freezes
 both physical and decision metadata at open time; a live reader follows both
 append-only catalogs. Decision coverage may be shorter than translation
 coverage while a filter producer is stopped or resuming.
+
+`TranslationBranch.segment_catalog_id()` returns that branch's stable catalog
+identity without opening payloads, including before the first segment is
+published. Use it to bind `DecisionSource.segment_catalog(...)` when filtering
+and branch materialization need to advance independently.
 
 If the source factory itself returns a `SelectionView`, that view is instead the
 branch materializer's exact provider input and only selected rows are translated.

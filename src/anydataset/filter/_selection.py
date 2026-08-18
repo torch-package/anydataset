@@ -20,16 +20,17 @@ from ._catalog import (
     _covered_samples,
     _generation_path,
     _load_decision_catalog,
-    _load_referenced_complete_generation,
     _load_referenced_decision_catalog,
     _position,
+    _read_decision_lineage,
     _segments,
     _source_is_sealed,
     _validate_catalog_prefix,
+    _validate_decision_lineage_prefix,
     _validate_referenced_catalog,
     _validate_segment_prefix,
 )
-from .cache.generations import FilterGeneration, lease_filter_generation
+from .cache.generations import lease_filter_generation
 from .cache.storage import merged_index, read_partitions
 from .types import _Index, _Rule
 
@@ -237,140 +238,8 @@ class _DecisionSelection:
         pass
 
 
-class _CompleteGenerationSelection:
-    """One existing complete filter generation mapped onto an aligned universe."""
-
-    def __init__(
-        self,
-        *,
-        universe: DatasetUniverse,
-        sample_count: int,
-        index: _Index,
-        generation: FilterGeneration,
-        follow: bool,
-        timeout: float | None,
-        poll_interval: float,
-    ) -> None:
-        self._universe = universe
-        self._sample_count = sample_count
-        self._index = index
-        self._generation = generation
-        self._follow = follow
-        self._timeout = timeout
-        self._poll_interval = poll_interval
-        self._closed = False
-
-    @property
-    def universe(self) -> DatasetUniverse:
-        return self._universe
-
-    def contains(self, universe_index: int) -> bool | None:
-        self._ensure_open()
-        position = _position(universe_index, len(self.universe))
-        if position >= self._covered():
-            return None if self._follow else False
-        offset = bisect_left(self._index, position)
-        return offset < len(self._index) and self._index[offset] == position
-
-    def selected_index(self, position: int) -> int:
-        self._ensure_open()
-        return self._index[_position(position, len(self))]
-
-    def __len__(self) -> int:
-        self._ensure_open()
-        return bisect_left(self._index, self._covered())
-
-    def resolved_length(self) -> int:
-        return len(self)
-
-    def rebase(self, universe: DatasetUniverse) -> Selection:
-        return rebase_selection(self, universe)
-
-    @property
-    def sealed(self) -> bool:
-        self._ensure_open()
-        if not self._follow:
-            return True
-        source_sealed = getattr(self.universe.dataset, "sealed", True)
-        if type(source_sealed) is not bool:
-            raise TypeError("decision target sealed must be a boolean.")
-        return source_sealed and len(self.universe) <= self._sample_count
-
-    def wait_decision(self, universe_index: int) -> bool:
-        position = _position(universe_index, len(self.universe))
-        deadline = None if self._timeout is None else time.monotonic() + self._timeout
-        while True:
-            state = self.contains(position)
-            if state is not None:
-                return state
-            if self.sealed:
-                raise IndexError(
-                    f"Decision selection is sealed before universe index {position}."
-                )
-            if deadline is not None and time.monotonic() >= deadline:
-                raise TimeoutError(
-                    f"Decision selection did not resolve universe index {position} "
-                    "within timeout."
-                )
-            time.sleep(self._poll_interval)
-
-    def wait_complete(self) -> None:
-        deadline = None if self._timeout is None else time.monotonic() + self._timeout
-        while not self.sealed:
-            if deadline is not None and time.monotonic() >= deadline:
-                raise TimeoutError("Decision selection did not seal within timeout.")
-            time.sleep(self._poll_interval)
-
-    def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        self._generation.lease.close()
-
-    def _covered(self) -> int:
-        return min(len(self.universe), self._sample_count)
-
-    def _ensure_open(self) -> None:
-        if self._closed:
-            raise RuntimeError("decision selection is closed.")
-
-
-def _complete_generation_selection(
-    *,
-    universe: DatasetUniverse,
-    identity: Mapping[str, object],
-    rule: _Rule,
-    labels: tuple[str, ...],
-    metrics: bool,
-    follow: bool,
-    timeout: float | None,
-    poll_interval: float,
-) -> Selection | None:
-    complete = _load_referenced_complete_generation(
-        identity,
-        rule,
-        metrics=metrics,
-    )
-    if complete is None:
-        return None
-    try:
-        partitions = read_partitions(complete.generation.path)
-        return _CompleteGenerationSelection(
-            universe=universe,
-            sample_count=complete.sample_count,
-            index=selected_index(partitions, labels),
-            generation=complete.generation,
-            follow=follow,
-            timeout=timeout,
-            poll_interval=poll_interval,
-        )
-    except BaseException:
-        complete.generation.lease.close()
-        raise
-
-
 class _ReferencedDecisionSelection:
-    """Decision index mapped directly onto an aligned materialized universe."""
+    """Decision membership joined onto a target universe by stable sample ID."""
 
     def __init__(
         self,
@@ -403,6 +272,10 @@ class _ReferencedDecisionSelection:
         self._entries: tuple[_DecisionCatalogEntry, ...] = ()
         self._index = _DecisionIndex((), labels, covered_samples=0)
         self._covered = 0
+        self._source_positions: dict[str, int] = {}
+        self._target_ids: list[str] = []
+        self._target_source_positions: list[int | None] = []
+        self._selected_targets: tuple[int, ...] = ()
         self._loaded = False
         self._closed = False
         self._pid = os.getpid()
@@ -434,18 +307,26 @@ class _ReferencedDecisionSelection:
             available = () if catalog is None else catalog.entries
             if available[: len(self._entries)] != self._entries:
                 raise ValueError("Decision catalog prefix changed between reads.")
-            target_count = len(self.universe)
-            covered = min(target_count, _covered_samples(available))
-            entries = tuple(entry for entry in available if entry.start < covered)
-            if entries == self._entries and covered == self._covered:
-                self._loaded = True
-                return
+            covered = _covered_samples(available)
+            entries = tuple(available)
             _validate_referenced_catalog(
                 entries[len(self._entries) :],
                 self._rule,
                 metrics=self._metrics,
                 max_new_samples=self._max_new_samples,
             )
+            if catalog is not None:
+                for entry in entries[len(self._entries) :]:
+                    for offset, sample_id in enumerate(
+                        _read_decision_lineage(catalog, entry)
+                    ):
+                        position = entry.start + offset
+                        previous = self._source_positions.get(sample_id)
+                        if previous is not None and previous != position:
+                            raise ValueError(
+                                f"duplicate decision sample_id {sample_id!r}."
+                            )
+                        self._source_positions[sample_id] = position
             self._entries = entries
             self._covered = covered
             self._index = _DecisionIndex(
@@ -453,28 +334,57 @@ class _ReferencedDecisionSelection:
                 self._labels,
                 covered_samples=covered,
             )
+            self._refresh_target_mapping()
             self._loaded = True
+
+    def _refresh_target_mapping(self) -> None:
+        target_count = len(self.universe)
+        if target_count < len(self._target_ids):
+            raise ValueError("decision target sample universe shrank between reads.")
+        if target_count > len(self._target_ids):
+            new_ids = self.universe.sample_ids(
+                tuple(range(len(self._target_ids), target_count))
+            )
+            if len(set(new_ids)) != len(new_ids):
+                raise ValueError("decision target sample_ids must be unique.")
+            if set(new_ids).intersection(self._target_ids):
+                raise ValueError("decision target sample_ids must be append-only.")
+            self._target_ids.extend(new_ids)
+            self._target_source_positions.extend(None for _ in new_ids)
+        for position, sample_id in enumerate(self._target_ids):
+            if self._target_source_positions[position] is None:
+                self._target_source_positions[position] = self._source_positions.get(
+                    sample_id
+                )
+        self._selected_targets = tuple(
+            position
+            for position, source_position in enumerate(self._target_source_positions)
+            if source_position is not None
+            and source_position < self._covered
+            and self._index.contains(source_position)
+        )
 
     def contains(self, universe_index: int) -> bool | None:
         self._ensure_open()
         position = _position(universe_index, len(self.universe))
         if self._follow:
             self._refresh()
-        if position >= self._covered:
+        source_position = self._target_source_positions[position]
+        if source_position is None or source_position >= self._covered:
             return None if self._follow else False
-        return self._index.contains(position)
+        return self._index.contains(source_position)
 
     def selected_index(self, position: int) -> int:
         self._ensure_open()
         if self._follow:
             self._refresh()
-        return self._index.selected_index(position)
+        return self._selected_targets[_position(position, len(self._selected_targets))]
 
     def __len__(self) -> int:
         self._ensure_open()
         if self._follow:
             self._refresh()
-        return len(self._index)
+        return len(self._selected_targets)
 
     def resolved_length(self) -> int:
         return len(self)
@@ -492,7 +402,11 @@ class _ReferencedDecisionSelection:
         source_sealed = getattr(source, "sealed", True)
         if type(source_sealed) is not bool:
             raise TypeError("decision target sealed must be a boolean.")
-        return source_sealed and self._covered == len(self.universe)
+        return (
+            source_sealed
+            and self._covered >= len(self.universe)
+            and all(position is not None for position in self._target_source_positions)
+        )
 
     def wait_decision(self, universe_index: int) -> bool:
         position = _position(universe_index, len(self.universe))
@@ -503,7 +417,8 @@ class _ReferencedDecisionSelection:
                 return state
             if self.sealed:
                 raise IndexError(
-                    f"Decision selection is sealed before universe index {position}."
+                    "Decision selection is sealed before target sample_id "
+                    f"{self._target_ids[position]!r}."
                 )
             if deadline is not None and time.monotonic() >= deadline:
                 raise TimeoutError(
@@ -548,9 +463,12 @@ class _LiveDecisionSelection:
         input_id: str | None,
         metrics: bool,
         max_new_samples: int,
+        source: Mapping[str, str | None] | None,
         timeout: float | None,
         poll_interval: float,
     ) -> None:
+        if source is not None and not isinstance(source, Mapping):
+            raise TypeError("decision catalog source must be a mapping or None.")
         self._universe = universe
         self._decision_input = decision_input
         self._rule = rule
@@ -558,6 +476,7 @@ class _LiveDecisionSelection:
         self._input_id = input_id
         self._metrics = metrics
         self._max_new_samples = max_new_samples
+        self._source = None if source is None else dict(source)
         self._timeout = timeout
         self._poll_interval = poll_interval
         self._segments: tuple[DatasetSegment, ...] = ()
@@ -580,6 +499,7 @@ class _LiveDecisionSelection:
             "input_id": self._input_id,
             "metrics": self._metrics,
             "max_new_samples": self._max_new_samples,
+            "source": self._source,
             "timeout": self._timeout,
             "poll_interval": self._poll_interval,
             "segments": self._segments,
@@ -599,6 +519,7 @@ class _LiveDecisionSelection:
             "input_id",
             "metrics",
             "max_new_samples",
+            "source",
             "timeout",
             "poll_interval",
             "segments",
@@ -615,6 +536,11 @@ class _LiveDecisionSelection:
             raise TypeError(
                 "Live decision selection pickle index must be a decision index."
             )
+        source = state["source"]
+        if source is not None and not isinstance(source, dict):
+            raise TypeError(
+                "Live decision selection pickle source must be a dict or None."
+            )
         self._universe = cast(DatasetUniverse, state["universe"])
         self._decision_input = cast(MapStyleABC, state["decision_input"])
         self._rule = cast(_Rule, state["rule"])
@@ -622,6 +548,7 @@ class _LiveDecisionSelection:
         self._input_id = cast(str | None, state["input_id"])
         self._metrics = cast(bool, state["metrics"])
         self._max_new_samples = cast(int, state["max_new_samples"])
+        self._source = cast(dict[str, str | None] | None, source)
         self._timeout = cast(float | None, state["timeout"])
         self._poll_interval = cast(float, state["poll_interval"])
         self._segments = cast(tuple[DatasetSegment, ...], state["segments"])
@@ -658,6 +585,7 @@ class _LiveDecisionSelection:
                 metrics=self._metrics,
                 max_new_samples=self._max_new_samples,
                 missing_ok=True,
+                source=self._source,
             )
             entries = () if catalog is None else catalog.entries
             _validate_catalog_prefix(
@@ -666,6 +594,13 @@ class _LiveDecisionSelection:
                 rule=self._rule,
                 input_id=self._input_id,
             )
+            if catalog is not None:
+                previous_count = len(self._entries)
+                _validate_decision_lineage_prefix(
+                    catalog,
+                    entries[previous_count:],
+                    self._segments[previous_count:],
+                )
             if entries[: len(self._entries)] != self._entries:
                 raise ValueError("Decision catalog prefix changed between reads.")
             self._entries = entries

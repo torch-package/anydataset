@@ -9,6 +9,7 @@ from typing import cast
 
 import pytest
 import anydataset.filter._catalog as catalog_module
+import anydataset.filter.decision as decision_module
 import anydataset.filter._selection as selection_module
 
 from anydataset.dataset import (
@@ -204,6 +205,13 @@ class _GrowingRows(MapStyleABC):
         return "growing-rows"
 
 
+class _LateCatalogRows(_GrowingRows):
+    def segment_catalog_id(self) -> str | None:
+        if not self.state.segments:
+            return None
+        return "late-physical-catalog"
+
+
 def _source() -> SegmentedDataset:
     first = _Rows("first", (0, 1, 2))
     second = _Rows("second", (3, 4))
@@ -357,7 +365,7 @@ def test_decision_mapping_is_source_free_and_clips_mid_window(
     assert observations == []
 
 
-def test_decision_mapping_reuses_complete_physical_generation_read_only(
+def test_decision_mapping_rejects_complete_generation_without_lineage(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -394,14 +402,14 @@ def test_decision_mapping_reuses_complete_physical_generation_read_only(
                 spec=spec,
             ),
         )
-        selected = decisions.map_selection(
-            DatasetUniverse(_Rows("complete-target", range(4))),
-            follow=False,
-        )
-        try:
-            assert selected.indices == (0, 2)
-        finally:
-            selected.close()
+        with pytest.raises(
+            ValueError,
+            match="no persisted sample_id lineage",
+        ):
+            decisions.map_selection(
+                DatasetUniverse(_Rows("complete-target", range(4))),
+                follow=False,
+            )
         after = _tree_snapshot(home)
     finally:
         for path in paths:
@@ -431,7 +439,7 @@ def test_fixed_decision_mapping_leaves_unpublished_target_suffix_unselected(
     assert observations == []
 
 
-def test_decision_mapping_uses_physical_positions_without_source_lineage_reads(
+def test_decision_mapping_joins_sparse_reordered_target_by_sample_id(
     tmp_path: Path,
     monkeypatch,
 ) -> None:
@@ -440,13 +448,162 @@ def test_decision_mapping_uses_physical_positions_without_source_lineage_reads(
     view, observable = _projection_view(range(4), observations)
     _produce_projection(view)
     observable[0] = False
-    target = _Rows("projection-target", (10, 99, 12))
+    target = _Rows("projection-target", (2, 99, 0))
 
     with view.map_selection(DatasetUniverse(target), follow=False) as selected:
         assert selected.indices == (0, 2)
-        assert [_value(sample) for sample in selected] == [10, 12]
+        assert [_value(sample) for sample in selected] == [2, 0]
+        assert tuple(selected.sample_id(index) for index in range(len(selected))) == (
+            "sample-2",
+            "sample-0",
+        )
 
     assert observations == []
+
+
+def test_decision_mapping_rejects_missing_lineage_sidecar(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    home = tmp_path / "home"
+    monkeypatch.setenv("ANYDATASET_HOME", str(home))
+    observations: list[str] = []
+    view, observable = _projection_view(range(4), observations)
+    _produce_projection(view)
+    lineage = next((home / "cache" / "decisions").glob("*/lineage/*.json"))
+    lineage.rename(lineage.with_suffix(".missing"))
+    observable[0] = False
+
+    with pytest.raises(ValueError, match="no sample lineage sidecar"):
+        view.map_selection(
+            DatasetUniverse(_Rows("projection-target", (0, 2))),
+            follow=False,
+        )
+
+    assert observations == []
+
+
+def test_decision_mapping_rejects_tampered_lineage_content(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    home = tmp_path / "home"
+    monkeypatch.setenv("ANYDATASET_HOME", str(home))
+    observations: list[str] = []
+    view, observable = _projection_view(range(4), observations)
+    _produce_projection(view)
+    lineage = next((home / "cache" / "decisions").glob("*/lineage/*.json"))
+    value = json.loads(lineage.read_text(encoding="utf-8"))
+    value["sample_ids"][0] = "sample-tampered"
+    lineage.write_text(json.dumps(value), encoding="utf-8")
+    observable[0] = False
+
+    with pytest.raises(ValueError, match="content digest does not match"):
+        view.map_selection(
+            DatasetUniverse(_Rows("projection-target", (0, 2))),
+            follow=False,
+        )
+
+    assert observations == []
+
+
+def test_decision_catalog_keeps_sample_ids_out_of_catalog_payload(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    home = tmp_path / "home"
+    monkeypatch.setenv("ANYDATASET_HOME", str(home))
+    view, _observable = _projection_view(range(4), [])
+    _produce_projection(view)
+
+    catalog = next((home / "cache" / "decisions").glob("*/catalog.json"))
+    value = json.loads(catalog.read_text(encoding="utf-8"))
+
+    assert "sample_ids" not in json.dumps(value)
+    assert len(tuple(catalog.parent.glob("lineage/*.json"))) == 2
+
+
+def test_decision_catalog_rejects_duplicate_sample_ids_across_segments(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("ANYDATASET_HOME", str(tmp_path / "home"))
+    state = _GrowingSourceState(
+        [("first", (0, 1)), ("second", (1, 2))],
+        sealed=True,
+    )
+    view = FilterRule("duplicate-lineage", _rule_factory).bind(
+        dataset_factory=lambda: _GrowingRows(state),
+        source=DecisionSource.dataset(
+            _GrowingRows,
+            catalog_id="duplicate-lineage-source",
+        ),
+    )
+
+    first = view.produce(device="cpu", write_workers=0)
+    assert first.completed_samples == 2
+    with pytest.raises(ValueError, match="repeated ID.*sample-1"):
+        view.produce(device="cpu", write_workers=0)
+
+
+def test_repeated_status_does_not_rescan_published_lineage(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("ANYDATASET_HOME", str(tmp_path / "home"))
+    observed: list[str] = []
+    lineage_reads: list[int] = []
+    resolve = decision_module._segment_sample_ids
+    read = catalog_module._read_decision_lineage
+
+    def observed_ids(segment: DatasetSegment) -> tuple[str, ...]:
+        observed.append(segment.segment_id)
+        return resolve(segment)
+
+    def observed_lineage(catalog, entry):
+        lineage_reads.append(entry.revision)
+        return read(catalog, entry)
+
+    monkeypatch.setattr(decision_module, "_segment_sample_ids", observed_ids)
+    monkeypatch.setattr(catalog_module, "_read_decision_lineage", observed_lineage)
+    view, _observable = _projection_view(range(6), [])
+    _produce_projection(view)
+    published = tuple(observed)
+
+    view.status()
+    view.status()
+
+    assert tuple(observed) == published
+    assert lineage_reads == [0, 1, 2]
+
+
+def test_decision_status_reports_changed_sample_id_position(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("ANYDATASET_HOME", str(tmp_path / "home"))
+    state = _GrowingSourceState([("first", (0, 1))], sealed=True)
+    rule = FilterRule("changed-lineage", _rule_factory)
+    source = DecisionSource.dataset(
+        _GrowingRows,
+        catalog_id="changed-lineage-source",
+    )
+
+    def factory() -> _GrowingRows:
+        return _GrowingRows(state)
+
+    view = rule.bind(dataset_factory=factory, source=source)
+    view.produce(device="cpu", write_workers=0)
+    state.segments[0] = ("first", (9, 1))
+
+    with pytest.raises(
+        ValueError,
+        match=(
+            "source position 0: catalog sample_id='sample-0', "
+            "current sample_id='sample-9'"
+        ),
+    ):
+        rule.bind(dataset_factory=factory, source=source).status()
 
 
 def test_decision_mapping_validates_catalog_entry_rule_key(
@@ -503,25 +660,25 @@ def test_fixed_mapping_freezes_while_live_mapping_follows_resumed_decisions(
     assert first.completed_samples == 2
     observable[0] = False
     fixed = view.map_selection(
-        DatasetUniverse(_Rows("fixed-target", range(6))),
+        DatasetUniverse(_Rows("fixed-target", (4, 0, 2))),
         follow=False,
     )
     live = view.map_selection(
-        DatasetUniverse(_Rows("live-target", range(6))),
+        DatasetUniverse(_Rows("live-target", (4, 0, 2))),
         follow=True,
         poll_interval=0.005,
     )
     try:
-        assert fixed.indices == (0,)
-        assert live.indices == (0,)
+        assert fixed.indices == (1,)
+        assert live.indices == (1,)
 
         observable[0] = True
         second = view.produce(device="cpu", write_workers=0)
         assert second.completed_samples == 4
         observable[0] = False
 
-        assert fixed.indices == (0,)
-        assert live.indices == (0, 2)
+        assert fixed.indices == (1,)
+        assert live.indices == (1, 2)
     finally:
         fixed.close()
         live.close()
@@ -554,6 +711,36 @@ def test_produce_explicitly_backfills_ready_generations_into_catalog(
     assert status.completed_samples == status.total_samples
     assert constructions == 1
     assert catalog.is_file()
+
+
+def test_produce_non_destructively_backfills_missing_lineage_sidecars(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    home = tmp_path / "home"
+    monkeypatch.setenv("ANYDATASET_HOME", str(home))
+    view, _observable = _projection_view(range(4), [])
+    _produce_projection(view)
+    lineage_dir = next((home / "cache" / "decisions").glob("*/lineage"))
+    sidecars = tuple(sorted(lineage_dir.glob("*.json")))
+    generation_root = home / "cache" / "filters"
+    generation_files = {
+        str(path.relative_to(generation_root)): path.read_bytes()
+        for path in generation_root.rglob("*")
+        if path.is_file()
+    }
+    for path in sidecars:
+        path.unlink()
+
+    status = view.produce(device="cpu", write_workers=0)
+
+    assert status.completed_samples == status.total_samples == 4
+    assert len(tuple(lineage_dir.glob("*.json"))) == len(sidecars)
+    assert {
+        str(path.relative_to(generation_root)): path.read_bytes()
+        for path in generation_root.rglob("*")
+        if path.is_file()
+    } == generation_files
 
 
 def test_decision_catalog_rejects_unsupported_schema_version(
@@ -770,6 +957,44 @@ def test_open_live_follows_new_source_segments(
         assert (final.total_samples, final.completed_samples) == (7, 7)
         assert [_value(sample) for sample in live] == [0, 2, 4, 6]
         assert live.sealed
+    finally:
+        live.close()
+
+
+def test_explicit_source_keeps_empty_to_published_catalog_binding_stable(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("ANYDATASET_HOME", str(tmp_path / "home"))
+    state = _GrowingSourceState([])
+    source = DecisionSource.dataset(
+        _LateCatalogRows,
+        catalog_id="stable-logical-source",
+    )
+    view = FilterRule("late-catalog-parity", _rule_factory).bind(
+        dataset_factory=lambda: _LateCatalogRows(state),
+        input_id="late-catalog-input",
+        source=source,
+    )
+    live = view.open_live(poll_interval=0.005)
+    try:
+        initial = view.status()
+        assert (initial.total_samples, initial.completed_samples) == (0, 0)
+        assert len(live) == 0
+
+        state.segments.append(("first", (0, 1, 2)))
+        state.sealed = True
+        published = view.produce(device="cpu", write_workers=0)
+
+        assert (published.total_samples, published.completed_samples) == (3, 3)
+        assert [_value(sample) for sample in live] == [0, 2]
+        assert live.sealed
+        catalogs = tuple((tmp_path / "home/cache/decisions").glob("*/catalog.json"))
+        assert len(catalogs) == 1
+        payload = json.loads(catalogs[0].read_text(encoding="utf-8"))
+        assert payload["contract"]["source"] == source.contract(
+            input_id="late-catalog-input"
+        )
     finally:
         live.close()
 

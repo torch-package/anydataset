@@ -28,6 +28,7 @@ from anydataset.store import (
 )
 from anydataset.permissions import WritePermissions
 from anydataset.store.binding import _access_lock_path
+from anydataset.store.jsonio import read_json, write_json
 from anydataset.store.materialize.materializer import ViewMaterializer
 from anydataset.store.materialize.segments import (
     CATALOG_FILENAME,
@@ -259,6 +260,299 @@ def test_binding_exposes_segment_catalog_identity_without_opening_store(
             staging_dir=tmp_path / "another-staging",
         ).segment_catalog_id()
     )
+
+
+@pytest.mark.parametrize(
+    ("ignored_key", "changes", "expected", "observed"),
+    [
+        (
+            "dataset_id",
+            {"dataset_id": "reader-dataset-v2"},
+            "reader-dataset-v2",
+            "reader-dataset-v1",
+        ),
+        (
+            "input_id",
+            {"input_id": "reader-input-v2"},
+            "reader-input-v2",
+            "reader-input-v1",
+        ),
+        (
+            "split",
+            {"split": "validation"},
+            "validation",
+            "train",
+        ),
+        (
+            "provider_id",
+            {"provider_id": "reader-provider-v2"},
+            "reader-provider-v2",
+            "reader-provider-v1",
+        ),
+    ],
+)
+def test_read_binding_can_ignore_named_identity_mismatch_and_reuse_catalog_hash(
+    tmp_path: Path,
+    ignored_key: str,
+    changes: dict[str, str],
+    expected: str,
+    observed: str,
+) -> None:
+    write = _reader_binding(tmp_path, access=MaterializedViewAccess.WRITE)
+    status = write.produce(
+        ViewMaterializationOptions(fragment_samples=1, write_workers=0),
+        max_new_samples=1,
+    )
+    assert status.completed_samples == 1
+
+    strict = replace(
+        _reader_binding(tmp_path, access=MaterializedViewAccess.READ),
+        **changes,
+    )
+    with pytest.raises(ValueError) as error:
+        strict.open()
+    assert ignored_key in str(error.value)
+    assert f"expected {expected!r}" in str(error.value)
+    assert f"observed {observed!r}" in str(error.value)
+
+    compatible = replace(
+        strict,
+        identity_ignore_keys=frozenset({ignored_key}),
+    )
+    assert compatible.segment_catalog_id() == write.segment_catalog_id()
+    with compatible.open() as dataset:
+        assert len(dataset) == 1
+        assert dataset.sample_id(0) == "reader-source-0"
+        assert dataset.segment_catalog_id() == write.segment_catalog_id()
+
+
+def test_read_binding_reports_all_mismatches_and_can_ignore_multiple_keys(
+    tmp_path: Path,
+) -> None:
+    write = _reader_binding(tmp_path, access=MaterializedViewAccess.WRITE)
+    write.produce(
+        ViewMaterializationOptions(fragment_samples=1, write_workers=0),
+        max_new_samples=1,
+    )
+    strict = replace(
+        _reader_binding(tmp_path, access=MaterializedViewAccess.READ),
+        dataset_id="reader-dataset-v2",
+        input_id="reader-input-v2",
+    )
+
+    with pytest.raises(ValueError) as error:
+        strict.open()
+    message = str(error.value)
+    assert (
+        "dataset_id expected 'reader-dataset-v2', observed 'reader-dataset-v1'"
+        in message
+    )
+    assert "input_id expected 'reader-input-v2', observed 'reader-input-v1'" in message
+
+    compatible = replace(
+        strict,
+        identity_ignore_keys=frozenset({"dataset_id", "input_id"}),
+    )
+    with compatible.open() as dataset:
+        assert len(dataset) == 1
+        assert dataset.segment_catalog_id() == write.segment_catalog_id()
+
+
+def test_read_binding_uses_ready_manifest_identity_for_compatibility_hash(
+    tmp_path: Path,
+) -> None:
+    stored = _reader_binding(tmp_path, access=MaterializedViewAccess.READ)
+    _write_ready_reader_store(stored)
+    compatible = replace(
+        stored,
+        dataset_id="reader-dataset-v2",
+        identity_ignore_keys=frozenset({"dataset_id"}),
+    )
+
+    assert not (Path(stored.output_dir) / CATALOG_FILENAME).exists()
+    assert compatible.segment_catalog_id() == stored.segment_catalog_id()
+    with stored.open() as canonical:
+        expected_universe_id = canonical.universe_id()
+    with compatible.open() as dataset:
+        assert dataset.universe_id() == expected_universe_id
+
+
+def test_compatible_live_reader_waits_for_observed_identity(
+    tmp_path: Path,
+) -> None:
+    write = _reader_binding(tmp_path, access=MaterializedViewAccess.WRITE)
+    compatible = replace(
+        _reader_binding(tmp_path, access=MaterializedViewAccess.READ),
+        dataset_id="reader-dataset-v2",
+        identity_ignore_keys=frozenset({"dataset_id"}),
+    )
+
+    assert compatible.segment_catalog_id() is None
+    dataset = compatible.open_live(poll_interval=0.005)
+    try:
+        assert dataset.segment_catalog_id() is None
+        assert dataset.universe_id() is None
+
+        write.produce(
+            ViewMaterializationOptions(fragment_samples=1, write_workers=0),
+            max_new_samples=1,
+        )
+
+        assert len(dataset) == 1
+        assert dataset.segment_catalog_id() == write.segment_catalog_id()
+        with _reader_binding(
+            tmp_path,
+            access=MaterializedViewAccess.READ,
+        ).open() as canonical:
+            assert dataset.universe_id() == canonical.universe_id()
+    finally:
+        dataset.close()
+
+
+def test_output_contract_identity_remains_strict(
+    tmp_path: Path,
+) -> None:
+    write = _reader_binding(tmp_path, access=MaterializedViewAccess.WRITE)
+    write.produce(
+        ViewMaterializationOptions(fragment_samples=1, write_workers=0),
+        max_new_samples=1,
+    )
+    schema = cast(
+        Schema,
+        {
+            _REF: AudioReq(
+                views=frozenset({AudioView.LONGCAT}),
+                meta=frozenset({AudioMeta.DURATION}),
+            )
+        },
+    )
+    incompatible = replace(
+        _reader_binding(tmp_path, access=MaterializedViewAccess.READ),
+        schema=schema,
+    )
+
+    with pytest.raises(ValueError) as error:
+        incompatible.open()
+    assert "output_id expected" in str(error.value)
+    assert "observed" in str(error.value)
+    with pytest.raises(ValueError, match="unsupported.*output_id"):
+        replace(
+            incompatible,
+            identity_ignore_keys=frozenset({"output_id"}),
+        )
+
+
+def test_segment_store_identity_error_reports_expected_and_observed_fields(
+    tmp_path: Path,
+) -> None:
+    write = _reader_binding(tmp_path, access=MaterializedViewAccess.WRITE)
+    write.produce(
+        ViewMaterializationOptions(fragment_samples=1, write_workers=0),
+        max_new_samples=1,
+    )
+    root = Path(write.output_dir)
+    catalog = cast(dict[str, Any], read_json(root / CATALOG_FILENAME))
+    entries = cast(list[dict[str, Any]], catalog["entries"])
+    manifest_path = root / cast(str, entries[0]["store_path"]) / "dataset.json"
+    manifest = cast(dict[str, Any], read_json(manifest_path))
+    provenance = cast(dict[str, str], manifest["provenance"])
+    provenance["provider_id"] = "reader-provider-v0"
+    write_json(manifest_path, manifest)
+
+    with _reader_binding(
+        tmp_path,
+        access=MaterializedViewAccess.READ,
+    ).open() as dataset:
+        with pytest.raises(ValueError) as error:
+            dataset[0]
+    message = str(error.value)
+    assert "provider_id expected 'reader-provider-v1'" in message
+    assert "observed 'reader-provider-v0'" in message
+
+
+def test_compatible_reader_pickle_preserves_observed_identity_anchor(
+    tmp_path: Path,
+) -> None:
+    write = _reader_binding(tmp_path, access=MaterializedViewAccess.WRITE)
+    write.produce(
+        ViewMaterializationOptions(fragment_samples=1, write_workers=0),
+        max_new_samples=1,
+    )
+    compatible = replace(
+        _reader_binding(tmp_path, access=MaterializedViewAccess.READ),
+        dataset_id="reader-dataset-v2",
+        identity_ignore_keys=frozenset({"dataset_id"}),
+    )
+    dataset = compatible.open()
+    try:
+        expected_catalog_id = dataset.segment_catalog_id()
+        payload = pickle.dumps(dataset)
+        restored = pickle.loads(payload)
+        try:
+            assert restored.segment_catalog_id() == expected_catalog_id
+        finally:
+            restored.close()
+
+        path = Path(write.output_dir) / CATALOG_FILENAME
+        catalog = cast(dict[str, Any], read_json(path))
+        catalog["dataset_id"] = "reader-dataset-v0"
+        write_json(path, catalog)
+        with pytest.raises(ValueError) as error:
+            pickle.loads(payload)
+        message = str(error.value)
+        assert "dataset_id expected 'reader-dataset-v1'" in message
+        assert "observed 'reader-dataset-v0'" in message
+    finally:
+        dataset.close()
+
+
+def test_segment_reader_pickle_migrates_legacy_strict_state(
+    tmp_path: Path,
+) -> None:
+    write = _reader_binding(tmp_path, access=MaterializedViewAccess.WRITE)
+    write.produce(
+        ViewMaterializationOptions(fragment_samples=1, write_workers=0),
+        max_new_samples=1,
+    )
+    dataset = _reader_binding(
+        tmp_path,
+        access=MaterializedViewAccess.READ,
+    ).open()
+    try:
+        state = dataset.__getstate__()
+        state.pop("identity_ignore_keys")
+        state.pop("catalog_identity")
+        restored = FixedSegmentDataset.__new__(FixedSegmentDataset)
+        restored.__setstate__(state)
+        try:
+            assert restored.segment_catalog_id() == write.segment_catalog_id()
+        finally:
+            restored.close()
+    finally:
+        dataset.close()
+
+
+def test_segment_reader_rejects_compatibility_pickle_without_observed_identity(
+    tmp_path: Path,
+) -> None:
+    write = _reader_binding(tmp_path, access=MaterializedViewAccess.WRITE)
+    write.produce(
+        ViewMaterializationOptions(fragment_samples=1, write_workers=0),
+        max_new_samples=1,
+    )
+    dataset = replace(
+        _reader_binding(tmp_path, access=MaterializedViewAccess.READ),
+        dataset_id="reader-dataset-v2",
+        identity_ignore_keys=frozenset({"dataset_id"}),
+    ).open()
+    try:
+        state = dataset.__getstate__()
+        state.pop("catalog_identity")
+        restored = FixedSegmentDataset.__new__(FixedSegmentDataset)
+        with pytest.raises(ValueError, match="missing its observed catalog identity"):
+            restored.__setstate__(state)
+    finally:
+        dataset.close()
 
 
 def _projected_reader_materializer(tmp_path: Path) -> ViewMaterializer:
@@ -564,6 +858,23 @@ def test_binding_requires_explicit_valid_access_and_role_dependencies(
     with pytest.raises(ValueError, match="require provider_factory"):
         MaterializedViewBinding(
             **{**values, "access": MaterializedViewAccess.WRITE},
+        )
+    for key in ("schema", "output_id"):
+        with pytest.raises(ValueError, match="unsupported.*ignore key"):
+            MaterializedViewBinding(
+                **values,
+                identity_ignore_keys=frozenset({key}),
+            )
+    with pytest.raises(TypeError, match="frozenset"):
+        MaterializedViewBinding(
+            **values,
+            identity_ignore_keys=cast(Any, {"dataset_id"}),
+        )
+    with pytest.raises(ValueError, match="write.*cannot ignore"):
+        MaterializedViewBinding(
+            **{**values, "access": MaterializedViewAccess.WRITE},
+            provider_factory=_provider_factory,
+            identity_ignore_keys=frozenset({"dataset_id"}),
         )
 
 

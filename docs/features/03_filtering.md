@@ -114,16 +114,15 @@ selected = decisions.map_selection(
 ```
 
 这条路径不构造 `dataset_factory`，因此不会触发原 source 的 prepare、cache lock 或其他
-副作用；读取只涉及已有 decision catalog、generation 元数据和已有 `.lease` 上的只读共享
-锁。target 必须是与 decision source 按物理位置一对一对齐的 dense prefix。fixed mapping
-冻结打开时的 catalog，超过 decision coverage 的 target 后缀不选中；最后一个 decision
-window 可以只使用其中一部分。live mapping 同时跟随 target 和 decision catalog，尚未覆盖
-的位置保持 unresolved，后续 producer 提交后才追加到可见 index。
+副作用；读取只涉及已有 decision catalog、lineage sidecar、generation 元数据和已有
+`.lease` 上的只读共享锁。target 通过稳定 `sample_id` 与 decision source 关联，可以是
+稀疏子集，也可以使用不同的 dense 顺序。fixed mapping 冻结打开时的 catalog，尚未发布
+decision 的 target ID 不选中；live mapping 同时跟随 target 和 decision catalog，这些 ID
+保持 unresolved，后续 producer 提交后才追加到可见 index。
 
-传入不可变 `spec` 后，reader 还可以复用相同 dataset type、Spec 和 rule identity 下已经
-完整发布的标准 filter generation。新式 decision catalog 存在时始终优先使用它；不存在时，
-完整 generation 作为单个只读 index map 使用。该兼容路径不创建 decision catalog、不迁移
-文件，也不构造 source。
+旧的完整 filter generation 没有持久化 `sample_id` lineage，不能再按 dense position 猜测
+跨 store 对齐关系。source-free mapping 要求先由 `DecisionView.produce()` 非破坏地发布或
+补齐 decision catalog 的 lineage sidecar；原 generation 和 source 都保留不动。
 
 多规则使用 `pipeline.bind(..., source=...).map_selection(universe, follow=...)`，所有 stage
 都映射到同一个完整 target universe 后求交集。绑定后的 pipeline 可直接交给 materialized
@@ -135,8 +134,8 @@ materialized binding 的 `segment_catalog_id()` 可在不打开 store 的情况�
 
 如果 factory 返回上游 `SelectionView`，producer 会解开它并扫描完整 universe；最终
 reader 再把上游 selection 与本规则 selection 有序相交。因此上游 label 不改变本规则
-覆盖范围和 identity。把同一 decisions 映射到物化输出时依赖物化协议保证的一对一顺序，
-不对任意 transform 猜测或重建 lineage。
+覆盖范围和 identity。把同一 decisions 映射到物化输出时使用 source `sample_id`；物化
+输出可以只包含 source 的一部分，也可以重新编号自己的 dense index。
 
 ## 多规则组合
 

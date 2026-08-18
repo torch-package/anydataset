@@ -17,6 +17,7 @@ from ..runtime import Runtime
 from ..permissions import WritePermissions
 from ..types import Role, Schema, View
 from ..types._enum import _StrEnum
+from ._identity import normalize_identity_ignore_keys
 from .config import DEFAULT_MAX_SHARD_BYTES, DEFAULT_MAX_SHARD_SAMPLES
 from .materialize.materializer import (
     MaterializationStatus,
@@ -97,6 +98,7 @@ class _MaterializedBinding:
     access_poll_interval: float = 0.2
     permissions: WritePermissions | None = None
     cache_permissions: WritePermissions | None = None
+    identity_ignore_keys: frozenset[str] = frozenset()
 
     def __post_init__(self) -> None:
         if not isinstance(self.access, MaterializedViewAccess):
@@ -114,6 +116,13 @@ class _MaterializedBinding:
                 )
         elif self.provider_factory is None:
             raise ValueError("write materialization bindings require provider_factory.")
+        if not isinstance(self.identity_ignore_keys, frozenset):
+            raise TypeError("identity_ignore_keys must be a frozenset of strings.")
+        ignored = normalize_identity_ignore_keys(self.identity_ignore_keys)
+        if self.access is MaterializedViewAccess.WRITE and ignored:
+            raise ValueError(
+                "write materialization bindings cannot ignore identity keys."
+            )
         if self.selection_factory is not None and not callable(self.selection_factory):
             raise TypeError(
                 "materialization selection_factory must be callable or None."
@@ -168,6 +177,7 @@ class _MaterializedBinding:
             dataset_id=self.dataset_id,
             permissions=self.permissions,
             cache_permissions=self.cache_permissions,
+            identity_ignore_keys=self.identity_ignore_keys,
             **kwargs,
         )
 

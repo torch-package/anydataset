@@ -362,6 +362,25 @@ def test_branch_production_status_resolves_exact_source_coverage(
     assert production.completed_samples == 0
 
 
+def test_branch_exposes_catalog_identity_without_opening_payloads(
+    tmp_path: Path,
+) -> None:
+    translations = _translations(tmp_path)
+    source = translations.add_source(
+        "mono",
+        _UnsupervisedFactory(("one",)),
+    )
+    source.lang(Lang.EN)
+
+    with patch(
+        "anydataset.translation.MaterializedSampleBinding.segment_catalog_id",
+        return_value="translation-catalog-v1",
+    ) as identify:
+        assert source.branch(Lang.EN).segment_catalog_id() == "translation-catalog-v1"
+
+    identify.assert_called_once_with()
+
+
 def test_later_branch_failure_terminates_an_earlier_blocked_branch(
     tmp_path: Path,
 ) -> None:

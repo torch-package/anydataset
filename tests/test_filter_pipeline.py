@@ -386,6 +386,9 @@ def test_pipeline_forwards_one_bound_contract_to_every_stage(
         def open(self) -> MapStyleABC:
             return self.dataset_factory()
 
+        def open_live(self, **_options: Any) -> MapStyleABC:
+            return self.dataset_factory()
+
     def bind(rule: FilterRule, **kwargs: Any) -> _Decisions:
         calls.append((rule.name, kwargs))
         return _Decisions(kwargs["dataset_factory"])
@@ -393,6 +396,7 @@ def test_pipeline_forwards_one_bound_contract_to_every_stage(
     monkeypatch.setattr(FilterRule, "bind", bind)
     first = FilterRule("pipeline-spy-first", _even_factory)
     second = FilterRule("pipeline-spy-second", _small_factory)
+    source = DecisionSource.dataset(_Rows, catalog_id="pipeline-spy-source")
     bound = (
         FilterPipeline()
         .append(first, labels="accept", metrics=True)
@@ -401,23 +405,37 @@ def test_pipeline_forwards_one_bound_contract_to_every_stage(
             lambda: rows,
             input_id="pipeline-spy-input",
             max_new_samples=7,
+            source=source,
         )
     )
 
     opened = bound.open()
     opened.close()
+    live = bound.open_live()
+    live.close()
 
     assert [name for name, _kwargs in calls] == [
+        "pipeline-spy-first",
+        "pipeline-spy-second",
         "pipeline-spy-first",
         "pipeline-spy-second",
     ]
     assert [kwargs["labels"] for _name, kwargs in calls] == [
         ("accept",),
         ("accept", "review"),
+        ("accept",),
+        ("accept", "review"),
     ]
-    assert [kwargs["metrics"] for _name, kwargs in calls] == [True, False]
+    assert [kwargs["metrics"] for _name, kwargs in calls] == [
+        True,
+        False,
+        True,
+        False,
+    ]
     assert all(
-        kwargs["input_id"] == "pipeline-spy-input" and kwargs["max_new_samples"] == 7
+        kwargs["input_id"] == "pipeline-spy-input"
+        and kwargs["max_new_samples"] == 7
+        and kwargs["source"] is source
         for _name, kwargs in calls
     )
 

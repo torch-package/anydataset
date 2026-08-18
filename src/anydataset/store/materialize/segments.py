@@ -32,7 +32,13 @@ from ...dataset.abc import MapStyleABC
 from ...dataset.universe import SampleIdentity
 from ...permissions import WritePermissions
 from ...types.item import Modality, Role, Sample, Schema, View
-from .._identity import materialized_catalog_id, materialized_universe_id
+from .._identity import (
+    materialized_catalog_id,
+    materialized_identity_error,
+    materialized_identity_mismatches,
+    materialized_universe_id,
+    normalize_identity_ignore_keys,
+)
 from .._lifecycle import ResourceStack
 from ..jsonio import read_json, write_json
 from ..manifest.schema import normalize_provenance
@@ -70,6 +76,14 @@ class SegmentCatalog:
     @property
     def sample_count(self) -> int:
         return 0 if not self.entries else self.entries[-1].stop
+
+
+def _identity_only_catalog(catalog: SegmentCatalog) -> SegmentCatalog:
+    return SegmentCatalog(
+        dataset_id=catalog.dataset_id,
+        split=catalog.split,
+        provenance=normalize_provenance(catalog.provenance),
+    )
 
 
 @dataclass
@@ -154,6 +168,13 @@ class _SegmentStorePool:
             stores = tuple(value.dataset for value in self._stores.values())
             self._stores.clear()
         _close_stores(stores)
+
+    def bind_catalog(self, catalog: SegmentCatalog) -> None:
+        """Use the catalog's observed identity for strict segment validation."""
+
+        self.dataset_id = catalog.dataset_id
+        self.split = catalog.split
+        self.provenance = normalize_provenance(catalog.provenance)
 
     def __getstate__(self) -> dict[str, Any]:
         self._ensure_open()
@@ -272,6 +293,7 @@ class SegmentDataset(MapStyleABC):
         poll_interval: float = 0.1,
         cache_permissions: WritePermissions | None = None,
         follow: bool = True,
+        identity_ignore_keys: Collection[str] = (),
     ) -> None:
         if type(follow) is not bool:
             raise TypeError("segment follow must be a boolean.")
@@ -284,6 +306,10 @@ class SegmentDataset(MapStyleABC):
         self._poll_interval = poll_interval
         self._cache_permissions = cache_permissions
         self._follow = follow
+        self._identity_ignore_keys = normalize_identity_ignore_keys(
+            identity_ignore_keys
+        )
+        self._catalog_identity: SegmentCatalog | None = None
         self._segments: list[DatasetSegment] = []
         self._stops: list[int] = []
         self._sample_count = 0
@@ -314,12 +340,14 @@ class SegmentDataset(MapStyleABC):
             "poll_interval": self._poll_interval,
             "cache_permissions": self._cache_permissions,
             "follow": self._follow,
+            "identity_ignore_keys": self._identity_ignore_keys,
+            "catalog_identity": self._catalog_identity,
             "resources": self._resources,
             "closed": self._closed,
         }
 
     def __setstate__(self, state: object) -> None:
-        expected = {
+        legacy_fields = {
             "root",
             "dataset_id",
             "split",
@@ -332,7 +360,13 @@ class SegmentDataset(MapStyleABC):
             "resources",
             "closed",
         }
-        if not isinstance(state, dict) or set(state) != expected:
+        compatibility_fields = legacy_fields | {"identity_ignore_keys"}
+        current_fields = compatibility_fields | {"catalog_identity"}
+        if not isinstance(state, dict) or frozenset(state) not in {
+            frozenset(legacy_fields),
+            frozenset(compatibility_fields),
+            frozenset(current_fields),
+        }:
             raise TypeError("Invalid SegmentDataset pickle state.")
         resources = state["resources"]
         closed = state["closed"]
@@ -352,6 +386,41 @@ class SegmentDataset(MapStyleABC):
         self._poll_interval = state["poll_interval"]
         self._cache_permissions = state["cache_permissions"]
         self._follow = follow
+        self._identity_ignore_keys = normalize_identity_ignore_keys(
+            state.get("identity_ignore_keys", ())
+        )
+        if "catalog_identity" not in state and self._identity_ignore_keys:
+            raise ValueError(
+                "SegmentDataset compatibility pickle is missing its observed "
+                "catalog identity; reopen the reader."
+            )
+        catalog_identity = state.get("catalog_identity")
+        if catalog_identity is not None and not isinstance(
+            catalog_identity,
+            SegmentCatalog,
+        ):
+            raise TypeError(
+                "SegmentDataset pickle catalog_identity must be SegmentCatalog or None."
+            )
+        if catalog_identity is not None:
+            mismatches = materialized_identity_mismatches(
+                expected_dataset_id=self._dataset_id,
+                observed_dataset_id=catalog_identity.dataset_id,
+                expected_split=self._split,
+                observed_split=catalog_identity.split,
+                expected_provenance=self._provenance,
+                observed_provenance=catalog_identity.provenance,
+                ignore_keys=self._identity_ignore_keys,
+            )
+            if mismatches:
+                raise ValueError(
+                    materialized_identity_error(
+                        "SegmentDataset pickle catalog",
+                        mismatches,
+                    )
+                )
+            catalog_identity = _identity_only_catalog(catalog_identity)
+        self._catalog_identity = catalog_identity
         self._segments = []
         self._stops = []
         self._sample_count = 0
@@ -361,10 +430,15 @@ class SegmentDataset(MapStyleABC):
         self._resources = resources
         self._pid = os.getpid()
         self._lock = Lock()
+        pool_identity = self._catalog_identity
         self._pool = _SegmentStorePool(
-            dataset_id=self._dataset_id,
-            split=self._split,
-            provenance=self._provenance,
+            dataset_id=(
+                self._dataset_id if pool_identity is None else pool_identity.dataset_id
+            ),
+            split=self._split if pool_identity is None else pool_identity.split,
+            provenance=(
+                self._provenance if pool_identity is None else pool_identity.provenance
+            ),
             views=self._views,
             cache_permissions=self._cache_permissions,
         )
@@ -396,11 +470,30 @@ class SegmentDataset(MapStyleABC):
                 split=self._split,
                 provenance=self._provenance,
                 missing_ok=True,
+                identity_ignore_keys=self._identity_ignore_keys,
             )
             if catalog is None:
                 if not self._follow:
                     self._sealed = True
                 return
+            if self._catalog_identity is not None:
+                mismatches = materialized_identity_mismatches(
+                    expected_dataset_id=self._catalog_identity.dataset_id,
+                    observed_dataset_id=catalog.dataset_id,
+                    expected_split=self._catalog_identity.split,
+                    observed_split=catalog.split,
+                    expected_provenance=self._catalog_identity.provenance,
+                    observed_provenance=catalog.provenance,
+                )
+                if mismatches:
+                    raise ValueError(
+                        materialized_identity_error(
+                            "Materialization catalog",
+                            mismatches,
+                        )
+                    )
+            self._catalog_identity = _identity_only_catalog(catalog)
+            self._pool.bind_catalog(catalog)
             loaded = len(self._segments)
             for entry in catalog.entries[loaded:]:
                 if entry.start != self._sample_count:
@@ -575,20 +668,27 @@ class SegmentDataset(MapStyleABC):
     def universe_id(self) -> str | None:
         self._ensure_open()
         self._refresh()
+        identity = self._catalog_identity
+        if identity is None and self._identity_ignore_keys:
+            return None
         return materialized_universe_id(
-            self._dataset_id,
-            self._split,
-            self._provenance,
+            self._dataset_id if identity is None else identity.dataset_id,
+            self._split if identity is None else identity.split,
+            self._provenance if identity is None else identity.provenance,
             self._sample_count,
             self._views,
         )
 
     def segment_catalog_id(self) -> str | None:
         self._ensure_open()
+        self._refresh()
+        identity = self._catalog_identity
+        if identity is None and self._identity_ignore_keys:
+            return None
         return materialized_catalog_id(
-            self._dataset_id,
-            self._split,
-            self._provenance,
+            self._dataset_id if identity is None else identity.dataset_id,
+            self._split if identity is None else identity.split,
+            self._provenance if identity is None else identity.provenance,
             self._views,
         )
 
@@ -816,6 +916,7 @@ def open_live_segmented_dataset(
     timeout: float | None = None,
     poll_interval: float = 0.1,
     cache_permissions: WritePermissions | None = None,
+    identity_ignore_keys: Collection[str] = (),
 ) -> LiveSegmentDataset:
     """Open a growing materialized prefix backed by the append-only catalog."""
 
@@ -828,6 +929,7 @@ def open_live_segmented_dataset(
         timeout=timeout,
         poll_interval=poll_interval,
         cache_permissions=cache_permissions,
+        identity_ignore_keys=identity_ignore_keys,
         follow=True,
     )
 
@@ -840,6 +942,7 @@ def open_segmented_dataset(
     provenance: Mapping[str, str],
     schema: Schema,
     cache_permissions: WritePermissions | None = None,
+    identity_ignore_keys: Collection[str] = (),
 ) -> FixedSegmentDataset:
     return _open_segmented_dataset(
         root=root,
@@ -848,6 +951,7 @@ def open_segmented_dataset(
         provenance=provenance,
         schema=schema,
         cache_permissions=cache_permissions,
+        identity_ignore_keys=identity_ignore_keys,
         follow=False,
     )
 
@@ -860,6 +964,7 @@ def _open_segmented_dataset(
     provenance: Mapping[str, str],
     schema: Schema,
     cache_permissions: WritePermissions | None,
+    identity_ignore_keys: Collection[str],
     follow: bool,
     timeout: float | None = None,
     poll_interval: float = 0.1,
@@ -884,6 +989,7 @@ def _open_segmented_dataset(
         timeout=timeout,
         poll_interval=poll_interval,
         cache_permissions=cache_permissions,
+        identity_ignore_keys=identity_ignore_keys,
         follow=follow,
     )
 
@@ -895,6 +1001,7 @@ def load_catalog(
     split: str | None,
     provenance: Mapping[str, str],
     missing_ok: bool = False,
+    identity_ignore_keys: Collection[str] = (),
 ) -> SegmentCatalog | None:
     path = Path(root).expanduser() / CATALOG_FILENAME
     if not path.is_file():
@@ -902,12 +1009,19 @@ def load_catalog(
             return None
         raise FileNotFoundError(path)
     catalog = _catalog_from_dict(read_json(path))
-    if catalog.dataset_id != dataset_id:
-        raise ValueError("Materialization catalog dataset_id does not match.")
-    if catalog.split != split:
-        raise ValueError("Materialization catalog split does not match.")
-    if dict(catalog.provenance) != normalize_provenance(provenance):
-        raise ValueError("Materialization catalog provenance does not match.")
+    mismatches = materialized_identity_mismatches(
+        expected_dataset_id=dataset_id,
+        observed_dataset_id=catalog.dataset_id,
+        expected_split=split,
+        observed_split=catalog.split,
+        expected_provenance=normalize_provenance(provenance),
+        observed_provenance=catalog.provenance,
+        ignore_keys=identity_ignore_keys,
+    )
+    if mismatches:
+        raise ValueError(
+            materialized_identity_error("Materialization catalog", mismatches)
+        )
     return catalog
 
 
@@ -1008,10 +1122,16 @@ def _validate_segment_store(
     )
     manifest = dataset.manifest
     try:
-        if manifest.dataset_id != dataset_id or manifest.split != split:
-            raise ValueError("Segment store identity does not match its catalog.")
-        if dict(manifest.provenance) != normalize_provenance(provenance):
-            raise ValueError("Segment store provenance does not match its catalog.")
+        mismatches = materialized_identity_mismatches(
+            expected_dataset_id=dataset_id,
+            observed_dataset_id=manifest.dataset_id,
+            expected_split=split,
+            observed_split=manifest.split,
+            expected_provenance=normalize_provenance(provenance),
+            observed_provenance=manifest.provenance,
+        )
+        if mismatches:
+            raise ValueError(materialized_identity_error("Segment store", mismatches))
         if len(dataset) != sample_count:
             raise ValueError("Segment store sample_count does not match its catalog.")
         return dataset

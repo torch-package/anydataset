@@ -200,6 +200,7 @@ class BoundFilterPipeline:
                     input_id=self.input_id,
                     metrics=stage.metrics,
                     max_new_samples=self.max_new_samples,
+                    source=self.source,
                 ).open()
             return dataset
         except BaseException:
@@ -225,6 +226,7 @@ class BoundFilterPipeline:
                     input_id=self.input_id,
                     metrics=stage.metrics,
                     max_new_samples=self.max_new_samples,
+                    source=self.source,
                 ).open_live(
                     timeout=timeout,
                     poll_interval=poll_interval,
