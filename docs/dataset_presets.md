@@ -62,6 +62,27 @@ from anydataset.presets import CVSST
 target = CVSST(split="train", source_lang="zh")
 ```
 
+## Emilia
+
+`Emilia` maps the `amphion/Emilia-Dataset` speech rows to one canonical
+default-role audio/text sample. The decoded `mp3` field becomes
+`AudioView.WAVEFORM`; nested `json` metadata supplies the transcript,
+canonical language, speaker id, and source duration. The dataset publishes
+English, Chinese, German, French, Japanese, and Korean rows. Its default
+physical split is `train`; language and edition selection are physical shard
+options rather than canonical sample fields. The official repository is gated
+and very large, so the preset keeps the map-style `Source.HF` contract and does
+not enable `streaming=True`.
+
+```python
+from anydataset.presets import Emilia
+
+train = Emilia(split="train")
+
+# Restrict the physical download to German shards from the original edition.
+german = Emilia(language="de", subset="emilia")
+```
+
 ## UniST
 
 `UniST` is a codec-token dataset rather than a waveform dataset. Its samples

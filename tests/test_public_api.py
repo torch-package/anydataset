@@ -160,6 +160,7 @@ def test_presets_public_api_boundary() -> None:
             "CommonVoice",
             "CoVoST2",
             "CVSST",
+            "Emilia",
             "ESC50",
             "FSD50K",
             "Fleurs",

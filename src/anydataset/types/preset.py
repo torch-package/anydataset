@@ -13,6 +13,7 @@ class Preset(_StrEnum):
     MNIST = auto()
     CIFAR10 = auto()
     CVSS_T = auto()
+    EMILIA = auto()
     COVOST2 = auto()
     FLEURS = auto()
     LIBRISPEECH_ASR = auto()

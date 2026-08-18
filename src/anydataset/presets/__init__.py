@@ -9,6 +9,7 @@ if TYPE_CHECKING:
     from .common_voice import CommonVoice as CommonVoice
     from .covost2 import CoVoST2 as CoVoST2
     from .cvss_t import CVSST as CVSST
+    from .emilia import Emilia as Emilia
     from .esc50 import ESC50 as ESC50
     from .fleurs import Fleurs as Fleurs
     from .fsd50k import FSD50K as FSD50K
@@ -24,6 +25,7 @@ __all__ = [
     "CommonVoice",
     "CoVoST2",
     "CVSST",
+    "Emilia",
     "ESC50",
     "FSD50K",
     "Fleurs",
