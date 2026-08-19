@@ -51,7 +51,7 @@ train = FilterRule("quality-v2", quality_factory).apply(
 
 ## 显式生成与读取
 
-需要增量生产、状态、重新选 label、metrics 或 live reader 时保留 `DecisionView`：
+需要增量生产、后台生产、状态、重新选 label、metrics 或 live reader 时保留 `DecisionView`：
 
 ```python
 decisions = FilterRule("quality-v2", quality_factory).bind(
@@ -62,11 +62,10 @@ decisions = FilterRule("quality-v2", quality_factory).bind(
 
 status = decisions.status()
 while status.completed_samples < status.total_samples:
-    status = decisions.produce(
-        device="cpu",
-        batch_size=256,
-        num_workers=2,
+    handle = decisions.start(
+        device="cpu", batch_size=256, num_workers=2
     )
+    status = handle.wait(timeout=3600)
 
 print(status.counts)
 with decisions.open() as train:
@@ -75,7 +74,8 @@ with decisions.select("review").open() as review:
     first_review = review[0]
 ```
 
-一次 `produce()` 最多发布下一个缺失 window。`DecisionStatus` 的三个字段来自同一个
+同步 workflow 可以把 `start()` / `wait()` 两行替换成参数相同的
+`produce()`。一次有界调用最多发布下一个缺失 window。`DecisionStatus` 的三个字段来自同一个
 catalog snapshot：
 
 - `total_samples`：本次观察到的 universe 长度；
@@ -160,7 +160,8 @@ with pipeline.open(
 输入。`metrics` 是 stage 的 decision-catalog 属性，必须与生产该 stage 时的绑定值一致；
 `input_id` 和 `max_new_samples` 是整个 pipeline 的共享 catalog contract，也必须与生产时一致。
 这些参数只用于读取已发布 decisions，`FilterPipeline.open()` 不会调用 predicate 或生产缺失
-的 decisions。需要生产时分别保留各 stage 的 `DecisionView`，按相同 contract 调用 `produce()`。
+的 decisions。需要生产时分别保留各 stage 的 `DecisionView`，按相同 contract 调用
+`produce()` 或 `start()`。
 pipeline 的最终交集成为下游物化输入时，使用 `BoundFilterPipeline.selection_id`；它按 stage
 顺序稳定折叠每条 rule identity 与 labels，workspace 不需要读取私有 stage 字段自行拼接。
 

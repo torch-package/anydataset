@@ -16,7 +16,7 @@ store manifest/part/payload helper 和 provider wire protocol 都是内部实现
 | 接入模型变换 | `anydataset.provider` | provider protocol、内置 tokenizer/TTS/translation provider |
 | 把 provider 放到独立进程 | `anydataset.provider_service` | server 与 remote client factory |
 | 构造通用质量规则 | `anydataset.quality` | text、translation、speech rule builder |
-| 固化当前可见设备 | `anydataset.runtime` | `resolve_devices` |
+| 固化当前可见设备与后台 producer 生命周期 | `anydataset.runtime` | `resolve_devices`、`ProducerHandle`、`ProducerStatus` |
 
 ## `anydataset`
 
@@ -136,12 +136,15 @@ service，不直接依赖私有 wire message。
 ## `anydataset.runtime`
 
 ```python
-from anydataset.runtime import resolve_devices
+from anydataset.runtime import ProducerHandle, ProducerStatus, resolve_devices
 
 devices = resolve_devices("auto")
 ```
 
-它只把当前进程可见设备解析为稳定名称，不占卡、不启动 worker，也不加载模型。
+`resolve_devices()` 只把当前进程可见设备解析为稳定名称，不占卡、不启动 worker，也不加载模型。
+物化 binding 与 `DecisionView` 的 `start()` 返回 `ProducerHandle`；调用方通过
+`ProducerStatus` 查询进程状态，通过 `wait()`、`cancel()` 和 `close()` 管理一次
+有界生产。多阶段依赖和持续 follower 仍由上层 workflow 编排。
 
 完整稳定性清单见 [`public_api.md`](public_api.md)；dataset、materialization 和 filter 的生命周期
 分别见 [`features/01_dataset_dataloader.md`](features/01_dataset_dataloader.md)、

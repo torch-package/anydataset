@@ -332,7 +332,17 @@ def test_quality_public_api_boundary() -> None:
 def test_runtime_public_api_boundary() -> None:
     _assert_public_all(
         runtime,
-        ["AutoStartMethod", "Devices", "Runtime", "resolve_devices"],
+        [
+            "AutoStartMethod",
+            "Devices",
+            "ProducerCancelled",
+            "ProducerError",
+            "ProducerHandle",
+            "ProducerPhase",
+            "ProducerStatus",
+            "Runtime",
+            "resolve_devices",
+        ],
     )
 
 

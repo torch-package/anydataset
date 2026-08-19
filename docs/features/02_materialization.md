@@ -485,14 +485,15 @@ provider 和设备状态；materializer 进程只读 dataset、组 batch、通�
 
 ```text
                 物化 binding                 过滤 DecisionView
-生产            produce()                     produce()
+生产            produce() / start()           produce() / start()
 固定读取        open()                        open()
 增长读取        open_live()                   open_live()
 状态            status()                      status()
 标签选择        —                             select()
 ```
 
-生产侧两侧对称：`produce()` 是唯一生产入口，追加不可变提交段。读取侧 `open()` 固定前缀，
+生产侧两侧对称：`produce()` 是同步生产入口，`start()` 是同一有界调用的后台入口；
+两者都只追加不可变提交段。读取侧 `open()` 固定前缀，
 `open_live()` 观察增长；`open()`/`open_live()` 都绝不构造 provider、绝不获得 producer
 lease。**方法名语义全局统一**：`open()` 表示固定视图、`open_live()` 表示增长视图，不因类
 而异（见[模块三](03_filtering.md#一边生成一边读取)）。
@@ -500,7 +501,7 @@ lease。**方法名语义全局统一**：`open()` 表示固定视图、`open_li
 复用这些入口时，`MaterializedViewBinding` 要求顶层显式声明
 `access=MaterializedViewAccess.READ` 或 `WRITE`。READ binding 不配置 provider，允许
 `open()` / `open_live()` / `status()`；WRITE binding 必须配置 provider，允许
-`produce()` / `status()`。访问权限与固定/增长可见性正交，错误角色在入口直接抛出。
+`produce()` / `start()` / `status()`。访问权限与固定/增长可见性正交，错误角色在入口直接抛出。
 READ 入口直接检查已发布状态，不创建 access lock 或父目录，因此可从只读文件系统消费；
 WRITE lease 对其他 WRITE 排他，但不阻塞 `open_live()` 与 producer 并行。实际 producer
 唯一性仍由 `<root>/.producer.lock` 保证。
@@ -532,7 +533,7 @@ universe，返回非阻塞动态读取视图。该参数只影响 reader，不�
 
 ### 生产方与读取方隔离
 
-WRITE binding 的 `produce()`/`write()` 是生产入口；READ binding 的
+WRITE binding 的 `produce()`/`start()`/`write()` 是生产入口；READ binding 的
 `open()`/`open_live()` 是只读消费入口。
 物理输出 root 是两者的协调地址。配置相同 root 和兼容逻辑 identity 的入口观察到同一
 已提交对象；它们不通过 provider 实例、进程本地状态、设备策略或调用方可见的 update
@@ -542,15 +543,17 @@ check 协调。
 
 | | 生产方 | 读取方 |
 | --- | --- | --- |
-| 入口 | `produce()` | `open()` / `open_live()` |
+| 入口 | `produce()` / `start()` | `open()` / `open_live()` |
 | 需要的参数 | `device`、`provider_factory`、`max_new_samples`；写入侧 `batch_size`、`num_workers`、`write_workers`、`fragment_samples` 等 | **无**（只轮询已提交 catalog，不持有 GPU、模型或批量配置） |
 | 典型运行环境 | 独立 producer job / 后台进程 | 训练进程 / 评估进程 |
 
 读取入口 `open()`/`open_live()` 绝不构造 provider、绝不获得 producer lease，也不接受
 device 或批量参数——这正是隔离的意义：读取进程不持有模型和设备状态，生产配置变化
-不影响读取。生产参数在每次 `produce()` 调用显式传入（或由生产 job 脚本固定），生产
-循环由生产方显式控制（可以每轮只发布一个窗口、按预算停止）；库不提供把生产与读取
-耦合的自动编排。启用 `costs` / `max_batch_memory` 时，可用 `cost_name` 给这个不透明
+不影响读取。生产参数在每次 `produce()` 或 `start()` 调用显式传入
+（或由生产 job 脚本固定），生产
+循环由生产方显式控制（可以每轮只发布一个窗口、按预算停止）；`start()` 返回
+`ProducerHandle`，支持 `status()`、`wait(timeout=...)`、`cancel()` 和 `close()`，
+但不自动编排多个业务阶段。启用 `costs` / `max_batch_memory` 时，可用 `cost_name` 给这个不透明
 planner 单位命名，并通过 `CostBatching` 配置 aggregation、planning window、padding bound
 和最老样本策略；materializer 仍拥有 sampler、collate、distributed tail 和 index resume
 不变量。物化报告会记录实际 plan 的成本、配置和预算利用率，但不会把任务特有的

@@ -4,9 +4,11 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
+from functools import partial
 from types import MappingProxyType
 from typing import cast
 
+from .._runtime.producer import start_producer
 from .._runtime.devices import Devices
 from .._io.permissions import use_permissions, validate_permissions
 from ..dataset.abc import LiveMapStyleABC, MapStyleABC
@@ -17,7 +19,7 @@ from ..dataset.view import (
     _LiveSelectionView,
     live_selection,
 )
-from ..runtime import Runtime
+from ..runtime import ProducerHandle, Runtime
 from ..permissions import WritePermissions
 from ..types import Spec
 from ._catalog import (
@@ -66,6 +68,14 @@ class DecisionStatus:
     total_samples: int
     completed_samples: int
     counts: Mapping[str, int]
+
+    def __reduce__(self) -> tuple[object, tuple[object, ...]]:
+        """Preserve the immutable counts mapping across producer processes."""
+
+        return (
+            _restore_decision_status,
+            (self.total_samples, self.completed_samples, dict(self.counts)),
+        )
 
 
 @dataclass(frozen=True)
@@ -337,6 +347,40 @@ class DecisionView:
                 worker_timeout=worker_timeout,
                 runtime=runtime,
             )
+
+    def start(
+        self,
+        *,
+        device: Devices = "auto",
+        batch_size: int = 1,
+        num_workers: int = 0,
+        prefetch_factor: int | None = None,
+        commit_samples: int = 100_000,
+        max_shard_samples: int | None = 1_000_000,
+        write_workers: int = 1,
+        write_prefetch: int | None = None,
+        worker_timeout: float | None = None,
+        runtime: Runtime = _DEFAULT_RUNTIME,
+    ) -> ProducerHandle[DecisionStatus]:
+        """Start one bounded decision publication in a background process."""
+
+        return start_producer(
+            partial(
+                self.produce,
+                device=device,
+                batch_size=batch_size,
+                num_workers=num_workers,
+                prefetch_factor=prefetch_factor,
+                commit_samples=commit_samples,
+                max_shard_samples=max_shard_samples,
+                write_workers=write_workers,
+                write_prefetch=write_prefetch,
+                worker_timeout=worker_timeout,
+                runtime=runtime,
+            ),
+            start_method=runtime.process_start_method,
+            label="filter",
+        )
 
     def _produce(
         self,
@@ -815,6 +859,18 @@ def _decision_status(
         total_samples=total_samples,
         completed_samples=completed_samples,
         counts=MappingProxyType(dict(sorted(counts.items()))),
+    )
+
+
+def _restore_decision_status(
+    total_samples: int,
+    completed_samples: int,
+    counts: Mapping[str, int],
+) -> DecisionStatus:
+    return DecisionStatus(
+        total_samples=total_samples,
+        completed_samples=completed_samples,
+        counts=MappingProxyType(dict(counts)),
     )
 
 

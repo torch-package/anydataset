@@ -11,6 +11,13 @@ from typing import Literal, Union
 
 from ._runtime.devices import Devices, resolve_devices
 from ._runtime.parallel import StartMethod, validate_start_method
+from ._runtime.producer import (
+    ProducerCancelled,
+    ProducerError,
+    ProducerHandle,
+    ProducerPhase,
+    ProducerStatus,
+)
 
 AutoStartMethod = Union[StartMethod, Literal["auto"]]
 
@@ -56,4 +63,14 @@ class Runtime:
         return "spawn" if value == "auto" else value
 
 
-__all__ = ["AutoStartMethod", "Devices", "Runtime", "resolve_devices"]
+__all__ = [
+    "AutoStartMethod",
+    "Devices",
+    "ProducerCancelled",
+    "ProducerError",
+    "ProducerHandle",
+    "ProducerPhase",
+    "ProducerStatus",
+    "Runtime",
+    "resolve_devices",
+]

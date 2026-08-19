@@ -884,6 +884,8 @@ def test_binding_rejects_operations_outside_access_role(tmp_path: Path) -> None:
 
     with pytest.raises(PermissionError, match="requires 'write' access"):
         read.produce()
+    with pytest.raises(PermissionError, match="requires 'write' access"):
+        read.start()
     with pytest.raises(PermissionError, match="requires 'read' access"):
         write.open()
     with pytest.raises(PermissionError, match="requires 'read' access"):
@@ -919,6 +921,8 @@ def test_all_binding_modes_enforce_access_roles(
 
     with pytest.raises(PermissionError, match="requires 'write' access"):
         read.produce()
+    with pytest.raises(PermissionError, match="requires 'write' access"):
+        read.start()
     with pytest.raises(PermissionError, match="requires 'read' access"):
         write.open()
 
@@ -1228,6 +1232,25 @@ def test_provider_failure_releases_write_lease(tmp_path: Path) -> None:
         )
 
     _assert_write_lease_released(Path(binding.output_dir))
+
+
+def test_write_binding_starts_background_producer(tmp_path: Path) -> None:
+    binding = _reader_binding(
+        tmp_path,
+        access=MaterializedViewAccess.WRITE,
+    )
+
+    handle = binding.start(
+        ViewMaterializationOptions(fragment_samples=1, write_workers=0),
+        max_new_samples=1,
+    )
+    try:
+        status = handle.wait(timeout=30.0)
+    finally:
+        handle.close()
+
+    assert status.completed_samples == 1
+    assert binding.status().completed_samples == 1
 
 
 def test_missing_read_status_does_not_create_parent_directory(tmp_path: Path) -> None:
