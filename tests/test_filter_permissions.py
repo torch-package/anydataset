@@ -256,4 +256,10 @@ def _assert_tree_modes(
         if path.is_symlink():
             continue
         requested = permissions.directory if path.is_dir() else permissions.file
-        assert stat.S_IMODE(path.stat().st_mode) == requested & ~umask, path
+        decisions = root / "decisions"
+        expected = (
+            requested
+            if path == decisions or decisions in path.parents
+            else requested & ~umask
+        )
+        assert stat.S_IMODE(path.stat().st_mode) == expected, path

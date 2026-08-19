@@ -265,6 +265,40 @@ def scan_payload_groups(
     return _group_runs(runs)
 
 
+def prefix_payload_groups(
+    groups: PayloadGroups,
+    sample_count: int,
+) -> PayloadGroups:
+    """Restrict complete payload groups to the dense sample prefix."""
+
+    if isinstance(sample_count, bool) or not isinstance(sample_count, int):
+        raise TypeError("sample_count must be an integer.")
+    if sample_count < 0:
+        raise ValueError("sample_count must be non-negative.")
+    if sample_count == 0:
+        return ()
+
+    clipped_buckets: list[tuple[PayloadGroup, ...]] = []
+    for bucket in groups:
+        clipped: list[PayloadGroup] = []
+        for group in bucket:
+            if group.start >= sample_count:
+                continue
+            count = min(
+                group.count,
+                (sample_count - group.start - 1) // group.step + 1,
+            )
+            if count > 0:
+                clipped.append(PayloadGroup(group.start, group.step, count))
+        if clipped:
+            clipped_buckets.append(tuple(clipped))
+
+    result = tuple(clipped_buckets)
+    if not _covers_dense_indexes(result, sample_count):
+        raise ValueError("payload groups do not cover the requested sample prefix.")
+    return result
+
+
 def ordered_payload_groups(groups: PayloadGroups) -> Iterator[range]:
     heap: list[tuple[int, int, Iterator[int]]] = []
     for bucket_index, bucket in enumerate(groups):

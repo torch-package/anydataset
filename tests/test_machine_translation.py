@@ -288,7 +288,7 @@ def test_branch_fixed_read_maps_decisions_without_opening_source(
         input_id=input_id,
         max_new_samples=2,
     )
-    status = decisions.produce(device="cpu", write_workers=0)
+    status = decisions.produce(device="cpu", num_workers=0, write_workers=0)
     assert status.completed_samples == status.total_samples == 2
 
     selection = (
@@ -304,7 +304,7 @@ def test_branch_fixed_read_maps_decisions_without_opening_source(
             ),
         )
     )
-    translations = _translations(tmp_path)
+    translations = _translations(tmp_path, num_workers=0)
     source = translations.add_source("wmt19", factory)
     source.lang(
         Lang.EN,
@@ -482,7 +482,12 @@ def test_branch_passes_named_cost_and_work_metrics_to_binding_options(
     tmp_path: Path,
 ) -> None:
     batching = CostBatching(oldest_pending_policy="include")
-    translations = _translations(tmp_path, cost_batching=batching)
+    translations = _translations(
+        tmp_path,
+        cost_batching=batching,
+        shuffle=False,
+        seed=17,
+    )
     source = translations.add_source(
         "mono",
         _UnsupervisedFactory(("你好",)),
@@ -508,6 +513,26 @@ def test_branch_passes_named_cost_and_work_metrics_to_binding_options(
     assert kwargs["cost_name"] == "prompt_tokens"
     assert kwargs["cost_batching"] is batching
     assert tuple(kwargs["work_metrics"]) == ("target_text_units",)
+    assert kwargs["shuffle"] is False
+    assert kwargs["seed"] == 17
+
+
+def test_machine_translation_defaults_to_deterministic_source_shuffle(
+    tmp_path: Path,
+) -> None:
+    translations = _translations(tmp_path)
+    source = translations.add_source(
+        "mono",
+        _UnsupervisedFactory(("你好",)),
+    )
+    source.lang(Lang.EN)
+
+    options = source.branch(Lang.EN)._options()
+
+    assert options.shuffle is True
+    assert options.seed == 0
+    assert options.num_workers == 2
+    assert options.prefetch_factor == 4
 
 
 def test_collection_and_branch_propagate_write_permissions(tmp_path: Path) -> None:
@@ -542,9 +567,9 @@ def test_collection_and_branch_propagate_write_permissions(tmp_path: Path) -> No
 
         assert binding.call_args.kwargs["permissions"] is permissions
         assert binding.call_args.kwargs["cache_permissions"] is cache_permissions
-        assert stat.S_IMODE(output.stat().st_mode) == permissions.directory & ~umask
+        assert stat.S_IMODE(output.stat().st_mode) == permissions.directory
         for path in (output / ".sources.lock", output / "sources.json"):
-            assert stat.S_IMODE(path.stat().st_mode) == permissions.file & ~umask
+            assert stat.S_IMODE(path.stat().st_mode) == permissions.file
     finally:
         os.umask(previous_umask)
 
@@ -765,7 +790,10 @@ def _translations(
     *,
     batch_size: int = 1,
     cost_batching: CostBatching | None = None,
+    shuffle: bool = True,
+    seed: int = 0,
     fragment_samples: int | None = None,
+    num_workers: int = 2,
 ):
     return machine_translation(
         output_dir=tmp_path / "translations",
@@ -774,7 +802,10 @@ def _translations(
         provider_id="translator-v1",
         batch_size=batch_size,
         cost_batching=cost_batching,
+        shuffle=shuffle,
+        seed=seed,
         fragment_samples=fragment_samples,
+        num_workers=num_workers,
         write_workers=0,
     )
 

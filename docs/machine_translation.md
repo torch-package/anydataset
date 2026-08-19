@@ -67,6 +67,8 @@ translations = machine_translation(
     provider_id="qwen-translation-v3",
     batch_size=32,
     cost_batching=CostBatching(oldest_pending_policy="include"),
+    shuffle=True,
+    seed=0,
     fragment_samples=1024,
     permissions=WritePermissions(file=0o640, directory=0o750),
     cache_permissions=WritePermissions(file=0o600, directory=0o700),
@@ -174,8 +176,10 @@ Role projection delegates source `sample_id`, `global_index`, `cost_row`, and
 dataset-owned shuffle ordering. `costs` receives the lightweight
 `cost_row(index)` value. `max_batch_memory` controls the cost budget and the
 collection's `batch_size` remains the maximum number of samples per provider
-call. Resume and fragment publication continue to use global source indexes even
-when cost planning changes batch composition.
+call. `machine_translation()` passes `shuffle` and `seed` to every branch
+materializer; the defaults ask each source for its deterministic seed-0 shuffle
+plan, while `shuffle=False` keeps source order. Resume and fragment publication
+continue to use global source indexes even when planning changes batch composition.
 `cost_name` labels the planner unit in reports. `work_metrics` optionally maps
 caller-owned output counters (for example, tokenizer-backed target tokens) to
 names; the materializer aggregates those units and reports unit throughput
@@ -200,9 +204,10 @@ enables anydataset-owned persistent validation markers. `AudioView.FILE`
 extraction and its cache locks occur only when a caller selects
 `file_mode="path"`; the store default is in-memory `FileBytes`.
 Both values reach branch worker processes. `None` leaves creation modes to the
-operation's default requested modes; an explicit `WritePermissions` supplies
-the requested modes to creation syscalls. Effective modes remain subject to the
-process `umask`, default ACLs, and filesystem semantics, and existing paths are
+operation's default requested modes and `umask` behavior. An explicit
+`WritePermissions` applies the exact mode to the collection/source catalogs and
+their locks; staging, fragments, and published stores retain ordinary creation
+semantics under `umask`, default ACLs, and filesystem rules. Existing paths are
 not chmodded. Reusing a branch's materializer resume state requires the same
 requested `permissions` value that created it. Resume state does not track
 `umask`; keep the launcher `umask` stable when effective modes must be uniform.

@@ -756,13 +756,21 @@ def test_binding_constructs_without_opening_dependencies(
     assert binding.output_dir == tmp_path / "tokens"
     assert binding.staging_dir == tmp_path / "staging"
     assert binding.provider_id == "binding-provider-v1"
+    assert binding._materializer().shuffle is False
+
+
+def test_materialization_options_double_reader_capacity() -> None:
+    options = ViewMaterializationOptions()
+
+    assert options.num_workers == 2
+    assert options.prefetch_factor == 4
 
 
 @pytest.mark.parametrize(
     "binding_type",
     [MaterializedViewBinding, MaterializedSampleBinding, MaterializedModalityBinding],
 )
-def test_all_bindings_propagate_permissions(
+def test_all_bindings_propagate_permissions_and_execution_options(
     tmp_path: Path,
     binding_type: type[MaterializedViewBinding],
 ) -> None:
@@ -781,8 +789,14 @@ def test_all_bindings_propagate_permissions(
         permissions=permissions,
     )
 
+    materializer = binding._materializer(
+        ViewMaterializationOptions(shuffle=False, seed=23)
+    )
+
     assert binding.permissions == permissions
-    assert binding._materializer().permissions == permissions
+    assert materializer.permissions == permissions
+    assert materializer.shuffle is False
+    assert materializer.seed == 23
 
 
 def test_binding_access_lease_uses_permissions(tmp_path: Path) -> None:

@@ -65,6 +65,8 @@ class WorkerConfig:
     max_batch_memory: int | None
     cost_batching: CostBatching
     work_metrics: Mapping[str, Callable[[Any], int | float]]
+    shuffle: bool
+    seed: int
     fragment_samples: int
     num_workers: int
     prefetch_factor: int | None
@@ -249,6 +251,8 @@ def _materialize_worker(
                         config.shard_id,
                     ),
                     "fragment_samples": config.fragment_samples,
+                    "shuffle": config.shuffle,
+                    "seed": config.seed,
                     "write_workers": config.write_workers,
                     "write_prefetch": config.write_prefetch,
                 }

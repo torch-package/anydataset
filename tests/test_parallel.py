@@ -4,19 +4,23 @@ import os
 import pickle
 import multiprocessing
 import unittest
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from unittest import mock
 
 from anydataset._runtime.parallel import (
+    CostAwareSampleIndexDataset,
     DeviceWorker,
     GlobalIndexSampler,
     MapStyleSampleIndexDataset,
     SelectedIndexSampler,
+    SourceIndexSampler,
     cuda_worker_visibility,
+    cost_aware_sample_index_loader,
     isolated_worker_device,
     iter_shard,
     map_style_sample_index_loader,
+    _cap_selected_indexes,
     restore_environment,
     set_isolated_worker_environment,
     set_single_worker_environment,
@@ -24,6 +28,7 @@ from anydataset._runtime.parallel import (
 )
 from anydataset._runtime.sharding import runtime_rank
 from anydataset._runtime.resume import missing_indexes
+from anydataset.dataset._shuffle import planned_shuffle_length
 
 
 class ParallelRuntimeTest(unittest.TestCase):
@@ -98,6 +103,33 @@ class ParallelRuntimeTest(unittest.TestCase):
         self.assertEqual(len(sampler), 9_999_999)
         self.assertEqual(first, 0)
 
+    def test_cap_selected_indexes_keeps_large_range_compact(self):
+        indexes = _cap_selected_indexes(
+            range(2_000_000),
+            1_000_000,
+            changed=True,
+        )
+
+        self.assertIsInstance(indexes, range)
+        self.assertEqual(len(indexes), 1_000_000)
+        self.assertEqual(indexes[-1], 999_999)
+
+    def test_cap_selected_indexes_does_not_iterate_lazy_complement(self):
+        indexes = missing_indexes(frozenset({1, 4}), 2_000_000)
+
+        with mock.patch.object(
+            type(indexes),
+            "__iter__",
+            side_effect=AssertionError("lazy complement was expanded"),
+        ):
+            capped = _cap_selected_indexes(indexes, 1_000_000, changed=True)
+            sampler = SelectedIndexSampler(capped, num_shards=1, shard_id=0)
+            first = next(iter(sampler))
+
+        self.assertEqual(len(capped), 999_998)
+        self.assertEqual(first, 0)
+        self.assertEqual(capped[-1], 999_999)
+
     def test_selected_index_sampler_rejects_descending_range(self):
         with self.assertRaisesRegex(ValueError, "strictly increasing"):
             SelectedIndexSampler(range(4, -1, -1), num_shards=1, shard_id=0)
@@ -106,6 +138,91 @@ class ParallelRuntimeTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "must be integers"):
             SelectedIndexSampler((1, "2"), num_shards=1, shard_id=0)
 
+    def test_source_index_sampler_filters_then_shards_source_order(self):
+        dataset = _SourceShuffledDataset(6)
+        sampler = SourceIndexSampler(
+            dataset,
+            (0, 2, 3, 5),
+            sample_count=6,
+            num_shards=2,
+            shard_id=1,
+            seed=7,
+        )
+
+        self.assertEqual(list(sampler), [3, 2])
+        self.assertEqual(dataset.shuffle_calls, [(True, 7, 0, 1, 0)])
+
+    def test_source_index_sampler_requires_complete_selected_coverage(self):
+        dataset = _IncompleteSourceShuffledDataset(6)
+
+        with self.assertRaisesRegex(RuntimeError, "did not cover every selected"):
+            list(
+                SourceIndexSampler(
+                    dataset,
+                    (0, 5),
+                    sample_count=6,
+                    num_shards=1,
+                    shard_id=0,
+                )
+            )
+
+    def test_source_index_sampler_preserves_groups_for_cost_batches(self):
+        dataset = _CostSourceShuffledDataset(6)
+
+        loader = cost_aware_sample_index_loader(
+            _DatasetFactory(6),
+            costs=None,
+            max_batch_memory=10,
+            max_batch_samples=10,
+            dataset=dataset,
+            sample_count=6,
+            shuffle=True,
+            seed=7,
+            num_workers=0,
+        )
+
+        rows = [[index for index, _value in batch] for batch in loader]
+
+        self.assertEqual(rows, [[5, 1, 3], [0, 4, 2]])
+
+    def test_source_index_sampler_caps_prefix_during_source_planning(self):
+        dataset = _PrefixPlanningDataset(6)
+
+        sampler = SourceIndexSampler(
+            dataset,
+            range(4),
+            sample_count=4,
+            num_shards=1,
+            shard_id=0,
+        )
+
+        self.assertEqual(list(sampler), [0, 1, 2, 3])
+        self.assertEqual(dataset.planned_lengths, [4])
+
+    def test_source_index_sampler_rejects_duplicate_selected_indexes(self):
+        with self.assertRaisesRegex(ValueError, "duplicate selected index"):
+            list(
+                SourceIndexSampler(
+                    _DuplicateSourceShuffledDataset(4),
+                    range(4),
+                    sample_count=4,
+                    num_shards=1,
+                    shard_id=0,
+                )
+            )
+
+    def test_source_index_sampler_rejects_indexes_beyond_parent_prefix(self):
+        with self.assertRaisesRegex(ValueError, "outside sample_count"):
+            list(
+                SourceIndexSampler(
+                    _AheadSourceShuffledDataset(6),
+                    range(4),
+                    sample_count=4,
+                    num_shards=1,
+                    shard_id=0,
+                )
+            )
+
     def test_sample_index_dataset_drops_cached_dataset_when_pickled(self):
         dataset = _UnpicklableDataset(3)
         wrapper = MapStyleSampleIndexDataset(_DatasetFactory(3), dataset=dataset)
@@ -113,6 +230,45 @@ class ParallelRuntimeTest(unittest.TestCase):
         restored = pickle.loads(pickle.dumps(wrapper))
 
         self.assertEqual(restored[2], (2, 2))
+
+    def test_sample_index_dataset_pickle_keeps_parent_prefix_cap(self):
+        wrapper = MapStyleSampleIndexDataset(
+            _DatasetFactory(6),
+            dataset=_TrackedDataset(6),
+            sample_count=4,
+        )
+
+        restored = pickle.loads(pickle.dumps(wrapper))
+
+        self.assertEqual(len(restored), 4)
+
+    def test_cost_index_dataset_pickle_keeps_parent_prefix_cap(self):
+        wrapper = CostAwareSampleIndexDataset(
+            _DatasetFactory(6),
+            dataset=_CostSourceShuffledDataset(6),
+            sample_count=4,
+        )
+
+        restored = pickle.loads(pickle.dumps(wrapper))
+
+        self.assertEqual(len(restored), 4)
+
+    def test_pickled_index_datasets_wait_for_parent_prefix_before_reading(self):
+        wrappers = (MapStyleSampleIndexDataset, CostAwareSampleIndexDataset)
+
+        for wrapper_type in wrappers:
+            with self.subTest(wrapper_type=wrapper_type.__name__):
+                restored = pickle.loads(
+                    pickle.dumps(
+                        wrapper_type(
+                            _LaggingDatasetFactory(visible=2, planned_count=4),
+                            sample_count=4,
+                        )
+                    )
+                )
+
+                self.assertEqual(restored[3], (3, 3))
+                self.assertEqual(restored.dataset.wait_calls, [4])
 
     def test_map_style_loader_uses_rank_sampler_not_worker_shard(self):
         with mock.patch.dict("os.environ", {"WORLD_SIZE": "2", "RANK": "1"}):
@@ -143,6 +299,131 @@ class ParallelRuntimeTest(unittest.TestCase):
 
         self.assertEqual(rows, [(2, 2), (5, 5)])
         self.assertEqual(dataset.calls, [2, 5])
+
+    def test_map_style_loader_caps_newer_source_to_parent_prefix(self):
+        dataset = _SourceShuffledDataset(6)
+
+        loader = map_style_sample_index_loader(
+            _DatasetFactory(6),
+            sample_count=4,
+            shuffle=True,
+            seed=7,
+            batch_size=2,
+            num_workers=0,
+            dataset=dataset,
+        )
+
+        rows = [row for batch in loader for row in batch]
+
+        self.assertEqual(rows, [(1, 1), (3, 3), (0, 0), (2, 2)])
+
+    def test_map_style_loader_keeps_explicit_cap_across_local_lengths(self):
+        rows_by_length: list[list[tuple[int, int]]] = []
+        for local_length in (8, 10):
+            dataset = _LaggingCostDataset(local_length, planned_count=10)
+            loader = map_style_sample_index_loader(
+                _DatasetFactory(10),
+                sample_count=8,
+                batch_size=4,
+                num_workers=0,
+                dataset=dataset,
+            )
+            rows_by_length.append([row for batch in loader for row in batch])
+            self.assertEqual(dataset.wait_calls, [])
+
+        self.assertEqual(rows_by_length, [list(enumerate(range(8)))] * 2)
+
+    def test_map_style_loader_waits_for_explicit_cap_beyond_planned_prefix(self):
+        dataset = _LaggingCostDataset(8, planned_count=10)
+
+        loader = map_style_sample_index_loader(
+            _DatasetFactory(12),
+            sample_count=12,
+            batch_size=4,
+            num_workers=0,
+            dataset=dataset,
+        )
+
+        rows = [row for batch in loader for row in batch]
+
+        self.assertEqual(rows, list(enumerate(range(12))))
+        self.assertEqual(dataset.wait_calls, [12])
+
+    def test_map_style_loader_waits_for_broadcast_prefix_without_shuffle(self):
+        dataset = _LaggingCostDataset(2, planned_count=4)
+
+        loader = map_style_sample_index_loader(
+            _DatasetFactory(4),
+            sample_count=None,
+            shuffle=False,
+            batch_size=2,
+            num_workers=0,
+            dataset=dataset,
+        )
+
+        rows = [row for batch in loader for row in batch]
+
+        self.assertEqual(rows, [(0, 0), (1, 1), (2, 2), (3, 3)])
+        self.assertEqual(dataset.wait_calls, [4])
+
+    def test_map_style_loader_rejects_fixed_source_shorter_than_sample_count(self):
+        with self.assertRaisesRegex(ValueError, "shorter than the setup sample_count"):
+            map_style_sample_index_loader(
+                _DatasetFactory(6),
+                sample_count=7,
+                batch_size=2,
+                num_workers=0,
+            )
+
+    def test_map_style_loader_rejects_sealed_wrapper_source_shorter_than_sample_count(
+        self,
+    ):
+        with self.assertRaisesRegex(ValueError, "shorter than the setup sample_count"):
+            map_style_sample_index_loader(
+                _DatasetFactory(6),
+                sample_count=7,
+                batch_size=2,
+                num_workers=0,
+                dataset=_SealedDataset(6),
+            )
+
+    def test_cost_loader_caps_newer_source_to_parent_prefix(self):
+        dataset = _CostSourceShuffledDataset(6)
+
+        loader = cost_aware_sample_index_loader(
+            _DatasetFactory(6),
+            costs=None,
+            max_batch_memory=2,
+            max_batch_samples=2,
+            dataset=dataset,
+            sample_count=4,
+            shuffle=True,
+            seed=7,
+            num_workers=0,
+        )
+
+        rows = [row for batch in loader for row in batch]
+
+        self.assertEqual(sorted(index for index, _value in rows), [0, 1, 2, 3])
+
+    def test_cost_loader_waits_for_broadcast_prefix_when_source_lags(self):
+        dataset = _LaggingCostDataset(2, planned_count=4)
+
+        loader = cost_aware_sample_index_loader(
+            _DatasetFactory(4),
+            costs=None,
+            max_batch_memory=2,
+            max_batch_samples=2,
+            dataset=dataset,
+            sample_count=None,
+            shuffle=True,
+            num_workers=0,
+        )
+
+        rows = [row for batch in loader for row in batch]
+
+        self.assertEqual(sorted(index for index, _value in rows), [0, 1, 2, 3])
+        self.assertEqual(dataset.wait_calls, [4])
 
     def test_map_style_loader_delegates_one_batch_read(self):
         dataset = _BatchTrackedDataset(6)
@@ -338,6 +619,13 @@ class _TrackedDataset:
         return index
 
 
+class _SealedDataset(_TrackedDataset):
+    sealed = True
+
+    def wait_until(self, count: int) -> None:
+        raise AssertionError(f"sealed dataset must not wait for {count}")
+
+
 class _BatchTrackedDataset(_TrackedDataset):
     def __init__(self, count: int) -> None:
         super().__init__(count)
@@ -347,6 +635,122 @@ class _BatchTrackedDataset(_TrackedDataset):
         positions = tuple(indexes)
         self.batch_calls.append(positions)
         return list(positions)
+
+
+class _SourceShuffledDataset(_TrackedDataset):
+    def __init__(self, count: int) -> None:
+        super().__init__(count)
+        self.shuffle_calls: list[tuple[bool, int, int, int, int]] = []
+
+    def _shuffle(
+        self,
+        *,
+        shuffle: bool,
+        seed: int,
+        epoch: int,
+        num_replicas: int,
+        rank: int,
+    ) -> Iterator[Sequence[int]]:
+        self.shuffle_calls.append((shuffle, seed, epoch, num_replicas, rank))
+        length = planned_shuffle_length(len(self))
+        yield tuple(index for index in (5, 1, 3) if index < length)
+        yield tuple(index for index in (0, 4, 2) if index < length)
+
+
+class _IncompleteSourceShuffledDataset(_SourceShuffledDataset):
+    def _shuffle(
+        self,
+        *,
+        shuffle: bool,
+        seed: int,
+        epoch: int,
+        num_replicas: int,
+        rank: int,
+    ) -> Iterator[Sequence[int]]:
+        del shuffle, seed, epoch, num_replicas, rank
+        planned_shuffle_length(len(self))
+        yield (0, 1)
+
+
+class _CostSourceShuffledDataset(_SourceShuffledDataset):
+    def cost_row(self, index: int) -> int:
+        del index
+        return 1
+
+    def refresh(self):
+        return None
+
+
+class _LaggingCostDataset(_CostSourceShuffledDataset):
+    def __init__(self, count: int, *, planned_count: int) -> None:
+        super().__init__(count)
+        self.planned_count = planned_count
+        self.wait_calls: list[int] = []
+
+    def _planning_length(self) -> int:
+        return self.planned_count
+
+    def wait_until(self, count: int) -> None:
+        self.wait_calls.append(count)
+        self.count = count
+
+
+@dataclass(frozen=True)
+class _LaggingDatasetFactory:
+    visible: int
+    planned_count: int
+
+    def __call__(self) -> _LaggingCostDataset:
+        return _LaggingCostDataset(self.visible, planned_count=self.planned_count)
+
+
+class _PrefixPlanningDataset(_CostSourceShuffledDataset):
+    def __init__(self, count: int) -> None:
+        super().__init__(count)
+        self.planned_lengths: list[int] = []
+
+    def _shuffle(
+        self,
+        *,
+        shuffle: bool,
+        seed: int,
+        epoch: int,
+        num_replicas: int,
+        rank: int,
+    ) -> Iterator[Sequence[int]]:
+        del shuffle, seed, epoch, num_replicas, rank
+        length = planned_shuffle_length(len(self))
+        self.planned_lengths.append(length)
+        yield range(length)
+
+
+class _DuplicateSourceShuffledDataset(_PrefixPlanningDataset):
+    def _shuffle(
+        self,
+        *,
+        shuffle: bool,
+        seed: int,
+        epoch: int,
+        num_replicas: int,
+        rank: int,
+    ) -> Iterator[Sequence[int]]:
+        del shuffle, seed, epoch, num_replicas, rank
+        planned_shuffle_length(len(self))
+        yield (0, 0, 1, 2, 3)
+
+
+class _AheadSourceShuffledDataset(_SourceShuffledDataset):
+    def _shuffle(
+        self,
+        *,
+        shuffle: bool,
+        seed: int,
+        epoch: int,
+        num_replicas: int,
+        rank: int,
+    ) -> Iterator[Sequence[int]]:
+        del shuffle, seed, epoch, num_replicas, rank
+        yield (0, 1, 2, 3, 4, 5)
 
 
 @dataclass(frozen=True)

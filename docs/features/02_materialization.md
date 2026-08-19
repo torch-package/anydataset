@@ -74,8 +74,10 @@ restored = dataset[0]
   `num_workers=0`）在调用进程内写，两种形式都接受；并行写时必须传可 pickle 的
   `dataset_factory`，让每个进程构造自己的 dataset。
 - 显式 `WritePermissions(file=..., directory=...)` 是创建最终 store 及可恢复 staging、
-  fragment、catalog 和 lock 时传给 syscall 的 requested mode；effective mode 仍受进程
-  `umask`、default ACL 和文件系统语义约束。`permissions=None` 使用各操作的默认 requested
+  fragment、catalog 和 lock 时传给 syscall 的 requested mode；在线 catalog 的初始化、
+  原子更新和 seal 对显式值执行 exact mode，不依赖调用方当前的权限上下文，也不被进程
+  `umask` 清除。普通 fragment/store 文件仍受 `umask`、default ACL 和文件系统语义约束；
+  `permissions=None` 使用各操作的默认 requested
   mode。最低 owner `rw`（文件 `0o600`）和 owner `rwx`（目录 `0o700`）只校验 requested
   值；过严的 `umask` 仍可能使后续 reopen 显式失败。流程不 chmod 既有 source、parent
   directory 或其他既有路径。进程私有临时 part 使用内部权限，commit 时以公开 requested
@@ -400,16 +402,24 @@ speaker 分配由调用方先组合 speaker dataset 完成。
 shard 环境中分配不同样本。每个 provider 进程只看到 `RANK=0`、`WORLD_SIZE=1`（CUDA
 worker 还只看到分配给自己的单卡），不会被 vLLM 等 runtime 误判为一个跨进程分布式
 实例。单模型内部的 tensor/stage parallel 仍由 provider 自己的 deploy config 管理；
-它不与这里的 replica 分片混用。
+它不与这里的 replica 分片混用。父进程在 setup 时固定本轮 source prefix 并把长度传给
+所有 worker；`open_live()` worker 落后时先 `wait_until()` 该 watermark，领先时也只规划
+这个固定 prefix，避免同一轮因 catalog 可见时序不同而产生不一致计划。
 
 view/modality bindings 默认使用可续跑的 fragment 流水线：
 库把完成的 provider batch 聚合到 checkpoint chunk 后写成 ready fragment，并按当前
 universe/store 内的 dense `sample_index` 跳过已完成样本；所有样本覆盖后再原子提交最终
 store 并清理 resume 目录。fragment 仍使用普通 store 校验，损坏或语义不匹配时显式报错。
 
-- `fragment_samples` 控制 checkpoint fragment 粒度，默认 `max(batch_size, 1024)`。最终提交按
+- `fragment_samples` 是每个 device worker 私有 durable fragment 的样本阈值，默认
+  `max(batch_size, 1024)`；多设备执行不会再按 worker 数量把该值除小。最终提交按
   `max_shard_samples` / 可选 `max_shard_bytes` 流式重新打包 tar，因此 checkpoint 粒度
   不决定发布 store 的 shard 数量。
+- materializer 默认用 `shuffle=False` 保持 source-owned 顺序，适合 append-only
+  segment/sample_id 依赖的流水线。需要 source-owned 随机计划的 workflow 必须显式传
+  `shuffle=True`（并固定 `seed`）；输出仍按原 sample index 提交，resume coverage
+  也不因顺序变化。顶层 `machine_translation()` 默认已为正式翻译流程显式启用
+  `shuffle=True`，其他 workflow 不会被隐式改序。
 - 调用方可通过 `max_new_samples` 或显式递增的 `sample_indexes` 配合 `finalize=False`
   只完成本轮计划范围并保留同一输入 identity 下的 resume fragment；最终一次调用用默认
   `finalize=True` 只补齐缺失 index，覆盖完整输入后原子发布。限定范围不允许同时
@@ -462,8 +472,9 @@ provider 和设备状态；materializer 进程只读 dataset、组 batch、通�
 
 ### 性能参数
 
-公开入口默认值优先保证跨 provider、跨平台的可用性和可恢复性，不把某个 workspace 的
-生产吞吐配置固化为库默认值。高吞吐任务应在调用方 workflow/job wrapper 中显式设置
+公开物化入口默认使用 `num_workers=2`、`prefetch_factor=4`；dataset factory 必须满足
+reader start method 的进程传递约束，不满足时显式使用 `num_workers=0`。高吞吐任务仍应
+在调用方 workflow/job wrapper 中显式设置
 `batch_size`、`num_workers`、`prefetch_factor`、`write_workers`、`write_prefetch`、
 `fragment_samples`、`max_shard_samples`、`max_shard_bytes` 和 `devices`。性能边界与基准
 见 [`../performance.md`](../performance.md)。
@@ -658,9 +669,10 @@ consumer opened after revision 2 -> fixed logical dataset [0, 127381)
   普通 map-style source 在完整 commit 后同样按 fixed+sealed 处理；只有显式
   `sealed=False` 的 source 才保持可追加。
 - 固定视图 `open()` 固定选中的 catalog revision，之后追加的 revision 对已打开 dataset
-  不可见，也不需要同步；增长视图 `open_live()` 在长度查询、等待或越过当前 watermark 时
-  观察新 revision。两个入口都从不接受 provider 或 device；`status()` 只检查已提交前缀，
-  从不构造 provider。
+  不可见，DDP loader setup 使用本地固定长度且不发起 collective；增长视图 `open_live()`
+  在长度查询、等待或越过当前 watermark 时观察新 revision，DDP loader setup 由 rank 0
+  广播 setup 时捕获的 committed prefix，所有 rank 使用同一轮 plan。两个入口都从不接受
+  provider 或 device；`status()` 只检查已提交前缀，从不构造 provider。
 
 ### Identity
 

@@ -192,9 +192,12 @@ future maintenance facade.
 `FilterRule.apply(..., permissions=...)` and `bind(..., permissions=...)`
 accept `WritePermissions(file=..., directory=...)`. The bound `DecisionView`
 uses the value for AnyDataset-owned resume fragments, generations, catalogs,
-and locks. An explicit value is the requested mode passed to creation syscalls;
-the effective mode remains subject to the process `umask`, default ACLs, and
-filesystem semantics. `None` uses each operation's default requested mode.
+and locks. Resume fragments and generations use the requested mode at creation
+and remain subject to the process `umask`, default ACLs, and filesystem
+semantics. Decision catalogs, lineage sidecars, and their catalog lock apply an
+explicit value exactly after creation, so `umask` cannot remove its bits.
+`None` uses each operation's default requested mode and ordinary `umask`
+behavior.
 Requested file modes must include owner `rw` (`0o600`) and requested directory
 modes owner `rwx` (`0o700`); an overly restrictive `umask` can still remove that
 access and make a later step fail. Resume metadata includes the requested value

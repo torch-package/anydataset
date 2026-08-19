@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Double the default data-read capacity of filter and materialization production
+  entrances to two reader workers with four prefetched batches per worker.
 - Add process-backed `start()` entrances for materialized bindings and
   `DecisionView`. The returned `ProducerHandle` supports non-blocking status,
   bounded waits, producer cancellation, explicit cleanup, and cross-process

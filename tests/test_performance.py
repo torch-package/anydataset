@@ -8,6 +8,7 @@ from anydataset._runtime.performance import (
     BatchCostStats,
     PipelineWorkerStats,
     aggregate_worker_summaries,
+    wait_warnings,
 )
 
 
@@ -167,6 +168,54 @@ class PipelineWorkerStatsStageTest(unittest.TestCase):
         self.assertEqual(run["identity_service_samples_per_second"], 2.0)
         self.assertEqual(run["postprocess_samples"], 6)
         self.assertEqual(run["postprocess_seconds"], 6.0)
+
+    def test_run_fields_split_reader_provider_and_writer_wait(self):
+        fields = aggregate_worker_summaries(
+            (
+                {
+                    "reader_wait_seconds": 6.0,
+                    "provider_seconds": 3.0,
+                    "provider_wait_seconds": 3.0,
+                    "writer_wait_seconds": 1.0,
+                    "worker_elapsed_seconds": 10.0,
+                },
+            ),
+            operation="provider",
+        )
+
+        self.assertEqual(fields["reader_wait_seconds"], 6.0)
+        self.assertEqual(fields["provider_wait_seconds"], 3.0)
+        self.assertEqual(fields["writer_wait_seconds"], 1.0)
+        self.assertEqual(fields["reader_wait_fraction"], 0.6)
+        self.assertEqual(fields["provider_wait_fraction"], 0.3)
+        self.assertEqual(fields["writer_wait_fraction"], 0.1)
+        self.assertEqual(fields["wait_bottleneck"], "reader")
+        self.assertEqual(
+            wait_warnings(fields),
+            (
+                {
+                    "code": "reader_wait_dominant",
+                    "stage": "reader",
+                    "fraction": 0.6,
+                    "threshold": 0.5,
+                    "message": (
+                        "reader is the dominant wait stage; inspect source I/O, "
+                        "DataLoader workers, and prefetch settings."
+                    ),
+                },
+            ),
+        )
+
+    def test_short_observation_does_not_warn(self):
+        self.assertEqual(
+            wait_warnings(
+                {
+                    "worker_elapsed_seconds_sum": 0.5,
+                    "reader_wait_fraction": 0.9,
+                }
+            ),
+            (),
+        )
 
 
 class PipelineWorkerStatsCostTest(unittest.TestCase):

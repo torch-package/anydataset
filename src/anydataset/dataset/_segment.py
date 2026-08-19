@@ -4,13 +4,20 @@ from __future__ import annotations
 
 import operator
 from bisect import bisect_right
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass
 from types import TracebackType
-from typing import Any, Protocol, cast, runtime_checkable
+from typing import Any, Protocol, cast, overload, runtime_checkable
 
 from ..types.item import Sample
 from ._identity import SampleIdentity, resolve_sample_ids
+from ._shuffle import (
+    active_shuffle_prefix,
+    planned_shuffle_length,
+    shuffle_index_groups,
+    shuffle_prefix,
+)
 from .abc import MapStyleABC
 
 
@@ -150,6 +157,25 @@ class SegmentedDataset(MapStyleABC):
         segment, local_index = self._locate(index)
         return segment.dataset.cost_row(local_index)
 
+    def _shuffle(
+        self,
+        *,
+        shuffle: bool,
+        seed: int,
+        epoch: int,
+        num_replicas: int,
+        rank: int,
+    ) -> Iterator[Sequence[int]]:
+        self._ensure_open()
+        yield from shuffle_segment_groups(
+            self._segments,
+            shuffle=shuffle,
+            seed=seed,
+            epoch=epoch,
+            num_replicas=num_replicas,
+            rank=rank,
+        )
+
     def close(self) -> None:
         if self._closed:
             return
@@ -220,6 +246,142 @@ def dataset_segments(
     if len(dataset) == 0:
         return ()
     return (DatasetSegment(fallback_segment_id, 0, len(dataset), dataset),)
+
+
+def shuffle_segment_groups(
+    segments: Sequence[DatasetSegment],
+    *,
+    sample_count: int | None = None,
+    shuffle: bool,
+    seed: int,
+    epoch: int,
+    num_replicas: int,
+    rank: int,
+) -> Iterator[Sequence[int]]:
+    """Combine source-owned groups from dense segments into one plan."""
+
+    total = 0 if not segments else segments[-1].stop
+    if sample_count is not None:
+        if isinstance(sample_count, bool) or not isinstance(sample_count, int):
+            raise TypeError("sample_count must be an integer or None.")
+        if sample_count < 0 or sample_count > total:
+            raise ValueError("sample_count must be within the segment prefix.")
+    prefix = active_shuffle_prefix()
+    if sample_count is None:
+        sample_count = total
+    if prefix is not None:
+        sample_count = min(sample_count, planned_shuffle_length(total))
+    if not segments:
+        return
+    groups = _source_segment_groups(
+        segments,
+        sample_count=sample_count,
+        prefix=prefix,
+        shuffle=shuffle,
+        seed=seed,
+        epoch=epoch,
+    )
+    yield from shuffle_index_groups(
+        groups,
+        shuffle=shuffle,
+        seed=seed,
+        epoch=epoch,
+        num_replicas=num_replicas,
+        rank=rank,
+    )
+
+
+def _source_segment_groups(
+    segments: Sequence[DatasetSegment],
+    *,
+    sample_count: int,
+    prefix: int | None,
+    shuffle: bool,
+    seed: int,
+    epoch: int,
+) -> Iterator[Sequence[int]]:
+    for segment in segments:
+        if segment.start >= sample_count:
+            break
+        local_count = min(segment.sample_count, sample_count - segment.start)
+        source_shuffle = segment.dataset._shuffle
+        context = nullcontext() if prefix is None else shuffle_prefix(local_count)
+        with context:
+            local_groups = source_shuffle(
+                shuffle=shuffle,
+                seed=seed,
+                epoch=epoch,
+                num_replicas=1,
+                rank=0,
+            )
+            for local_group in local_groups:
+                group = _SegmentIndexGroup(
+                    local_group,
+                    range(len(local_group)),
+                    start=segment.start,
+                    local_count=local_count,
+                )
+                group.validate()
+                if group:
+                    yield group
+
+
+@dataclass(frozen=True)
+class _SegmentIndexGroup(Sequence[int]):
+    indexes: Sequence[int]
+    positions: range
+    start: int
+    local_count: int
+
+    def __len__(self) -> int:
+        return len(self.positions)
+
+    @overload
+    def __getitem__(self, index: int) -> int: ...
+
+    @overload
+    def __getitem__(self, index: slice) -> _SegmentIndexGroup: ...
+
+    def __getitem__(self, index: int | slice) -> int | _SegmentIndexGroup:
+        if isinstance(index, slice):
+            return _SegmentIndexGroup(
+                self.indexes,
+                self.positions[index],
+                start=self.start,
+                local_count=self.local_count,
+            )
+        return self.start + self._local(self.positions[index])
+
+    def __iter__(self) -> Iterator[int]:
+        for position in self.positions:
+            yield self.start + self._local(position)
+
+    def validate(self) -> None:
+        if not self.positions:
+            return
+        if isinstance(self.indexes, range):
+            first = self.indexes[self.positions[0]]
+            last = self.indexes[self.positions[-1]]
+            if min(first, last) < 0 or max(first, last) >= self.local_count:
+                self._outside_prefix()
+            return
+        for position in self.positions:
+            self._local(position)
+
+    def _local(self, position: int) -> int:
+        value = self.indexes[position]
+        if isinstance(value, bool):
+            raise ValueError("segment source shuffle indexes must be integers.")
+        index = operator.index(value)
+        if index < 0 or index >= self.local_count:
+            self._outside_prefix()
+        return index
+
+    @staticmethod
+    def _outside_prefix() -> None:
+        raise ValueError(
+            "segment source shuffle returned an index outside its planned prefix."
+        )
 
 
 def _batch_segment_read(

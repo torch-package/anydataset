@@ -13,6 +13,8 @@ from anydataset.dataset import (
     NamespacedConcatDataset,
     SegmentedDataset,
 )
+from anydataset.dataset._segment import shuffle_segment_groups
+from anydataset.dataset._shuffle import planned_shuffle_length, shuffle_prefix
 from anydataset.dataset.abc import DatasetGrowth, MapStyleABC
 from anydataset.dataset.morphology.utterance import AudioSource
 from anydataset.filter import FilterRule
@@ -79,8 +81,10 @@ class _Dataset(MapStyleABC):
         num_replicas: int,
         rank: int,
     ) -> Iterator[Sequence[int]]:
-        del shuffle, seed, epoch, num_replicas, rank
-        yield tuple(reversed(range(len(self))))
+        del seed, epoch, num_replicas, rank
+        sample_count = planned_shuffle_length(len(self))
+        indexes = range(sample_count)
+        yield tuple(reversed(indexes) if shuffle else indexes)
 
     @property
     def sealed(self) -> bool:
@@ -88,6 +92,48 @@ class _Dataset(MapStyleABC):
 
     def close(self) -> None:
         self.close_calls += 1
+
+
+class _GroupDataset(MapStyleABC):
+    def __init__(self, count: int, groups: Sequence[Sequence[int]]) -> None:
+        self.count = count
+        self.groups = groups
+
+    def __len__(self) -> int:
+        return self.count
+
+    def __getitem__(self, index: int) -> Sample:
+        del index
+        return {}
+
+    def sample_id(self, index: int) -> str:
+        return f"sample-{index}"
+
+    def _shuffle(
+        self,
+        *,
+        shuffle: bool,
+        seed: int,
+        epoch: int,
+        num_replicas: int,
+        rank: int,
+    ) -> Iterator[Sequence[int]]:
+        del shuffle, seed, epoch, num_replicas, rank
+        yield from self.groups
+
+
+class _NoIterIndexes(Sequence[int]):
+    def __init__(self, indexes: Sequence[int]) -> None:
+        self.indexes = indexes
+
+    def __len__(self) -> int:
+        return len(self.indexes)
+
+    def __getitem__(self, index: int | slice) -> int | Sequence[int]:
+        return self.indexes[index]
+
+    def __iter__(self) -> Iterator[int]:
+        raise AssertionError("source group was iterated")
 
 
 class _GrowingDataset(_Dataset):
@@ -249,6 +295,124 @@ def test_audio_waveform_view_decodes_selected_roles_and_preserves_contracts() ->
     assert source.close_calls == 1
 
 
+def test_segmented_dataset_preserves_child_shuffle_and_fixed_prefix() -> None:
+    dataset = SegmentedDataset(
+        (
+            DatasetSegment("first", 0, 2, _Dataset(("row-0", "row-1"))),
+            DatasetSegment("second", 2, 2, _Dataset(("row-2", "row-3"))),
+        ),
+        sealed=True,
+    )
+
+    with shuffle_prefix(3):
+        groups = tuple(
+            tuple(group)
+            for group in dataset._shuffle(
+                shuffle=True,
+                seed=0,
+                epoch=0,
+                num_replicas=1,
+                rank=0,
+            )
+        )
+
+    assert sorted(index for group in groups for index in group) == [0, 1, 2]
+    assert {frozenset(group) for group in groups} == {
+        frozenset({0, 1}),
+        frozenset({2}),
+    }
+
+
+def test_segmented_dataset_shuffle_rejects_closed_dataset() -> None:
+    dataset = SegmentedDataset((), sealed=True)
+    dataset.close()
+
+    with pytest.raises(RuntimeError, match="closed"):
+        tuple(
+            dataset._shuffle(
+                shuffle=False,
+                seed=0,
+                epoch=0,
+                num_replicas=1,
+                rank=0,
+            )
+        )
+
+
+def test_empty_segment_shuffle_validates_requested_prefix() -> None:
+    options = {
+        "shuffle": False,
+        "seed": 0,
+        "epoch": 0,
+        "num_replicas": 1,
+        "rank": 0,
+    }
+
+    assert tuple(shuffle_segment_groups((), sample_count=0, **options)) == ()
+    with pytest.raises(ValueError, match="within the segment prefix"):
+        tuple(shuffle_segment_groups((), sample_count=1, **options))
+    with shuffle_prefix(1):
+        with pytest.raises(ValueError, match="exceeds the source length"):
+            tuple(shuffle_segment_groups((), **options))
+
+
+def test_segment_shuffle_keeps_large_range_group_lazy() -> None:
+    count = 1_000_000
+    dataset = _GroupDataset(count, (range(count),))
+    segment = DatasetSegment("large", 0, count, dataset)
+
+    group = next(
+        shuffle_segment_groups(
+            (segment,),
+            shuffle=False,
+            seed=0,
+            epoch=0,
+            num_replicas=1,
+            rank=0,
+        )
+    )
+
+    assert not isinstance(group, tuple)
+    assert len(group) == count
+    assert group[0] == 0
+    assert group[-1] == count - 1
+
+
+def test_segment_shuffle_does_not_iterate_source_group() -> None:
+    dataset = _GroupDataset(3, (_NoIterIndexes((2, 0, 1)),))
+    segment = DatasetSegment("lazy", 0, 3, dataset)
+
+    group = next(
+        shuffle_segment_groups(
+            (segment,),
+            shuffle=False,
+            seed=0,
+            epoch=0,
+            num_replicas=1,
+            rank=0,
+        )
+    )
+
+    assert tuple(group) == (2, 0, 1)
+
+
+def test_segment_shuffle_rejects_boolean_indexes() -> None:
+    dataset = _GroupDataset(1, ((True,),))
+    segment = DatasetSegment("boolean", 0, 1, dataset)
+
+    with pytest.raises(ValueError, match="source shuffle indexes must be integers"):
+        tuple(
+            shuffle_segment_groups(
+                (segment,),
+                shuffle=False,
+                seed=0,
+                epoch=0,
+                num_replicas=1,
+                rank=0,
+            )
+        )
+
+
 def test_audio_waveform_view_batch_reads_and_keeps_existing_waveform() -> None:
     waveform = torch.tensor([[1.0, 2.0]])
 
@@ -333,7 +497,7 @@ def test_audio_waveform_view_preserves_growing_segments_for_decisions(
         input_id="growing-waveform-input",
     )
 
-    first = view.produce(device="cpu", write_workers=0)
+    first = view.produce(device="cpu", num_workers=0, write_workers=0)
 
     assert (first.total_samples, first.completed_samples) == (2, 2)
     decoded = dataset_factory()
@@ -356,7 +520,7 @@ def test_audio_waveform_view_preserves_growing_segments_for_decisions(
         ]
     finally:
         decoded.close()
-    second = view.produce(device="cpu", write_workers=0)
+    second = view.produce(device="cpu", num_workers=0, write_workers=0)
 
     assert (second.total_samples, second.completed_samples) == (4, 4)
     with view.open() as selected:

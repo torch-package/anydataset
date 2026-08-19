@@ -262,6 +262,11 @@ class LoadingPlan:
             "cost_source": cost_source,
             "max_batch_memory": self.max_batch_memory,
             "materialize_callable_costs": self.materialize_callable_costs,
+            "cost_scan": (
+                "full_dataset_before_first_batch"
+                if self.materialize_callable_costs
+                else "lazy_planning_window"
+            ),
             "cost_batching": self.cost_batching.fields(),
             "shuffle": self.shuffle,
             "sampler": None if self.sampler is None else type(self.sampler).__name__,
@@ -269,6 +274,11 @@ class LoadingPlan:
             "epoch": self.epoch,
             "distributed_plan_window": self.distributed_plan_window,
             "distributed_plan_sync": self.distributed_plan_sync,
+            "ddp_first_batch_planning": (
+                "full_rank_epoch"
+                if self.distributed_plan_sync == "epoch"
+                else "windowed"
+            ),
             "locality_window": self.locality_window,
             "max_batch_samples": self.max_batch_samples,
             "drop_distributed_tail": self.drop_distributed_tail,
@@ -296,7 +306,13 @@ class LoadingPlan:
         if self.locality_window is not None:
             notes.append(f"locality_window={self.locality_window}")
         if self.materialize_callable_costs:
-            notes.append("callable costs materialized once per loader")
+            notes.append(
+                "callable costs materialized once per loader (O(N) first-batch scan)"
+            )
+        else:
+            notes.append("callable costs stay lazy within the planning window")
+        if self.distributed_plan_sync == "epoch":
+            notes.append("DDP consumes the full rank-local plan before first batch")
         if self.preset == "locality_aware":
             notes.append(
                 "locality-aware preset preserves source locality within windows"

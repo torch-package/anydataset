@@ -24,7 +24,10 @@ from ..._runtime.parallel import (
     iter_shard,
     multiprocessing_context,
     restore_environment,
+    resolve_setup_sample_count,
     sample_index_loader,
+    selected_index_prefix,
+    SourceIndexSampler,
     set_single_worker_environment,
     set_torch_device,
     validate_process_parent,
@@ -35,6 +38,7 @@ from ..._runtime.performance import (
     PipelineWorkerStats,
     aggregate_worker_summaries,
     rate,
+    wait_warnings,
 )
 from ..._runtime.progress import (
     Progress,
@@ -59,7 +63,7 @@ from ..._io.permissions import (
     use_permissions,
     validate_permissions,
 )
-from ...dataset.abc import MapStyleABC
+from ...dataset.abc import LiveMapStyleABC, MapStyleABC
 from ...dataset.batching import CostBatching
 from ...dataset.coverage import CoverageCoordinator, CoverageLease
 from ...dataset.universe import DatasetUniverse
@@ -141,6 +145,24 @@ InputIdFactory = Callable[[Any], str]
 _MaterializerMode = Literal["view", "modality", "sample"]
 
 
+@dataclass(frozen=True)
+class _WorkerDatasetFactory:
+    """Reopen and align one DataLoader worker source to the parent prefix."""
+
+    factory: DatasetFactory
+    sample_count: int
+
+    def __call__(self) -> Any:
+        dataset: Any | None = None
+        try:
+            dataset = _materialization_input(self.factory())
+            _wait_for_materialization_prefix(dataset, self.sample_count)
+            return dataset
+        except BaseException:
+            _close_resources_quietly(dataset)
+            raise
+
+
 _PROGRESS_STAGES = ("reader", "provider", "writer")
 _COMMIT_PROGRESS_STAGES = (
     "scan",
@@ -154,9 +176,10 @@ DEFAULT_FRAGMENT_SAMPLES = 1024
 
 
 def _parallel_fragment_samples(fragment_samples: int, worker_count: int) -> int:
-    """Bound per-worker fragments near one global segment interval."""
+    """Keep the configured fragment threshold for every device worker."""
 
-    return max(1, (fragment_samples + worker_count - 1) // worker_count)
+    del worker_count
+    return fragment_samples
 
 
 def _run_work_units(value: object, elapsed: float) -> dict[str, object]:
@@ -233,6 +256,10 @@ class ViewMaterializer:
     permissions: WritePermissions | None = None
     cache_permissions: WritePermissions | None = None
     identity_ignore_keys: Collection[str] = ()
+    # Keep the generic materializer order-preserving; workflows with a stable
+    # random plan (for example machine translation) opt in at their boundary.
+    shuffle: bool = False
+    seed: int = 0
 
     def __post_init__(self) -> None:
         self.max_shard_samples = positive_int(
@@ -269,6 +296,10 @@ class ViewMaterializer:
             if not callable(metric):
                 raise TypeError("work metrics must be callable.")
         self.work_metrics = dict(self.work_metrics)
+        if type(self.shuffle) is not bool:
+            raise TypeError("shuffle must be a boolean.")
+        if isinstance(self.seed, bool) or not isinstance(self.seed, int):
+            raise TypeError("seed must be an integer.")
         if self.fragment_samples is None:
             self.fragment_samples = max(self.batch_size, DEFAULT_FRAGMENT_SAMPLES)
         else:
@@ -710,7 +741,10 @@ class ViewMaterializer:
         if len(devices) == 1 and self.runtime.uses_local_device:
             set_torch_device(devices[0])
         with use_permissions(self.permissions):
-            with FileLock(producer_lock_path(self.output_dir)):
+            with FileLock(
+                producer_lock_path(self.output_dir),
+                exact_permissions=True,
+            ):
                 return self._produce_locked(
                     dataset_factory=dataset_factory,
                     provider_factory=provider_factory,
@@ -787,6 +821,7 @@ class ViewMaterializer:
                 max_shard_bytes=self.max_shard_bytes,
                 completed=completed,
                 cache_permissions=self.cache_permissions,
+                permissions=self.permissions,
             )
             committed_before = publisher.sample_count
             publisher.publish()
@@ -885,8 +920,11 @@ class ViewMaterializer:
                                     _missing_sample_batches(
                                         dataset,
                                         missing,
+                                        sample_count=expected,
                                         batch_size=self.batch_size,
                                         use_map_style_loader=True,
+                                        shuffle=self.shuffle,
+                                        seed=self.seed,
                                     ),
                                     provider,
                                     fragments_dir=fragments_dir,
@@ -1371,8 +1409,11 @@ class ViewMaterializer:
                         _missing_sample_batches(
                             dataset,
                             missing,
+                            sample_count=expected,
                             batch_size=self.batch_size,
                             use_map_style_loader=use_map_style_loader,
+                            shuffle=self.shuffle,
+                            seed=self.seed,
                         ),
                         provider,
                         fragments_dir=fragments_dir,
@@ -1519,6 +1560,8 @@ class ViewMaterializer:
                 ),
                 "work_metric_names": sorted(self.work_metrics),
                 "fragment_samples": self.fragment_samples,
+                "shuffle": self.shuffle,
+                "seed": self.seed,
                 "max_shard_bytes": self.max_shard_bytes,
                 "num_workers": self.num_workers,
                 "write_workers": self.write_workers,
@@ -1565,6 +1608,8 @@ class ViewMaterializer:
                 }
             ),
             "fragment_samples": self.fragment_samples,
+            "shuffle": self.shuffle,
+            "seed": self.seed,
             "num_workers": self.num_workers,
             "prefetch_factor": self.prefetch_factor,
             "write_workers": self.write_workers,
@@ -1584,6 +1629,8 @@ class ViewMaterializer:
         )
         if not fields["work_units"]:
             del fields["work_units"]
+        performance_warnings = wait_warnings(fields)
+        fields["performance_warnings"] = list(performance_warnings)
         report_path = write_report(
             "materializer",
             "run-summary",
@@ -1598,6 +1645,13 @@ class ViewMaterializer:
             event="materializer_run_summary",
             fields=fields,
         )
+        for warning in performance_warnings:
+            write_warning(
+                "materializer",
+                cast(str, warning["message"]),
+                event="materializer_performance_warning",
+                fields=warning,
+            )
 
     def _log_worker_summary(
         self,
@@ -1614,6 +1668,8 @@ class ViewMaterializer:
                 "expected_samples": expected,
                 "target_samples": target,
                 "fragment_samples": self.fragment_samples,
+                "shuffle": self.shuffle,
+                "seed": self.seed,
                 "write_workers": self.write_workers,
                 "write_prefetch": self.write_prefetch,
                 **self._cost_batching_fields(),
@@ -1660,6 +1716,8 @@ class ViewMaterializer:
                 "commit_seconds": commit_seconds,
                 "batch_size": self.batch_size,
                 "fragment_samples": self.fragment_samples,
+                "shuffle": self.shuffle,
+                "seed": self.seed,
                 "max_shard_bytes": self.max_shard_bytes,
                 "num_workers": self.num_workers,
                 "write_workers": self.write_workers,
@@ -1749,15 +1807,16 @@ class ViewMaterializer:
         performance: PipelineWorkerStats | None = None,
         on_fragment_complete: Callable[[tuple[int, ...]], None] | None = None,
     ) -> None:
+        batches = self._loader(
+            dataset_factory=dataset_factory,
+            dataset=dataset,
+            sample_count=sample_count,
+            use_map_style_loader=use_map_style_loader,
+            sample_indexes=sample_indexes,
+            performance=performance,
+        )
         self._write_resumable_indexed_batches(
-            self._loader(
-                dataset_factory=dataset_factory,
-                dataset=dataset,
-                sample_count=sample_count,
-                use_map_style_loader=use_map_style_loader,
-                sample_indexes=sample_indexes,
-                performance=performance,
-            ),
+            _ordered_indexed_batches(batches),
             provider,
             fragments_dir=fragments_dir,
             expected=expected,
@@ -1779,9 +1838,18 @@ class ViewMaterializer:
         sample_indexes: Sequence[int] | None = None,
         performance: PipelineWorkerStats | None = None,
     ) -> DataLoader:
+        worker_factory = (
+            _WorkerDatasetFactory(dataset_factory, sample_count)
+            if (
+                self.num_workers > 0
+                and sample_count is not None
+                and use_map_style_loader is not False
+            )
+            else dataset_factory
+        )
         if self.max_batch_memory is not None:
             return cost_aware_sample_index_loader(
-                dataset_factory,
+                worker_factory,
                 costs=self.costs,
                 max_batch_memory=self.max_batch_memory,
                 max_batch_samples=self.batch_size,
@@ -1789,6 +1857,8 @@ class ViewMaterializer:
                 dataset=dataset,
                 sample_count=sample_count,
                 sample_indexes=sample_indexes,
+                shuffle=self.shuffle,
+                seed=self.seed,
                 num_workers=self.num_workers,
                 prefetch_factor=self.prefetch_factor,
                 start_method=self.runtime.reader_worker_start_method,
@@ -1797,11 +1867,13 @@ class ViewMaterializer:
                 ),
             )
         return sample_index_loader(
-            dataset_factory,
+            worker_factory,
             dataset=dataset,
             sample_count=sample_count,
             sample_indexes=sample_indexes,
             use_map_style_loader=use_map_style_loader,
+            shuffle=self.shuffle,
+            seed=self.seed,
             batch_size=self.batch_size,
             num_workers=self.num_workers,
             prefetch_factor=self.prefetch_factor,
@@ -1883,6 +1955,8 @@ class ViewMaterializer:
                         max_batch_memory=self.max_batch_memory,
                         cost_batching=self.cost_batching,
                         work_metrics=self.work_metrics,
+                        shuffle=self.shuffle,
+                        seed=self.seed,
                         fragment_samples=fragment_samples,
                         num_workers=self.num_workers,
                         prefetch_factor=self.prefetch_factor,
@@ -2242,6 +2316,42 @@ class MaterializingViewDataset(MapStyleABC):
     def __len__(self) -> int:
         self._ensure_accessible()
         return len(self._source)
+
+    def _planning_length(self) -> int:
+        self._ensure_accessible()
+        planning = getattr(self._source, "_planning_length", None)
+        if callable(planning):
+            value = planning()
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise TypeError(
+                    "materialization source _planning_length() must return an integer."
+                )
+            if value < 0:
+                raise ValueError(
+                    "materialization source _planning_length() must be non-negative."
+                )
+            return value
+        return len(self._source)
+
+    def wait_until(self, count: int, *, timeout: float | None = None) -> None:
+        self._ensure_accessible()
+        method = getattr(self._source, "wait_until", None)
+        if not callable(method):
+            raise TypeError("materialization source does not provide wait_until().")
+        if timeout is None:
+            method(count)
+        else:
+            method(count, timeout=timeout)
+
+    @property
+    def sealed(self) -> bool:
+        self._ensure_accessible()
+        value = getattr(self._source, "sealed", True)
+        if type(value) is not bool:
+            raise TypeError(
+                "materialization source sealed must be a boolean when provided."
+            )
+        return value
 
     def __getitem__(self, index: int) -> Sample:
         self._ensure_accessible()
@@ -2693,6 +2803,7 @@ class MaterializerWorker:
         self.materializer._validate_provider_output(provider)
         dataset = _materialization_input(dataset_factory())
         try:
+            _wait_for_materialization_prefix(dataset, sample_count)
             self.materializer._write_resumable_loader_batches(
                 provider,
                 dataset_factory=dataset_factory,
@@ -2710,6 +2821,54 @@ class MaterializerWorker:
             )
         finally:
             _close_resource(dataset)
+
+
+def _wait_for_materialization_prefix(dataset: Any, sample_count: int) -> None:
+    """Make one worker observe the source prefix captured by its parent."""
+
+    visible = dataset_sample_count(dataset, context="materialization worker setup")
+    if visible >= sample_count:
+        return
+
+    candidate = dataset
+    seen: set[int] = set()
+    wait_until: Callable[[int], None] | None = None
+    while id(candidate) not in seen:
+        seen.add(id(candidate))
+        if isinstance(candidate, LiveMapStyleABC):
+            wait_until = candidate.wait_until
+            break
+        follows_growth = getattr(candidate, "follows_segment_growth", None)
+        if follows_growth is not None:
+            if type(follows_growth) is not bool:
+                raise TypeError(
+                    "source follows_segment_growth must be a boolean when provided."
+                )
+            if follows_growth:
+                method = getattr(candidate, "wait_until", None)
+                if not callable(method):
+                    raise TypeError(
+                        "growing materialization source must provide wait_until()."
+                    )
+                wait_until = cast(Callable[[int], None], method)
+                break
+        nested = getattr(candidate, "dataset", None)
+        if nested is None or nested is candidate:
+            break
+        candidate = nested
+
+    if wait_until is None:
+        raise RuntimeError(
+            "materialization worker source is shorter than the parent prefix: "
+            f"expected at least {sample_count}, observed {visible}."
+        )
+    wait_until(sample_count)
+    visible = dataset_sample_count(dataset, context="materialization worker setup")
+    if visible < sample_count:
+        raise RuntimeError(
+            "live materialization source did not expose the parent prefix after "
+            f"wait_until({sample_count}): observed {visible}."
+        )
 
 
 def _materialization_input(
@@ -2834,40 +2993,75 @@ def _input_is_sealed(dataset: object) -> bool:
                     "source dataset catalog_sealed must be a boolean when provided."
                 )
             return catalog_sealed
+        sealed = getattr(candidate, "sealed", None)
+        if sealed is not None:
+            if type(sealed) is not bool:
+                raise TypeError(
+                    "source dataset sealed must be a boolean when provided."
+                )
+            if not sealed:
+                return False
         nested = getattr(candidate, "dataset", None)
         if nested is None or nested is candidate:
             break
         candidate = nested
-    sealed = getattr(identity_input, "sealed", None)
-    if sealed is None:
-        return True
-    if type(sealed) is not bool:
-        raise TypeError("source dataset sealed must be a boolean when provided.")
-    return sealed
+    return True
 
 
 def _missing_sample_batches(
     dataset: Any,
     indexes: Sequence[int],
     *,
+    sample_count: int | None = None,
     batch_size: int,
     use_map_style_loader: bool,
+    shuffle: bool = False,
+    seed: int = 0,
 ) -> Iterator[tuple[tuple[int, Sample], ...]]:
     if use_map_style_loader:
+        source_shuffle = callable(getattr(dataset, "_shuffle", None))
+        resolved_count = sample_count
+        if sample_count is not None or (shuffle and source_shuffle):
+            resolved_count = resolve_setup_sample_count(dataset, sample_count)
+            if sample_count != resolved_count:
+                indexes = selected_index_prefix(
+                    indexes,
+                    resolved_count,
+                    changed=True,
+                )
         getitems = getattr(dataset, "__getitems__", None)
-        for start in range(0, len(indexes), batch_size):
-            positions = tuple(
-                indexes[position]
-                for position in range(start, min(start + batch_size, len(indexes)))
-            )
-            if callable(getitems):
-                samples = tuple(cast(Iterable[Sample], getitems(positions)))
-            else:
-                samples = tuple(dataset[index] for index in positions)
-            validate_batch_outputs(samples, len(positions))
-            yield tuple(zip(positions, samples, strict=True))
+        groups: Iterable[Iterable[int]] = (indexes,)
+        if shuffle and source_shuffle:
+            if resolved_count is None:
+                raise RuntimeError(
+                    "source shuffle planning did not resolve a sample count."
+                )
+            groups = SourceIndexSampler(
+                dataset,
+                indexes,
+                sample_count=resolved_count,
+                num_shards=1,
+                shard_id=0,
+                seed=seed,
+            ).index_groups()
+        for group in groups:
+            iterator = iter(group)
+            while positions := tuple(sorted(islice(iterator, batch_size))):
+                if callable(getitems):
+                    samples = tuple(cast(Iterable[Sample], getitems(positions)))
+                else:
+                    samples = tuple(dataset[index] for index in positions)
+                validate_batch_outputs(samples, len(positions))
+                yield tuple(zip(positions, samples, strict=True))
         return
     yield from sample_index_batches(iter_shard(dataset, 1, 0), batch_size)
+
+
+def _ordered_indexed_batches(
+    batches: Iterable[Sequence[tuple[int, Sample]]],
+) -> Iterator[tuple[tuple[int, Sample], ...]]:
+    for batch in batches:
+        yield tuple(sorted(batch, key=lambda item: item[0]))
 
 
 def _validate_materializable_input(dataset: Any) -> None:

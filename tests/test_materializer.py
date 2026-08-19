@@ -2,6 +2,7 @@ import io
 import json
 import multiprocessing
 import os
+import pickle
 import stat
 import tempfile
 import unittest
@@ -44,16 +45,66 @@ from anydataset.store.materialize.materializer import (
     ModalityMaterializer,
     SampleMaterializer,
     ViewMaterializer,
+    _WorkerDatasetFactory,
     _missing_sample_batches,
+    _parallel_fragment_samples,
+    _wait_for_materialization_prefix,
 )
 from anydataset.store.paths import view_dir
 from anydataset.store.reader import read_store_dataset
 from anydataset._runtime.parallel import iter_shard
 from anydataset._runtime.performance import PipelineWorkerStats
-from anydataset._runtime.resume import resume_dir
+from anydataset._runtime.resume import missing_indexes, resume_dir
 
 
 class ViewMaterializerTest(unittest.TestCase):
+    def test_parallel_workers_keep_configured_fragment_size(self):
+        self.assertEqual(_parallel_fragment_samples(1024, 1), 1024)
+        self.assertEqual(_parallel_fragment_samples(1024, 8), 1024)
+
+    def test_worker_setup_waits_for_parent_live_prefix(self):
+        source = _GrowingPrefixDataset(visible=2)
+        dataset = _PrefixWrapper(source)
+
+        _wait_for_materialization_prefix(dataset, 4)
+
+        self.assertEqual(source.waits, [4])
+        self.assertEqual(len(dataset), 4)
+
+    def test_worker_setup_rejects_short_fixed_source(self):
+        with self.assertRaisesRegex(RuntimeError, "shorter than the parent prefix"):
+            _wait_for_materialization_prefix(_PrefixDataset(2), 4)
+
+    def test_dataloader_worker_setup_waits_for_parent_live_prefix(self):
+        materializer = ViewMaterializer(
+            "unused",
+            num_workers=1,
+            shuffle=False,
+        )
+
+        loader = materializer._loader(
+            dataset_factory=_GrowingPrefixDatasetFactory(visible=2),
+            dataset=_PrefixDataset(visible=4),
+            sample_count=4,
+            use_map_style_loader=True,
+            sample_indexes=range(4),
+        )
+        rows = [row for batch in loader for row in batch]
+
+        self.assertEqual(rows, [(0, 0), (1, 1), (2, 2), (3, 3)])
+
+    def test_dataloader_worker_setup_factory_is_picklable(self):
+        factory = _WorkerDatasetFactory(
+            _GrowingPrefixDatasetFactory(visible=2),
+            4,
+        )
+
+        restored = pickle.loads(pickle.dumps(factory))
+        dataset = restored()
+
+        self.assertEqual(len(dataset), 4)
+        self.assertEqual(dataset.waits, [4])
+
     def test_direct_map_style_batches_delegate_batch_reads(self):
         dataset = mock.Mock()
         dataset.__getitems__ = mock.Mock(
@@ -80,6 +131,40 @@ class ViewMaterializerTest(unittest.TestCase):
             [call.args[0] for call in dataset.__getitems__.call_args_list],
             [(1, 3), (4,)],
         )
+
+    def test_changed_prefix_batches_keep_lazy_complement_indexes(self):
+        class PlanningDataset:
+            def __len__(self) -> int:
+                return 2_000_000
+
+            def _planning_length(self) -> int:
+                return 1_000_000
+
+            def __getitems__(self, indexes):
+                return tuple(indexes)
+
+        indexes = missing_indexes(frozenset({1, 4}), 2_000_000)
+        batches = _missing_sample_batches(
+            PlanningDataset(),
+            indexes,
+            sample_count=2_000_000,
+            batch_size=2,
+            use_map_style_loader=True,
+        )
+        with (
+            mock.patch.object(
+                type(indexes),
+                "__iter__",
+                side_effect=AssertionError("lazy complement was expanded"),
+            ),
+            mock.patch(
+                "anydataset.store.materialize.materializer.resolve_setup_sample_count",
+                return_value=1_000_000,
+            ),
+        ):
+            first = next(batches)
+
+        self.assertEqual(first, ((0, 0), (2, 2)))
 
     def test_materializer_permissions_respect_umask(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -248,6 +333,28 @@ class ViewMaterializerTest(unittest.TestCase):
         )
 
         self.assertEqual(materializer.fragment_samples, 1024)
+        self.assertFalse(materializer.shuffle)
+        self.assertEqual(materializer.seed, 0)
+
+    def test_direct_batches_use_source_shuffle_and_keep_batch_indexes_sorted(self):
+        dataset = _SourceShuffledAudioDataset(6)
+
+        batches = tuple(
+            _missing_sample_batches(
+                dataset,
+                (0, 2, 3, 5),
+                batch_size=2,
+                use_map_style_loader=True,
+                shuffle=True,
+                seed=7,
+            )
+        )
+
+        self.assertEqual(
+            [[index for index, _sample in batch] for batch in batches],
+            [[3, 5], [0, 2]],
+        )
+        self.assertEqual(dataset.shuffle_calls, [(True, 7, 0, 1, 0)])
 
     def test_fragment_writer_skips_previously_completed_indexes(self):
         sample = _audio_sample(torch.tensor([[1.0]]))
@@ -2261,6 +2368,7 @@ class ViewMaterializerTest(unittest.TestCase):
                     target,
                     split="train",
                     batch_size=2,
+                    shuffle=False,
                     fragment_samples=2,
                 ).write(
                     dataset_factory=factory,
@@ -2278,6 +2386,7 @@ class ViewMaterializerTest(unittest.TestCase):
                 target,
                 split="train",
                 batch_size=2,
+                shuffle=False,
                 fragment_samples=2,
             ).write(
                 dataset_factory=factory,
@@ -2713,6 +2822,7 @@ class ViewMaterializerTest(unittest.TestCase):
                     target,
                     split="train",
                     batch_size=2,
+                    shuffle=False,
                     fragment_samples=2,
                 ).write(
                     dataset_factory=_DatasetFactory(samples),
@@ -2724,6 +2834,7 @@ class ViewMaterializerTest(unittest.TestCase):
                 target,
                 split="train",
                 batch_size=2,
+                shuffle=False,
                 fragment_samples=2,
             ).write(
                 dataset_factory=_DatasetFactory(samples),
@@ -2768,6 +2879,7 @@ class ViewMaterializerTest(unittest.TestCase):
                     target,
                     split="train",
                     batch_size=2,
+                    shuffle=False,
                     fragment_samples=2,
                 ).write(
                     dataset_factory=dataset_factory,
@@ -2783,6 +2895,7 @@ class ViewMaterializerTest(unittest.TestCase):
                 target,
                 split="train",
                 batch_size=2,
+                shuffle=False,
                 fragment_samples=2,
             ).write(
                 dataset_factory=dataset_factory,
@@ -3194,6 +3307,72 @@ class _ReadTrackingDataset:
     def __getitem__(self, index: int):
         _append_call(self.calls, str(index))
         return self.samples[index]
+
+
+class _PrefixDataset:
+    def __init__(self, visible: int) -> None:
+        self.visible = visible
+
+    def __len__(self) -> int:
+        return self.visible
+
+    def __getitem__(self, index: int) -> int:
+        if index < 0 or index >= self.visible:
+            raise IndexError("prefix dataset index out of range")
+        return index
+
+
+class _GrowingPrefixDataset(_PrefixDataset):
+    follows_segment_growth = True
+
+    def __init__(self, visible: int) -> None:
+        super().__init__(visible)
+        self.waits: list[int] = []
+
+    def wait_until(self, count: int) -> None:
+        self.waits.append(count)
+        self.visible = count
+
+
+class _PrefixWrapper:
+    def __init__(self, dataset: _PrefixDataset) -> None:
+        self.dataset = dataset
+
+    def __len__(self) -> int:
+        return len(self.dataset)
+
+
+@dataclass(frozen=True)
+class _GrowingPrefixDatasetFactory:
+    visible: int
+
+    def __call__(self) -> _GrowingPrefixDataset:
+        return _GrowingPrefixDataset(self.visible)
+
+
+class _SourceShuffledAudioDataset:
+    def __init__(self, count: int) -> None:
+        self.count = count
+        self.shuffle_calls: list[tuple[bool, int, int, int, int]] = []
+
+    def __len__(self) -> int:
+        return self.count
+
+    def __getitem__(self, index: int):
+        return _audio_sample(torch.tensor([[float(index)]]))
+
+    def _shuffle(
+        self,
+        *,
+        shuffle: bool,
+        seed: int,
+        epoch: int,
+        num_replicas: int,
+        rank: int,
+    ):
+        self.shuffle_calls.append((shuffle, seed, epoch, num_replicas, rank))
+        yield (5, 1, 3)
+        yield (0, 4, 2)
 
 
 @dataclass(frozen=True)

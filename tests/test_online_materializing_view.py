@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 import threading
 import time
 from dataclasses import dataclass
@@ -12,6 +13,7 @@ import pytest
 import torch
 
 from anydataset._io.locking import FileLock, FileLockError
+from anydataset._io.permissions import use_permissions
 from anydataset.dataset import CostBatching
 from anydataset.dataset.abc import MapStyleABC
 from anydataset.dataset.universe import DatasetUniverse
@@ -19,6 +21,7 @@ from anydataset.dataset.view import DecisionSet, SelectionView
 from anydataset.provider_service import ProviderServer, RemoteProviderFactory
 from anydataset.runtime import Runtime
 from anydataset.store import DatasetWriter, MaterializationStatus
+from anydataset.permissions import WritePermissions
 from anydataset.store.materialize.materializer import ViewMaterializer
 from anydataset.store.materialize.segments import (
     CATALOG_FILENAME,
@@ -244,7 +247,13 @@ class _BlockingProvider:
         return {"semantic_codes": waveform.to(torch.int64) + 10}
 
 
-def _materializer(output: Path, staging: Path, **options: Any) -> ViewMaterializer:
+def _materializer(
+    output: Path,
+    staging: Path,
+    *,
+    shuffle: bool = False,
+    **options: Any,
+) -> ViewMaterializer:
     return ViewMaterializer(
         output,
         staging_dir=staging,
@@ -254,6 +263,7 @@ def _materializer(output: Path, staging: Path, **options: Any) -> ViewMaterializ
         provider_id="provider-v1",
         output=AudioView.LONGCAT,
         schema=_SCHEMA,
+        shuffle=shuffle,
         fragment_samples=1,
         write_workers=0,
         **options,
@@ -282,6 +292,37 @@ def _materialized_sample(index: int) -> Sample:
 
 def _fail_factory() -> Any:
     raise AssertionError("consumer must not construct its source")
+
+
+def test_live_segment_planning_broadcasts_setup_prefix(monkeypatch: Any) -> None:
+    dataset = cast(SegmentDataset, object.__new__(SegmentDataset))
+    dataset._follow = True
+    calls: list[int] = []
+    monkeypatch.setattr(SegmentDataset, "__len__", lambda _self: 7)
+
+    def broadcast(length: int) -> int:
+        calls.append(length)
+        return 5
+
+    monkeypatch.setattr(
+        "anydataset.store.materialize.segments.broadcast_rank_length",
+        broadcast,
+    )
+
+    assert dataset._planning_length() == 5
+    assert calls == [7]
+
+
+def test_fixed_segment_planning_keeps_local_prefix(monkeypatch: Any) -> None:
+    dataset = cast(SegmentDataset, object.__new__(SegmentDataset))
+    dataset._follow = False
+    monkeypatch.setattr(SegmentDataset, "__len__", lambda _self: 7)
+    monkeypatch.setattr(
+        "anydataset.store.materialize.segments.broadcast_rank_length",
+        lambda _length: pytest.fail("fixed segment planning synchronized ranks"),
+    )
+
+    assert dataset._planning_length() == 7
 
 
 def test_consumer_open_is_read_only_before_first_segment(tmp_path: Path) -> None:
@@ -472,6 +513,7 @@ def test_producer_logs_shared_worker_and_run_performance(
     assert report["report"] == "run-summary"
     assert report["fields"]["operation"] == "produce"
     assert report["fields"]["target_samples"] == 2
+    assert isinstance(report["fields"]["performance_warnings"], list)
 
 
 def test_producer_logs_cost_aware_plan_performance(
@@ -580,6 +622,83 @@ def test_multi_device_producer_publishes_dense_segment_prefixes(
         assert [_codes(dataset[index]) for index in range(5)] == [10, 11, 12, 13, 14]
     finally:
         dataset.close()
+
+
+def test_segment_catalog_uses_explicit_permissions_under_umask(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "output"
+    fragments = tmp_path / "fragments"
+    permissions = WritePermissions(file=0o664, directory=0o775)
+    inherited = WritePermissions(file=0o600, directory=0o700)
+    umask = 0o027
+    previous_umask = os.umask(umask)
+    try:
+        with use_permissions(inherited):
+            publisher = SegmentPublisher(
+                root,
+                fragments,
+                dataset_id="train",
+                split="train",
+                provenance={"input_id": "source-v1"},
+                schema=_SCHEMA,
+                max_shard_samples=10,
+                max_shard_bytes=None,
+                completed=(),
+                permissions=permissions,
+            )
+            publisher.seal()
+    finally:
+        os.umask(previous_umask)
+
+    assert stat.S_IMODE(root.stat().st_mode) == permissions.directory
+    assert stat.S_IMODE((root / CATALOG_FILENAME).stat().st_mode) == permissions.file
+    assert json.loads((root / CATALOG_FILENAME).read_text())["sealed"] is True
+
+
+def test_segment_catalog_inherits_active_permissions_when_unset(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "output"
+    fragments = tmp_path / "fragments"
+    provenance = {"input_id": "source-v1"}
+    DatasetFragmentWriter(
+        fragments / "first",
+        dataset_id="train",
+        split="train",
+        fragment_id="first",
+        max_shard_samples=10,
+        max_shard_bytes=None,
+        provenance=provenance,
+    ).write(((0, "source-0", _materialized_sample(0)),))
+    permissions = WritePermissions(file=0o664, directory=0o775)
+    umask = 0o027
+    previous_umask = os.umask(umask)
+    try:
+        with use_permissions(permissions):
+            publisher = SegmentPublisher(
+                root,
+                fragments,
+                dataset_id="train",
+                split="train",
+                provenance=provenance,
+                schema=_SCHEMA,
+                max_shard_samples=10,
+                max_shard_bytes=None,
+                completed=(),
+            )
+            publisher.record((0,))
+            publisher.seal()
+    finally:
+        os.umask(previous_umask)
+
+    for path in (root, *root.rglob("*")):
+        requested = permissions.directory if path.is_dir() else permissions.file
+        expected = (
+            requested if path in {root, root / CATALOG_FILENAME} else requested & ~umask
+        )
+        assert stat.S_IMODE(path.stat().st_mode) == expected, path
+    assert json.loads((root / CATALOG_FILENAME).read_text())["sealed"] is True
 
 
 def test_each_durable_fragment_publishes_its_dense_prefix(tmp_path: Path) -> None:

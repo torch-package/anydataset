@@ -112,11 +112,13 @@ write (`mode & 0o600 == 0o600`). `directory` accepts requested modes through
 `0o7777` that include owner read, write, and search
 (`mode & 0o700 == 0o700`). These checks apply to the requested values because
 AnyDataset-owned outputs may be reopened for atomic publication, lock reuse,
-recovery, or cleanup. An explicit value is passed as the mode of each creation
-syscall; the effective mode remains subject to the process `umask`, default
-ACLs, and filesystem semantics. An overly restrictive `umask` can therefore
-remove required owner access and make a later workflow step fail explicitly.
-`None` uses each operation's default requested mode under the same controls.
+recovery, or cleanup. Ordinary staging, fragment, generation, and store files
+use the requested mode at creation and remain subject to the process `umask`,
+default ACLs, and filesystem semantics. Coordination catalogs (`catalog.json`,
+decision lineage, translation source catalogs) and their locks are the
+exception: an explicit value is applied with `fchmod`/`chmod` after creation,
+so the configured mode is exact and is not removed by `umask`. `None` keeps the
+operation's default requested mode and `umask` behavior for every path.
 The `anydataset-store` CLI exposes paired
 `--file-mode` / `--directory-mode` flags for workflow output and paired
 `--cache-file-mode` / `--cache-directory-mode` flags where a command also reads
@@ -128,7 +130,8 @@ before mixing requested modes in one resumable output. Resume metadata does not
 record or compare `umask` or effective modes; callers that require uniform
 effective modes must keep the launcher `umask` stable across runs. Existing
 paths, including source stores and parent directories, are not chmodded merely
-because an operation selects a permission policy.
+because an operation selects a permission policy; only newly created catalog
+coordination paths receive the exact explicit mode.
 
 `cache_permissions` is an operational setting and does not enter preset load
 options, `Spec.id`, provenance, or cache identity. Canonical store readers with

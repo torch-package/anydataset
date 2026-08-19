@@ -13,6 +13,7 @@ import warnings
 import operator
 from bisect import bisect_left
 from collections.abc import Hashable, Iterable, Iterator, Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from threading import Lock
 from types import TracebackType
@@ -22,7 +23,8 @@ from ..types.item import Sample
 from ._segment import GrowingSegmentPartitioned, SegmentPartitioned
 from ._identity import IndexIdentity, SampleIdentity, resolve_sample_ids
 from ._selection import selected_index_groups
-from .abc import LiveMapStyleABC, MapStyleABC
+from ._shuffle import active_shuffle_prefix, planned_shuffle_length, shuffle_prefix
+from .abc import DatasetGrowth, LiveMapStyleABC, MapStyleABC
 
 
 class DatasetUniverse(MapStyleABC):
@@ -113,6 +115,28 @@ class DatasetUniverse(MapStyleABC):
 
     def cost_row(self, index: int) -> Any:
         return self.dataset.cost_row(_position(index, len(self)))
+
+    def refresh(self) -> DatasetGrowth | None:
+        return self.dataset.refresh()
+
+    def _planning_length(self) -> int:
+        return self.dataset._planning_length()
+
+    def wait_until(self, count: int, *, timeout: float | None = None) -> None:
+        method = getattr(self.dataset, "wait_until", None)
+        if not callable(method):
+            raise TypeError("universe dataset does not provide wait_until().")
+        if timeout is None:
+            method(count)
+        else:
+            method(count, timeout=timeout)
+
+    @property
+    def sealed(self) -> bool:
+        value = getattr(self.dataset, "sealed", True)
+        if type(value) is not bool:
+            raise TypeError("universe dataset sealed must be a boolean when provided.")
+        return value
 
     def select(self, selection: Selection) -> SelectionView:
         """Create a selected view over this complete universe."""
@@ -680,6 +704,7 @@ class SelectionView(MapStyleABC):
         num_replicas: int,
         rank: int,
     ) -> Iterator[Sequence[int]]:
+        prefix = active_shuffle_prefix()
         if not self.selections:
             yield from self.universe._shuffle(
                 shuffle=shuffle,
@@ -689,15 +714,23 @@ class SelectionView(MapStyleABC):
                 rank=rank,
             )
             return
-        yield from selected_index_groups(
-            self.universe,
-            self.indices,
-            shuffle=shuffle,
-            seed=seed,
-            epoch=epoch,
-            num_replicas=num_replicas,
-            rank=rank,
-        )
+        indices = self.indices
+        source_prefix: int | None = None
+        if prefix is not None:
+            logical_count = planned_shuffle_length(len(self))
+            indices = indices[:logical_count]
+            source_prefix = 0 if not indices else max(indices) + 1
+        context = nullcontext() if prefix is None else shuffle_prefix(source_prefix)
+        with context:
+            yield from selected_index_groups(
+                self.universe,
+                indices,
+                shuffle=shuffle,
+                seed=seed,
+                epoch=epoch,
+                num_replicas=num_replicas,
+                rank=rank,
+            )
 
     def select(self, selection: Selection) -> SelectionView:
         if not isinstance(selection, Selection):
@@ -1001,6 +1034,48 @@ class _LiveSelectionView(LiveMapStyleABC):
 
     def _refresh_impl(self) -> None:
         self._refresh()
+
+    def _shuffle(
+        self,
+        *,
+        shuffle: bool,
+        seed: int,
+        epoch: int,
+        num_replicas: int,
+        rank: int,
+    ) -> Iterator[Sequence[int]]:
+        prefix = active_shuffle_prefix()
+        if not self.selections:
+            yield from self.universe._shuffle(
+                shuffle=shuffle,
+                seed=seed,
+                epoch=epoch,
+                num_replicas=num_replicas,
+                rank=rank,
+            )
+            return
+        source_prefix: int | None = None
+        if prefix is not None:
+            current = len(self)
+            if current < prefix:
+                self.wait_until(prefix)
+                current = len(self)
+            logical_count = planned_shuffle_length(current)
+            indices = self.indices[:logical_count]
+            source_prefix = 0 if not indices else max(indices) + 1
+        else:
+            indices = self.indices
+        context = nullcontext() if prefix is None else shuffle_prefix(source_prefix)
+        with context:
+            yield from selected_index_groups(
+                self.universe,
+                indices,
+                shuffle=shuffle,
+                seed=seed,
+                epoch=epoch,
+                num_replicas=num_replicas,
+                rank=rank,
+            )
 
     def contains(self, universe_index: int) -> bool | None:
         self._ensure_open()

@@ -214,6 +214,7 @@ class PipelineWorkerStats:
     writer_pending: int | None = None
     writer_pending_max: int = 0
     writer_backpressure_seconds: float = 0.0
+    writer_wait_seconds: float = 0.0
     oom_count: int = 0
     output_queue_blocked_seconds: float = 0.0
     batch_cost: BatchCostStats | None = field(default=None, repr=False)
@@ -312,6 +313,9 @@ class PipelineWorkerStats:
     def record_writer_backpressure(self, elapsed: float) -> None:
         self.writer_backpressure_seconds += elapsed
 
+    def record_writer_wait(self, elapsed: float) -> None:
+        self.writer_wait_seconds += elapsed
+
     @property
     def split_call_ratio(self) -> float:
         return rate(self.oom_count, self.operation_calls.calls)
@@ -339,6 +343,7 @@ class PipelineWorkerStats:
             "loader_batch_size_mean": self.loader.batch_size_mean,
             "loader_batch_size_max": self.loader.batch_size_max,
             "loader_wait_seconds": self.loader.elapsed_seconds,
+            "reader_wait_seconds": self.loader.elapsed_seconds,
             "loader_wait_seconds_mean": self.loader.call_seconds_mean,
             "loader_service_samples_per_second": (
                 self.loader.service_samples_per_second
@@ -350,6 +355,7 @@ class PipelineWorkerStats:
             f"{operation}_batch_size_mean": self.operation_calls.batch_size_mean,
             f"{operation}_batch_size_max": self.operation_calls.batch_size_max,
             f"{operation}_seconds": self.operation_calls.elapsed_seconds,
+            "provider_wait_seconds": self.operation_calls.elapsed_seconds,
             f"{operation}_call_seconds_mean": self.operation_calls.call_seconds_mean,
             f"{operation}_service_samples_per_second": (
                 self.operation_calls.service_samples_per_second
@@ -378,6 +384,7 @@ class PipelineWorkerStats:
             "writer_pending": self.writer_pending,
             "writer_pending_max": self.writer_pending_max,
             "writer_backpressure_seconds": self.writer_backpressure_seconds,
+            "writer_wait_seconds": self.writer_wait_seconds,
             "oom_count": self.oom_count,
             "split_call_ratio": self.split_call_ratio,
             "output_queue_blocked_seconds": self.output_queue_blocked_seconds,
@@ -445,6 +452,7 @@ def aggregate_worker_summaries(
         "loader_batch_size_mean": mean(loader_samples, loader_batches),
         "loader_batch_size_max": _summary_max(summaries, "loader_batch_size_max"),
         "loader_wait_seconds": _sum_float(summaries, "loader_wait_seconds"),
+        "reader_wait_seconds": _sum_float(summaries, "reader_wait_seconds"),
         "loader_wait_seconds_mean": mean(
             _sum_float(summaries, "loader_wait_seconds"), loader_batches
         ),
@@ -465,6 +473,7 @@ def aggregate_worker_summaries(
             summaries, f"{operation}_batch_size_max"
         ),
         f"{operation}_seconds": operation_seconds,
+        "provider_wait_seconds": operation_seconds,
         f"{operation}_call_seconds_mean": mean(operation_seconds, operation_calls),
         f"{operation}_service_samples_per_second": rate(
             operation_samples, operation_seconds
@@ -490,6 +499,7 @@ def aggregate_worker_summaries(
         "writer_backpressure_seconds": _sum_float(
             summaries, "writer_backpressure_seconds"
         ),
+        "writer_wait_seconds": _sum_float(summaries, "writer_wait_seconds"),
         "oom_count": oom_count,
         "split_call_ratio": rate(oom_count, operation_calls),
         "output_queue_blocked_seconds": _sum_float(
@@ -505,6 +515,7 @@ def aggregate_worker_summaries(
         fields["provider_load_seconds_max"] = _summary_max_float(
             summaries, "provider_load_seconds"
         )
+    _add_wait_diagnostics(fields)
     fields.update(_aggregate_torch_cuda_memory(summaries))
     fields.update(_aggregate_batch_costs(summaries))
     fields.update(
@@ -520,6 +531,100 @@ def aggregate_worker_summaries(
             "work_metric_seconds",
         )
     return fields
+
+
+def _add_wait_diagnostics(fields: dict[str, object]) -> None:
+    """Add comparable wait shares and a conservative bottleneck hint."""
+
+    wall = fields.get("worker_elapsed_seconds_sum", 0.0)
+    if not isinstance(wall, (int, float)) or isinstance(wall, bool) or wall <= 0:
+        fields["reader_wait_fraction"] = 0.0
+        fields["provider_wait_fraction"] = 0.0
+        fields["writer_wait_fraction"] = 0.0
+        fields["wait_bottleneck"] = None
+        return
+    waits: dict[str, float] = {}
+    for stage in ("reader", "provider", "writer"):
+        value = fields.get(f"{stage}_wait_seconds", 0.0)
+        waits[stage] = (
+            float(value)
+            if isinstance(value, (int, float)) and not isinstance(value, bool)
+            else 0.0
+        )
+    for name, elapsed in waits.items():
+        fields[f"{name}_wait_fraction"] = rate(elapsed, wall)
+    fields["wait_bottleneck"] = (
+        max(waits, key=lambda name: waits[name]) if any(waits.values()) else None
+    )
+
+
+def wait_warnings(
+    fields: Mapping[str, object],
+    *,
+    threshold: float = 0.5,
+    min_observed_seconds: float = 1.0,
+) -> tuple[dict[str, object], ...]:
+    """Return actionable warnings for a completed pipeline report."""
+
+    if isinstance(threshold, bool) or not isinstance(threshold, (int, float)):
+        raise TypeError("warning threshold must be a number.")
+    if threshold <= 0.0 or threshold > 1.0:
+        raise ValueError("warning threshold must be in (0, 1].")
+    if isinstance(min_observed_seconds, bool) or not isinstance(
+        min_observed_seconds, (int, float)
+    ):
+        raise TypeError("minimum observed seconds must be a number.")
+    if min_observed_seconds < 0.0:
+        raise ValueError("minimum observed seconds must be non-negative.")
+    observed = fields.get(
+        "worker_elapsed_seconds_sum",
+        fields.get("elapsed_seconds", 0.0),
+    )
+    if (
+        not isinstance(observed, (int, float))
+        or isinstance(observed, bool)
+        or observed < min_observed_seconds
+    ):
+        return ()
+    fractions = {
+        stage: fields.get(f"{stage}_wait_fraction", 0.0)
+        for stage in ("reader", "provider", "writer")
+    }
+    numeric = {
+        stage: float(value)
+        for stage, value in fractions.items()
+        if isinstance(value, (int, float)) and not isinstance(value, bool)
+    }
+    if not numeric:
+        return ()
+    stage = max(numeric, key=lambda name: numeric[name])
+    fraction = numeric[stage]
+    if fraction < threshold:
+        return ()
+    if stage == "reader":
+        message = (
+            "reader is the dominant wait stage; inspect source I/O, "
+            "DataLoader workers, and prefetch settings."
+        )
+    elif stage == "provider":
+        message = (
+            "provider is the dominant wait stage; inspect provider batch "
+            "size, device placement, and provider service time."
+        )
+    else:
+        message = (
+            "writer is the dominant wait stage; inspect write workers, "
+            "prefetch capacity, and storage latency."
+        )
+    return (
+        {
+            "code": f"{stage}_wait_dominant",
+            "stage": stage,
+            "fraction": fraction,
+            "threshold": float(threshold),
+            "message": message,
+        },
+    )
 
 
 def _aggregate_batch_costs(

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 import os
 import pickle
 import threading
@@ -15,7 +16,7 @@ import torch
 import anydataset.filter.runtime.collect as filter_runtime
 from anydataset._runtime.resume import CompactIndexes
 from anydataset.dataset import MapStyleABC
-from anydataset.filter import DecisionRecord, FilterDecision, FilterRule
+from anydataset.filter import DecisionRecord, DecisionView, FilterDecision, FilterRule
 from anydataset.filter.cache.resume import (
     completed_filter_indexes,
     prepare_filter_resume_dir,
@@ -242,6 +243,17 @@ def _complete(view, **kwargs):
     while status.completed_samples < status.total_samples:
         status = view.produce(**kwargs)
     return status
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [FilterRule.apply, DecisionView.produce, DecisionView.start],
+)
+def test_filter_entries_double_reader_capacity(entry) -> None:
+    parameters = inspect.signature(entry).parameters
+
+    assert parameters["num_workers"].default == 2
+    assert parameters["prefetch_factor"].default == 4
 
 
 def test_rule_routes_labels_and_reselects_complete_decisions(

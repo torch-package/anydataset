@@ -2,6 +2,63 @@ from __future__ import annotations
 
 import random
 from collections.abc import Iterable, Iterator, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class _ShufflePrefix:
+    sample_count: int
+
+
+_SHUFFLE_PREFIX: ContextVar[_ShufflePrefix | None] = ContextVar(
+    "anydataset_shuffle_prefix",
+    default=None,
+)
+
+
+@contextmanager
+def shuffle_prefix(sample_count: int | None) -> Iterator[None]:
+    """Cap source-owned shuffle planning to one committed sample prefix."""
+
+    if sample_count is not None:
+        if isinstance(sample_count, bool) or not isinstance(sample_count, int):
+            raise TypeError("shuffle sample_count must be an integer or None.")
+        if sample_count < 0:
+            raise ValueError("shuffle sample_count must be non-negative.")
+    token = _SHUFFLE_PREFIX.set(
+        None if sample_count is None else _ShufflePrefix(sample_count)
+    )
+    try:
+        yield
+    finally:
+        _SHUFFLE_PREFIX.reset(token)
+
+
+def planned_shuffle_length(length: int) -> int:
+    """Resolve the active prefix cap against one source's current length."""
+
+    if isinstance(length, bool) or not isinstance(length, int):
+        raise TypeError("shuffle dataset length must be an integer.")
+    if length < 0:
+        raise ValueError("shuffle dataset length must be non-negative.")
+    state = _SHUFFLE_PREFIX.get()
+    if state is None:
+        return length
+    if state.sample_count > length:
+        raise ValueError(
+            "shuffle sample_count exceeds the source length: "
+            f"sample_count={state.sample_count}, length={length}."
+        )
+    return state.sample_count
+
+
+def active_shuffle_prefix() -> int | None:
+    """Return the explicit cap for the current source-shuffle context."""
+
+    state = _SHUFFLE_PREFIX.get()
+    return None if state is None else state.sample_count
 
 
 def index_groups(length: int, size: int) -> Iterator[range]:

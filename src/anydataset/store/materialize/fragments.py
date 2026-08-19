@@ -100,6 +100,7 @@ class FragmentOutputSink:
             on_submit=self._on_write_submit,
             on_complete=self._on_write_complete,
             on_backpressure=self._on_write_backpressure,
+            on_wait=self._on_write_wait,
         )
 
     def _on_write_submit(self, _job: FragmentWriteJob, pending: int) -> None:
@@ -115,6 +116,10 @@ class FragmentOutputSink:
     def _on_write_backpressure(self, elapsed: float) -> None:
         if self.performance is not None:
             self.performance.record_writer_backpressure(elapsed)
+
+    def _on_write_wait(self, elapsed: float) -> None:
+        if self.performance is not None:
+            self.performance.record_writer_wait(elapsed)
 
     def __enter__(self) -> FragmentOutputSink:
         self._background.__enter__()

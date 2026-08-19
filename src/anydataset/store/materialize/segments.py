@@ -15,7 +15,7 @@ import warnings
 from bisect import bisect_right
 from collections import OrderedDict
 from collections.abc import Collection, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from threading import Lock, RLock
@@ -26,8 +26,20 @@ from ...dataset._segment import (
     DatasetSegment,
     _batch_segment_read,
     _batch_segment_sample_ids,
+    shuffle_segment_groups,
 )
-from ..._io.permissions import make_directory
+from ...dataset._shuffle import (
+    active_shuffle_prefix,
+    planned_shuffle_length,
+    shuffle_prefix,
+)
+from ...dataset._ddp import broadcast_rank_length
+from ..._io.permissions import (
+    active_permissions,
+    make_directory,
+    use_permissions,
+    validate_permissions,
+)
 from ...dataset.abc import MapStyleABC
 from ...dataset.universe import SampleIdentity
 from ...permissions import WritePermissions
@@ -51,6 +63,31 @@ CATALOG_FILENAME = "catalog.json"
 SEGMENTS_DIRNAME = "segments"
 PRODUCER_LOCK_FILENAME = ".producer.lock"
 _MAX_OPEN_SEGMENT_STORES = 8
+
+
+@contextmanager
+def _use_explicit_permissions(
+    permissions: WritePermissions | None,
+) -> Iterator[None]:
+    selected = validate_permissions(permissions)
+    if selected is None:
+        yield
+        return
+    with use_permissions(selected):
+        yield
+
+
+@contextmanager
+def _use_catalog_permissions(
+    permissions: WritePermissions | None,
+) -> Iterator[None]:
+    """Apply an explicit catalog policy, including an inherited one."""
+
+    selected = validate_permissions(permissions)
+    if selected is None:
+        selected = active_permissions()
+    with use_permissions(selected, exact=selected is not None):
+        yield
 
 
 @dataclass(frozen=True)
@@ -264,6 +301,32 @@ class _LazySegmentStore(MapStyleABC):
     def cost_row(self, index: int) -> Any:
         with self._pool.borrow(self._path, self._sample_count) as dataset:
             return dataset.cost_row(index)
+
+    def _shuffle(
+        self,
+        *,
+        shuffle: bool,
+        seed: int,
+        epoch: int,
+        num_replicas: int,
+        rank: int,
+    ) -> Iterator[Sequence[int]]:
+        prefix = active_shuffle_prefix()
+        sample_count = (
+            self._sample_count
+            if prefix is None
+            else planned_shuffle_length(self._sample_count)
+        )
+        context = nullcontext() if prefix is None else shuffle_prefix(sample_count)
+        with self._pool.borrow(self._path, self._sample_count) as dataset:
+            with context:
+                yield from dataset._shuffle(
+                    shuffle=shuffle,
+                    seed=seed,
+                    epoch=epoch,
+                    num_replicas=num_replicas,
+                    rank=rank,
+                )
 
     def universe_id(self) -> str | None:
         return self._pool.universe_id(self._sample_count)
@@ -560,6 +623,12 @@ class SegmentDataset(MapStyleABC):
         self._refresh()
         return self._sample_count
 
+    def _planning_length(self) -> int:
+        length = len(self)
+        if not self._follow:
+            return length
+        return broadcast_rank_length(length)
+
     def __getitem__(self, index: int) -> Sample:
         self._ensure_open()
         position = operator.index(index)
@@ -664,6 +733,34 @@ class SegmentDataset(MapStyleABC):
             raise IndexError("live segment index out of range")
         segment, local_index = self._locate_position(position)
         return segment.dataset.cost_row(local_index)
+
+    def _shuffle(
+        self,
+        *,
+        shuffle: bool,
+        seed: int,
+        epoch: int,
+        num_replicas: int,
+        rank: int,
+    ) -> Iterator[Sequence[int]]:
+        if self._follow:
+            active_prefix = active_shuffle_prefix()
+            planned_count = (
+                self._planning_length() if active_prefix is None else active_prefix
+            )
+        else:
+            planned_count = None
+        if planned_count is not None and planned_count > len(self):
+            self._wait_for(planned_count)
+        yield from shuffle_segment_groups(
+            self.segments,
+            sample_count=planned_count,
+            shuffle=shuffle,
+            seed=seed,
+            epoch=epoch,
+            num_replicas=num_replicas,
+            rank=rank,
+        )
 
     def universe_id(self) -> str | None:
         self._ensure_open()
@@ -781,6 +878,7 @@ class SegmentPublisher:
         max_shard_bytes: int | None,
         completed: Collection[int],
         cache_permissions: WritePermissions | None = None,
+        permissions: WritePermissions | None = None,
     ) -> None:
         self.root = Path(root).expanduser()
         self.fragments_dir = Path(fragments_dir).expanduser()
@@ -790,7 +888,8 @@ class SegmentPublisher:
         self.views = _schema_views(schema)
         self.max_shard_samples = max_shard_samples
         self.max_shard_bytes = max_shard_bytes
-        self.cache_permissions = cache_permissions
+        self.cache_permissions = validate_permissions(cache_permissions)
+        self.permissions = validate_permissions(permissions)
         catalog = load_catalog(
             self.root,
             dataset_id=dataset_id,
@@ -804,8 +903,9 @@ class SegmentPublisher:
                 split=split,
                 provenance=self.provenance,
             )
-            _initialize_catalog_root(self.root)
-            write_catalog(self.root, catalog)
+            with _use_catalog_permissions(self.permissions):
+                _initialize_catalog_root(self.root)
+                write_catalog(self.root, catalog, permissions=self.permissions)
         else:
             validated = open_segmented_dataset(
                 self.root,
@@ -840,66 +940,76 @@ class SegmentPublisher:
     def publish(self) -> None:
         """Publish every newly durable sample in the dense staging prefix."""
 
-        start = self.catalog.sample_count
-        stop = self._dense_stop
-        if stop <= start:
-            return
-        if self.catalog.sealed:
-            raise ValueError("Cannot append to a sealed materialization catalog.")
-        started = time.perf_counter()
-        try:
-            revision = len(self.catalog.entries)
-            relative = f"{SEGMENTS_DIRNAME}/{revision:08d}-{start:012d}-{stop:012d}"
-            target = self.root / relative
-            count = stop - start
-            if target.exists():
-                _validate_segment_store(
-                    target,
-                    dataset_id=self.dataset_id,
-                    split=self.split,
-                    provenance=self.provenance,
-                    sample_count=count,
-                    views=self.views,
-                    cache_permissions=self.cache_permissions,
-                ).close()
-            else:
-                commit_store_fragments(
-                    target,
-                    self.fragments_dir,
-                    dataset_id=self.dataset_id,
-                    split=self.split,
-                    expected_sample_count=count,
-                    sample_start=start,
-                    max_shard_samples=self.max_shard_samples,
-                    max_shard_bytes=self.max_shard_bytes,
-                    provenance=self.provenance,
+        with _use_explicit_permissions(self.permissions):
+            start = self.catalog.sample_count
+            stop = self._dense_stop
+            if stop <= start:
+                return
+            if self.catalog.sealed:
+                raise ValueError("Cannot append to a sealed materialization catalog.")
+            started = time.perf_counter()
+            try:
+                revision = len(self.catalog.entries)
+                relative = f"{SEGMENTS_DIRNAME}/{revision:08d}-{start:012d}-{stop:012d}"
+                target = self.root / relative
+                count = stop - start
+                if target.exists():
+                    _validate_segment_store(
+                        target,
+                        dataset_id=self.dataset_id,
+                        split=self.split,
+                        provenance=self.provenance,
+                        sample_count=count,
+                        views=self.views,
+                        cache_permissions=self.cache_permissions,
+                    ).close()
+                else:
+                    commit_store_fragments(
+                        target,
+                        self.fragments_dir,
+                        dataset_id=self.dataset_id,
+                        split=self.split,
+                        expected_sample_count=count,
+                        sample_start=start,
+                        max_shard_samples=self.max_shard_samples,
+                        max_shard_bytes=self.max_shard_bytes,
+                        provenance=self.provenance,
+                    )
+                entry = SegmentEntry(revision, start, count, relative)
+                self.catalog = SegmentCatalog(
+                    dataset_id=self.catalog.dataset_id,
+                    split=self.catalog.split,
+                    provenance=self.catalog.provenance,
+                    entries=self.catalog.entries + (entry,),
+                    sealed=False,
                 )
-            entry = SegmentEntry(revision, start, count, relative)
+                write_catalog(
+                    self.root,
+                    self.catalog,
+                    permissions=self.permissions,
+                )
+            finally:
+                self.commit_seconds += time.perf_counter() - started
+
+    def seal(self) -> None:
+        with _use_explicit_permissions(self.permissions):
+            if self.catalog.sealed:
+                return
+            self.publish()
+            if self.catalog.sample_count != self._dense_stop:
+                raise ValueError("Cannot seal an incomplete materialization catalog.")
             self.catalog = SegmentCatalog(
                 dataset_id=self.catalog.dataset_id,
                 split=self.catalog.split,
                 provenance=self.catalog.provenance,
-                entries=self.catalog.entries + (entry,),
-                sealed=False,
+                entries=self.catalog.entries,
+                sealed=True,
             )
-            write_catalog(self.root, self.catalog)
-        finally:
-            self.commit_seconds += time.perf_counter() - started
-
-    def seal(self) -> None:
-        if self.catalog.sealed:
-            return
-        self.publish()
-        if self.catalog.sample_count != self._dense_stop:
-            raise ValueError("Cannot seal an incomplete materialization catalog.")
-        self.catalog = SegmentCatalog(
-            dataset_id=self.catalog.dataset_id,
-            split=self.catalog.split,
-            provenance=self.catalog.provenance,
-            entries=self.catalog.entries,
-            sealed=True,
-        )
-        write_catalog(self.root, self.catalog)
+            write_catalog(
+                self.root,
+                self.catalog,
+                permissions=self.permissions,
+            )
 
 
 def producer_lock_path(root: str | Path) -> Path:
@@ -1025,10 +1135,16 @@ def load_catalog(
     return catalog
 
 
-def write_catalog(root: str | Path, catalog: SegmentCatalog) -> Path:
+def write_catalog(
+    root: str | Path,
+    catalog: SegmentCatalog,
+    *,
+    permissions: WritePermissions | None = None,
+) -> Path:
     path = Path(root).expanduser()
-    make_directory(path, parents=True, exist_ok=True)
-    write_json(path / CATALOG_FILENAME, _catalog_dict(catalog))
+    with _use_catalog_permissions(permissions):
+        make_directory(path, parents=True, exist_ok=True)
+        write_json(path / CATALOG_FILENAME, _catalog_dict(catalog))
     return path / CATALOG_FILENAME
 
 

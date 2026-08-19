@@ -111,6 +111,7 @@ def test_locality_aware_requires_costs() -> None:
     assert config["cost_batching"]["planning_window"] == 2048
     assert config["locality_window"] == 2048
     assert config["materialize_callable_costs"] is True
+    assert config["cost_scan"] == "full_dataset_before_first_batch"
 
     with pytest.raises(ValueError, match="requires explicit costs"):
         _dataset([1]).loading("locality_aware").batching(max_batch_memory=1).build()
@@ -295,7 +296,8 @@ def test_each_loader_cycle_refreshes_growing_dataset_and_callable_costs() -> Non
         .build()
     )
 
-    assert list(loader) == [[1]]
+    with pytest.warns(RuntimeWarning, match=r"O\(N\) metadata scan"):
+        assert list(loader) == [[1]]
     assert measured == [1]
     loader.set_epoch(1)
     assert list(loader) == [[1], [2]]
@@ -358,6 +360,26 @@ def test_append_only_planning_uses_shortest_rank_visible_prefix(
     monkeypatch.setattr(dataset_ddp.dist, "all_reduce", reduce_min)
 
     assert GrowingDataset()._planning_length() == 1
+
+
+def test_live_planning_broadcasts_source_rank_prefix(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(dataset_ddp.dist, "is_available", lambda: True)
+    monkeypatch.setattr(dataset_ddp.dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dataset_ddp.dist, "get_world_size", lambda: 2)
+    monkeypatch.setattr(dataset_ddp.dist, "get_rank", lambda: 1)
+    monkeypatch.setattr(dataset_ddp.dist, "get_backend", lambda: "gloo")
+    calls: list[tuple[int, int]] = []
+
+    def broadcast(value: torch.Tensor, *, src: int) -> None:
+        calls.append((int(value.item()), src))
+        value.fill_(3)
+
+    monkeypatch.setattr(dataset_ddp.dist, "broadcast", broadcast)
+
+    assert dataset_ddp.broadcast_rank_length(7) == 3
+    assert calls == [(0, 0)]
 
 
 def test_callable_cost_cache_is_bounded_and_reuses_small_epochs() -> None:
@@ -645,7 +667,8 @@ def test_callable_costs_materialize_in_global_index_order_once() -> None:
         iterator = iter(loader.batch_sampler)
         assert dataset.cost_rows == []
 
-        assert next(iterator) == [3]
+        with pytest.warns(RuntimeWarning, match=r"O\(N\) metadata scan"):
+            assert next(iterator) == [3]
         assert dataset.cost_rows == [0, 1, 2, 3]
         assert list(iterator) == [[1], [2], [0]]
 
@@ -653,6 +676,19 @@ def test_callable_costs_materialize_in_global_index_order_once() -> None:
         assert list(loader.batch_sampler) == [[3], [1], [2], [0]]
 
     assert dataset.cost_rows == [0, 1, 2, 3]
+
+
+def test_explicit_cost_materialization_explains_full_scan() -> None:
+    plan = _dataset([1]).loading("cost_aware").costs(
+        lambda row: row,
+        max_batch_memory=1,
+        materialize_callable_costs=True,
+    )
+
+    assert plan.effective_config()["cost_scan"] == (
+        "full_dataset_before_first_batch"
+    )
+    assert any("O(N) first-batch scan" in note for note in plan.explain())
 
 
 def test_callable_cost_materialization_is_atomic_after_failure() -> None:
@@ -680,7 +716,10 @@ def test_callable_cost_materialization_is_atomic_after_failure() -> None:
         .build()
     )
 
-    with pytest.raises(ValueError, match="boom"):
+    with (
+        pytest.warns(RuntimeWarning, match=r"O\(N\) metadata scan"),
+        pytest.raises(ValueError, match="boom"),
+    ):
         list(loader.batch_sampler)
 
     assert calls == [1, 2, 3]
@@ -1261,6 +1300,25 @@ def test_distributed_plan_sync_is_loader_configurable() -> None:
     )
 
     assert loader.batch_sampler.distributed_plan_sync == "window"
+
+
+def test_slow_epoch_planning_warns_about_full_rank_scan() -> None:
+    with (
+        mock.patch("anydataset.dataset._ddp.dist.is_available", return_value=True),
+        mock.patch("anydataset.dataset._ddp.dist.is_initialized", return_value=True),
+        mock.patch("anydataset.dataset._ddp.dist.get_world_size", return_value=2),
+        mock.patch("anydataset.dataset._ddp.dist.get_rank", return_value=0),
+        mock.patch(
+            "anydataset.dataset._ddp.perf_counter",
+            side_effect=(0.0, 2.0, 2.0, 2.0),
+        ),
+        mock.patch(
+            "anydataset.dataset._ddp.plan_counts",
+            return_value=(1, 1),
+        ),
+        pytest.warns(RuntimeWarning, match="full rank-local plan"),
+    ):
+        assert list(synchronized_plans((1,), drop_tail=True)) == [1]
 
 
 @pytest.mark.parametrize(

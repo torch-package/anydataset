@@ -23,15 +23,19 @@ class BackgroundWriteSinkTest(unittest.TestCase):
 
     def test_inline_backend_runs_without_executor(self):
         calls = []
+        waited = []
 
         with BackgroundWriteSink(
             calls.append,
             workers=0,
             start_method="spawn",
+            on_wait=waited.append,
         ) as sink:
             sink.submit("a")
 
         self.assertEqual(calls, ["a"])
+        self.assertEqual(len(waited), 1)
+        self.assertGreaterEqual(waited[0], 0.0)
 
     def test_unknown_backend_is_rejected(self):
         sink = BackgroundWriteSink(
@@ -170,6 +174,31 @@ class BackgroundWriteSinkTest(unittest.TestCase):
 
         self.assertEqual(len(blocked), 1)
         self.assertGreater(blocked[0], 0.0)
+
+    def test_flush_reports_caller_wait(self):
+        started = Event()
+        release = Event()
+        waited = []
+
+        def write(_value: str) -> None:
+            started.set()
+            release.wait()
+
+        sink = BackgroundWriteSink(
+            write,
+            workers=1,
+            start_method="spawn",
+            on_wait=waited.append,
+        )
+        sink.__enter__()
+        sink.submit("a")
+        self.assertTrue(started.wait(timeout=5))
+        release.set()
+        sink.flush()
+        sink.close()
+
+        self.assertEqual(len(waited), 1)
+        self.assertGreaterEqual(waited[0], 0.0)
 
     def test_abort_preserves_body_error(self):
         def write(value: str) -> None:

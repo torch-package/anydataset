@@ -14,9 +14,9 @@ import time
 from collections import deque
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
-from typing import cast
+from typing import Any, cast
 
-from ..dataset.abc import MapStyleABC
+from ..dataset.abc import DatasetGrowth, MapStyleABC
 from ..types.item import AudioItem, AudioMeta, Modality, Role, Sample
 from ._rule import label
 from .types import FilterDecision, FilterOutput, FilterPredicate
@@ -262,6 +262,36 @@ class RejectReplaceDataset(MapStyleABC):
 
     def __len__(self) -> int:
         return len(self._dataset)
+
+    def cost_row(self, index: int) -> Any:
+        method = getattr(self._dataset, "cost_row", None)
+        if callable(method):
+            return method(index)
+        return self._dataset[index]
+
+    def refresh(self) -> DatasetGrowth | None:
+        return self._dataset.refresh()
+
+    def _planning_length(self) -> int:
+        return self._dataset._planning_length()
+
+    @property
+    def sealed(self) -> bool:
+        value = getattr(self._dataset, "sealed", True)
+        if type(value) is not bool:
+            raise TypeError(
+                "online filter dataset sealed must be a boolean when provided."
+            )
+        return value
+
+    def wait_until(self, count: int, *, timeout: float | None = None) -> None:
+        method = getattr(self._dataset, "wait_until", None)
+        if not callable(method):
+            raise TypeError("online filter dataset does not provide wait_until().")
+        if timeout is None:
+            method(count)
+        else:
+            method(count, timeout=timeout)
 
     def __getitem__(self, index: int) -> Sample:
         if type(index) is not int:

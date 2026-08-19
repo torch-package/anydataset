@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import operator
+import warnings
 from bisect import bisect_left
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from math import isfinite
-from typing import Any, Literal, Optional, cast, overload
+from typing import Any, Literal, Optional, Protocol, cast, overload, runtime_checkable
 
 from torch.utils.data import Dataset, Sampler
 from torch.utils.data import DataLoader as TorchDataLoader
@@ -23,6 +24,13 @@ _DistributedPlanSync = Literal["epoch", "window"]
 CostAggregation = Literal["sum", "padded_max"]
 OldestPendingPolicy = Literal["singleton", "include", "defer"]
 _MAX_CALLABLE_COST_CACHE = 4096
+
+
+@runtime_checkable
+class _IndexGroupSampler(Protocol):
+    """Optional sampler contract for preserving source-local batch boundaries."""
+
+    def index_groups(self) -> Iterator[Sequence[int]]: ...
 
 
 @dataclass(frozen=True)
@@ -238,6 +246,7 @@ class _BatchSampler(Sampler[list[int]]):
             raise TypeError("plan_observer must be callable or None.")
         self.drop_distributed_tail = drop_distributed_tail
         self.plan_observer = plan_observer
+        self._cost_materialization_warning_emitted = False
         self.sampler: Sampler[int] = (
             sampler if sampler is not None else _DatasetSampler(self)
         )
@@ -289,6 +298,15 @@ class _BatchSampler(Sampler[list[int]]):
     def _iter_plans(self) -> Iterator[_Plan]:
         costs = self.costs
         if self.materialize_callable_costs and isinstance(costs, _CallableCosts):
+            if not self._cost_materialization_warning_emitted:
+                warnings.warn(
+                    "materialize_callable_costs=True performs an O(N) metadata "
+                    "scan before the first batch and retains one cost per sample; "
+                    "use the default lazy mode for one-pass or very large datasets.",
+                    RuntimeWarning,
+                    stacklevel=3,
+                )
+                self._cost_materialization_warning_emitted = True
             costs = costs.materialize()
         for indexes in self._index_groups():
             for local_indexes in _locality_index_groups(
@@ -317,7 +335,10 @@ class _BatchSampler(Sampler[list[int]]):
 
     def _index_groups(self) -> Iterator[Iterable[int]]:
         if self._source_sampler is not None:
-            yield self._source_sampler
+            if isinstance(self._source_sampler, _IndexGroupSampler):
+                yield from self._source_sampler.index_groups()
+            else:
+                yield self._source_sampler
             return
         yield from self._dataset_index_groups()
 

@@ -12,13 +12,14 @@ import multiprocessing
 import os
 import pickle
 import socket
+from bisect import bisect_left
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from itertools import islice
 from pathlib import Path
 from threading import RLock
-from typing import Any, Literal, Union, cast
+from typing import Any, Literal, Union, cast, overload
 
 from multiprocessing.context import (
     ForkContext,
@@ -33,6 +34,7 @@ import torch
 from torch.utils.data import DataLoader, Dataset, IterableDataset, Sampler
 
 from ..dataset._map_style import _BatchDataset, _Growth
+from ..dataset._shuffle import shuffle_prefix
 from ..dataset.batching import CostBatching, _DataLoader
 from .logging import run_logs_dir, set_run_logs_dir
 from .resume import ComplementIndexes
@@ -87,24 +89,34 @@ class MapStyleSampleIndexDataset(Dataset):
         self,
         dataset_factory: DatasetFactory,
         dataset: Any | None = None,
+        sample_count: int | None = None,
     ) -> None:
         self.dataset_factory = dataset_factory
         self._dataset = dataset
+        self.sample_count = _sample_count_cap(sample_count)
 
     def __getstate__(self) -> dict[str, Any]:
-        return {"dataset_factory": self.dataset_factory}
+        return {
+            "dataset_factory": self.dataset_factory,
+            "sample_count": self.sample_count,
+        }
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         self.dataset_factory = state["dataset_factory"]
+        self.sample_count = _sample_count_cap(state["sample_count"])
         self._dataset = None
 
     @property
     def dataset(self) -> Any:
         if self._dataset is None:
             self._dataset = self.dataset_factory()
+            if self.sample_count is not None:
+                _wait_for_setup_sample_count(self._dataset, self.sample_count)
         return self._dataset
 
     def __len__(self) -> int:
+        if self.sample_count is not None:
+            return self.sample_count
         return len(self.dataset)
 
     def __getitem__(self, index: int) -> tuple[int, Any]:
@@ -129,15 +141,21 @@ class CostAwareSampleIndexDataset(Dataset):
         self,
         dataset_factory: DatasetFactory,
         dataset: _BatchDataset | None = None,
+        sample_count: int | None = None,
     ) -> None:
         self.dataset_factory = dataset_factory
         self._dataset = dataset
+        self.sample_count = _sample_count_cap(sample_count)
 
     def __getstate__(self) -> dict[str, Any]:
-        return {"dataset_factory": self.dataset_factory}
+        return {
+            "dataset_factory": self.dataset_factory,
+            "sample_count": self.sample_count,
+        }
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         self.dataset_factory = state["dataset_factory"]
+        self.sample_count = _sample_count_cap(state["sample_count"])
         self._dataset = None
 
     @property
@@ -147,9 +165,13 @@ class CostAwareSampleIndexDataset(Dataset):
             if not isinstance(value, _BatchDataset):
                 raise TypeError("cost-aware materialization requires MapStyleABC.")
             self._dataset = value
+            if self.sample_count is not None:
+                _wait_for_setup_sample_count(self._dataset, self.sample_count)
         return self._dataset
 
     def __len__(self) -> int:
+        if self.sample_count is not None:
+            return self.sample_count
         return len(self.dataset)
 
     def __getitem__(self, index: int) -> Any:
@@ -159,7 +181,10 @@ class CostAwareSampleIndexDataset(Dataset):
         return self.dataset.cost_row(index)
 
     def refresh(self) -> _Growth | None:
-        return self.dataset.refresh()
+        growth = self.dataset.refresh()
+        if self.sample_count is not None:
+            return None
+        return growth
 
     def _shuffle(
         self,
@@ -176,6 +201,116 @@ class CostAwareSampleIndexDataset(Dataset):
             epoch=epoch,
             num_replicas=num_replicas,
             rank=rank,
+        )
+
+
+def _sample_count_cap(value: int | None) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError("sample_count must be an integer or None.")
+    if value < 0:
+        raise ValueError("sample_count must be non-negative.")
+    return value
+
+
+def resolve_setup_sample_count(dataset: Any, requested: int | None) -> int:
+    """Capture one source planning prefix before constructing a sampler."""
+
+    requested = _sample_count_cap(requested)
+    if requested is not None:
+        return requested
+    planning = getattr(dataset, "_planning_length", None)
+    if not callable(planning):
+        return len(dataset)
+    planned = planning()
+    if isinstance(planned, bool) or not isinstance(planned, int):
+        raise TypeError("dataset _planning_length() must return an integer.")
+    if planned < 0:
+        raise ValueError("dataset _planning_length() must be non-negative.")
+    return planned
+
+
+@dataclass(frozen=True)
+class _SelectedIndexView(Sequence[int]):
+    indexes: Sequence[int]
+    positions: range
+
+    def __len__(self) -> int:
+        return len(self.positions)
+
+    @overload
+    def __getitem__(self, index: int) -> int: ...
+
+    @overload
+    def __getitem__(self, index: slice) -> _SelectedIndexView: ...
+
+    def __getitem__(self, index: int | slice) -> int | _SelectedIndexView:
+        if isinstance(index, slice):
+            return _SelectedIndexView(self.indexes, self.positions[index])
+        return self.indexes[self.positions[index]]
+
+    def __iter__(self) -> Iterator[int]:
+        for position in self.positions:
+            yield self.indexes[position]
+
+
+def selected_index_prefix(
+    indexes: Sequence[int],
+    sample_count: int,
+    *,
+    changed: bool,
+) -> Sequence[int]:
+    """Cap sorted selected indexes without materializing a dense prefix."""
+
+    if not changed:
+        return indexes
+    SelectedIndexSampler(indexes, num_shards=1, shard_id=0)
+    if isinstance(indexes, range):
+        return indexes[: bisect_left(indexes, sample_count)]
+    if isinstance(indexes, ComplementIndexes):
+        limit = min(indexes.expected, sample_count)
+        stop = limit - bisect_left(indexes.completed, limit)
+    else:
+        stop = bisect_left(indexes, sample_count)
+    if stop == len(indexes):
+        return indexes
+    return _SelectedIndexView(indexes, range(stop))
+
+
+def _cap_selected_indexes(
+    indexes: Sequence[int],
+    sample_count: int,
+    *,
+    changed: bool,
+) -> Sequence[int]:
+    return selected_index_prefix(indexes, sample_count, changed=changed)
+
+
+def _wait_for_setup_sample_count(dataset: Any, sample_count: int) -> None:
+    """Wait for a live source that trails the captured setup prefix."""
+
+    visible = len(dataset)
+    if visible >= sample_count:
+        return
+    missing = object()
+    sealed = getattr(dataset, "sealed", missing)
+    if sealed is not missing:
+        if type(sealed) is not bool:
+            raise TypeError("dataset sealed must be a boolean when provided.")
+        if sealed:
+            raise ValueError(
+                "materialization source is shorter than the setup sample_count: "
+                f"expected at least {sample_count}, observed {visible}."
+            )
+    wait_until = getattr(dataset, "wait_until", None)
+    if callable(wait_until):
+        wait_until(sample_count)
+        visible = len(dataset)
+    if visible < sample_count:
+        raise ValueError(
+            "materialization source is shorter than the setup sample_count: "
+            f"expected at least {sample_count}, observed {visible}."
         )
 
 
@@ -213,10 +348,11 @@ class SelectedIndexSampler(Sampler[int]):
             if self.indexes and self.indexes.start < 0:
                 raise ValueError("sample indexes must be non-negative.")
             return
-        if isinstance(self.indexes, ComplementIndexes):
+        if isinstance(self.indexes, (ComplementIndexes, _SelectedIndexView)):
             return
         previous: int | None = None
-        for index in self.indexes:
+        for position in range(len(self.indexes)):
+            index = self.indexes[position]
             if isinstance(index, bool) or not isinstance(index, int):
                 raise ValueError("sample indexes must be integers.")
             if index < 0:
@@ -228,7 +364,7 @@ class SelectedIndexSampler(Sampler[int]):
     def __iter__(self) -> Iterator[int]:
         if isinstance(self.indexes, range):
             return iter(self.indexes[self.shard_id :: self.num_shards])
-        if isinstance(self.indexes, ComplementIndexes):
+        if isinstance(self.indexes, (ComplementIndexes, _SelectedIndexView)):
             return (
                 self.indexes[position]
                 for position in range(self.shard_id, len(self.indexes), self.num_shards)
@@ -239,6 +375,217 @@ class SelectedIndexSampler(Sampler[int]):
         if self.shard_id >= len(self.indexes):
             return 0
         return (len(self.indexes) - 1 - self.shard_id) // self.num_shards + 1
+
+
+@dataclass(frozen=True)
+class _SelectedShard(Sequence[int]):
+    indexes: Sequence[int]
+    num_shards: int
+    shard_id: int
+
+    def __len__(self) -> int:
+        if self.shard_id >= len(self.indexes):
+            return 0
+        return (len(self.indexes) - 1 - self.shard_id) // self.num_shards + 1
+
+    @overload
+    def __getitem__(self, index: int) -> int: ...
+
+    @overload
+    def __getitem__(self, index: slice) -> tuple[int, ...]: ...
+
+    def __getitem__(self, index: int | slice) -> int | tuple[int, ...]:
+        if isinstance(index, slice):
+            return tuple(
+                self[position] for position in range(*index.indices(len(self)))
+            )
+        position = index
+        if position < 0:
+            position += len(self)
+        if position < 0 or position >= len(self):
+            raise IndexError("selected shard index out of range.")
+        return self.indexes[self.shard_id + position * self.num_shards]
+
+    def __iter__(self) -> Iterator[int]:
+        for position in range(len(self)):
+            yield self.indexes[self.shard_id + position * self.num_shards]
+
+
+@dataclass
+class SourceIndexSampler(Sampler[int]):
+    """Filter source-owned shuffle groups onto one selected index set.
+
+    ``_shuffle`` groups are a locality contract.  Keep the groups available to
+    batch planners through :meth:`index_groups`; ``__iter__`` still exposes the
+    flattened sampler view required by ordinary PyTorch ``DataLoader``
+    consumers.
+    """
+
+    dataset: Any
+    indexes: Sequence[int]
+    sample_count: int
+    num_shards: int
+    shard_id: int
+    seed: int = 0
+    epoch: int = 0
+
+    def __post_init__(self) -> None:
+        if isinstance(self.sample_count, bool) or not isinstance(
+            self.sample_count, int
+        ):
+            raise TypeError("sample_count must be an integer.")
+        if self.sample_count < 0:
+            raise ValueError("sample_count must be non-negative.")
+        if isinstance(self.seed, bool) or not isinstance(self.seed, int):
+            raise TypeError("seed must be an integer.")
+        if isinstance(self.epoch, bool) or not isinstance(self.epoch, int):
+            raise TypeError("epoch must be an integer.")
+        if self.epoch < 0:
+            raise ValueError("epoch must be non-negative.")
+        SelectedIndexSampler(self.indexes, num_shards=1, shard_id=0)
+        if self.indexes and self.indexes[-1] >= self.sample_count:
+            raise ValueError("sample index is outside sample_count.")
+        validate_shard(self.num_shards, self.shard_id)
+
+    def set_epoch(self, epoch: int) -> None:
+        if isinstance(epoch, bool) or not isinstance(epoch, int):
+            raise TypeError("epoch must be an integer.")
+        if epoch < 0:
+            raise ValueError("epoch must be non-negative.")
+        self.epoch = epoch
+
+    def index_groups(self) -> Iterator[Sequence[int]]:
+        """Yield rank-local selected groups without flattening locality."""
+
+        source_shuffle = cast(
+            Callable[..., Iterable[Sequence[int]]] | None,
+            getattr(self.dataset, "_shuffle", None),
+        )
+        if not callable(source_shuffle):
+            selected = _SelectedShard(
+                self.indexes,
+                self.num_shards,
+                self.shard_id,
+            )
+            if selected:
+                yield selected
+            return
+        with shuffle_prefix(self.sample_count):
+            groups = source_shuffle(
+                shuffle=True,
+                seed=self.seed,
+                epoch=self.epoch,
+                num_replicas=1,
+                rank=0,
+            )
+            yield from _selected_source_groups(
+                groups,
+                self.indexes,
+                sample_count=self.sample_count,
+                num_shards=self.num_shards,
+                shard_id=self.shard_id,
+            )
+
+    def __iter__(self) -> Iterator[int]:
+        for group in self.index_groups():
+            yield from group
+
+    def __len__(self) -> int:
+        if self.shard_id >= len(self.indexes):
+            return 0
+        return (len(self.indexes) - 1 - self.shard_id) // self.num_shards + 1
+
+
+@dataclass(frozen=True)
+class SourceBatchSampler(Sampler[list[int]]):
+    """Split source-owned index groups without joining adjacent groups."""
+
+    sampler: SourceIndexSampler
+    batch_size: int
+
+    def __post_init__(self) -> None:
+        if isinstance(self.batch_size, bool) or not isinstance(self.batch_size, int):
+            raise TypeError("batch_size must be an integer.")
+        if self.batch_size <= 0:
+            raise ValueError("batch_size must be positive.")
+
+    def __iter__(self) -> Iterator[list[int]]:
+        for group in self.sampler.index_groups():
+            for start in range(0, len(group), self.batch_size):
+                yield list(group[start : start + self.batch_size])
+
+    def __len__(self) -> int:
+        raise TypeError("source batch count is unavailable before group planning.")
+
+
+def _selected_source_groups(
+    groups: Iterable[Sequence[int]],
+    selected: Sequence[int],
+    *,
+    sample_count: int,
+    num_shards: int,
+    shard_id: int,
+) -> Iterator[Sequence[int]]:
+    """Intersect source groups and apply rank ownership at group boundaries."""
+
+    if not selected:
+        return
+    matched = 0
+    selected_position = 0
+    # One bit per selected position gives exact duplicate detection without
+    # expanding a lazy ComplementIndexes into Python integer objects.
+    seen_selected = bytearray((len(selected) + 7) // 8)
+    for group in groups:
+        selected_group: list[int] = []
+        for index in group:
+            if isinstance(index, bool) or not isinstance(index, int):
+                raise ValueError("source shuffle indexes must be integers.")
+            if index < 0 or index >= sample_count:
+                raise ValueError(
+                    f"source shuffle index is outside sample_count: {index}."
+                )
+            position = _selected_index_position(selected, index)
+            if position is None:
+                continue
+            offset, bit = divmod(position, 8)
+            mask = 1 << bit
+            if seen_selected[offset] & mask:
+                raise ValueError(
+                    f"source shuffle returned a duplicate selected index: {index}."
+                )
+            seen_selected[offset] |= mask
+            matched += 1
+            if matched > len(selected):
+                raise ValueError("source shuffle returned excess selected indexes.")
+            selected_group.append(index)
+        if not selected_group:
+            continue
+        offset = (shard_id - selected_position) % num_shards
+        selected_position += len(selected_group)
+        if offset < len(selected_group):
+            yield tuple(selected_group[offset::num_shards])
+    if matched != len(selected):
+        raise RuntimeError(
+            "source shuffle did not cover every selected materialization index."
+        )
+
+
+def _selected_index_position(indexes: Sequence[int], index: int) -> int | None:
+    if isinstance(indexes, range):
+        if index not in indexes:
+            return None
+        return (index - indexes.start) // indexes.step
+    if isinstance(indexes, ComplementIndexes):
+        if index < 0 or index >= indexes.expected:
+            return None
+        position = bisect_left(indexes.completed, index)
+        if position < len(indexes.completed) and indexes.completed[position] == index:
+            return None
+        return index - position
+    position = bisect_left(indexes, index)
+    if position >= len(indexes) or indexes[position] != index:
+        return None
+    return position
 
 
 def iter_shard(
@@ -305,8 +652,10 @@ def runtime_sample_index_loader(
 def map_style_sample_index_loader(
     dataset_factory: DatasetFactory,
     *,
-    sample_count: int,
+    sample_count: int | None = None,
     sample_indexes: Sequence[int] | None = None,
+    shuffle: bool = False,
+    seed: int = 0,
     batch_size: int,
     num_workers: int,
     prefetch_factor: int | None = None,
@@ -314,29 +663,59 @@ def map_style_sample_index_loader(
     dataset: Any | None = None,
 ) -> DataLoader:
     shard = runtime_shard()
+    indexed = MapStyleSampleIndexDataset(
+        dataset_factory,
+        dataset=dataset,
+        sample_count=sample_count,
+    )
+    resolved_count = resolve_setup_sample_count(indexed.dataset, sample_count)
+    _wait_for_setup_sample_count(indexed.dataset, resolved_count)
+    changed = sample_count != resolved_count
+    indexed.sample_count = resolved_count
     if sample_indexes is None:
+        indexes: Sequence[int] = range(resolved_count)
+    else:
+        indexes = _cap_selected_indexes(
+            sample_indexes,
+            resolved_count,
+            changed=changed,
+        )
+    if shuffle and callable(getattr(indexed.dataset, "_shuffle", None)):
+        sampler: Sampler[int] = SourceIndexSampler(
+            indexed.dataset,
+            indexes,
+            sample_count=resolved_count,
+            num_shards=shard.rank_count,
+            shard_id=shard.rank_index,
+            seed=seed,
+        )
+    elif sample_indexes is None:
         sampler = GlobalIndexSampler(
-            sample_count=sample_count,
+            sample_count=resolved_count,
             num_shards=shard.rank_count,
             shard_id=shard.rank_index,
         )
     else:
         sampler = SelectedIndexSampler(
-            sample_indexes,
+            indexes,
             num_shards=shard.rank_count,
             shard_id=shard.rank_index,
         )
-    return DataLoader(
-        MapStyleSampleIndexDataset(dataset_factory, dataset=dataset),
-        sampler=sampler,
-        **_sample_index_loader_kwargs(
-            dataset_factory,
-            batch_size=batch_size,
-            num_workers=num_workers,
-            prefetch_factor=prefetch_factor,
-            start_method=start_method,
-        ),
+    kwargs = _sample_index_loader_kwargs(
+        dataset_factory,
+        batch_size=batch_size,
+        num_workers=num_workers,
+        prefetch_factor=prefetch_factor,
+        start_method=start_method,
     )
+    if isinstance(sampler, SourceIndexSampler):
+        del kwargs["batch_size"]
+        return DataLoader(
+            indexed,
+            batch_sampler=SourceBatchSampler(sampler, batch_size),
+            **kwargs,
+        )
+    return DataLoader(indexed, sampler=sampler, **kwargs)
 
 
 def sample_index_loader(
@@ -346,6 +725,8 @@ def sample_index_loader(
     sample_count: int | None = None,
     sample_indexes: Sequence[int] | None = None,
     use_map_style_loader: bool | None = None,
+    shuffle: bool = False,
+    seed: int = 0,
     batch_size: int,
     num_workers: int,
     prefetch_factor: int | None = None,
@@ -364,14 +745,12 @@ def sample_index_loader(
             prefetch_factor=prefetch_factor,
             start_method=start_method,
         )
-    if sample_count is None:
-        if dataset is None:
-            raise RuntimeError("map-style loader dataset was not initialized.")
-        sample_count = len(dataset)
     return map_style_sample_index_loader(
         dataset_factory,
         sample_count=sample_count,
         sample_indexes=sample_indexes,
+        shuffle=shuffle,
+        seed=seed,
         batch_size=batch_size,
         num_workers=num_workers,
         prefetch_factor=prefetch_factor,
@@ -390,6 +769,8 @@ def cost_aware_sample_index_loader(
     dataset: Any | None = None,
     sample_count: int | None = None,
     sample_indexes: Sequence[int] | None = None,
+    shuffle: bool = False,
+    seed: int = 0,
     num_workers: int,
     prefetch_factor: int | None = None,
     start_method: StartMethod = "spawn",
@@ -405,20 +786,40 @@ def cost_aware_sample_index_loader(
         raise TypeError("cost_batching must be CostBatching or None.")
     if not isinstance(dataset, _BatchDataset):
         raise TypeError("cost-aware materialization requires MapStyleABC.")
-    if sample_count is not None and len(dataset) != sample_count:
-        raise ValueError("materialization sample_count changed before cost planning.")
+    resolved_count = resolve_setup_sample_count(dataset, sample_count)
+    _wait_for_setup_sample_count(dataset, resolved_count)
+    changed = sample_count != resolved_count
     shard = runtime_shard()
     indexes: Sequence[int]
     if sample_indexes is None:
-        indexes = range(len(dataset))
+        indexes = range(resolved_count)
     else:
-        indexes = sample_indexes
-    sampler = SelectedIndexSampler(
-        indexes,
-        num_shards=shard.rank_count,
-        shard_id=shard.rank_index,
+        indexes = _cap_selected_indexes(
+            sample_indexes,
+            resolved_count,
+            changed=changed,
+        )
+    indexed = CostAwareSampleIndexDataset(
+        dataset_factory,
+        dataset,
+        sample_count=resolved_count,
     )
-    indexed = CostAwareSampleIndexDataset(dataset_factory, dataset)
+    sampler: Sampler[int]
+    if shuffle:
+        sampler = SourceIndexSampler(
+            indexed,
+            indexes,
+            sample_count=len(indexed),
+            num_shards=shard.rank_count,
+            shard_id=shard.rank_index,
+            seed=seed,
+        )
+    else:
+        sampler = SelectedIndexSampler(
+            indexes,
+            num_shards=shard.rank_count,
+            shard_id=shard.rank_index,
+        )
     kwargs = _sample_index_loader_kwargs(
         dataset_factory,
         batch_size=1,

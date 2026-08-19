@@ -9,7 +9,7 @@ from typing import Any, cast
 
 from ..dataset import DatasetUniverse, SelectionView
 from ..dataset._identity import resolve_sample_ids
-from ..dataset.abc import MapStyleABC
+from ..dataset.abc import DatasetGrowth, MapStyleABC
 from ..dataset.universe import SampleIdentity
 from ..provider import translation_request
 from ..types import Lang, Modality, Role, Sample, TextItem, TextMeta, TextView
@@ -78,6 +78,12 @@ class DatasetAdapter(MapStyleABC):
     def cost_row(self, index: int) -> Any:
         return self.dataset.cost_row(_position(index, len(self)))
 
+    def refresh(self) -> DatasetGrowth | None:
+        return self.dataset.refresh()
+
+    def _planning_length(self) -> int:
+        return self.dataset._planning_length()
+
     def _shuffle(
         self,
         *,
@@ -98,6 +104,15 @@ class DatasetAdapter(MapStyleABC):
     @property
     def sealed(self) -> bool:
         return dataset_sealed(self.dataset)
+
+    def wait_until(self, count: int, *, timeout: float | None = None) -> None:
+        method = getattr(self.dataset, "wait_until", None)
+        if not callable(method):
+            raise TypeError("dataset does not provide wait_until().")
+        if timeout is None:
+            method(count)
+        else:
+            method(count, timeout=timeout)
 
     def close(self) -> None:
         if self._closed:

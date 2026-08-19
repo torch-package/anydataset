@@ -32,6 +32,7 @@ class BackgroundWriteSink(Generic[T]):
         on_submit: Callable[[T, int], None] | None = None,
         on_complete: Callable[[T, int, float], None] | None = None,
         on_backpressure: Callable[[float], None] | None = None,
+        on_wait: Callable[[float], None] | None = None,
     ) -> None:
         self.write = write
         self.workers = non_negative_int("write_workers", workers)
@@ -41,6 +42,7 @@ class BackgroundWriteSink(Generic[T]):
         self.on_submit = on_submit
         self.on_complete = on_complete
         self.on_backpressure = on_backpressure
+        self.on_wait = on_wait
         self._executor: Executor | None = None
         self._pending: dict[Future[None], tuple[T, float]] = {}
         self._ready_queue: SimpleQueue[Future[None]] = SimpleQueue()
@@ -87,7 +89,9 @@ class BackgroundWriteSink(Generic[T]):
             except BaseException as exc:
                 self._remember_error(exc)
                 raise
-            self._on_complete(job, 0, time.perf_counter() - start)
+            elapsed = time.perf_counter() - start
+            self._on_complete(job, 0, elapsed)
+            self._on_wait(elapsed)
             return
         backpressure_started: float | None = None
         while len(self._pending) >= self._pending_limit:
@@ -96,7 +100,9 @@ class BackgroundWriteSink(Generic[T]):
             self._drain_one()
             self._raise_error()
         if backpressure_started is not None:
-            self._on_backpressure(time.perf_counter() - backpressure_started)
+            elapsed = time.perf_counter() - backpressure_started
+            self._on_backpressure(elapsed)
+            self._on_wait(elapsed)
         future = executor.submit(self.write, job)
         self._pending[future] = (job, time.perf_counter())
         future.add_done_callback(self._mark_ready)
@@ -109,11 +115,14 @@ class BackgroundWriteSink(Generic[T]):
         if self._closed:
             self._raise_error()
             return
+        wait_started = time.perf_counter() if self._pending else None
         while self._pending:
             self._drain_ready()
             if not self._pending:
                 break
             self._drain_one()
+        if wait_started is not None:
+            self._on_wait(time.perf_counter() - wait_started)
         self._raise_error()
 
     def raise_if_failed(self) -> None:
@@ -196,3 +205,7 @@ class BackgroundWriteSink(Generic[T]):
     def _on_backpressure(self, elapsed: float) -> None:
         if self.on_backpressure is not None:
             self.on_backpressure(elapsed)
+
+    def _on_wait(self, elapsed: float) -> None:
+        if self.on_wait is not None:
+            self.on_wait(elapsed)

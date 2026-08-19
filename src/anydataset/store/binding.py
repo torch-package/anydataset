@@ -54,11 +54,15 @@ class ViewMaterializationOptions:
         default_factory=dict
     )
     fragment_samples: int | None = None
-    num_workers: int = 0
-    prefetch_factor: int | None = None
+    num_workers: int = 2
+    prefetch_factor: int | None = 4
     write_workers: int = 1
     write_prefetch: int | None = None
     runtime: Runtime = field(default_factory=Runtime)
+    # Generic materialization preserves append-only source order unless a
+    # workflow opts into source-owned shuffling explicitly.
+    shuffle: bool = False
+    seed: int = 0
 
 
 @dataclass(frozen=True)
@@ -163,6 +167,8 @@ class _MaterializedBinding:
             max_batch_memory=selected.max_batch_memory,
             cost_batching=selected.cost_batching,
             work_metrics=selected.work_metrics,
+            shuffle=selected.shuffle,
+            seed=selected.seed,
             fragment_samples=selected.fragment_samples,
             num_workers=selected.num_workers,
             prefetch_factor=selected.prefetch_factor,

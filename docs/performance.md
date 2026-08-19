@@ -14,9 +14,9 @@
   验证目标平台和设备边界后才显式选择 fork。显式 reader/writer 配置始终覆盖 `auto`。
   后台 writer 默认使用 thread backend；只有显式使用 process writer backend 时才读取
   `writer_start_method`。
-- 公开入口默认值优先保证跨 provider、跨平台的可用性和可恢复性，而不是把某个
-  workspace 的生产吞吐配置固化为库默认值。高吞吐任务应在调用方 workflow/job wrapper
-  中显式设置 `batch_size`、`num_workers`、`prefetch_factor`、
+- 过滤和物化生产入口默认用两个 reader worker、每个 worker 预取四批；其他公开默认值
+  仍优先保证跨 provider、跨平台的可用性和可恢复性。高吞吐任务应在调用方
+  workflow/job wrapper 中继续显式设置 `batch_size`、`num_workers`、`prefetch_factor`、
   `write_workers`、`write_prefetch`、materializer 的 `fragment_samples`、filter 的
   `commit_samples` 或 `num_shards`，并把
   依赖具体数据集、存储和 GPU 的 benchmark 结论留在对应项目文档中。
@@ -82,8 +82,9 @@
   DataLoader worker 重复解析全部 CSV，也不构造全数据集 Python index list。
 - cost-aware planner 接受稳定 cost sequence、callable metadata cost 或单位 cost，并以
   bounded lookahead 流式生成 batch；候选删除和 batch cost 更新不再随全量 pending list
-  或当前 batch size 重复放大。callable cost 可显式按全局 index 顺序一次物化，以顺序
-  manifest 扫描替代 shuffle 后的随机 row-group 读取。batch budget 默认按 cost 求和，
+  或当前 batch size 重复放大。callable cost 默认按 planning window 惰性读取；只有显式
+  `materialize_callable_costs=True` 才会按全局 index 顺序一次物化，以顺序 manifest 扫描
+  替代 shuffle 后的随机 row-group 读取，并明确承担 `O(N)` 首批延迟和 cost 存储。batch budget 默认按 cost 求和，
   也可显式按 `count * max(cost)` 约束 padded tensor 的硬上限。DDP 默认在首个 batch 前
   完整生成 rank-local plans，仅通过一次 tensor collective 同步 plan count，并裁剪
   rank-local 最终尾部；首个 batch 后不再进入 planner collective。对 `padded_max`，
@@ -135,16 +136,26 @@
 
 ## 公开默认值与生产调优
 
-公开入口默认值只表达跨项目安全语义；吞吐相关参数由调用方根据任务、硬件和存储显式配置。
-不要把 workspace 中某个数据集、provider 或 GPU 的 benchmark 结果反推成
-`anydataset` 的库级默认值。
+### 报告与告警
+
+materializer/filter 的性能报告同时记录 `reader_wait_seconds`、
+`provider_wait_seconds` 和 `writer_wait_seconds`，并以累计 worker 墙钟时间计算对应的
+`*_wait_fraction` 与 `wait_bottleneck`。reader 是 DataLoader 取 batch 的等待，provider
+是 provider 调用服务时间，writer 是调用方因反压或 flush 等待落盘的时间；并行 worker
+的 service time 会汇总，但不会被误当成串行墙钟时间。任一阶段占观测墙钟时间至少 50%
+时，run-summary 会写入 `performance_warnings`，日志也会发出带建议的结构化
+`*_performance_warning` 事件。少于 1 秒的短观测不告警。
+
+公开生产入口为 map-style 数据读取提供两个 reader worker，并把每个 worker 的预取批数
+设为 4；调用方仍应根据任务、硬件和存储显式调优其他吞吐参数。启用默认 reader worker
+意味着 dataset factory 必须满足所选 reader start method 的进程传递约束。
 
 | 入口 | 当前默认值 | 默认值定位 | 生产调优入口 |
 | --- | --- | --- | --- |
 | `Runtime()` | reader/writer 的 `auto` 始终解析为 spawn；writer 默认 thread backend | 不让平台或 server 拓扑静默改变进程语义，避免继承设备状态 | 验证目标平台和设备边界后可显式覆盖 reader/writer start method；只有明确需要跨进程写入时才改 writer backend |
 | `DatasetWriter` | `num_shards=1`、`num_workers=0`、`prefetch_factor=None`、`max_shard_bytes=None` | 默认串行写，支持任意 iterable，避免默认要求 dataset factory 可 pickle；不猜物理容量上限 | 大数据集显式传 `dataset_factory`，按数据源和存储调 `num_shards`、`num_workers`、`prefetch_factor`、`max_shard_samples` 和 `max_shard_bytes` |
-| `FilterRule.apply` | `device="auto"`、`batch_size=1`、`num_workers=0`、`prefetch_factor=None`、`commit_samples=100_000`、`write_workers=1` | 兼容只实现逐样本 `__call__` 的 predicate，并用后台 writer 重叠 partition cache 落盘 | predicate 支持 `call_batch` 时显式增大 `batch_size`；CPU decode 或特征读取重时调 `num_workers`/`prefetch_factor`；落盘慢时调 `write_workers`/`write_prefetch` |
-| materialization bindings | `batch_size=1`、`num_workers=0`、`prefetch_factor=None`、`fragment_samples=max(batch_size, 1024)`、`write_workers=1`、`max_shard_bytes=None` | 默认单样本 provider 可运行，以有界 checkpoint 内存让 provider 执行与落盘重叠；durable fragment 完成后立即尝试推进在线稠密前缀，最终 store 仍按 sample/byte shard 上限流式 repack | GPU/provider 生产任务在 workflow/job wrapper 中显式调 `ViewMaterializationOptions` 的执行参数和 binding 的 `device`（可为设备序列） |
+| `FilterRule.apply` / `DecisionView.produce` | `device="auto"`、`batch_size=1`、`num_workers=2`、`prefetch_factor=4`、`commit_samples=100_000`、`write_workers=1` | 用两个 reader worker 和四批预取覆盖常见 map-style 扫描，并用后台 writer 重叠 partition cache 落盘 | predicate 支持 `call_batch` 时显式增大 `batch_size`；CPU decode 或特征读取重时调 `num_workers`/`prefetch_factor`；不可进程传递的 factory 显式使用 `num_workers=0`；落盘慢时调 `write_workers`/`write_prefetch` |
+| materialization bindings / `machine_translation` | `batch_size=1`、`num_workers=2`、`prefetch_factor=4`、`fragment_samples=max(batch_size, 1024)`、`write_workers=1`、`max_shard_bytes=None` | 用两个 reader worker 和四批预取向 provider 供数，以有界 checkpoint 内存让 provider 执行与落盘重叠；durable fragment 完成后立即尝试推进在线稠密前缀 | GPU/provider 生产任务在 workflow/job wrapper 中继续按设备、source 和 provider 显式调参；不可进程传递的 factory 显式使用 `num_workers=0` |
 | `AnyDataset.from_store(...)` | `views=None` 读取完整 store 语义 | 默认保留数据集语义，不猜训练只需要哪些 view | 训练、过滤或物化只需要部分 payload 时显式传 `views=...`，减少 manifest 和 payload 读取 |
 
 如果某个 workflow 已经有稳定 benchmark，例如固定 A100、固定 provider、固定 store 后端，

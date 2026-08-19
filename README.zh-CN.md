@@ -102,9 +102,10 @@ DatasetWriter(
 ).write(samples)
 ```
 
-显式值是流程创建文件或目录时传给创建 syscall 的 requested mode；effective mode 仍受进程
-`umask`、default ACL 和文件系统语义约束。`permissions=None` 使用各操作的默认 requested
-mode，同样受这些机制约束。requested 文件 mode 必须至少包含 owner 读写权限（`0o600`），
+显式值是流程创建文件或目录时传给创建 syscall 的 requested mode；普通 workflow 文件的
+effective mode 仍受进程 `umask`、default ACL 和文件系统语义约束。catalog、lineage、source
+catalog 及其 lock 对显式值在创建后执行 exact mode，不会被 `umask` 清除。`permissions=None`
+使用各操作的默认 requested mode，同样受普通机制约束。requested 文件 mode 必须至少包含 owner 读写权限（`0o600`），
 requested 目录 mode 必须至少包含 owner 读写与 search 权限（`0o700`）。materializer 和
 filter 续跑必须使用创建 staging 状态时相同的 requested 值，但不记录或校验 `umask`；需要
 effective mode 保持一致时，调用方应保持 launcher 的 `umask` 稳定。构造 dataset 时另用

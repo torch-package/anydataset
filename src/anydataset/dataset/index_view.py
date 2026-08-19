@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Iterator, Sequence, Sized
+from contextlib import nullcontext
 from typing import Any, Callable, cast
 
 from torch.utils.data import Dataset
@@ -9,6 +10,7 @@ from torch.utils.data import Dataset
 from ..types.item import Sample
 from ._identity import SampleIdentity, resolve_sample_ids
 from ._selection import selected_index_groups
+from ._shuffle import active_shuffle_prefix, planned_shuffle_length, shuffle_prefix
 from .abc import MapStyleABC
 
 
@@ -110,6 +112,13 @@ class OrderedIndexView(MapStyleABC):
         num_replicas: int,
         rank: int,
     ) -> Iterator[Sequence[int]]:
+        prefix = active_shuffle_prefix()
+        indices = self._indices
+        source_prefix: int | None = None
+        if prefix is not None:
+            logical_count = planned_shuffle_length(len(self))
+            indices = self._indices[:logical_count]
+            source_prefix = 0 if not indices else max(indices) + 1
         if not isinstance(self.dataset, MapStyleABC):
             yield from super()._shuffle(
                 shuffle=shuffle,
@@ -119,15 +128,17 @@ class OrderedIndexView(MapStyleABC):
                 rank=rank,
             )
             return
-        yield from selected_index_groups(
-            self.dataset,
-            self._indices,
-            shuffle=shuffle,
-            seed=seed,
-            epoch=epoch,
-            num_replicas=num_replicas,
-            rank=rank,
-        )
+        context = nullcontext() if prefix is None else shuffle_prefix(source_prefix)
+        with context:
+            yield from selected_index_groups(
+                self.dataset,
+                indices,
+                shuffle=shuffle,
+                seed=seed,
+                epoch=epoch,
+                num_replicas=num_replicas,
+                rank=rank,
+            )
 
 
 class MissingSampleIdsError(LookupError):

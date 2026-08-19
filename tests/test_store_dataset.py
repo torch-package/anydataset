@@ -16,6 +16,7 @@ import anydataset.store.payload.groups as payload_groups_module
 import torch
 
 from anydataset import AnyDataset, Source, Spec
+from anydataset.dataset._shuffle import shuffle_prefix
 from anydataset.permissions import WritePermissions
 from anydataset.types import (
     AudioItem,
@@ -1457,6 +1458,35 @@ class StoreSourceTest(unittest.TestCase):
                 sorted(sorted(group) for group in groups),
                 [[0, 1], [2, 3]],
             )
+
+    def test_store_shuffle_prefix_reuses_full_manifest_and_payload_cache(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            output = Path(tmpdir) / "dataset"
+            DatasetWriter(
+                output,
+                dataset_id="toy-audio",
+                max_shard_samples=2,
+            ).write(
+                [
+                    _audio_sample(waveform=torch.tensor([[float(index)]]))
+                    for index in range(4)
+                ]
+            )
+            dataset = read_store_dataset(output)
+
+            with shuffle_prefix(2):
+                groups = list(
+                    dataset._shuffle(
+                        shuffle=True,
+                        seed=0,
+                        epoch=0,
+                        num_replicas=1,
+                        rank=0,
+                    )
+                )
+
+            assert sorted(index for group in groups for index in group) == [0, 1]
+            assert dataset._payload_group_cache.groups is not None
 
     def test_payload_group_sidecar_survives_store_copy(self):
         with tempfile.TemporaryDirectory() as tmpdir:

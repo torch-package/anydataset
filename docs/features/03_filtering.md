@@ -213,8 +213,9 @@ cache path、metrics path 或基于路径的 generation cleanup。
 
 `FilterRule.apply(..., permissions=...)` 与 `FilterRule.bind(..., permissions=...)` 接受
 `WritePermissions(file=..., directory=...)`；绑定后的 `DecisionView` 在 `produce()`、多进程
-fragment 写入和 catalog 发布中复用该 requested 值。显式值作为创建 syscall 的 mode，
-effective mode 仍受进程 `umask`、default ACL 和文件系统语义约束；`None` 使用各操作的默认
+fragment 写入和 catalog 发布中复用该 requested 值。resume fragment、generation 等普通
+cache 文件仍受进程 `umask`、default ACL 和文件系统语义约束；decision catalog、lineage
+sidecar 和 catalog lock 对显式值执行 exact mode，不会被 `umask` 清除；`None` 使用各操作的默认
 requested mode。文件至少包含 owner `rw`（`0o600`）、目录至少包含 owner `rwx`（`0o700`）
 的要求只校验 requested 值。resume metadata 会记录该值，续跑传入不同值时在复用 fragment
 前显式报错，但不记录或校验 `umask`；需要 effective mode 一致时应保持 launcher 的 `umask`
@@ -249,8 +250,10 @@ score_prepared(prepared)。过滤 worker 会在当前批次执行 score_prepared
 `("cuda:0", "cuda:1")` 做多进程扫描。
 
 默认 `Runtime.process_start_method="spawn"`，所以 dataset factory 和 predicate factory
-都应是 module-level 可 pickle callable。`num_workers` 控制每个执行进程的 DataLoader
-workers，`batch_size` 控制 predicate batch。`commit_samples` 限制 resume fragment，
+都应是 module-level 可 pickle callable。过滤生产入口默认使用 `num_workers=2`、
+`prefetch_factor=4`；不可进程传递的 dataset factory 必须显式使用 `num_workers=0`。
+`num_workers` 控制每个执行进程的 DataLoader workers，`batch_size` 控制 predicate batch。
+`commit_samples` 限制 resume fragment，
 `max_shard_samples` 限制 Parquet shard，`write_workers/write_prefetch` 控制异步写入。
 
 cache hit/miss、publication、进度、timing、OOM split、worker failure 和日志位置写入

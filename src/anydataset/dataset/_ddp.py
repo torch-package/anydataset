@@ -17,6 +17,7 @@ from .._runtime.sharding import runtime_rank
 
 
 _DEFAULT_PLAN_WINDOW = 32
+_SLOW_EPOCH_PLANNING_SECONDS = 1.0
 PLAN_DEBUG_ENV = "ANYDATASET_DEBUG_DDP_PLANS"
 _DEBUG_ENV = PLAN_DEBUG_ENV
 _LOGGER = logging.getLogger(__name__)
@@ -79,6 +80,14 @@ def _synchronized_epoch(
         local_error = error
         local.clear()
     planning_elapsed = perf_counter() - started
+    if local_error is None and planning_elapsed >= _SLOW_EPOCH_PLANNING_SECONDS:
+        warnings.warn(
+            "DDP epoch cost planning consumed the full rank-local plan before "
+            "the first batch. Use distributed_plan_sync='window' to bound "
+            "first-batch latency, after evaluating the extra collectives.",
+            RuntimeWarning,
+            stacklevel=3,
+        )
 
     local_count = -1 if local_error is not None else len(local)
     sync_started = perf_counter()
@@ -263,6 +272,40 @@ def minimum_rank_length(local_length: int) -> int:
         device=_collective_device(),
     )
     dist.all_reduce(value, op=dist.ReduceOp.MIN)
+    return int(value.item())
+
+
+def broadcast_rank_length(local_length: int, *, source: int = 0) -> int:
+    """Broadcast one setup-time live-source prefix from the source rank.
+
+    A growing source can expose different catalog revisions while ranks enter
+    loader setup. The source rank owns the snapshot for that setup; all other
+    ranks use the exact prefix it observed instead of independently choosing a
+    shorter or newer revision.
+    """
+
+    if isinstance(local_length, bool) or not isinstance(local_length, int):
+        raise TypeError("local_length must be an integer.")
+    if local_length < 0:
+        raise ValueError("local_length must be non-negative.")
+    if isinstance(source, bool) or not isinstance(source, int):
+        raise TypeError("source must be an integer.")
+    if source < 0:
+        raise ValueError("source must be non-negative.")
+    if not dist.is_available() or not dist.is_initialized():
+        return local_length
+    world_size = dist.get_world_size()
+    if source >= world_size:
+        raise ValueError("source must be less than the DDP world size.")
+    if world_size == 1:
+        return local_length
+    rank_id = dist.get_rank()
+    value = torch.tensor(
+        local_length if rank_id == source else 0,
+        dtype=torch.int64,
+        device=_collective_device(),
+    )
+    dist.broadcast(value, src=source)
     return int(value.item())
 
 

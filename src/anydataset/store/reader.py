@@ -15,7 +15,7 @@ from .._io.locking import FileLock
 from .._io.permissions import use_permissions, validate_permissions
 from ..cache import anydataset_home
 from ..dataset.abc import MapStyleABC
-from ..dataset._shuffle import shuffle_index_groups
+from ..dataset._shuffle import planned_shuffle_length, shuffle_index_groups
 from ..types import Source, Spec, item
 from ..types.language import remap_lang
 from ..permissions import WritePermissions
@@ -45,6 +45,7 @@ from .payload.groups import (
     PayloadGroupCache,
     ordered_payload_groups,
     payload_groups,
+    prefix_payload_groups,
 )
 from .paths import samples_parquet_path
 from ._discovery import (
@@ -241,12 +242,15 @@ class StoreDataset(MapStyleABC):
         rank: int,
     ) -> Iterator[Sequence[int]]:
         self._ensure_open()
+        sample_count = planned_shuffle_length(len(self.samples))
         groups = payload_groups(
             self.root,
             self.samples,
             self.views,
             self._payload_group_cache,
         )
+        if sample_count != len(self.samples):
+            groups = prefix_payload_groups(groups, sample_count)
         indexes: Iterable[Sequence[int]] = (
             (group.indexes() for bucket in groups for group in bucket)
             if shuffle

@@ -6,6 +6,7 @@ from types import TracebackType
 import pytest
 
 from anydataset.dataset.abc import MapStyleABC
+from anydataset.dataset._shuffle import planned_shuffle_length, shuffle_prefix
 from anydataset.dataset.universe import DatasetUniverse
 from anydataset.dataset.view import (
     _AppendOnlyProjectedSelection,
@@ -63,7 +64,10 @@ class _Dataset(MapStyleABC):
         if num_replicas != 1 or rank != 0:
             raise AssertionError("selection must request the complete ordering")
         groups = ((2, 3), (0, 1)) if shuffle else ((0, 1), (2, 3))
-        yield from groups
+        sample_count = planned_shuffle_length(len(self))
+        yield from (
+            tuple(index for index in group if index < sample_count) for group in groups
+        )
 
 
 class _CountingDataset(_Dataset):
@@ -75,6 +79,25 @@ class _CountingDataset(_Dataset):
     def __len__(self) -> int:
         self.length_calls += 1
         return super().__len__()
+
+
+class _PlanningDataset(_Dataset):
+    def __init__(
+        self,
+        values: Sequence[int],
+        sample_ids: Sequence[str],
+        *,
+        planned_count: int,
+    ) -> None:
+        super().__init__(values, sample_ids)
+        self.planned_count = planned_count
+        self.wait_calls: list[tuple[int, float | None]] = []
+
+    def _planning_length(self) -> int:
+        return self.planned_count
+
+    def wait_until(self, count: int, *, timeout: float | None = None) -> None:
+        self.wait_calls.append((count, timeout))
 
 
 class _BatchCountingDataset(_CountingDataset):
@@ -273,6 +296,16 @@ def test_universe_delegates_payload_identity_cost_and_shuffle() -> None:
             rank=0,
         )
     ) == ((2, 3), (0, 1))
+
+
+def test_universe_delegates_setup_prefix_and_wait() -> None:
+    dataset = _PlanningDataset((10, 20), ("a", "b"), planned_count=4)
+    universe = DatasetUniverse(dataset)
+
+    assert universe._planning_length() == 4
+    universe.wait_until(4, timeout=1.0)
+
+    assert dataset.wait_calls == [(4, 1.0)]
 
 
 def test_universe_batch_reads_positive_indexes_without_length_refresh() -> None:
@@ -488,6 +521,26 @@ def test_live_selection_reuses_cached_prefix_for_scalar_and_batch_reads() -> Non
 
     assert live.selected_index(-1) == 3
     assert dataset.length_calls > after_open
+
+
+def test_live_selection_preserves_source_shuffle_and_fixed_prefix() -> None:
+    universe = DatasetUniverse(_Dataset((10, 20, 30, 40), ("a", "b", "c", "d")))
+    selected = DecisionSet(universe, (True, False, True, False)).select(True)
+    live = _LiveSelectionView(universe, (selected,), resources=(universe, selected))
+
+    with shuffle_prefix(2):
+        groups = tuple(
+            tuple(group)
+            for group in live._shuffle(
+                shuffle=True,
+                seed=0,
+                epoch=0,
+                num_replicas=1,
+                rank=0,
+            )
+        )
+
+    assert groups == ((1,), (0,))
 
 
 def test_live_single_selection_delegates_index_without_universe_scan() -> None:

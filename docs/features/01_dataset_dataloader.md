@@ -262,9 +262,10 @@ config = plan.effective_config()
 dataloader = plan.build()
 ```
 
-`locality_aware` 当前使用 2,048-sample planning 和 locality windows，物化 callable
-metadata cost 一次，并保持默认 20% padding-ratio bound；可通过 `.batching(...)`
-覆盖。
+`locality_aware` 当前使用 2,048-sample planning 和 locality windows，并主动选择一次
+全量 metadata 扫描，以换取 locality 与跨 epoch 的 cost lookup 复用；构建该预设时会显式
+报告首批延迟和 `O(N)` cost 存储代价。一次性物化或超大数据集应改用普通 `cost_aware`，
+或显式设置 `materialize_callable_costs=False`。
 
 ### Planner 语义
 
@@ -290,7 +291,8 @@ metadata cost 一次，并保持默认 20% padding-ratio bound；可通过 `.bat
 - `materialize_callable_costs=True`：callable cost 默认惰性；该选项让第一个 iterator
   一次性顺序扫描全局 index `0..N-1`，保存整数 cost sequence，并在后续 iterator/epoch
   复用。训练 payload 顺序仍遵循 sampler/shuffle plan，只有 metadata cost lookup 是顺序
-  的。代价是 `O(N)` cost 存储和更高的首个 batch 延迟。
+  的。它只适合 cost row 很轻、数据集会复用多个 epoch 且调用方能接受首批延迟的场景；一次性
+  物化或超大数据集应保持默认惰性模式。代价是 `O(N)` cost 存储和更高的首个 batch 延迟。
 
 需要跨 dataset loader 和 materializer 复用 planner 参数时，使用公开的不可变
 `anydataset.dataset.CostBatching`；它只包含 `cost_aggregation`、`planning_window`、
@@ -308,7 +310,8 @@ shard-local。
 plans，恰好同步一次 plan count，并只裁剪 rank-local 最终尾部，让所有 rank 步数一致。
 首个 batch yield 后 anydataset 不再进入 collective。该模式要求 sampler 有限，并在内存中
 持有当前 iterator 的 plans。规划异常以失败 sentinel 参加这次同步，失败 rank 随后重抛
-本地异常，其他 rank 显式报告远端规划失败。
+本地异常，其他 rank 显式报告远端规划失败。这里也会读取完整 rank-local cost；如果首批
+规划超过 1 秒，会提示调用方评估 `distributed_plan_sync="window"`。
 
 `distributed_plan_sync="window"` 保留有界 legacy 模式，`distributed_plan_window` 只对该
 模式生效：限制每次 window 同步的 rank-local batch plans 数，降低 cost lookup 或 packing

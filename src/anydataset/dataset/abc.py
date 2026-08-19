@@ -25,9 +25,14 @@ from ..types import Preset, Source, Spec
 from ..types._sample import select as select_sample
 from ..types.item import Modality, Role, View
 from ..resolver import resolve_spec, split_name_and_split
-from ._ddp import minimum_rank_length
+from ._ddp import broadcast_rank_length, minimum_rank_length
 from ._identity import SampleIdentity, resolve_sample_ids
-from ._shuffle import index_groups, shuffle_index_groups
+from ._shuffle import (
+    active_shuffle_prefix,
+    index_groups,
+    planned_shuffle_length,
+    shuffle_index_groups,
+)
 from .loading import LoadingPlan
 
 if TYPE_CHECKING:
@@ -282,7 +287,12 @@ class MapStyleABC(_DatasetOperations, Dataset, ABC):
         num_replicas: int,
         rank: int,
     ) -> Iterator[Sequence[int]]:
-        sample_count = self._planning_length()
+        prefix = active_shuffle_prefix()
+        sample_count = (
+            self._planning_length()
+            if prefix is None
+            else planned_shuffle_length(len(self))
+        )
         if not shuffle:
             yield range(rank, sample_count, num_replicas)
             return
@@ -380,6 +390,48 @@ class AppendOnlyMapStyleABC(MapStyleABC, ABC):
 
 class LiveMapStyleABC(AppendOnlyMapStyleABC, ABC):
     """Public lifecycle contract for append-only live dataset readers."""
+
+    def _planning_length(self) -> int:
+        """Broadcast one setup-time committed prefix to every DDP rank."""
+
+        return broadcast_rank_length(len(self))
+
+    def _shuffle(
+        self,
+        *,
+        shuffle: bool,
+        seed: int,
+        epoch: int,
+        num_replicas: int,
+        rank: int,
+    ) -> Iterator[Sequence[int]]:
+        """Reuse one captured live prefix and wait for lagging readers."""
+
+        prefix = active_shuffle_prefix()
+        if prefix is None:
+            yield from super()._shuffle(
+                shuffle=shuffle,
+                seed=seed,
+                epoch=epoch,
+                num_replicas=num_replicas,
+                rank=rank,
+            )
+            return
+        current = len(self)
+        if current < prefix:
+            self.wait_until(prefix)
+            current = len(self)
+        sample_count = planned_shuffle_length(current)
+        if not shuffle:
+            yield range(rank, sample_count, num_replicas)
+            return
+        yield from shuffle_index_groups(
+            index_groups(sample_count, _DEFAULT_SHUFFLE_GROUP_SAMPLES),
+            seed=seed,
+            epoch=epoch,
+            num_replicas=num_replicas,
+            rank=rank,
+        )
 
     @property
     @abstractmethod
@@ -556,6 +608,41 @@ class AnyDataset(_Base, MapStyleABC):
         if callable(cost_row):
             return cost_row(index)
         return dataset[index]
+
+    def refresh(self) -> DatasetGrowth | None:
+        dataset = self.dataset
+        refresh = getattr(dataset, "refresh", None)
+        if not callable(refresh):
+            return None
+        return cast(DatasetGrowth | None, refresh())
+
+    def _planning_length(self) -> int:
+        dataset = self.dataset
+        planning = getattr(dataset, "_planning_length", None)
+        if callable(planning):
+            value = planning()
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise TypeError("dataset _planning_length() must return an integer.")
+            if value < 0:
+                raise ValueError("dataset _planning_length() must be non-negative.")
+            return value
+        return len(dataset)
+
+    def wait_until(self, count: int, *, timeout: float | None = None) -> None:
+        method = getattr(self.dataset, "wait_until", None)
+        if not callable(method):
+            raise TypeError("dataset does not provide wait_until().")
+        if timeout is None:
+            method(count)
+        else:
+            method(count, timeout=timeout)
+
+    @property
+    def sealed(self) -> bool:
+        value = getattr(self.dataset, "sealed", True)
+        if type(value) is not bool:
+            raise TypeError("dataset sealed must be a boolean when provided.")
+        return value
 
     def _shuffle(
         self,

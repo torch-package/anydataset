@@ -1,12 +1,12 @@
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from types import MappingProxyType
-from typing import Literal, Protocol, cast
+from typing import Any, Literal, Protocol, cast
 
 from ..types import Modality, Role, Sample, TextItem, TextMeta, TextView
-from .abc import MapStyleABC
+from .abc import DatasetGrowth, MapStyleABC
 
 SpeakerMode = Literal["aligned", "cycle", "random"]
 TextRef = tuple[Role, Modality]
@@ -96,6 +96,73 @@ class SpeakerIdDataset(MapStyleABC):
             self._assign(index, sample)
             for index, sample in zip(positions, samples, strict=True)
         ]
+
+    def cost_row(self, index: int) -> Any:
+        method = getattr(self.dataset, "cost_row", None)
+        if callable(method):
+            return method(index)
+        return self.dataset[index]
+
+    def refresh(self) -> DatasetGrowth | None:
+        method = getattr(self.dataset, "refresh", None)
+        if not callable(method):
+            return None
+        return cast(DatasetGrowth | None, method())
+
+    def _planning_length(self) -> int:
+        method = getattr(self.dataset, "_planning_length", None)
+        if callable(method):
+            value = method()
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise TypeError(
+                    "speaker input _planning_length() must return an integer."
+                )
+            if value < 0:
+                raise ValueError(
+                    "speaker input _planning_length() must be non-negative."
+                )
+            return value
+        return len(self.dataset)
+
+    def _shuffle(
+        self,
+        *,
+        shuffle: bool,
+        seed: int,
+        epoch: int,
+        num_replicas: int,
+        rank: int,
+    ) -> Iterator[Sequence[int]]:
+        method = getattr(self.dataset, "_shuffle", None)
+        if callable(method):
+            shuffle_method = cast(
+                Callable[..., Iterable[Sequence[int]]],
+                method,
+            )
+            yield from shuffle_method(
+                shuffle=shuffle,
+                seed=seed,
+                epoch=epoch,
+                num_replicas=num_replicas,
+                rank=rank,
+            )
+            return
+        yield from super()._shuffle(
+            shuffle=shuffle,
+            seed=seed,
+            epoch=epoch,
+            num_replicas=num_replicas,
+            rank=rank,
+        )
+
+    def wait_until(self, count: int, *, timeout: float | None = None) -> None:
+        method = getattr(self.dataset, "wait_until", None)
+        if not callable(method):
+            raise TypeError("speaker input does not provide wait_until().")
+        if timeout is None:
+            method(count)
+        else:
+            method(count, timeout=timeout)
 
     @property
     def sealed(self) -> bool:

@@ -120,9 +120,11 @@ DatasetWriter(
 ```
 
 An explicit value is the requested mode passed when the workflow creates a
-file or directory. The effective mode remains subject to the process `umask`,
-default ACLs, and filesystem semantics. `permissions=None` uses each
-operation's default requested mode under the same controls. Requested file
+file or directory. Ordinary workflow files remain subject to the process
+`umask`, default ACLs, and filesystem semantics. Coordination catalogs and
+their locks apply an explicit value exactly after creation, so `umask` cannot
+remove its bits. `permissions=None` uses each operation's default requested mode
+under the ordinary controls. Requested file
 modes must include owner read and write (`0o600`); requested directory modes
 must include owner read, write, and search (`0o700`). Materializer and filter
 resumes require the same requested value that created their staging state but

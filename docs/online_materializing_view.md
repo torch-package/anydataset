@@ -223,6 +223,14 @@ device and each device receives a disjoint shard of the bounded missing-index
 window. Providers are independent; the producer does not initialize a
 distributed process group.
 
+The parent captures one source watermark during setup and passes that exact
+prefix length to every worker. For DDP loader setup, rank 0 broadcasts the
+captured `open_live()` prefix so every rank plans the same committed range. A
+worker reopening an `open_live()` source waits if it is behind and caps planning
+if it already observes a newer catalog revision. Generic materialization keeps
+source order by default (`shuffle=False`); workflows that need a deterministic
+source-owned shuffle plan must opt in with `shuffle=True` and a fixed `seed`.
+
 Provider output first enters private resumable fragments. `fragment_samples`
 controls the maximum in-memory checkpoint batch before one immutable fragment
 is written. Every durable fragment is reported to the producer immediately.
@@ -236,9 +244,10 @@ either the previous catalog or the next complete catalog entry, never a partial
 entry.
 
 With multiple devices, workers report each durable fragment to the parent
-producer that owns the lease and catalog. Per-worker fragment sizes are derived
-from the configured `fragment_samples`; publication has no second size
-threshold and advances whenever those reports extend the dense prefix.
+producer that owns the lease and catalog. The configured `fragment_samples` is
+the private durable threshold for each worker and is not divided by the device
+count; publication has no second size threshold and advances whenever those
+reports extend the dense prefix.
 
 A failed provider run leaves only its uncommitted fragments private. A later run
 with compatible identity reuses durable coverage and computes only missing

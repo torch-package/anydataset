@@ -8,6 +8,7 @@ from typing import Callable, cast
 
 from ..._runtime.parallel import can_select_indexes, validate_process_value
 from ..._runtime.logging import write_event, write_info, write_warning
+from ..._runtime.performance import wait_warnings
 from ..._runtime.progress import Progress, ProgressDashboard
 from ..._runtime.resume import (
     dataset_sample_count,
@@ -54,6 +55,7 @@ class _FilterRunStats:
     writer_pending: int = 0
     writer_pending_max: int = 0
     writer_backpressure_seconds: float = 0.0
+    writer_wait_seconds: float = 0.0
     fragment_seconds: float = 0.0
     replay_seconds: float = 0.0
     _last_progress_event_at: float = field(init=False)
@@ -86,6 +88,9 @@ class _FilterRunStats:
     def record_writer_backpressure(self, elapsed: float) -> None:
         self.writer_backpressure_seconds += elapsed
 
+    def record_writer_wait(self, elapsed: float) -> None:
+        self.writer_wait_seconds += elapsed
+
     def progress(self, *, force: bool = False) -> None:
         now = time.perf_counter()
         if (
@@ -109,6 +114,7 @@ class _FilterRunStats:
                 "writer_pending": self.writer_pending,
                 "writer_pending_max": self.writer_pending_max,
                 "writer_backpressure_seconds": self.writer_backpressure_seconds,
+                "writer_wait_seconds": self.writer_wait_seconds,
                 "elapsed_seconds": elapsed,
             },
         )
@@ -152,6 +158,7 @@ def _log_filter_run_summary(
         "writer_pending": stats.writer_pending,
         "writer_pending_max": stats.writer_pending_max,
         "writer_backpressure_seconds": stats.writer_backpressure_seconds,
+        "writer_wait_seconds": stats.writer_wait_seconds,
         "fragment_seconds": stats.fragment_seconds,
         "replay_seconds": stats.replay_seconds,
         "elapsed_seconds": elapsed,
@@ -169,6 +176,22 @@ def _log_filter_run_summary(
             loader_batches,
         ),
     }
+    fields["reader_wait_seconds"] = cast(float, collection.get("reader_wait_seconds", 0.0))
+    fields["provider_wait_seconds"] = cast(float, collection.get("provider_wait_seconds", 0.0))
+    wait_fractions = {
+        "reader": cast(float, collection.get("reader_wait_fraction", 0.0)),
+        "provider": cast(float, collection.get("provider_wait_fraction", 0.0)),
+        "writer": _rate(stats.writer_wait_seconds, elapsed),
+    }
+    for stage, value in wait_fractions.items():
+        fields[f"{stage}_wait_fraction"] = value
+    fields["wait_bottleneck"] = (
+        max(wait_fractions, key=lambda name: wait_fractions[name])
+        if any(wait_fractions.values())
+        else None
+    )
+    performance_warnings = wait_warnings(fields)
+    fields["performance_warnings"] = list(performance_warnings)
     if error_type is not None:
         fields["error_type"] = error_type
     message = (
@@ -186,6 +209,13 @@ def _log_filter_run_summary(
         event="filter_run_summary",
         fields=fields,
     )
+    for warning in performance_warnings:
+        write_warning(
+            "filter",
+            cast(str, warning["message"]),
+            event="filter_performance_warning",
+            fields=warning,
+        )
 
 
 def _rate(total: int | float, elapsed: int | float) -> float:
@@ -372,6 +402,7 @@ class _FilterResumeFragmentWriter:
                 on_submit=on_submit,
                 on_complete=on_complete,
                 on_backpressure=stats.record_writer_backpressure,
+                on_wait=stats.record_writer_wait,
             )
             with sink:
                 self.write_jobs(sink, progress, stats)
