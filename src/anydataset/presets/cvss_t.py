@@ -107,8 +107,9 @@ def create_spec(
     **load_options: Any,
 ) -> Spec:
     options = dict(load_options)
-    if "config_name" in options:
-        raise ValueError("CVSS-T load options reserve config_name.")
+    for name in ("config_name", "name"):
+        if name in options:
+            raise ValueError(f"CVSS-T load options reserve {name}.")
     options["config_name"] = "cvss_t"
     options["languages"] = _languages(source_lang, languages)
     if revision is not None:

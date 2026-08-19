@@ -21,6 +21,7 @@ _PRESETS: dict[Preset, _PresetRegistration] = {
     Preset.MNIST: _PresetRegistration("mnist", "MNIST"),
     Preset.CIFAR10: _PresetRegistration("cifar10", "CIFAR10"),
     Preset.CVSS_T: _PresetRegistration("cvss_t", "CVSST"),
+    Preset.EMILIA: _PresetRegistration("emilia", "Emilia"),
     Preset.COVOST2: _PresetRegistration("covost2", "CoVoST2"),
     Preset.FLEURS: _PresetRegistration("fleurs", "Fleurs"),
     Preset.LIBRISPEECH_ASR: _PresetRegistration(

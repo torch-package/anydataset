@@ -23,21 +23,7 @@ from ..types.item import Sample, Transforms
 
 
 _DEFAULT_REPOSITORY = "cmots/UniST"
-_SPLITS = frozenset(
-    {
-        "train",
-        "dev",
-        "test",
-        "clean_dev",
-        "clean_test",
-        "dev_clean",
-        "dev_other",
-        "other_dev",
-        "other_test",
-        "test_clean",
-        "test_other",
-    }
-)
+_SPLITS = frozenset({"train", "validation", "test"})
 _LANGUAGES = {"eng": Lang.EN, "cmn": Lang.ZH}
 
 
@@ -191,6 +177,8 @@ def _codes(row: Mapping[str, Any], name: str) -> torch.Tensor:
 
 def _language(name: str, value: Any) -> Lang:
     if isinstance(value, Lang):
+        if value not in _LANGUAGES.values():
+            raise ValueError(f"UniST {name} must be 'eng' or 'cmn'.")
         return value
     if not isinstance(value, str):
         raise TypeError(f"UniST {name} must be 'eng' or 'cmn'.")

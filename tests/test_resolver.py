@@ -16,6 +16,7 @@ class ResolverTest(unittest.TestCase):
         self.assertEqual(Preset.COVOST2.value, "covost2")
         self.assertEqual(Preset.LIBRITTS.value, "libritts")
         self.assertEqual(Preset.CVSS_T.value, "cvss_t")
+        self.assertEqual(Preset.EMILIA.value, "emilia")
         self.assertEqual(Preset.UNIST.value, "unist")
 
     def test_source_uses_auto_str_value(self):
