@@ -6,7 +6,8 @@ An online materialized view has explicit permission-bound roles:
 
 - READ binding `open()` — read-only fixed-prefix consumer.
 - READ binding `open_live()` — read-only live consumer (growing prefix).
-- WRITE binding `produce()` — bounded producer entrance.
+- WRITE binding `produce()` — synchronous bounded producer entrance.
+- WRITE binding `start()` — background bounded producer entrance.
 
 The physical output root is their coordination address. Entrances configured
 with the same root and compatible logical identity observe the same committed
@@ -16,8 +17,8 @@ state, device policy, or a caller-visible update check.
 `MaterializedViewBinding` adds an explicit permission role above those
 entrances. `access=MaterializedViewAccess.READ` permits `open()`, `open_live()`
 and `status()` and requires `provider_factory=None`.
-`access=MaterializedViewAccess.WRITE` permits `produce()` and `status()` and
-requires a provider factory. Passing raw strings, configuring a provider on a
+`access=MaterializedViewAccess.WRITE` permits `produce()`, `start()`, and `status()`;
+it requires a provider factory. Passing raw strings, configuring a provider on a
 read binding, omitting one on a write binding, or calling an entrance outside
 the binding role fails at the public boundary.
 
@@ -25,7 +26,8 @@ READ `open()`, `open_live()`, and `status()` inspect published state without
 creating an access-lock file. This lets consumers open a root whose parent is
 read-only and avoids giving an observation-only operation a write requirement.
 Write leases are exclusive against other write bindings and cover the complete
-bounded `produce()` call. The existing `<root>/.producer.lock` remains the
+bounded `produce()` call, including one started through `start()`. The existing
+`<root>/.producer.lock` remains the
 authority that serializes actual producers. `access_wait_timeout=None` fails
 immediately on a conflicting write lease; a positive value waits with
 `access_poll_interval` polling and raises `TimeoutError` on expiry. A live
@@ -108,6 +110,10 @@ write_binding.produce(
     device=("cuda:0", "cuda:1"),
     max_new_samples=50_000,
 )
+
+# Or run the same bounded call in a background process.
+handle = write_binding.start(device="cuda:0", max_new_samples=50_000)
+status = handle.wait(timeout=3600)
 
 # Repeat explicitly when the job intends to advance the committed prefix.
 

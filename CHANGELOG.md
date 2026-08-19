@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Add process-backed `start()` entrances for materialized bindings and
+  `DecisionView`. The returned `ProducerHandle` supports non-blocking status,
+  bounded waits, producer cancellation, explicit cleanup, and cross-process
+  error propagation while preserving the existing synchronous `produce()` API.
+
 ## 2.0.0 - 2026-08-12
 
 - Replace the generic `Batch` result with `SchemaBatch`, make

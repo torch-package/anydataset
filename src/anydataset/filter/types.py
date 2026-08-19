@@ -115,6 +115,22 @@ class BatchFilterPredicate(Protocol):
     def call_batch(self, samples: Sequence[Sample]) -> Sequence[FilterOutput]: ...
 
 
+@runtime_checkable
+class PreparedBatchFilterPredicate(BatchFilterPredicate, Protocol):
+    """Optional CPU-preparation boundary for a batched filter predicate.
+
+    After the initial main-thread call, prepare_batch runs on one background
+    thread while the same instance executes score_prepared on the worker
+    thread. It must keep look-ahead work CPU-side and be safe to overlap with
+    scoring and, during OOM fallback, another preparation call. The returned
+    value is opaque to the runtime and is consumed only by score_prepared.
+    """
+
+    def prepare_batch(self, samples: Sequence[Sample]) -> object: ...
+
+    def score_prepared(self, prepared: object) -> Sequence[FilterOutput]: ...
+
+
 _DatasetFactory = Callable[[], Any]
 
 

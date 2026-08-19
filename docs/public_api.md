@@ -49,9 +49,11 @@ Use these paths for application code:
   explicit store migration; payload integrity checks; and retained-file leasing
   and cleanup. A selected input may return a `SelectionView` projected onto the
   committed prefix rather than the bare concatenated segment dataset.
-- `anydataset.runtime`: process/device runtime configuration and the
+- `anydataset.runtime`: process/device runtime configuration, the
   `resolve_devices(...)` boundary for freezing `"auto"` to concrete visible
-  device names before process or location-specific routing.
+  device names before process or location-specific routing, and
+  `ProducerHandle` / `ProducerStatus` lifecycle contracts returned by background
+  materialization and decision producers.
 - `anydataset.provider`: built-in model/provider classes, including canonical
   translation request/provider helpers, the device-aware
   `TranslationProviderFactory`, named audio-tokenizer providers, pinned
@@ -173,6 +175,13 @@ The result is a non-empty tuple such as `("cuda:0", "cuda:1")` or `("cpu",)`.
 It records the currently visible devices; it does not reserve them, start a
 worker, or move a model.
 
+`Materialized*Binding.start()` and `DecisionView.start()` return a
+`ProducerHandle`. `status()` is non-blocking; `wait(timeout=...)` returns the
+same domain status as synchronous `produce()`; `cancel()` terminates the producer
+while preserving already committed publications; and `close()` releases process resources,
+cancelling first when still active. On POSIX, producer descendants share its cancellation process
+group. A wait timeout does not cancel implicitly.
+
 Canonical item payloads remain passive mappings so dataset construction and
 field selection do not scan unused tensors. Consumers that cross a payload
 boundary should use the typed, validated accessors on `AudioItem` and
@@ -194,7 +203,12 @@ helpers live under private implementation modules such as
 `anydataset.provider._protocol` and are not public API.
 
 Batch-aware integrations can type their filter predicates with
-`anydataset.filter.BatchFilterPredicate`. Store providers can import
+`anydataset.filter.BatchFilterPredicate`. The optional
+`PreparedBatchFilterPredicate` extension lets a model-backed predicate prepare one
+CPU batch ahead while keeping model scoring ordered and falling back to the normal
+OOM-splitting path. After its initial main-thread call, `prepare_batch()` must
+be CPU-only and thread-safe with `score_prepared()` and another preparation
+call on the same predicate instance. Store providers can import
 `BatchOutput`, `BatchViewTransform`, and `BatchModalityTransform` directly from
 `anydataset.store`. Complete-sample integrations can type providers with
 `SampleProvider` and `BatchSampleProvider`; callers do not need to depend on
@@ -297,7 +311,7 @@ materialization.
 
 `FilterRule.bind()` returns a `DecisionView`; `FilterRule.apply()` is the
 blocking convenience and returns `SelectionView`. Incremental resources use `bind()` and
-explicit producer calls, then read through
+explicit `produce()` or background `start()` calls, then read through
 `DecisionView.open()` (fixed prefix) or `DecisionView.open_live()` (growing prefix).
 When that fixed selection is the next materializer's `dataset_factory`, bind the
 filter with an explicit upstream `input_id` and pass
@@ -315,8 +329,9 @@ the current committed length and grows as the producer commits new segments;
 indexing past the committed watermark emits a `RuntimeWarning` and blocks until
 the producer commits that position (optional `timeout`), and `wait_until(count,
 timeout=None)` waits explicitly. The WRITE binding's `produce()` is the separate
-producer entrance: it owns the
-provider/device for one bounded call and atomically appends a durable dense
+producer entrance; `start()` runs the same bounded operation in a background
+process and returns a `ProducerHandle`. Both own the
+provider/device for one bounded call and atomically append a durable dense
 sample prefix. Repeated explicit calls advance coverage. An optional logical
 `dataset_id` decouples catalog and universe identity from the physical
 `output_dir` basename.

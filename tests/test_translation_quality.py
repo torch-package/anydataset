@@ -195,6 +195,77 @@ class TranslationQualityTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "rows must contain one value"):
                 scorer.call_batch(("one",), ("一",))
 
+    def test_bicleaner_ai_scorer_prepares_tokenizer_inputs_before_model_call(self):
+        class Tokenizer:
+            def __init__(self):
+                self.calls = []
+
+            def __call__(self, source, target, **kwargs):
+                self.calls.append((source, target, kwargs))
+                return {
+                    "input_ids": [[1, 2], [3, 0]],
+                    "attention_mask": [[1, 1], [1, 0]],
+                }
+
+        class Model:
+            def __init__(self):
+                self.calls = []
+
+            def predict(self, inputs, **kwargs):
+                self.calls.append((inputs, kwargs))
+                return [[0.8], [0.2]]
+
+        tokenizer = Tokenizer()
+        model = Model()
+        classifier = SimpleNamespace(
+            tokenizer=tokenizer,
+            settings={"maxlen": 150, "n_classes": 1},
+            model=model,
+        )
+        scorer = BicleanerAIScorer(
+            model="org/model",
+            revision="model-revision",
+            package_version="3.6",
+            source_lang=Lang.EN,
+            target_lang=Lang.ZH,
+            device="cuda:0",
+        )
+
+        with mock.patch(
+            "anydataset.quality.translation._bicleaner_classifier",
+            return_value=classifier,
+        ):
+            prepared = scorer.prepare_batch(("one", "two"), ("一", "二"))
+            scores = scorer.score_prepared(prepared)
+
+        self.assertEqual(scores, (0.8, 0.2))
+        self.assertEqual(
+            tokenizer.calls,
+            [
+                (
+                    ["one", "two"],
+                    ["一", "二"],
+                    {
+                        "padding": "longest",
+                        "truncation": True,
+                        "max_length": 150,
+                        "return_tensors": "np",
+                        "return_attention_mask": True,
+                        "return_token_type_ids": False,
+                    },
+                )
+            ],
+        )
+        self.assertEqual(
+            model.calls,
+            [
+                (
+                    {"input_ids": [[1, 2], [3, 0]], "attention_mask": [[1, 1], [1, 0]]},
+                    {"batch_size": 2, "verbose": 0},
+                )
+            ],
+        )
+
     def test_bicleaner_ai_scorer_loads_pinned_snapshot_and_metadata(self):
         class Config:
             def __init__(self):

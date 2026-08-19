@@ -53,7 +53,7 @@ def _prepare_hf(spec: Spec, cache_path: Path) -> Any:
     # Specs freeze nested mappings for immutability. Hugging Face Datasets
     # distinguishes a plain dict from other Mapping implementations when it
     # sanitizes ``data_files``; thaw the options before crossing that boundary.
-    load_kwargs = _thaw_load_options(spec.load_options)
+    load_kwargs = _load_kwargs(spec.load_options)
     if "data_files" in load_kwargs:
         load_kwargs["data_files"] = _normalize_data_files(load_kwargs["data_files"])
     streaming = load_kwargs.pop("streaming", False)
@@ -75,22 +75,6 @@ def _prepare_hf(spec: Spec, cache_path: Path) -> Any:
     )
 
 
-def _thaw_load_options(value: Mapping[str, Any]) -> dict[str, Any]:
-    """Return Hugging Face load options with immutable mappings thawed."""
-
-    return {key: _thaw_load_option(child) for key, child in value.items()}
-
-
-def _thaw_load_option(value: Any) -> Any:
-    if isinstance(value, Mapping):
-        return {key: _thaw_load_option(child) for key, child in value.items()}
-    if isinstance(value, tuple):
-        return tuple(_thaw_load_option(child) for child in value)
-    if isinstance(value, frozenset):
-        return frozenset(_thaw_load_option(child) for child in value)
-    return value
-
-
 def _normalize_data_files(value: Any) -> Any:
     """Use plain dict/list containers accepted by datasets' pattern sanitizer."""
 
@@ -109,7 +93,7 @@ def _prepare_hf_disk(spec: Spec) -> Any:
             "HuggingFace datasets support requires `pip install anydataset[huggingface]`."
         ) from exc
 
-    dataset = load_from_disk(spec.path, **dict(spec.load_options))
+    dataset = load_from_disk(spec.path, **_load_kwargs(spec.load_options))
     if not isinstance(dataset, DatasetDict):
         if spec.split is not None:
             raise ValueError(
@@ -122,3 +106,17 @@ def _prepare_hf_disk(spec: Spec) -> Any:
     if spec.split not in dataset:
         raise KeyError(f"HuggingFace disk dataset is missing split {spec.split!r}.")
     return dataset[spec.split]
+
+
+def _load_kwargs(options: Mapping[str, Any]) -> dict[str, Any]:
+    return {key: _plain_value(value) for key, value in options.items()}
+
+
+def _plain_value(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {key: _plain_value(child) for key, child in value.items()}
+    if isinstance(value, tuple):
+        return tuple(_plain_value(child) for child in value)
+    if isinstance(value, frozenset):
+        return frozenset(_plain_value(child) for child in value)
+    return value

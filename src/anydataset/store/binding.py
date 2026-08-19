@@ -5,15 +5,17 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import auto
+from functools import partial
 from pathlib import Path
 from typing import Any, TypeVar
 
+from .._runtime.producer import start_producer
 from .._io.locking import FileLease
 from .._io.permissions import validate_permissions
 from .._runtime.devices import Devices
 from .._validation import optional_positive_float, positive_float
 from ..dataset.batching import CostBatching
-from ..runtime import Runtime
+from ..runtime import ProducerHandle, Runtime
 from ..permissions import WritePermissions
 from ..types import Role, Schema, View
 from ..types._enum import _StrEnum
@@ -240,6 +242,35 @@ class _MaterializedBinding:
                 device=device,
                 max_new_samples=max_new_samples,
             )
+
+    def start(
+        self,
+        options: ViewMaterializationOptions | None = None,
+        *,
+        device: Devices = "cpu",
+        max_new_samples: int | None = None,
+    ) -> ProducerHandle[MaterializationStatus]:
+        """Start one bounded producer call in a background process."""
+
+        self._require(MaterializedViewAccess.WRITE, "start")
+        provider_factory = self.provider_factory
+        if provider_factory is None:
+            raise RuntimeError("write materialization provider_factory is missing.")
+        selected = ViewMaterializationOptions() if options is None else options
+        if not isinstance(selected, ViewMaterializationOptions):
+            raise TypeError(
+                "materialization options must be ViewMaterializationOptions."
+            )
+        return start_producer(
+            partial(
+                self.produce,
+                selected,
+                device=device,
+                max_new_samples=max_new_samples,
+            ),
+            start_method=selected.runtime.process_start_method,
+            label="materialization",
+        )
 
     def write(
         self,

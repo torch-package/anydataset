@@ -51,7 +51,7 @@ train = FilterRule("quality-v2", quality_factory).apply(
 
 ## 显式生成与读取
 
-需要增量生产、状态、重新选 label、metrics 或 live reader 时保留 `DecisionView`：
+需要增量生产、后台生产、状态、重新选 label、metrics 或 live reader 时保留 `DecisionView`：
 
 ```python
 decisions = FilterRule("quality-v2", quality_factory).bind(
@@ -62,11 +62,10 @@ decisions = FilterRule("quality-v2", quality_factory).bind(
 
 status = decisions.status()
 while status.completed_samples < status.total_samples:
-    status = decisions.produce(
-        device="cpu",
-        batch_size=256,
-        num_workers=2,
+    handle = decisions.start(
+        device="cpu", batch_size=256, num_workers=2
     )
+    status = handle.wait(timeout=3600)
 
 print(status.counts)
 with decisions.open() as train:
@@ -75,7 +74,8 @@ with decisions.select("review").open() as review:
     first_review = review[0]
 ```
 
-一次 `produce()` 最多发布下一个缺失 window。`DecisionStatus` 的三个字段来自同一个
+同步 workflow 可以把 `start()` / `wait()` 两行替换成参数相同的
+`produce()`。一次有界调用最多发布下一个缺失 window。`DecisionStatus` 的三个字段来自同一个
 catalog snapshot：
 
 - `total_samples`：本次观察到的 universe 长度；
@@ -160,7 +160,8 @@ with pipeline.open(
 输入。`metrics` 是 stage 的 decision-catalog 属性，必须与生产该 stage 时的绑定值一致；
 `input_id` 和 `max_new_samples` 是整个 pipeline 的共享 catalog contract，也必须与生产时一致。
 这些参数只用于读取已发布 decisions，`FilterPipeline.open()` 不会调用 predicate 或生产缺失
-的 decisions。需要生产时分别保留各 stage 的 `DecisionView`，按相同 contract 调用 `produce()`。
+的 decisions。需要生产时分别保留各 stage 的 `DecisionView`，按相同 contract 调用
+`produce()` 或 `start()`。
 pipeline 的最终交集成为下游物化输入时，使用 `BoundFilterPipeline.selection_id`；它按 stage
 顺序稳定折叠每条 rule identity 与 labels，workspace 不需要读取私有 stage 字段自行拼接。
 
@@ -230,6 +231,17 @@ selection labels、选中数量与上游 filter generation 不进入 identity。
 
 predicate 可实现 `call_batch(samples)`。返回值必须是有序 sequence，长度与输入完全一致。
 predicate OOM 会递归拆 batch 并保持输入顺序；非 OOM 异常直接向上暴露。
+
+模型-backed predicate 还可以实现可选的 prepare_batch(samples) 和
+score_prepared(prepared)。过滤 worker 会在当前批次执行 score_prepared() 时，
+用一个有界后台线程准备下一批；这只把 predicate 明确暴露的 CPU 准备阶段与当前
+推理重叠，不会并发执行两个模型推理。首批准备仍在 worker 主线程完成，以保持模型和
+设备初始化语义。prepared 推理发生 OOM 时回退到普通 call_batch() 的递归拆批路径；
+不实现该协议的 predicate 完全沿用同步行为。
+
+首批之后，同一个 predicate 实例会在 worker 线程执行 `score_prepared()` 的同时，在
+单个后台线程执行下一批 `prepare_batch()`。因此 preparation 必须是 CPU-only、线程安全，
+且不能修改推理使用的模型状态；OOM fallback 期间它还可能与一次重新 preparation 短暂并发。
 
 `device="auto"` 使用 PyTorch 可见的全部 CUDA，或在 CUDA 不可用时使用 CPU，并遵守
 `CUDA_VISIBLE_DEVICES`。spawn CUDA worker 只继承分配到的物理设备，并在进程内使用

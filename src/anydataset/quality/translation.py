@@ -48,6 +48,24 @@ class BatchScorer(Protocol):
     ) -> Sequence[float]: ...
 
 
+@runtime_checkable
+class PreparedBatchScorer(Protocol):
+    """Optional thread-safe CPU tokenizer/model boundary for a batch scorer.
+
+    Filter look-ahead may call prepare_batch on a background thread while the
+    same scorer runs score_prepared on its worker thread. Preparation must not
+    run device inference or mutate scoring state.
+    """
+
+    def prepare_batch(
+        self,
+        source: Sequence[str],
+        target: Sequence[str],
+    ) -> object: ...
+
+    def score_prepared(self, prepared: object) -> Sequence[float]: ...
+
+
 _SPACE_RE = re.compile(r"\s+")
 _NUMBER_RE = re.compile(
     r"(?<![A-Za-z0-9])[+-]?(?:\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)"
@@ -482,6 +500,73 @@ class BicleanerAIScorer(Immutable):
     def __call__(self, source: str, target: str) -> float:
         return self.call_batch((source,), (target,))[0]
 
+    def prepare_batch(
+        self,
+        source: Sequence[str],
+        target: Sequence[str],
+    ) -> object:
+        source = _texts("bicleaner source", source)
+        target = _texts("bicleaner target", target)
+        if len(source) != len(target):
+            raise ValueError("bicleaner source and target batch sizes must match.")
+        if not source:
+            return _BicleanerPreparedBatch((), (), None, None)
+        classifier = _bicleaner_classifier(
+            self.model,
+            self.revision,
+            self.model_path,
+            self.package_version,
+            self.source_lang,
+            self.target_lang,
+            self.device,
+        )
+        tokenizer = getattr(classifier, "tokenizer", None)
+        if tokenizer is None or not callable(tokenizer):
+            raise RuntimeError(
+                "Bicleaner classifier does not expose its loaded tokenizer."
+            )
+        settings = getattr(classifier, "settings", None)
+        if not isinstance(settings, Mapping):
+            raise RuntimeError("Bicleaner classifier settings are unavailable.")
+        maxlen = settings.get("maxlen")
+        if isinstance(maxlen, bool) or not isinstance(maxlen, int) or maxlen <= 0:
+            raise RuntimeError("Bicleaner classifier maxlen is invalid.")
+        inputs = tokenizer(
+            list(source),
+            list(target),
+            padding="longest",
+            truncation=True,
+            max_length=maxlen,
+            return_tensors="np",
+            return_attention_mask=True,
+            return_token_type_ids=False,
+        )
+        return _BicleanerPreparedBatch(source, target, classifier, inputs)
+
+    def score_prepared(self, prepared: object) -> Sequence[float]:
+        if not isinstance(prepared, _BicleanerPreparedBatch):
+            raise TypeError("invalid prepared Bicleaner batch.")
+        if not prepared.source:
+            return ()
+        classifier = prepared.classifier
+        model = getattr(classifier, "model", None)
+        if model is None or not callable(getattr(model, "predict", None)):
+            raise RuntimeError("Bicleaner classifier model is unavailable.")
+        try:
+            output = model.predict(
+                prepared.inputs,
+                batch_size=len(prepared.source),
+                verbose=0,
+            )
+        except Exception as exc:
+            if _tensorflow_oom(exc):
+                raise RuntimeError(
+                    "CUDA out of memory in Bicleaner inference."
+                ) from exc
+            raise
+        output = _bicleaner_probability_output(classifier, output)
+        return _bicleaner_scores(output, len(prepared.source))
+
     def call_batch(
         self,
         source: Sequence[str],
@@ -518,6 +603,14 @@ class BicleanerAIScorer(Immutable):
                 ) from exc
             raise
         return _bicleaner_scores(output, len(source))
+
+
+@dataclass(frozen=True)
+class _BicleanerPreparedBatch:
+    source: tuple[str, ...]
+    target: tuple[str, ...]
+    classifier: Any
+    inputs: Any
 
 
 @lru_cache(maxsize=4)
@@ -600,6 +693,30 @@ def _configure_tensorflow(tf: Any, device: str) -> None:
     selected = physical[index]
     tf.config.set_visible_devices([selected], "GPU")
     tf.config.experimental.set_memory_growth(selected, True)
+
+
+def _bicleaner_probability_output(classifier: Any, output: Any) -> Any:
+    """Match BaseModel.predict's probability and calibration transforms."""
+
+    logits = getattr(output, "logits", output)
+    settings = getattr(classifier, "settings", None)
+    if not isinstance(settings, Mapping):
+        raise RuntimeError("Bicleaner classifier settings are unavailable.")
+    if settings.get("n_classes") == 1:
+        probabilities = logits
+    else:
+        softmax = getattr(classifier, "softmax_pos_prob", None)
+        if not callable(softmax):
+            raise RuntimeError(
+                "Bicleaner classifier cannot compute class probabilities."
+            )
+        probabilities = softmax(logits)
+    if "calibration_params" in settings:
+        calibrate = getattr(classifier, "calibrate", None)
+        if not callable(calibrate):
+            raise RuntimeError("Bicleaner classifier cannot calibrate scores.")
+        probabilities = calibrate(probabilities)
+    return probabilities
 
 
 def _bicleaner_scores(output: Any, count: int) -> tuple[float, ...]:
@@ -1051,6 +1168,7 @@ __all__ = [
     "BatchScorer",
     "Bicleaner",
     "BicleanerAIScorer",
+    "PreparedBatchScorer",
     "QualityLabel",
     "Scorer",
     "TranslationFinding",

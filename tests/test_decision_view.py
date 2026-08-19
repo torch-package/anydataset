@@ -289,6 +289,25 @@ def test_decisions_publish_one_internal_segment_per_call(
         assert [_value(sample) for sample in review] == [1, 3]
 
 
+def test_decision_view_starts_background_producer(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("ANYDATASET_HOME", str(tmp_path / "home"))
+    view = FilterRule("background-parity", _rule_factory).bind(dataset_factory=_source)
+
+    assert view.status().completed_samples == 0
+    handle = view.start(device="cpu", write_workers=0)
+    try:
+        status = handle.wait(timeout=30.0)
+    finally:
+        handle.close()
+
+    assert status.total_samples == 5
+    assert status.completed_samples == 3
+    assert view.status() == status
+
+
 def test_decision_production_reuses_one_predicate_across_segments(
     tmp_path: Path,
     monkeypatch,

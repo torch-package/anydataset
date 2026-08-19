@@ -7,10 +7,12 @@ import time
 import traceback
 from array import array
 from collections.abc import Collection, Iterable, Mapping, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import cast
 
+from ..._runtime.devices import clear_cuda_cache, release_exception
 from ..._runtime.logging import (
     run_logs_dir,
     use_run_logs_dir,
@@ -18,7 +20,7 @@ from ..._runtime.logging import (
     write_info,
     write_warning,
 )
-from ..._runtime.oom import iter_resilient_batch_outputs
+from ..._runtime.oom import is_oom_error, iter_resilient_batch_outputs
 from ..._runtime.performance import (
     PipelineWorkerStats,
     aggregate_worker_summaries,
@@ -50,6 +52,7 @@ from ..types import (
     FilterPredicate,
     FilterOutput,
     JsonValue,
+    PreparedBatchFilterPredicate,
     _DatasetFactory,
     _FilterChunk,
     _FilterDecision,
@@ -114,6 +117,10 @@ class _FilterWorkerStats(PipelineWorkerStats):
             prefetch_factor=prefetch_factor,
             setup_seconds=predicate_setup_seconds,
         )
+        self.prepare_calls = 0
+        self.prepare_samples = 0
+        self.prepare_seconds = 0.0
+        self.prepare_wait_seconds = 0.0
 
     predicate = property(lambda self: self.operation_name)
     predicate_setup_seconds = property(lambda self: self.setup_seconds)
@@ -149,6 +156,32 @@ class _FilterWorkerStats(PipelineWorkerStats):
     def record_scalar_predicates(self, calls: int, elapsed: float) -> None:
         self.record_scalar_operations(calls, elapsed)
 
+    def record_prepare(self, samples: int, elapsed: float) -> None:
+        self.prepare_calls += 1
+        self.prepare_samples += samples
+        self.prepare_seconds += elapsed
+
+    def record_prepare_wait(self, elapsed: float) -> None:
+        self.prepare_wait_seconds += elapsed
+
+    def fields(
+        self,
+        *,
+        status: str,
+        error_type: str | None = None,
+    ) -> dict[str, object]:
+        fields = super().fields(status=status, error_type=error_type)
+        fields.update(
+            {
+                "prepare_calls": self.prepare_calls,
+                "prepare_samples": self.prepare_samples,
+                "prepare_seconds": self.prepare_seconds,
+                "prepare_wait_seconds": self.prepare_wait_seconds,
+                "prepared_pipeline": self.prepare_calls > 0,
+            }
+        )
+        return fields
+
 
 @dataclass
 class _FilterCollectionStats:
@@ -163,6 +196,29 @@ class _FilterCollectionStats:
     def fields(self) -> dict[str, object]:
         summaries = tuple(self.workers.values())
         fields = aggregate_worker_summaries(summaries, operation="predicate")
+        fields.update(
+            {
+                "prepare_calls": sum(
+                    cast(int, summary.get("prepare_calls", 0)) for summary in summaries
+                ),
+                "prepare_samples": sum(
+                    cast(int, summary.get("prepare_samples", 0))
+                    for summary in summaries
+                ),
+                "prepare_seconds": sum(
+                    cast(float, summary.get("prepare_seconds", 0.0))
+                    for summary in summaries
+                ),
+                "prepare_wait_seconds": sum(
+                    cast(float, summary.get("prepare_wait_seconds", 0.0))
+                    for summary in summaries
+                ),
+                "prepared_pipeline": any(
+                    bool(summary.get("prepared_pipeline", False))
+                    for summary in summaries
+                ),
+            }
+        )
         # Filter fragment writes run in the parent and are reported by
         # _FilterRunStats rather than by predicate workers.
         for key in tuple(fields):
@@ -250,17 +306,13 @@ def collect_ranges_sequential(
     status = "complete"
     error_type: str | None = None
     try:
-        for batch in _timed_filter_batches(loader, stats):
-            selected = tuple(
-                (index, sample) for index, sample in batch if index not in skip_indexes
-            )
-            stats.selected_samples += len(selected)
-            outputs = _predicate_outputs(
-                predicate,
-                tuple(sample for _index, sample in selected),
-                worker_id=0,
-                stats=stats,
-            )
+        for selected, outputs in _iter_predicate_batches(
+            loader,
+            predicate,
+            skip_indexes=skip_indexes,
+            worker_id=0,
+            stats=stats,
+        ):
             for (index, _sample), value in zip(selected, outputs):
                 output = decision(value, metrics=write_metrics)
                 if output.label not in partitions:
@@ -612,17 +664,13 @@ def collect_shard(
         runtime=runtime,
         sample_indexes=sample_indexes,
     )
-    for batch in _timed_filter_batches(loader, stats):
-        selected = tuple(
-            (index, sample) for index, sample in batch if index not in skip_indexes
-        )
-        stats.selected_samples += len(selected)
-        outputs = _predicate_outputs(
-            predicate,
-            tuple(sample for _index, sample in selected),
-            worker_id=worker_id,
-            stats=stats,
-        )
+    for selected, outputs in _iter_predicate_batches(
+        loader,
+        predicate,
+        skip_indexes=skip_indexes,
+        worker_id=worker_id,
+        stats=stats,
+    ):
         for (index, _sample), value in zip(selected, outputs):
             output = decision(value, metrics=write_metrics)
             if write_metrics and output.metrics is None:
@@ -710,6 +758,159 @@ def _predicate_outputs(
             on_oom=on_oom,
         )
     )
+
+
+def _iter_predicate_batches(
+    loader: Iterable[Sequence[tuple[int, Sample]]],
+    predicate: FilterPredicate,
+    *,
+    skip_indexes: Collection[int],
+    worker_id: int,
+    stats: _FilterWorkerStats,
+) -> Iterable[tuple[Sequence[tuple[int, Sample]], Sequence[FilterOutput]]]:
+    """Run predicate batches, optionally preparing one batch ahead."""
+
+    iterator = iter(_timed_filter_batches(loader, stats))
+    if not isinstance(predicate, PreparedBatchFilterPredicate):
+        for batch in iterator:
+            selected = tuple(
+                (index, sample) for index, sample in batch if index not in skip_indexes
+            )
+            stats.selected_samples += len(selected)
+            yield (
+                selected,
+                _predicate_outputs(
+                    predicate,
+                    tuple(sample for _index, sample in selected),
+                    worker_id=worker_id,
+                    stats=stats,
+                ),
+            )
+        return
+
+    executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="filter-prepare")
+    current: Sequence[tuple[int, Sample]] | None = None
+    current_future: Future[object] | None = None
+    current_prepared: object | None = None
+    try:
+        current = _next_selected_batch(iterator, skip_indexes)
+        current_prepared = _prepare_initial(predicate, current, stats)
+        while current is not None:
+            next_batch = _next_selected_batch(iterator, skip_indexes)
+            next_future = _submit_preparation(executor, predicate, next_batch, stats)
+            prepared = current_prepared
+            if current_future is not None:
+                wait_started = time.perf_counter()
+                prepared = current_future.result()
+                stats.record_prepare_wait(time.perf_counter() - wait_started)
+            stats.selected_samples += len(current)
+            outputs = _prepared_predicate_outputs(
+                predicate,
+                tuple(sample for _index, sample in current),
+                prepared,
+                worker_id=worker_id,
+                stats=stats,
+            )
+            yield current, outputs
+            current = next_batch
+            current_future = next_future
+            current_prepared = None
+    finally:
+        if current_future is not None:
+            current_future.cancel()
+        executor.shutdown(wait=True, cancel_futures=True)
+
+
+def _next_selected_batch(
+    iterator: Iterable[Sequence[tuple[int, Sample]]],
+    skip_indexes: Collection[int],
+) -> Sequence[tuple[int, Sample]] | None:
+    try:
+        batch = next(iterator)  # type: ignore[arg-type]
+    except StopIteration:
+        return None
+    return tuple(
+        (index, sample) for index, sample in batch if index not in skip_indexes
+    )
+
+
+def _submit_preparation(
+    executor: ThreadPoolExecutor,
+    predicate: PreparedBatchFilterPredicate,
+    batch: Sequence[tuple[int, Sample]] | None,
+    stats: _FilterWorkerStats,
+) -> Future[object] | None:
+    if batch is None or not batch:
+        return None
+    samples = tuple(sample for _index, sample in batch)
+
+    def prepare() -> object:
+        started = time.perf_counter()
+        try:
+            return predicate.prepare_batch(samples)
+        finally:
+            stats.record_prepare(len(samples), time.perf_counter() - started)
+
+    return executor.submit(prepare)
+
+
+def _prepare_initial(
+    predicate: PreparedBatchFilterPredicate,
+    batch: Sequence[tuple[int, Sample]] | None,
+    stats: _FilterWorkerStats,
+) -> object | None:
+    """Initialize lazy model/tokenizer state on the worker's main thread."""
+
+    if batch is None or not batch:
+        return None
+    samples = tuple(sample for _index, sample in batch)
+    started = time.perf_counter()
+    try:
+        return predicate.prepare_batch(samples)
+    finally:
+        stats.record_prepare(len(samples), time.perf_counter() - started)
+
+
+def _prepared_predicate_outputs(
+    predicate: PreparedBatchFilterPredicate,
+    samples: Sequence[Sample],
+    prepared: object,
+    *,
+    worker_id: int,
+    stats: _FilterWorkerStats,
+) -> Sequence[FilterOutput]:
+    if not samples:
+        return ()
+    started = time.perf_counter()
+    try:
+        outputs = predicate.score_prepared(prepared)
+        if isinstance(outputs, (str, bytes)) or not isinstance(outputs, Sequence):
+            raise TypeError(
+                "prepared filter predicate score_prepared() must return an "
+                "ordered sequence."
+            )
+        if len(outputs) != len(samples):
+            raise ValueError(
+                "prepared filter predicate score_prepared() must return one "
+                "output per input sample; "
+                f"received {len(outputs)} outputs for {len(samples)} samples."
+            )
+    except Exception as exc:
+        stats.record_predicate_call(len(samples), time.perf_counter() - started)
+        if not is_oom_error(exc):
+            raise
+        # Prepared objects are opaque, so a failed full-batch inference falls
+        # back to the established reprepare-and-split path.
+        release_exception(exc)
+        clear_cuda_cache()
+        return _predicate_outputs(
+            predicate,  # type: ignore[arg-type]
+            samples,
+            worker_id=worker_id,
+            stats=stats,
+        )
+    stats.record_predicate_call(len(samples), time.perf_counter() - started)
+    return outputs
 
 
 def _validated_predicate_outputs(
