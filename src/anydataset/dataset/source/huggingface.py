@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -50,7 +50,10 @@ def _prepare_hf(spec: Spec, cache_path: Path) -> Any:
 
     if spec.split is None:
         raise ValueError("huggingface source requires Spec.split.")
-    load_kwargs = dict(spec.load_options)
+    # Specs freeze nested mappings for immutability. Hugging Face Datasets
+    # distinguishes a plain dict from other Mapping implementations when it
+    # sanitizes ``data_files``; thaw the options before crossing that boundary.
+    load_kwargs = _thaw_load_options(spec.load_options)
     streaming = load_kwargs.pop("streaming", False)
     if streaming is not False:
         raise ValueError(
@@ -68,6 +71,22 @@ def _prepare_hf(spec: Spec, cache_path: Path) -> Any:
         cache_dir=str(cache_path),
         **load_kwargs,
     )
+
+
+def _thaw_load_options(value: Mapping[str, Any]) -> dict[str, Any]:
+    """Return Hugging Face load options with immutable mappings thawed."""
+
+    return {key: _thaw_load_option(child) for key, child in value.items()}
+
+
+def _thaw_load_option(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {key: _thaw_load_option(child) for key, child in value.items()}
+    if isinstance(value, tuple):
+        return tuple(_thaw_load_option(child) for child in value)
+    if isinstance(value, frozenset):
+        return frozenset(_thaw_load_option(child) for child in value)
+    return value
 
 
 def _prepare_hf_disk(spec: Spec) -> Any:

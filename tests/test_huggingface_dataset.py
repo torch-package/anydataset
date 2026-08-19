@@ -37,6 +37,33 @@ class HuggingFaceDatasetTest(unittest.TestCase):
         self.assertEqual(calls[0][1]["name"], "clean")
         self.assertNotIn("streaming", calls[0][1])
 
+    def test_prepare_thaws_nested_data_files_mapping(self):
+        calls = []
+        fake_datasets = types.ModuleType("datasets")
+
+        def load_dataset(*args, **kwargs):
+            calls.append((args, kwargs))
+            return [{"value": 1}]
+
+        fake_datasets.load_dataset = load_dataset
+        with tempfile.TemporaryDirectory():
+            dataset = AnyDataset(
+                Spec(
+                    source=Source.HF,
+                    path="org/audio",
+                    split="train",
+                    load_options={
+                        "data_files": {"train": ("Emilia/EN/*.tar",)},
+                    },
+                ),
+            )
+            with mock.patch.dict(sys.modules, {"datasets": fake_datasets}):
+                prepared = dataset.prepare()
+
+        self.assertEqual(prepared, [{"value": 1}])
+        self.assertEqual(calls[0][1]["data_files"], {"train": ("Emilia/EN/*.tar",)})
+        self.assertIs(type(calls[0][1]["data_files"]), dict)
+
     def test_prepare_rejects_streaming(self):
         fake_datasets = types.ModuleType("datasets")
         fake_datasets.load_dataset = lambda *args, **kwargs: []
