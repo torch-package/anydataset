@@ -61,8 +61,9 @@ class HuggingFaceDatasetTest(unittest.TestCase):
                 prepared = dataset.prepare()
 
         self.assertEqual(prepared, [{"value": 1}])
-        self.assertEqual(calls[0][1]["data_files"], {"train": ("Emilia/EN/*.tar",)})
+        self.assertEqual(calls[0][1]["data_files"], {"train": ["Emilia/EN/*.tar"]})
         self.assertIs(type(calls[0][1]["data_files"]), dict)
+        self.assertIs(type(calls[0][1]["data_files"]["train"]), list)
 
     def test_prepare_rejects_streaming(self):
         fake_datasets = types.ModuleType("datasets")

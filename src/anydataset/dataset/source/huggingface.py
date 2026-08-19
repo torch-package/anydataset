@@ -54,6 +54,8 @@ def _prepare_hf(spec: Spec, cache_path: Path) -> Any:
     # distinguishes a plain dict from other Mapping implementations when it
     # sanitizes ``data_files``; thaw the options before crossing that boundary.
     load_kwargs = _thaw_load_options(spec.load_options)
+    if "data_files" in load_kwargs:
+        load_kwargs["data_files"] = _normalize_data_files(load_kwargs["data_files"])
     streaming = load_kwargs.pop("streaming", False)
     if streaming is not False:
         raise ValueError(
@@ -86,6 +88,16 @@ def _thaw_load_option(value: Any) -> Any:
         return tuple(_thaw_load_option(child) for child in value)
     if isinstance(value, frozenset):
         return frozenset(_thaw_load_option(child) for child in value)
+    return value
+
+
+def _normalize_data_files(value: Any) -> Any:
+    """Use plain dict/list containers accepted by datasets' pattern sanitizer."""
+
+    if isinstance(value, Mapping):
+        return {key: _normalize_data_files(child) for key, child in value.items()}
+    if isinstance(value, (tuple, list)):
+        return [_normalize_data_files(child) for child in value]
     return value
 
 
