@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -50,7 +50,7 @@ def _prepare_hf(spec: Spec, cache_path: Path) -> Any:
 
     if spec.split is None:
         raise ValueError("huggingface source requires Spec.split.")
-    load_kwargs = dict(spec.load_options)
+    load_kwargs = _load_kwargs(spec.load_options)
     streaming = load_kwargs.pop("streaming", False)
     if streaming is not False:
         raise ValueError(
@@ -78,7 +78,7 @@ def _prepare_hf_disk(spec: Spec) -> Any:
             "HuggingFace datasets support requires `pip install anydataset[huggingface]`."
         ) from exc
 
-    dataset = load_from_disk(spec.path, **dict(spec.load_options))
+    dataset = load_from_disk(spec.path, **_load_kwargs(spec.load_options))
     if not isinstance(dataset, DatasetDict):
         if spec.split is not None:
             raise ValueError(
@@ -91,3 +91,17 @@ def _prepare_hf_disk(spec: Spec) -> Any:
     if spec.split not in dataset:
         raise KeyError(f"HuggingFace disk dataset is missing split {spec.split!r}.")
     return dataset[spec.split]
+
+
+def _load_kwargs(options: Mapping[str, Any]) -> dict[str, Any]:
+    return {key: _plain_value(value) for key, value in options.items()}
+
+
+def _plain_value(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {key: _plain_value(child) for key, child in value.items()}
+    if isinstance(value, tuple):
+        return tuple(_plain_value(child) for child in value)
+    if isinstance(value, frozenset):
+        return frozenset(_plain_value(child) for child in value)
+    return value

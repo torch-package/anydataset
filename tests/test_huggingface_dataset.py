@@ -2,6 +2,7 @@ import sys
 import tempfile
 import types
 import unittest
+from types import MappingProxyType
 from unittest import mock
 
 from anydataset import AnyDataset, IterableAnyDataset, Source, Spec
@@ -36,6 +37,32 @@ class HuggingFaceDatasetTest(unittest.TestCase):
         self.assertEqual(calls[0][1]["split"], "train")
         self.assertEqual(calls[0][1]["name"], "clean")
         self.assertNotIn("streaming", calls[0][1])
+
+    def test_prepare_materializes_nested_load_option_mappings(self):
+        calls = []
+        fake_datasets = types.ModuleType("datasets")
+
+        def load_dataset(*args, **kwargs):
+            calls.append((args, kwargs))
+            return [{"value": 1}]
+
+        fake_datasets.load_dataset = load_dataset
+        spec = Spec(
+            source=Source.HF,
+            path="org/audio",
+            split="train",
+            load_options={"data_files": {"train": ["audio/*.tar"]}},
+        )
+        with tempfile.TemporaryDirectory():
+            dataset = AnyDataset(spec)
+            with mock.patch.dict(sys.modules, {"datasets": fake_datasets}):
+                prepared = dataset.prepare()
+
+        data_files = calls[0][1]["data_files"]
+        self.assertEqual(prepared, [{"value": 1}])
+        self.assertIs(type(data_files), dict)
+        self.assertEqual(data_files, {"train": ("audio/*.tar",)})
+        self.assertIsInstance(spec.load_options["data_files"], MappingProxyType)
 
     def test_prepare_rejects_streaming(self):
         fake_datasets = types.ModuleType("datasets")
