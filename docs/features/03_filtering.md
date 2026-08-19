@@ -232,6 +232,13 @@ selection labels、选中数量与上游 filter generation 不进入 identity。
 predicate 可实现 `call_batch(samples)`。返回值必须是有序 sequence，长度与输入完全一致。
 predicate OOM 会递归拆 batch 并保持输入顺序；非 OOM 异常直接向上暴露。
 
+模型-backed predicate 还可以实现可选的 prepare_batch(samples) 和
+score_prepared(prepared)。过滤 worker 会在当前批次执行 score_prepared() 时，
+用一个有界后台线程准备下一批；这只把 predicate 明确暴露的 CPU 准备阶段与当前
+推理重叠，不会并发执行两个模型推理。首批准备仍在 worker 主线程完成，以保持模型和
+设备初始化语义。prepared 推理发生 OOM 时回退到普通 call_batch() 的递归拆批路径；
+不实现该协议的 predicate 完全沿用同步行为。
+
 `device="auto"` 使用 PyTorch 可见的全部 CUDA，或在 CUDA 不可用时使用 CPU，并遵守
 `CUDA_VISIBLE_DEVICES`。spawn CUDA worker 只继承分配到的物理设备，并在进程内使用
 `cuda:0`。可以显式传 `device="cpu"`，或传 `("cpu:0", "cpu:1")`、

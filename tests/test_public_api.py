@@ -281,6 +281,7 @@ def test_filter_public_api_boundary() -> None:
             "MaxAudioDuration",
             "RejectReplaceDataset",
             "all_of",
+            "PreparedBatchFilterPredicate",
         ],
     )
     _assert_not_exported(
@@ -305,6 +306,7 @@ def test_quality_public_api_boundary() -> None:
             "BatchScorer",
             "Bicleaner",
             "BicleanerAIScorer",
+            "PreparedBatchScorer",
             "ChineseGEC",
             "QualityChain",
             "QualityLabel",

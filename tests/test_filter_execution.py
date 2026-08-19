@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import pickle
+import threading
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from enum import StrEnum, auto
@@ -135,6 +136,60 @@ class _ShortBatch:
 
     def call_batch(self, samples: Sequence[Sample]):
         return [True] * (len(samples) - 1)
+
+
+class _PreparedModThree:
+    def __init__(self) -> None:
+        self.next_prepared = threading.Event()
+        self.prepared: list[tuple[int, ...]] = []
+        self.scored: list[tuple[int, ...]] = []
+
+    def __call__(self, _sample: Sample):
+        raise AssertionError("prepared predicates must use score_prepared().")
+
+    def call_batch(self, samples: Sequence[Sample]):
+        raise AssertionError("prepared predicates must use score_prepared().")
+
+    def prepare_batch(self, samples: Sequence[Sample]):
+        values = tuple(_value(sample) for sample in samples)
+        self.prepared.append(values)
+        if values == (2, 3):
+            self.next_prepared.set()
+        return values
+
+    def score_prepared(self, prepared: object):
+        values = tuple(prepared)
+        if values == (0, 1):
+            assert self.next_prepared.wait(timeout=2.0)
+        self.scored.append(values)
+        return tuple(("zero", "one", "two")[value % 3] for value in values)
+
+
+class _PreparedOom:
+    def __init__(self) -> None:
+        self.prepared: list[tuple[int, ...]] = []
+        self.scored: list[tuple[int, ...]] = []
+
+    def __call__(self, _sample: Sample):
+        raise AssertionError("prepared predicates must use score_prepared().")
+
+    def call_batch(self, samples: Sequence[Sample]):
+        values = tuple(_value(sample) for sample in samples)
+        self.scored.append(values)
+        if len(values) > 1:
+            raise torch.OutOfMemoryError("CUDA out of memory")
+        return tuple(_mod_three(sample) for sample in samples)
+
+    def prepare_batch(self, samples: Sequence[Sample]):
+        values = tuple(_value(sample) for sample in samples)
+        self.prepared.append(values)
+        return values
+
+    def score_prepared(self, prepared: object):
+        values = tuple(prepared)
+        if len(values) > 1:
+            raise torch.OutOfMemoryError("CUDA out of memory")
+        return ("zero",)
 
 
 class _UnorderedBatch:
@@ -278,6 +333,46 @@ def test_batch_predicate_preserves_decision_order(
     assert status.counts == {"one": 2, "two": 2, "zero": 3}
     with decisions.open() as selected:
         assert selected.indices == (1, 2, 4, 5)
+
+
+def test_prepared_predicate_overlaps_next_cpu_batch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ANYDATASET_HOME", str(tmp_path / "home"))
+    predicate = _PreparedModThree()
+    decisions = FilterRule("prepared-mod-three", lambda: predicate).bind(
+        dataset_factory=_RowsFactory(tuple(range(6)), "prepared-rows"),
+        labels=("zero", "one", "two"),
+    )
+
+    status = _complete(
+        decisions,
+        device="cpu",
+        batch_size=2,
+        write_workers=0,
+    )
+
+    assert status.counts == {"one": 2, "two": 2, "zero": 2}
+    assert predicate.prepared == [(0, 1), (2, 3), (4, 5)]
+    assert predicate.scored == [(0, 1), (2, 3), (4, 5)]
+
+
+def test_prepared_oom_falls_back_to_resilient_call_batch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ANYDATASET_HOME", str(tmp_path / "home"))
+    predicate = _PreparedOom()
+    decisions = FilterRule("prepared-oom", lambda: predicate).bind(
+        dataset_factory=_RowsFactory((0, 1, 2, 3), "prepared-oom-rows"),
+        labels=("zero", "one", "two"),
+    )
+
+    _complete(decisions, device="cpu", batch_size=4, write_workers=0)
+
+    assert predicate.prepared == [(0, 1, 2, 3)]
+    assert predicate.scored == [(0, 1, 2, 3), (0, 1), (0,), (1,), (2, 3), (2,), (3,)]
 
 
 def test_oom_batches_split_without_reordering(

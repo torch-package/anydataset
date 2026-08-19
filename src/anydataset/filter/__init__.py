@@ -11,6 +11,7 @@ from .types import (
     FilterFactory,
     FilterLabel,
     FilterPredicate,
+    PreparedBatchFilterPredicate,
 )
 
 __all__ = [
@@ -31,4 +32,5 @@ __all__ = [
     "MaxAudioDuration",
     "RejectReplaceDataset",
     "all_of",
+    "PreparedBatchFilterPredicate",
 ]

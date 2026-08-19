@@ -115,6 +115,20 @@ class BatchFilterPredicate(Protocol):
     def call_batch(self, samples: Sequence[Sample]) -> Sequence[FilterOutput]: ...
 
 
+@runtime_checkable
+class PreparedBatchFilterPredicate(BatchFilterPredicate, Protocol):
+    """Optional CPU-preparation boundary for a batched filter predicate.
+
+    ``prepare_batch`` may run ahead of the corresponding model call.  The
+    returned value is intentionally opaque to the filter runtime and is
+    consumed only by ``score_prepared``.
+    """
+
+    def prepare_batch(self, samples: Sequence[Sample]) -> object: ...
+
+    def score_prepared(self, prepared: object) -> Sequence[FilterOutput]: ...
+
+
 _DatasetFactory = Callable[[], Any]
 
 

@@ -203,7 +203,10 @@ helpers live under private implementation modules such as
 `anydataset.provider._protocol` and are not public API.
 
 Batch-aware integrations can type their filter predicates with
-`anydataset.filter.BatchFilterPredicate`. Store providers can import
+`anydataset.filter.BatchFilterPredicate`. The optional
+`PreparedBatchFilterPredicate` extension lets a model-backed predicate prepare one
+CPU batch ahead while keeping model scoring ordered and falling back to the normal
+OOM-splitting path. Store providers can import
 `BatchOutput`, `BatchViewTransform`, and `BatchModalityTransform` directly from
 `anydataset.store`. Complete-sample integrations can type providers with
 `SampleProvider` and `BatchSampleProvider`; callers do not need to depend on
