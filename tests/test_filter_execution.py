@@ -12,6 +12,7 @@ from typing import cast
 import pytest
 import torch
 
+import anydataset.filter.runtime.collect as filter_runtime
 from anydataset._runtime.resume import CompactIndexes
 from anydataset.dataset import MapStyleABC
 from anydataset.filter import DecisionRecord, FilterDecision, FilterRule
@@ -373,6 +374,54 @@ def test_prepared_oom_falls_back_to_resilient_call_batch(
 
     assert predicate.prepared == [(0, 1, 2, 3)]
     assert predicate.scored == [(0, 1, 2, 3), (0, 1), (0,), (1,), (2, 3), (2,), (3,)]
+
+
+def test_prepared_oom_releases_before_fallback_and_records_each_call(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ANYDATASET_HOME", str(tmp_path / "home"))
+    predicate = _PreparedOom()
+    dataset = _Rows((0, 1, 2, 3), "prepared-oom-stats")
+    samples = tuple(dataset[index] for index in range(len(dataset)))
+    prepared = predicate.prepare_batch(samples)
+    stats = filter_runtime._FilterWorkerStats(
+        worker=0,
+        predicate=type(predicate).__name__,
+        requested_batch_size=4,
+        num_workers=0,
+        prefetch_factor=None,
+    )
+    cleanup: list[str] = []
+    ticks = iter(float(value) for value in range(16))
+    monkeypatch.setattr(filter_runtime.time, "perf_counter", lambda: next(ticks))
+    monkeypatch.setattr(
+        filter_runtime,
+        "release_exception",
+        lambda _error: cleanup.append("release"),
+    )
+    monkeypatch.setattr(
+        filter_runtime,
+        "clear_cuda_cache",
+        lambda: cleanup.append("clear"),
+    )
+    monkeypatch.setattr(filter_runtime, "write_progress_message", lambda *_args: None)
+    monkeypatch.setattr(filter_runtime, "write_warning", lambda *_args, **_kwargs: None)
+
+    outputs = filter_runtime._prepared_predicate_outputs(
+        predicate,
+        samples,
+        prepared,
+        worker_id=0,
+        stats=stats,
+    )
+
+    assert outputs == ("zero", "one", "two", "zero")
+    assert cleanup == ["release", "clear"]
+    assert stats.predicate_calls == 8
+    assert stats.predicate_samples == 16
+    assert stats.predicate_seconds == 8.0
+    assert stats.oom_splits == 3
 
 
 def test_oom_batches_split_without_reordering(

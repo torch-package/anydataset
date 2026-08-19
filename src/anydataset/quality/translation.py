@@ -50,7 +50,12 @@ class BatchScorer(Protocol):
 
 @runtime_checkable
 class PreparedBatchScorer(Protocol):
-    """Optional tokenizer/model boundary for a batch scorer."""
+    """Optional thread-safe CPU tokenizer/model boundary for a batch scorer.
+
+    Filter look-ahead may call prepare_batch on a background thread while the
+    same scorer runs score_prepared on its worker thread. Preparation must not
+    run device inference or mutate scoring state.
+    """
 
     def prepare_batch(
         self,
@@ -702,7 +707,9 @@ def _bicleaner_probability_output(classifier: Any, output: Any) -> Any:
     else:
         softmax = getattr(classifier, "softmax_pos_prob", None)
         if not callable(softmax):
-            raise RuntimeError("Bicleaner classifier cannot compute class probabilities.")
+            raise RuntimeError(
+                "Bicleaner classifier cannot compute class probabilities."
+            )
         probabilities = softmax(logits)
     if "calibration_params" in settings:
         calibrate = getattr(classifier, "calibrate", None)

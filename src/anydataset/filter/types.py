@@ -119,9 +119,11 @@ class BatchFilterPredicate(Protocol):
 class PreparedBatchFilterPredicate(BatchFilterPredicate, Protocol):
     """Optional CPU-preparation boundary for a batched filter predicate.
 
-    ``prepare_batch`` may run ahead of the corresponding model call.  The
-    returned value is intentionally opaque to the filter runtime and is
-    consumed only by ``score_prepared``.
+    After the initial main-thread call, prepare_batch runs on one background
+    thread while the same instance executes score_prepared on the worker
+    thread. It must keep look-ahead work CPU-side and be safe to overlap with
+    scoring and, during OOM fallback, another preparation call. The returned
+    value is opaque to the runtime and is consumed only by score_prepared.
     """
 
     def prepare_batch(self, samples: Sequence[Sample]) -> object: ...

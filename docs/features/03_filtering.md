@@ -239,6 +239,10 @@ score_prepared(prepared)。过滤 worker 会在当前批次执行 score_prepared
 设备初始化语义。prepared 推理发生 OOM 时回退到普通 call_batch() 的递归拆批路径；
 不实现该协议的 predicate 完全沿用同步行为。
 
+首批之后，同一个 predicate 实例会在 worker 线程执行 `score_prepared()` 的同时，在
+单个后台线程执行下一批 `prepare_batch()`。因此 preparation 必须是 CPU-only、线程安全，
+且不能修改推理使用的模型状态；OOM fallback 期间它还可能与一次重新 preparation 短暂并发。
+
 `device="auto"` 使用 PyTorch 可见的全部 CUDA，或在 CUDA 不可用时使用 CPU，并遵守
 `CUDA_VISIBLE_DEVICES`。spawn CUDA worker 只继承分配到的物理设备，并在进程内使用
 `cuda:0`。可以显式传 `device="cpu"`，或传 `("cpu:0", "cpu:1")`、

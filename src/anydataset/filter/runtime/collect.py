@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import cast
 
+from ..._runtime.devices import clear_cuda_cache, release_exception
 from ..._runtime.logging import (
     run_logs_dir,
     use_run_logs_dir,
@@ -198,8 +199,7 @@ class _FilterCollectionStats:
         fields.update(
             {
                 "prepare_calls": sum(
-                    cast(int, summary.get("prepare_calls", 0))
-                    for summary in summaries
+                    cast(int, summary.get("prepare_calls", 0)) for summary in summaries
                 ),
                 "prepare_samples": sum(
                     cast(int, summary.get("prepare_samples", 0))
@@ -777,11 +777,14 @@ def _iter_predicate_batches(
                 (index, sample) for index, sample in batch if index not in skip_indexes
             )
             stats.selected_samples += len(selected)
-            yield selected, _predicate_outputs(
-                predicate,
-                tuple(sample for _index, sample in selected),
-                worker_id=worker_id,
-                stats=stats,
+            yield (
+                selected,
+                _predicate_outputs(
+                    predicate,
+                    tuple(sample for _index, sample in selected),
+                    worker_id=worker_id,
+                    stats=stats,
+                ),
             )
         return
 
@@ -892,20 +895,22 @@ def _prepared_predicate_outputs(
                 "output per input sample; "
                 f"received {len(outputs)} outputs for {len(samples)} samples."
             )
-        return outputs
     except Exception as exc:
+        stats.record_predicate_call(len(samples), time.perf_counter() - started)
         if not is_oom_error(exc):
             raise
         # Prepared objects are opaque, so a failed full-batch inference falls
         # back to the established reprepare-and-split path.
+        release_exception(exc)
+        clear_cuda_cache()
         return _predicate_outputs(
             predicate,  # type: ignore[arg-type]
             samples,
             worker_id=worker_id,
             stats=stats,
         )
-    finally:
-        stats.record_predicate_call(len(samples), time.perf_counter() - started)
+    stats.record_predicate_call(len(samples), time.perf_counter() - started)
+    return outputs
 
 
 def _validated_predicate_outputs(
