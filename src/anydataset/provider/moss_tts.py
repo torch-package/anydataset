@@ -9,7 +9,7 @@ import torch
 
 from ..dataset.collate import FieldGroup, FieldRef, SchemaBatch
 from ..types.item import Modality, Role
-from ..types.item import AudioItem, AudioMeta, AudioView, FileBytes, TextItem, TextView
+from ..types.item import AudioItem, AudioMeta, AudioView, TextItem, TextView
 
 
 class MossTTSProvider:
@@ -26,7 +26,7 @@ class MossTTSProvider:
         **load_options: Any,
     ) -> None:
         try:
-            from anytrain.tts import EncodedAudioReference, WaveformReference
+            from anytrain.tts import WaveformReference
             from anytrain.tts.moss import MossTTS
         except ImportError as exc:
             raise ImportError("MossTTSProvider requires `anytrain[moss-tts]`.") from exc
@@ -37,7 +37,6 @@ class MossTTSProvider:
             self.tts = MossTTS.from_pretrained(model, **kwargs)
         self.options = options
         self.reference_role = _reference_role(reference_role)
-        self._encoded_audio_reference = EncodedAudioReference
         self._waveform_reference = WaveformReference
         if max_reference_files is not None:
             _positive_int("max_reference_files", max_reference_files)
@@ -115,17 +114,14 @@ class MossTTSProvider:
         if self.reference_role is None:
             return None
         if AudioView.FILE in views:
-            return self._file_reference(views[AudioView.FILE])
+            _reject_file_view()
         if AudioView.WAVEFORM in views:
             waveform, sample_rate = views[AudioView.WAVEFORM]
             return self._waveform_reference(
                 torch.as_tensor(waveform),
                 int(sample_rate),
             )
-        raise ValueError(
-            "MossTTSProvider reference input requires AudioView.FILE or "
-            "AudioView.WAVEFORM."
-        )
+        raise ValueError("MossTTSProvider reference input requires AudioView.WAVEFORM.")
 
     def _references(
         self,
@@ -142,12 +138,7 @@ class MossTTSProvider:
             raise TypeError(f"{ref!r} requires a collated AudioItem.")
         views = item.views
         if AudioView.FILE in views:
-            values = _file_batch(views[AudioView.FILE])
-            if len(values) != count:
-                raise ValueError(
-                    "reference file batch size must match text batch size."
-                )
-            return [self._file_reference(value) for value in values]
+            _reject_file_view()
         if AudioView.WAVEFORM in views:
             waveform, sample_rates = views[AudioView.WAVEFORM]
             lengths = batch.lengths(FieldRef(ref, FieldGroup.VIEWS, AudioView.WAVEFORM))
@@ -162,19 +153,7 @@ class MossTTSProvider:
                 )
                 for index, length in enumerate(lengths)
             ]
-        raise ValueError(
-            "MossTTSProvider reference batch requires AudioView.FILE or "
-            "AudioView.WAVEFORM."
-        )
-
-    def _file_reference(self, value: Any) -> Any:
-        if isinstance(value, (str, Path)):
-            return str(Path(value).expanduser())
-        if isinstance(value, FileBytes):
-            return self._encoded_audio_reference(value.data, value.suffix)
-        if isinstance(value, bytes):
-            return self._encoded_audio_reference(value, ".wav")
-        raise TypeError("reference file view must be a path, FileBytes, or bytes.")
+        raise ValueError("MossTTSProvider reference batch requires AudioView.WAVEFORM.")
 
 
 def _text_refs(batch: SchemaBatch) -> tuple[tuple[Role, Modality], ...]:
@@ -197,12 +176,11 @@ def _text_batch(value: Any) -> list[str]:
     return texts
 
 
-def _file_batch(value: Any) -> list[Any]:
-    if isinstance(value, (str, Path, bytes, FileBytes)):
-        return [value]
-    if not isinstance(value, Sequence):
-        raise TypeError("batched reference file view must be a sequence.")
-    return list(value)
+def _reject_file_view() -> None:
+    raise ValueError(
+        "MossTTSProvider rejects AudioView.FILE; decode reference audio before "
+        "provider execution and pass AudioView.WAVEFORM."
+    )
 
 
 def _reference_role(value: Role | None) -> Role | None:

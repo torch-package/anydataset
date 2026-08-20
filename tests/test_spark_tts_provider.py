@@ -13,6 +13,7 @@ from anydataset.types import (
     AudioMeta,
     AudioReq,
     AudioView,
+    FileBytes,
     Modality,
     Role,
     TextItem,
@@ -147,6 +148,39 @@ def test_spark_provider_rejects_missing_reference_role(monkeypatch) -> None:
         assert "reference_role" in str(exc)
     else:
         raise AssertionError("missing reference_role must fail")
+
+
+def test_spark_provider_rejects_file_reference(monkeypatch) -> None:
+    monkeypatch.setattr(spark_module, "SparkTTS", FakeSparkTTS)
+    provider = SparkTTSProvider(
+        reference_role=Role.SOURCE,
+        target_role=Role.TARGET,
+        device="cpu",
+    )
+    batch = collate_fn(
+        {
+            (Role.SOURCE, Modality.TEXT): TextReq(views=frozenset({TextView.TEXT})),
+            (Role.SOURCE, Modality.AUDIO): AudioReq(views=frozenset({AudioView.FILE})),
+            (Role.TARGET, Modality.TEXT): TextReq(views=frozenset({TextView.TEXT})),
+        }
+    )(
+        [
+            {
+                (Role.SOURCE, Modality.TEXT): TextItem(views={TextView.TEXT: "source"}),
+                (Role.SOURCE, Modality.AUDIO): AudioItem(
+                    views={AudioView.FILE: FileBytes(b"audio", ".wav")}
+                ),
+                (Role.TARGET, Modality.TEXT): TextItem(views={TextView.TEXT: "target"}),
+            }
+        ]
+    )
+
+    try:
+        provider.call_batch(batch)
+    except ValueError as exc:
+        assert "rejects AudioView.FILE" in str(exc)
+    else:
+        raise AssertionError("file reference must fail")
 
 
 def test_spark_provider_accepts_call_local_prompt_text(monkeypatch) -> None:

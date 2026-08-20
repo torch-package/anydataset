@@ -18,3 +18,9 @@ identity; cache paths, devices, and absolute model paths do not belong there.
 PyAV and a libopus-enabled FFmpeg build are required only when
 `OpusEncoder.__call__()` runs. Importing `anydataset.provider` does not load
 PyAV or a model backend.
+
+Model-consuming audio providers (including tokenizer and Whisper adapters)
+explicitly reject `AudioView.FILE`. Decode canonical file bytes or paths in the
+CPU/data-loading stage and pass `AudioView.WAVEFORM` to provider workers; this
+keeps per-sample file I/O out of GPU inference. TTS reference providers follow
+the same rule and accept waveform references only.

@@ -17,7 +17,6 @@ from ..types.item import (
     AudioItem,
     AudioMeta,
     AudioView,
-    FileBytes,
     Modality,
     Role,
     TextItem,
@@ -44,7 +43,6 @@ class SparkTTSProvider:
     ) -> None:
         try:
             from anytrain.tts import (
-                EncodedAudioReference,
                 TTSOptions,
                 WaveformReference,
             )
@@ -62,7 +60,6 @@ class SparkTTSProvider:
         self.reference_role = reference_role
         self.target_role = target_role
         self.prompt_text = prompt_text
-        self._encoded_audio_reference = EncodedAudioReference
         self._waveform_reference = WaveformReference
         self._tts_options = TTSOptions
 
@@ -132,7 +129,7 @@ class SparkTTSProvider:
 
     def _reference(self, views: Mapping[Any, Any]) -> Any:
         if AudioView.FILE in views:
-            return self._file_reference(views[AudioView.FILE])
+            _reject_file_view()
         if AudioView.WAVEFORM in views:
             waveform, sample_rate = views[AudioView.WAVEFORM]
             return self._waveform_reference(
@@ -140,8 +137,7 @@ class SparkTTSProvider:
                 int(sample_rate),
             )
         raise ValueError(
-            "SparkTTSProvider reference input requires AudioView.FILE or "
-            "AudioView.WAVEFORM."
+            "SparkTTSProvider reference input requires AudioView.WAVEFORM."
         )
 
     def _references(self, batch: SchemaBatch, count: int) -> Sequence[Any]:
@@ -153,12 +149,7 @@ class SparkTTSProvider:
             raise TypeError(f"{ref!r} requires a collated AudioItem.")
         views = item.views
         if AudioView.FILE in views:
-            values = _file_batch(views[AudioView.FILE])
-            if len(values) != count:
-                raise ValueError(
-                    "reference file batch size must match text batch size."
-                )
-            return [self._file_reference(value) for value in values]
+            _reject_file_view()
         if AudioView.WAVEFORM in views:
             waveform, sample_rates = views[AudioView.WAVEFORM]
             lengths = batch.lengths(FieldRef(ref, FieldGroup.VIEWS, AudioView.WAVEFORM))
@@ -174,18 +165,8 @@ class SparkTTSProvider:
                 for index, length in enumerate(lengths)
             ]
         raise ValueError(
-            "SparkTTSProvider reference batch requires AudioView.FILE or "
-            "AudioView.WAVEFORM."
+            "SparkTTSProvider reference batch requires AudioView.WAVEFORM."
         )
-
-    def _file_reference(self, value: Any) -> Any:
-        if isinstance(value, (str, Path)):
-            return str(Path(value).expanduser())
-        if isinstance(value, FileBytes):
-            return self._encoded_audio_reference(value.data, value.suffix)
-        if isinstance(value, bytes):
-            return self._encoded_audio_reference(value, ".wav")
-        raise TypeError("reference file view must be a path, FileBytes, or bytes.")
 
     def _options(
         self,
@@ -241,12 +222,11 @@ def _text_batch(value: Any) -> list[str]:
     return texts
 
 
-def _file_batch(value: Any) -> list[Any]:
-    if isinstance(value, (str, Path, bytes, FileBytes)):
-        return [value]
-    if not isinstance(value, Sequence):
-        raise TypeError("batched reference file view must be a sequence.")
-    return list(value)
+def _reject_file_view() -> None:
+    raise ValueError(
+        "SparkTTSProvider rejects AudioView.FILE; decode reference audio before "
+        "provider execution and pass AudioView.WAVEFORM."
+    )
 
 
 def _audio_item(output: Any) -> AudioItem:

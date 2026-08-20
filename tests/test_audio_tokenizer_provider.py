@@ -9,7 +9,7 @@ from anytrain.audio.codec import AudioCodeSpec, AudioCodeStreamSpec
 
 from anydataset.dataset.collate import FieldGroup, FieldRef, collate_fn
 from anydataset.provider import AudioTokenizerProvider
-from anydataset.types import AudioItem, AudioReq, AudioView, Modality, Role
+from anydataset.types import AudioItem, AudioReq, AudioView, FileBytes, Modality, Role
 
 
 _AUDIO_REF = (Role.DEFAULT, Modality.AUDIO)
@@ -173,6 +173,22 @@ class AudioTokenizerProviderTest(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "not an audio-tokenizer output"):
             AudioTokenizerProvider(tokenizer, AudioView.WAVEFORM)
+
+    def test_provider_rejects_file_view_before_tokenization(self):
+        tokenizer = _Tokenizer(
+            AudioCodeSpec(
+                sample_rate=16_000,
+                streams=(AudioCodeStreamSpec("rvq_0", 16, frame_rate=50.0),),
+            ),
+            lambda _audio, _rate: (_ for _ in ()).throw(
+                AssertionError("tokenizer must not receive file input")
+            ),
+        )
+
+        with self.assertRaisesRegex(ValueError, "reject AudioView.FILE"):
+            AudioTokenizerProvider(tokenizer, AudioView.STABLE)(
+                {AudioView.FILE: FileBytes(b"audio", ".wav")}
+            )
 
     def test_frame_streams_stack_on_codebook_axis(self):
         tokenizer = _Tokenizer(

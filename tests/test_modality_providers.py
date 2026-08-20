@@ -290,7 +290,7 @@ class ModalityProviderTest(unittest.TestCase):
         self.assertEqual(len(references), 1)
         self.assertTrue(torch.equal(references[0].waveform, torch.tensor([[1.0, 2.0]])))
 
-    def test_moss_tts_provider_preserves_file_bytes_reference_suffixes(self):
+    def test_moss_tts_provider_rejects_file_reference(self):
         FakeMossTTS.calls = []
         FakeMossTTS.loaded = None
         with _fake_anytrain_tts():
@@ -327,15 +327,8 @@ class ModalityProviderTest(unittest.TestCase):
             ]
         )
 
-        provider.call_batch(batch)
-
-        _, _, references = FakeMossTTS.loaded.synthesize_calls[0]
-        self.assertEqual(
-            [reference.suffix for reference in references], [".flac", ".ogg"]
-        )
-        self.assertEqual(
-            [reference.data for reference in references], [b"flac", b"ogg"]
-        )
+        with self.assertRaisesRegex(ValueError, "rejects AudioView.FILE"):
+            provider.call_batch(batch)
 
     def test_qwen_tts_provider_synthesizes_text_batch_with_speaker_ids(self):
         FakeQwenCustomVoiceTTS.calls = []
@@ -583,7 +576,7 @@ class ModalityProviderTest(unittest.TestCase):
         self.assertTrue(torch.equal(second, torch.tensor([[[4.0]]])))
         self.assertEqual(sample_rate, 16000)
 
-    def test_whisper_asr_provider_transcribes_file_batch(self):
+    def test_whisper_asr_provider_rejects_file_batch(self):
         FakeWhisperASREvaluator.calls = []
         FakeWhisperASREvaluator.loaded = None
         with _fake_anytrain_asr():
@@ -615,36 +608,10 @@ class ModalityProviderTest(unittest.TestCase):
             ]
         )
 
-        class FakeTorchAudio:
-            @staticmethod
-            def load(source):
-                payload = source.getvalue()
-                if payload == b"first":
-                    return torch.tensor([[1.0, 2.0, 3.0]]), 16000
-                if payload == b"second":
-                    return torch.tensor([[4.0]]), 16000
-                if payload == b"third":
-                    return torch.tensor([[5.0, 6.0, 7.0]]), 16000
-                raise AssertionError(source)
+        with self.assertRaisesRegex(ValueError, "rejects AudioView.FILE"):
+            provider.call_batch(batch)
 
-        with patch("anydataset.provider.abc.torchaudio", FakeTorchAudio()):
-            outputs = provider.call_batch(batch)
-
-        self.assertEqual(outputs, ["hello-1", "hello-4", "hello-5"])
-        self.assertEqual(len(FakeWhisperASREvaluator.loaded.transcribe_calls), 2)
-        first, sample_rate = FakeWhisperASREvaluator.loaded.transcribe_calls[0]
-        second, _ = FakeWhisperASREvaluator.loaded.transcribe_calls[1]
-        self.assertEqual(tuple(first.shape), (2, 1, 3))
-        self.assertTrue(
-            torch.equal(
-                first,
-                torch.tensor([[[1.0, 2.0, 3.0]], [[5.0, 6.0, 7.0]]]),
-            )
-        )
-        self.assertTrue(torch.equal(second, torch.tensor([[[4.0]]])))
-        self.assertEqual(sample_rate, 16000)
-
-    def test_whisper_asr_provider_transcribes_file_bytes_batch(self):
+    def test_whisper_asr_provider_rejects_file_bytes_batch(self):
         FakeWhisperASREvaluator.calls = []
         FakeWhisperASREvaluator.loaded = None
         with _fake_anytrain_asr():
@@ -671,20 +638,8 @@ class ModalityProviderTest(unittest.TestCase):
             ]
         )
 
-        class FakeTorchAudio:
-            @staticmethod
-            def load(source):
-                payload = source.getvalue()
-                if payload == b"first":
-                    return torch.tensor([[1.0, 2.0]]), 16000
-                if payload == b"second":
-                    return torch.tensor([[3.0]]), 16000
-                raise AssertionError(source)
-
-        with patch("anydataset.provider.abc.torchaudio", FakeTorchAudio()):
-            outputs = provider.call_batch(batch)
-
-        self.assertEqual(outputs, ["hello-1", "hello-3"])
+        with self.assertRaisesRegex(ValueError, "rejects AudioView.FILE"):
+            provider.call_batch(batch)
 
     def test_whisper_asr_provider_transcribes_multiple_audio_roles(self):
         FakeWhisperASREvaluator.calls = []

@@ -207,20 +207,22 @@ class AudioTokenizerProvider(nn.Module, AudioProvider):
 
 
 def _audio_refs(batch: SchemaBatch) -> tuple[tuple[Role, Modality], ...]:
-    refs = tuple(
-        ref
-        for ref in batch.sample
-        if ref[1] is Modality.AUDIO
-        and (
-            AudioView.WAVEFORM in batch.sample[ref].views
-            or AudioView.FILE in batch.sample[ref].views
-        )
-    )
+    refs: list[tuple[Role, Modality]] = []
+    for ref, item in batch.sample.items():
+        if ref[1] is not Modality.AUDIO:
+            continue
+        if AudioView.FILE in item.views:
+            raise ValueError(
+                "Audio token provider rejects AudioView.FILE; decode file views "
+                "before provider execution and pass AudioView.WAVEFORM."
+            )
+        if AudioView.WAVEFORM in item.views:
+            refs.append(ref)
     if not refs:
         raise ValueError(
             "Audio token provider call_batch expects at least one audio input."
         )
-    return refs
+    return tuple(refs)
 
 
 def _batched_waveform(waveform: torch.Tensor) -> torch.Tensor:
