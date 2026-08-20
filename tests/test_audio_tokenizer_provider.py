@@ -123,6 +123,35 @@ class _BackendTokenizer(_Tokenizer):
 
 
 class AudioTokenizerProviderTest(unittest.TestCase):
+    def test_provider_rejects_file_view_without_parser_decode(self):
+        tokenizer = _Tokenizer(
+            AudioCodeSpec(
+                sample_rate=16_000,
+                streams=(AudioCodeStreamSpec("rvq_0", 16, frame_rate=50.0),),
+            ),
+            lambda _audio, _rate: {},
+        )
+
+        with self.assertRaisesRegex(ValueError, "requires AudioView.WAVEFORM"):
+            AudioTokenizerProvider(tokenizer, AudioView.STABLE)(
+                {AudioView.FILE: "audio.wav"}
+            )
+
+    def test_batch_provider_rejects_file_view_without_parser_decode(self):
+        tokenizer = _Tokenizer(
+            AudioCodeSpec(
+                sample_rate=16_000,
+                streams=(AudioCodeStreamSpec("rvq_0", 16, frame_rate=50.0),),
+            ),
+            lambda _audio, _rate: {},
+        )
+        batch = collate_fn(
+            {_AUDIO_REF: AudioReq(views=frozenset({AudioView.FILE}))}
+        )(({_AUDIO_REF: AudioItem(views={AudioView.FILE: "audio.wav"})},))
+
+        with self.assertRaisesRegex(ValueError, "requires AudioView.WAVEFORM"):
+            AudioTokenizerProvider(tokenizer, AudioView.STABLE).call_batch(batch)
+
     def test_provider_puts_module_backend_in_evaluation_mode(self):
         tokenizer = _BackendTokenizer()
         self.assertTrue(tokenizer.backend.training)
