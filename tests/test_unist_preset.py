@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from pathlib import Path
 from typing import Any, cast
 
 import pytest
 import torch
 
 from anydataset import AnyDataset, Lang, Preset, Source
+from anydataset.dataset.source import huggingface as hf_source
 from anydataset.presets import UniST
 from anydataset.types import (
     AudioItem,
@@ -137,6 +139,27 @@ def test_bicodec_semantic_and_global_tokens_are_long_column_vectors() -> None:
 
 def test_concrete_preset_is_map_style() -> None:
     assert isinstance(UniST(), AnyDataset)
+
+
+def test_prepare_filters_rows_with_empty_target_bicodec(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    invalid = _row()
+    invalid["target_bicodec"] = []
+    missing = _row()
+    missing["target_bicodec"] = None
+
+    monkeypatch.setattr(
+        hf_source,
+        "_prepare_hf",
+        lambda _spec, _cache: [_row(), invalid, missing],
+    )
+    monkeypatch.setenv("ANYDATASET_HOME", str(tmp_path))
+    dataset = UniST()
+
+    assert len(dataset) == 1
+    assert dataset[0][(Role.TARGET, Modality.TEXT)].views[TextView.TEXT] == "你好。"
 
 
 @pytest.mark.parametrize("split", ["dev", "clean_test", "", 3])
