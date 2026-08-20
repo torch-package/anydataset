@@ -7,9 +7,9 @@ from pathlib import Path
 from typing import Callable, cast
 
 from ..._runtime.parallel import can_select_indexes, validate_process_value
-from ..._runtime.logging import write_event, write_info, write_warning
-from ..._runtime.performance import wait_warnings
-from ..._runtime.progress import Progress, ProgressDashboard
+from ..._runtime.logging import write_info, write_warning
+from ..._runtime.performance import add_wait_diagnostics, wait_warnings
+from ..._runtime.progress import Progress, ProgressDashboard, write_progress_message
 from ..._runtime.resume import (
     dataset_sample_count,
     indexes_complete,
@@ -59,6 +59,7 @@ class _FilterRunStats:
     fragment_seconds: float = 0.0
     replay_seconds: float = 0.0
     _last_progress_event_at: float = field(init=False)
+    _progress_warning_codes: set[str] = field(init=False, default_factory=set)
 
     def __post_init__(self) -> None:
         self._last_progress_event_at = self.started_at
@@ -100,24 +101,54 @@ class _FilterRunStats:
             return
         self._last_progress_event_at = now
         elapsed = now - self.started_at
-        write_event(
-            "filter",
-            "filter_progress",
-            {
-                "expected_samples": self.expected_samples,
-                "resumed_samples": self.resumed_samples,
-                "target_samples": self.target_samples,
-                "scan_samples": self.scan_samples,
-                "scan_samples_per_second": _rate(self.scan_samples, elapsed),
-                "writer_samples": self.writer_samples,
-                "writer_samples_per_second": _rate(self.writer_samples, elapsed),
-                "writer_pending": self.writer_pending,
-                "writer_pending_max": self.writer_pending_max,
-                "writer_backpressure_seconds": self.writer_backpressure_seconds,
-                "writer_wait_seconds": self.writer_wait_seconds,
-                "elapsed_seconds": elapsed,
-            },
+        fields: dict[str, object] = {
+            "report_kind": "progress",
+            "expected_samples": self.expected_samples,
+            "resumed_samples": self.resumed_samples,
+            "target_samples": self.target_samples,
+            "scan_samples": self.scan_samples,
+            "scan_samples_per_second": _rate(self.scan_samples, elapsed),
+            "writer_samples": self.writer_samples,
+            "writer_samples_per_second": _rate(self.writer_samples, elapsed),
+            "writer_pending": self.writer_pending,
+            "writer_pending_max": self.writer_pending_max,
+            "writer_backpressure_seconds": self.writer_backpressure_seconds,
+            "writer_wait_seconds": self.writer_wait_seconds,
+            "elapsed_seconds": elapsed,
+            **self.collection.fields(),
+        }
+        add_wait_diagnostics(fields, wall_seconds_key="elapsed_seconds")
+        performance_warnings = wait_warnings(fields)
+        fields["performance_warnings"] = list(performance_warnings)
+        bottleneck = fields.get("wait_bottleneck")
+        throughput = _field_number(fields.get("writer_samples_per_second"))
+        message = (
+            "filter performance progress: "
+            f"scan={self.scan_samples} writer={self.writer_samples} "
+            f"rate={throughput:.1f}/s "
+            f"reader_wait={_field_number(fields.get('reader_wait_seconds')):.2f}s "
+            f"provider_wait={_field_number(fields.get('provider_wait_seconds')):.2f}s "
+            f"writer_wait={self.writer_wait_seconds:.2f}s "
+            f"bottleneck={bottleneck or 'none'} elapsed={elapsed:.1f}s"
         )
+        write_info(
+            "filter",
+            message,
+            event="filter_progress",
+            fields=fields,
+        )
+        write_progress_message("filter", message)
+        for warning in performance_warnings:
+            code = warning.get("code")
+            if not isinstance(code, str) or code in self._progress_warning_codes:
+                continue
+            self._progress_warning_codes.add(code)
+            write_warning(
+                "filter",
+                cast(str, warning["message"]),
+                event="filter_performance_warning",
+                fields=warning,
+            )
 
 
 def _log_filter_run_summary(
@@ -222,6 +253,12 @@ def _rate(total: int | float, elapsed: int | float) -> float:
     if elapsed <= 0:
         return 0.0
     return total / elapsed
+
+
+def _field_number(value: object) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 0.0
+    return float(value)
 
 
 def write_partitions(

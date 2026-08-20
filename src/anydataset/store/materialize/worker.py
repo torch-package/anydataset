@@ -13,7 +13,11 @@ from ..._runtime.logging import (
     write_info,
     write_warning,
 )
-from ..._runtime.performance import BatchCostStats, PipelineWorkerStats
+from ..._runtime.performance import (
+    BatchCostStats,
+    PeriodicPerformanceReporter,
+    PipelineWorkerStats,
+)
 from ..._runtime.parallel import (
     DeviceWorker,
     restore_environment,
@@ -170,6 +174,21 @@ def _materialize_worker(
                 else BatchCostStats(config.cost_name, config.max_batch_memory)
             ),
             work_metrics=config.work_metrics,
+            progress_reporter=PeriodicPerformanceReporter(
+                "materializer",
+                "materializer_performance_progress",
+                worker_id=config.shard_id,
+                context={
+                    "expected_samples": config.expected,
+                    "target_samples": shard_missing_count(
+                        config.missing_indexes,
+                        config.num_shards,
+                        config.shard_id,
+                    ),
+                    "device": config.device,
+                    "worker_device": config.worker_device,
+                },
+            ),
         )
         status = "complete"
         error_type: str | None = None

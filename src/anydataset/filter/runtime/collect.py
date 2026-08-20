@@ -22,6 +22,7 @@ from ..._runtime.logging import (
 )
 from ..._runtime.oom import is_oom_error, iter_resilient_batch_outputs
 from ..._runtime.performance import (
+    PeriodicPerformanceReporter,
     PipelineWorkerStats,
     aggregate_worker_summaries,
 )
@@ -107,6 +108,7 @@ class _FilterWorkerStats(PipelineWorkerStats):
         num_workers: int,
         prefetch_factor: int | None,
         predicate_setup_seconds: float = 0.0,
+        progress_reporter: PeriodicPerformanceReporter | None = None,
     ) -> None:
         super().__init__(
             worker=worker,
@@ -116,6 +118,7 @@ class _FilterWorkerStats(PipelineWorkerStats):
             num_workers=num_workers,
             prefetch_factor=prefetch_factor,
             setup_seconds=predicate_setup_seconds,
+            progress_reporter=progress_reporter,
         )
         self.prepare_calls = 0
         self.prepare_samples = 0
@@ -293,6 +296,12 @@ def collect_ranges_sequential(
         num_workers=num_workers,
         prefetch_factor=prefetch_factor,
         predicate_setup_seconds=predicate_setup_seconds,
+        progress_reporter=PeriodicPerformanceReporter(
+            "filter",
+            "filter_performance_progress",
+            worker_id=0,
+            context={},
+        ),
     )
     loader = _filter_loader(
         dataset,
@@ -585,6 +594,15 @@ def _run_filter_worker(
             num_workers=config.num_workers,
             prefetch_factor=config.prefetch_factor,
             predicate_setup_seconds=time.perf_counter() - setup_started,
+            progress_reporter=PeriodicPerformanceReporter(
+                "filter",
+                "filter_performance_progress",
+                worker_id=worker.rank,
+                context={
+                    "expected_samples": config.sample_count,
+                    "device": config.device,
+                },
+            ),
         )
         for chunk in collect_shard(
             dataset_factory,
@@ -649,6 +667,14 @@ def collect_shard(
             requested_batch_size=batch_size,
             num_workers=num_workers,
             prefetch_factor=prefetch_factor,
+            progress_reporter=PeriodicPerformanceReporter(
+                "filter",
+                "filter_performance_progress",
+                worker_id=worker_id,
+                context={
+                    "expected_samples": sample_count,
+                },
+            ),
         )
     dataset = None
     if use_map_style_loader is None or sample_count is None:

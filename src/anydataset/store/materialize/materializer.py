@@ -35,6 +35,7 @@ from ..._runtime.parallel import (
 )
 from ..._runtime.performance import (
     BatchCostStats,
+    PeriodicPerformanceReporter,
     PipelineWorkerStats,
     aggregate_worker_summaries,
     rate,
@@ -868,6 +869,16 @@ class ViewMaterializer:
                         device=device,
                         batch_cost=self._batch_cost_stats(),
                         work_metrics=self.work_metrics,
+                        progress_reporter=PeriodicPerformanceReporter(
+                            "materializer",
+                            "materializer_performance_progress",
+                            worker_id=0,
+                            context={
+                                "expected_samples": expected,
+                                "target_samples": len(missing),
+                                "device": device,
+                            },
+                        ),
                     )
                     if self.runtime.uses_local_device:
                         performance.start_device_memory()
@@ -1362,6 +1373,16 @@ class ViewMaterializer:
             device=device,
             batch_cost=self._batch_cost_stats(),
             work_metrics=self.work_metrics,
+            progress_reporter=PeriodicPerformanceReporter(
+                "materializer",
+                "materializer_performance_progress",
+                worker_id=0,
+                context={
+                    "expected_samples": expected,
+                    "target_samples": len(missing),
+                    "device": device,
+                },
+            ),
         )
         if self.runtime.uses_local_device:
             performance.start_device_memory()

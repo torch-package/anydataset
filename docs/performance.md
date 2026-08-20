@@ -138,6 +138,11 @@
 
 ### 报告与告警
 
+运行不会等到结束才暴露性能信息：materializer/filter worker 在处理首个 batch
+后开始按 30 秒节流输出 `*_performance_progress`，主 worker 同时把一行摘要打印到
+stdout，结构化快照写入 `events.jsonl`。快照包含当前 reader/provider/writer 等待时间、
+占比、吞吐、瓶颈和已触发的告警；最终 `run-summary` 继续提供完整累计报告。
+
 materializer/filter 的性能报告同时记录 `reader_wait_seconds`、
 `provider_wait_seconds` 和 `writer_wait_seconds`，并以累计 worker 墙钟时间计算对应的
 `*_wait_fraction` 与 `wait_bottleneck`。reader 是 DataLoader 取 batch 的等待，provider

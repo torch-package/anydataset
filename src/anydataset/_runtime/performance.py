@@ -16,6 +16,11 @@ from math import isfinite
 from typing import Any
 
 from .device_memory import TorchCudaMemoryTracker
+from .logging import write_info, write_warning
+from .progress import write_progress_message
+
+
+_PERFORMANCE_PROGRESS_INTERVAL = 30.0
 
 
 def mean(total: int | float, count: int | float) -> float:
@@ -192,6 +197,90 @@ class WorkStats:
 
 
 @dataclass
+class PeriodicPerformanceReporter:
+    """Emit a bounded-rate performance snapshot while a pipeline is running."""
+
+    source: str
+    event: str
+    worker_id: int | None = None
+    interval_seconds: float = _PERFORMANCE_PROGRESS_INTERVAL
+    context: Mapping[str, object] = field(default_factory=dict)
+    _last_report_at: float | None = field(default=None, init=False, repr=False)
+    _warning_codes: set[str] = field(default_factory=set, init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.source, str) or not self.source.strip():
+            raise ValueError("performance report source must be non-empty.")
+        if not isinstance(self.event, str) or not self.event.strip():
+            raise ValueError("performance report event must be non-empty.")
+        if isinstance(self.interval_seconds, bool) or not isinstance(
+            self.interval_seconds, (int, float)
+        ):
+            raise TypeError("performance report interval must be a number.")
+        if self.interval_seconds <= 0.0:
+            raise ValueError("performance report interval must be positive.")
+
+    def maybe_report(
+        self,
+        fields_factory: Callable[[], Mapping[str, object]],
+        *,
+        force: bool = False,
+    ) -> bool:
+        """Emit one snapshot when the configured interval has elapsed."""
+
+        now = time.perf_counter()
+        if (
+            not force
+            and self._last_report_at is not None
+            and now - self._last_report_at < self.interval_seconds
+        ):
+            return False
+        fields = dict(fields_factory())
+        fields.update(self.context)
+        fields["report_kind"] = "progress"
+        add_wait_diagnostics(fields, wall_seconds_key="elapsed_seconds")
+        warnings = wait_warnings(fields)
+        fields["performance_warnings"] = list(warnings)
+        elapsed = _number(fields.get("elapsed_seconds"))
+        samples = _number(
+            fields.get("processed_samples", fields.get("scan_samples", 0))
+        )
+        rate_value = _number(fields.get("wall_clock_samples_per_second", 0.0))
+        bottleneck = fields.get("wait_bottleneck")
+        message = (
+            f"{self.source} performance progress: "
+            f"worker={self.worker_id if self.worker_id is not None else 'main'} "
+            f"samples={int(samples)} rate={rate_value:.1f}/s "
+            f"reader_wait={_number(fields.get('reader_wait_seconds')):.2f}s "
+            f"provider_wait={_number(fields.get('provider_wait_seconds')):.2f}s "
+            f"writer_wait={_number(fields.get('writer_wait_seconds')):.2f}s "
+            f"bottleneck={bottleneck or 'none'} elapsed={elapsed:.1f}s"
+        )
+        write_info(self.source, message, event=self.event, fields=fields)
+        if self.worker_id in (None, 0):
+            write_progress_message(self.source, message)
+        for warning in warnings:
+            code = warning.get("code")
+            if not isinstance(code, str) or code in self._warning_codes:
+                continue
+            self._warning_codes.add(code)
+            write_warning(
+                self.source,
+                str(warning["message"]),
+                event=f"{self.source}_performance_warning",
+                fields=warning,
+            )
+        self._last_report_at = now
+        return True
+
+
+def _number(value: object) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 0.0
+    return float(value)
+
+
+@dataclass
 class PipelineWorkerStats:
     """Shared reader/operation/writer counters for one pipeline worker."""
 
@@ -229,6 +318,10 @@ class PipelineWorkerStats:
         init=False,
         repr=False,
     )
+    progress_reporter: PeriodicPerformanceReporter | None = field(
+        default=None,
+        repr=False,
+    )
 
     def __post_init__(self) -> None:
         for name, metric in self.work_metrics.items():
@@ -247,8 +340,14 @@ class PipelineWorkerStats:
         tracker.start()
         self.device_memory = tracker
 
+    def _report_progress(self) -> None:
+        reporter = self.progress_reporter
+        if reporter is not None:
+            reporter.maybe_report(lambda: self.fields(status="running"))
+
     def record_loader(self, batch_size: int, elapsed: float) -> None:
         self.loader.record(batch_size, elapsed)
+        self._report_progress()
 
     def record_outputs(self, outputs: Sequence[Any]) -> None:
         """Measure optional caller-defined units on provider outputs."""
@@ -260,6 +359,7 @@ class PipelineWorkerStats:
                     self.work_units[name].record(metric(output))
         finally:
             self.work_metric_seconds += time.perf_counter() - started
+        self._report_progress()
 
     def record_plan(
         self,
@@ -277,9 +377,11 @@ class PipelineWorkerStats:
         if budget != self.batch_cost.budget:
             raise ValueError("planned batch budget changed during one worker run.")
         self.batch_cost.record(sample_costs, batch_cost)
+        self._report_progress()
 
     def record_operation(self, batch_size: int, elapsed: float) -> None:
         self.operation_calls.record(batch_size, elapsed)
+        self._report_progress()
 
     def record_scalar_operations(self, calls: int, elapsed: float) -> None:
         if calls <= 0:
@@ -289,16 +391,20 @@ class PipelineWorkerStats:
         self.operation_calls.elapsed_seconds += elapsed
         self.operation_calls.batch_size_min = 1
         self.operation_calls.batch_size_max = 1
+        self._report_progress()
 
     def record_identity(self, batch_size: int, elapsed: float) -> None:
         self.identity.record(batch_size, elapsed)
+        self._report_progress()
 
     def record_postprocess(self, batch_size: int, elapsed: float) -> None:
         self.postprocess.record(batch_size, elapsed)
+        self._report_progress()
 
     def record_writer_submit(self, pending: int) -> None:
         self.writer_pending = pending
         self.writer_pending_max = max(self.writer_pending_max, pending)
+        self._report_progress()
 
     def record_writer_complete(
         self,
@@ -309,12 +415,15 @@ class PipelineWorkerStats:
         self.writer.record(samples, elapsed)
         self.writer_pending = pending
         self.writer_pending_max = max(self.writer_pending_max, pending)
+        self._report_progress()
 
     def record_writer_backpressure(self, elapsed: float) -> None:
         self.writer_backpressure_seconds += elapsed
+        self._report_progress()
 
     def record_writer_wait(self, elapsed: float) -> None:
         self.writer_wait_seconds += elapsed
+        self._report_progress()
 
     @property
     def split_call_ratio(self) -> float:
@@ -515,7 +624,7 @@ def aggregate_worker_summaries(
         fields["provider_load_seconds_max"] = _summary_max_float(
             summaries, "provider_load_seconds"
         )
-    _add_wait_diagnostics(fields)
+    add_wait_diagnostics(fields)
     fields.update(_aggregate_torch_cuda_memory(summaries))
     fields.update(_aggregate_batch_costs(summaries))
     fields.update(
@@ -533,10 +642,14 @@ def aggregate_worker_summaries(
     return fields
 
 
-def _add_wait_diagnostics(fields: dict[str, object]) -> None:
+def add_wait_diagnostics(
+    fields: dict[str, object],
+    *,
+    wall_seconds_key: str = "worker_elapsed_seconds_sum",
+) -> None:
     """Add comparable wait shares and a conservative bottleneck hint."""
 
-    wall = fields.get("worker_elapsed_seconds_sum", 0.0)
+    wall = fields.get(wall_seconds_key, 0.0)
     if not isinstance(wall, (int, float)) or isinstance(wall, bool) or wall <= 0:
         fields["reader_wait_fraction"] = 0.0
         fields["provider_wait_fraction"] = 0.0

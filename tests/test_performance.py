@@ -6,10 +6,45 @@ from unittest import mock
 from anydataset._runtime.device_memory import TorchCudaMemoryTracker
 from anydataset._runtime.performance import (
     BatchCostStats,
+    PeriodicPerformanceReporter,
     PipelineWorkerStats,
     aggregate_worker_summaries,
     wait_warnings,
 )
+
+
+class PeriodicPerformanceReporterTest(unittest.TestCase):
+    def test_reports_immediately_then_respects_interval(self):
+        reporter = PeriodicPerformanceReporter(
+            "materializer",
+            "materializer_performance_progress",
+            interval_seconds=10.0,
+        )
+        fields = {
+            "elapsed_seconds": 2.0,
+            "processed_samples": 4,
+            "wall_clock_samples_per_second": 2.0,
+        }
+        with (
+            mock.patch(
+                "anydataset._runtime.performance.time.perf_counter",
+                side_effect=(0.0, 5.0, 11.0),
+            ),
+            mock.patch("anydataset._runtime.performance.write_info") as write_info,
+            mock.patch(
+                "anydataset._runtime.performance.write_progress_message"
+            ) as write_progress,
+        ):
+            self.assertTrue(reporter.maybe_report(lambda: fields))
+            self.assertFalse(reporter.maybe_report(lambda: fields))
+            self.assertTrue(reporter.maybe_report(lambda: fields))
+
+        self.assertEqual(write_info.call_count, 2)
+        self.assertEqual(write_progress.call_count, 2)
+        self.assertEqual(
+            write_info.call_args.kwargs["fields"]["report_kind"],
+            "progress",
+        )
 
 
 class TorchCudaMemoryTrackerTest(unittest.TestCase):
