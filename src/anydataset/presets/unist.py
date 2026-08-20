@@ -52,15 +52,6 @@ class UniST(AnyDataset):
             cache_permissions=cache_permissions,
         )
 
-    def prepare(self) -> Any:
-        """Prepare the source and remove rows with empty target BiCodec codes."""
-
-        if self._dataset is not None:
-            return self._dataset
-        dataset = super().prepare()
-        self._dataset = _filter_empty_target_bicodec(dataset)
-        return self._dataset
-
 
 def create_spec(
     split: str | None = None,
@@ -130,38 +121,6 @@ def _parse_unist_row(row: Mapping[str, Any]) -> Sample:
     }
 
 
-def _filter_empty_target_bicodec(dataset: Any) -> Any:
-    """Drop null/empty ``target_bicodec`` rows before canonical parsing."""
-
-    filter_method = getattr(dataset, "filter", None)
-    if callable(filter_method):
-        # HuggingFace Dataset.filter creates a fingerprinted Arrow view and
-        # reuses it on later opens without modifying the source cache.
-        return filter_method(
-            _has_target_bicodec,
-            desc="filter empty UniST target_bicodec",
-        )
-    if isinstance(dataset, Sequence) and not isinstance(
-        dataset, (str, bytes, bytearray)
-    ):
-        return [row for row in dataset if _has_target_bicodec(row)]
-    raise TypeError("UniST source must provide a filterable map-style dataset.")
-
-
-def _has_target_bicodec(row: Any) -> bool:
-    if not isinstance(row, Mapping):
-        return True
-    value = row.get("target_bicodec")
-    if value is None:
-        return False
-    try:
-        return len(value) > 0
-    except TypeError:
-        # Preserve malformed non-sequence values for the canonical parser to
-        # report with its normal field-specific error.
-        return True
-
-
 def _audio_item(
     *,
     glm: torch.Tensor,
@@ -179,7 +138,10 @@ def _audio_item(
     )
 
 
-def _codes(row: Mapping[str, Any], name: str) -> torch.Tensor:
+def _codes(
+    row: Mapping[str, Any],
+    name: str,
+) -> torch.Tensor:
     value = row.get(name)
     tensor: torch.Tensor
     if isinstance(value, torch.Tensor):
