@@ -20,7 +20,7 @@ from .logging import write_info, write_warning
 from .progress import write_progress_message
 
 
-_PERFORMANCE_PROGRESS_INTERVAL = 30.0
+_PERFORMANCE_PROGRESS_INTERVAL = 300.0
 
 
 def mean(total: int | float, count: int | float) -> float:

@@ -42,16 +42,17 @@ time of that OOM.
 `provider_calls` replacing `predicate_calls`; recursive retry calls are counted
 in the worker and run summaries rather than collapsed into the outer batch.
 
-`filter_progress` is emitted at most once every 30 seconds when scan or writer
+`filter_progress` is emitted at most once every 5 minutes when scan or writer
 progress changes, and once at run exit. It records scan/writer counts and rates,
 resume/target counts, writer pending depth, maximum pending depth, accumulated
 writer backpressure, and elapsed time. This event is intentionally throttled
 rather than emitted per batch.
 
-`filter_progress` (the coordinator) and `materializer_performance_progress`
-are emitted at most once every 30 seconds (the first completed batch also emits
-a snapshot). The primary worker prints the same one-line snapshot to stdout,
-while every worker writes its structured event. Snapshots include current
+`filter_progress` (the coordinator), `filter_performance_progress`, and
+`materializer_performance_progress` are emitted at most once every 5 minutes
+(the first completed batch also emits a snapshot). The primary worker prints the
+same one-line snapshot to stdout, while every worker writes its structured event.
+Snapshots include current
 reader/provider/writer wait totals, wait fractions, the detected bottleneck,
 throughput, and any performance warnings, so a long run can be diagnosed before
 it finishes.

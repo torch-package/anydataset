@@ -39,7 +39,7 @@ from ..types import (
 
 
 _PROGRESS_STAGES = ("scan", "writer")
-_FILTER_PROGRESS_EVENT_INTERVAL = 30.0
+_FILTER_PROGRESS_EVENT_INTERVAL = 300.0
 
 
 @dataclass
