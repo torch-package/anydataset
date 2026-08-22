@@ -1,6 +1,13 @@
 from ._version import __version__
 from .cache import anydataset_home
 from .dataset.abc import AnyDataset, IterableAnyDataset
+from .dataset.cost import (
+    CostContext,
+    CostManifest,
+    CostManifestMismatch,
+    CostSource,
+    ManifestCostSource,
+)
 from .dataset.source.registry import register_source
 from .filter import FilterRule
 from .types import Lang, Preset, Source, Spec, remap_lang
@@ -14,9 +21,14 @@ from .translation import (
 
 __all__ = [
     "AnyDataset",
+    "CostContext",
+    "CostManifest",
+    "CostManifestMismatch",
+    "CostSource",
     "FilterRule",
     "IterableAnyDataset",
     "Lang",
+    "ManifestCostSource",
     "MachineTranslation",
     "Preset",
     "Source",

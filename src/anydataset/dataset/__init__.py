@@ -8,6 +8,7 @@ from .abc import (
     MapStyleABC,
 )
 from .batching import CostBatching
+from .cost import CostContext, CostManifest, CostManifestMismatch, CostSource, ManifestCostSource
 from .collate import FieldGroup, FieldRef, SchemaBatch, collate_fn
 from .composition import AudioWaveformView, NamespacedConcatDataset
 from .index_view import MissingSampleIdsError, OrderedIndexView, select_sample_ids
@@ -47,6 +48,10 @@ __all__ = [
     "AudioWaveformView",
     "BatchSampleIdentity",
     "CostBatching",
+    "CostContext",
+    "CostManifest",
+    "CostManifestMismatch",
+    "CostSource",
     "DatasetUniverse",
     "DatasetGrowth",
     "DecisionSet",
@@ -59,6 +64,7 @@ __all__ = [
     "LoadingPlan",
     "LiveMapStyleABC",
     "MapStyleABC",
+    "ManifestCostSource",
     "MissingSampleIdsError",
     "NamespacedConcatDataset",
     "OrderedIndexView",

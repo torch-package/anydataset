@@ -33,6 +33,13 @@ class _IndexGroupSampler(Protocol):
     def index_groups(self) -> Iterator[Sequence[int]]: ...
 
 
+@runtime_checkable
+class _IndexedCostSource(Protocol):
+    """Cost source that can use the stable dataset index for cache lookup."""
+
+    def cost_for(self, index: int, row: Any) -> int: ...
+
+
 @dataclass(frozen=True)
 class CostBatching:
     """Dataset-independent options for cost-aware batch planning."""
@@ -60,7 +67,7 @@ class CostBatching:
 
 
 class _CallableCosts(Sequence[int]):
-    def __init__(self, dataset: _BatchDataset, cost_fn: _CostFn) -> None:
+    def __init__(self, dataset: _BatchDataset, cost_fn: _CostFn | _IndexedCostSource) -> None:
         self.dataset = dataset
         self.cost_fn = cost_fn
         self._sample_count = len(dataset)
@@ -89,19 +96,26 @@ class _CallableCosts(Sequence[int]):
         cached = self._cache.get(resolved)
         if cached is None:
             row = self.dataset.cost_row(resolved)
-            cached = operator.index(self.cost_fn(row))
+            if isinstance(self.cost_fn, _IndexedCostSource):
+                cached = operator.index(self.cost_fn.cost_for(resolved, row))
+            else:
+                cached = operator.index(self.cost_fn(row))
             self._cache[resolved] = cached
             if len(self._cache) > _MAX_CALLABLE_COST_CACHE:
                 self._cache.popitem(last=False)
         else:
             self._cache.move_to_end(resolved)
+        if isinstance(self.cost_fn, _IndexedCostSource):
+            prefetch = getattr(self.cost_fn, "prefetch", None)
+            if callable(prefetch):
+                prefetch(resolved, len(self))
         return cached
 
     def materialize(self) -> tuple[int, ...]:
         if self._materialized is not None:
             return self._materialized
         materialized = tuple(
-            operator.index(self.cost_fn(self.dataset.cost_row(index)))
+            self._compute(index)
             for index in range(len(self))
         )
         self._cache.clear()
@@ -120,11 +134,17 @@ class _CallableCosts(Sequence[int]):
             return
         if self._materialized is not None:
             suffix = tuple(
-                operator.index(self.cost_fn(self.dataset.cost_row(index)))
+                self._compute(index)
                 for index in range(self._sample_count, current)
             )
             self._materialized += suffix
         self._sample_count = current
+
+    def _compute(self, index: int) -> int:
+        row = self.dataset.cost_row(index)
+        if isinstance(self.cost_fn, _IndexedCostSource):
+            return operator.index(self.cost_fn.cost_for(index, row))
+        return operator.index(self.cost_fn(row))
 
 
 @dataclass(frozen=True)
@@ -183,7 +203,7 @@ class _BatchSampler(Sampler[list[int]]):
         self,
         dataset: _BatchDataset,
         *,
-        costs: None | Iterable[int] | _CostFn,
+        costs: None | Iterable[int] | _CostFn | _IndexedCostSource,
         max_batch_memory: int,
         cost_aggregation: CostAggregation = "sum",
         sampler: Sampler[int] | None,
@@ -398,7 +418,7 @@ class _DataLoader(TorchDataLoader):
         self,
         dataset: _BatchDataset,
         *,
-        costs: None | Iterable[int] | _CostFn,
+        costs: None | Iterable[int] | _CostFn | _IndexedCostSource,
         max_batch_memory: int,
         materialize_callable_costs: bool = False,
         cost_aggregation: CostAggregation = "sum",
@@ -819,7 +839,7 @@ def _distributed_plan_sync(value: object) -> _DistributedPlanSync:
 
 
 def _costs(
-    costs: None | Iterable[int] | _CostFn,
+    costs: None | Iterable[int] | _CostFn | _IndexedCostSource,
     *,
     dataset: _BatchDataset,
     sample_count: int,
@@ -828,7 +848,7 @@ def _costs(
         raise TypeError("costs must be None, an iterable of integers, or a callable.")
     if costs is None:
         return None
-    if callable(costs):
+    if callable(costs) or isinstance(costs, _IndexedCostSource):
         return _CallableCosts(dataset, costs)
     if isinstance(costs, (str, bytes, bytearray)) or not isinstance(costs, Iterable):
         raise TypeError("costs must be None, an iterable of integers, or a callable.")

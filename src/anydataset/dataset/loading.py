@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 
 from ._map_style import _BatchDataset
 from .batching import CostAggregation, CostBatching, OldestPendingPolicy
+from .cost import CostSource
 
 if TYPE_CHECKING:
     from torch.utils.data import DataLoader, Sampler
@@ -22,6 +23,7 @@ if TYPE_CHECKING:
 LoadingPreset = Literal["sequential", "cost_aware", "locality_aware"]
 DistributedPlanSync = Literal["epoch", "window"]
 CostFn = Callable[[Any], int]
+IndexedCostSource = CostSource
 PlanObserver = Callable[[Sequence[int], Sequence[int], int, int], None]
 
 
@@ -43,7 +45,7 @@ class LoadingPlan:
 
     dataset: _BatchDataset
     preset: LoadingPreset
-    cost_source: None | Iterable[int] | CostFn = None
+    cost_source: None | Iterable[int] | CostFn | IndexedCostSource = None
     max_batch_memory: int | None = None
     materialize_callable_costs: bool = False
     cost_batching: CostBatching = field(default_factory=CostBatching)
@@ -91,7 +93,7 @@ class LoadingPlan:
 
     def costs(
         self,
-        costs: Iterable[int] | CostFn,
+        costs: Iterable[int] | CostFn | IndexedCostSource,
         *,
         max_batch_memory: int | None = None,
         materialize_callable_costs: bool | None = None,
@@ -250,13 +252,14 @@ class LoadingPlan:
     def effective_config(self) -> dict[str, Any]:
         """Return a serializable summary of the effective loading configuration."""
 
-        cost_source = (
-            None
-            if self.cost_source is None
-            else "callable"
-            if callable(self.cost_source)
-            else type(self.cost_source).__name__
-        )
+        if self.cost_source is None:
+            cost_source = None
+        elif isinstance(self.cost_source, CostSource):
+            cost_source = "indexed_cost_source"
+        elif callable(self.cost_source):
+            cost_source = "callable"
+        else:
+            cost_source = type(self.cost_source).__name__
         return {
             "preset": self.preset,
             "cost_source": cost_source,
