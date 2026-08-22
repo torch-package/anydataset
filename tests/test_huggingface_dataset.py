@@ -2,6 +2,7 @@ import sys
 import tempfile
 import types
 import unittest
+from pathlib import Path
 from types import MappingProxyType
 from unittest import mock
 
@@ -9,6 +10,68 @@ from anydataset import AnyDataset, IterableAnyDataset, Source, Spec
 
 
 class HuggingFaceDatasetTest(unittest.TestCase):
+    def test_prepare_uses_hf_home_for_dataset_downloads(self):
+        calls = []
+        fake_datasets = types.ModuleType("datasets")
+
+        def load_dataset(*args, **kwargs):
+            calls.append((args, kwargs))
+            return [{"value": 1}]
+
+        fake_datasets.load_dataset = load_dataset
+        with tempfile.TemporaryDirectory() as tmpdir:
+            hf_home = Path(tmpdir) / "hf_home"
+            anydataset_home = Path(tmpdir) / "anydataset"
+            with mock.patch.dict(
+                "os.environ",
+                {
+                    "ANYDATASET_HOME": str(anydataset_home),
+                    "HF_HOME": str(hf_home),
+                },
+                clear=True,
+            ):
+                dataset = AnyDataset(
+                    Spec(
+                        source=Source.HF,
+                        path="org/audio",
+                        split="train",
+                    ),
+                )
+                with mock.patch.dict(sys.modules, {"datasets": fake_datasets}):
+                    dataset.prepare()
+
+        self.assertEqual(calls[0][1]["cache_dir"], str(hf_home / "datasets"))
+        self.assertNotIn(str(anydataset_home), calls[0][1].values())
+
+    def test_prepare_prefers_explicit_hf_datasets_cache(self):
+        calls = []
+        fake_datasets = types.ModuleType("datasets")
+
+        def load_dataset(*args, **kwargs):
+            calls.append((args, kwargs))
+            return [{"value": 1}]
+
+        fake_datasets.load_dataset = load_dataset
+        with tempfile.TemporaryDirectory() as tmpdir:
+            hf_home = Path(tmpdir) / "hf_home"
+            datasets_cache = Path(tmpdir) / "datasets-cache"
+            with mock.patch.dict(
+                "os.environ",
+                {
+                    "ANYDATASET_HOME": str(Path(tmpdir) / "anydataset"),
+                    "HF_HOME": str(hf_home),
+                    "HF_DATASETS_CACHE": str(datasets_cache),
+                },
+                clear=True,
+            ):
+                dataset = AnyDataset(
+                    Spec(source=Source.HF, path="org/audio", split="train")
+                )
+                with mock.patch.dict(sys.modules, {"datasets": fake_datasets}):
+                    dataset.prepare()
+
+        self.assertEqual(calls[0][1]["cache_dir"], str(datasets_cache))
+
     def test_prepare_maps_config_name_to_load_dataset_name(self):
         calls = []
         fake_datasets = types.ModuleType("datasets")

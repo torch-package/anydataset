@@ -12,6 +12,7 @@ from ..._runtime.sharding import iter_map_style_shard
 from ..._io.files import atomic_write_text
 from ..._io.locking import FileLock
 from ...types import Spec
+from ._huggingface_cache import hub_cache_dir
 from .protocol import _validate_load_options
 
 
@@ -373,13 +374,16 @@ def _download_file(dataset: _HuggingFaceFilesDataset, file_name: str) -> str:
             "Hugging Face files support requires 'pip install anydataset[huggingface]'."
         ) from exc
 
-    return hf_hub_download(
-        repo_id=dataset.repo_id,
-        repo_type=dataset.repo_type,
-        revision=dataset.revision,
-        filename=file_name,
-        cache_dir=str(dataset.cache_path / "hf"),
-    )
+    download_kwargs: dict[str, Any] = {
+        "repo_id": dataset.repo_id,
+        "repo_type": dataset.repo_type,
+        "revision": dataset.revision,
+        "filename": file_name,
+    }
+    configured_cache = hub_cache_dir()
+    if configured_cache is not None:
+        download_kwargs["cache_dir"] = str(configured_cache)
+    return hf_hub_download(**download_kwargs)
 
 
 def _write_json(path: Path, value: Any) -> None:

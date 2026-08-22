@@ -6,6 +6,7 @@ from typing import Any
 
 from ..._runtime.sharding import iter_map_style_shard
 from ...types import Spec
+from ._huggingface_cache import datasets_cache_dir
 
 
 class HuggingFaceSource:
@@ -62,12 +63,14 @@ def _prepare_hf(spec: Spec, cache_path: Path) -> Any:
         if "name" in load_kwargs:
             raise ValueError("Use either `config_name` or `name`, not both.")
         load_kwargs["name"] = config_name
-    return load_dataset(
-        spec.path,
-        split=spec.split,
-        cache_dir=str(cache_path),
+    dataset_kwargs: dict[str, Any] = {
+        "split": spec.split,
         **load_kwargs,
-    )
+    }
+    configured_cache = datasets_cache_dir()
+    if configured_cache is not None:
+        dataset_kwargs["cache_dir"] = str(configured_cache)
+    return load_dataset(spec.path, **dataset_kwargs)
 
 
 def _prepare_hf_disk(spec: Spec) -> Any:

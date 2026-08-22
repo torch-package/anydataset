@@ -36,6 +36,11 @@
  属于可选公开契约，不为缺失 speaker/text 静默补默认值。
 - 大数据集默认不要开 Hugging Face `streaming`；`Source.HF` 在
   `streaming=True` 时显式拒绝。需要本地可索引数据时用 `Source.HF_DISK`。
+- preset 只声明物理 `Source`，不得为上游下载硬编码 `cache_dir`，也不得把
+  Hugging Face 资源写入 `ANYDATASET_HOME`。`Source.HF` 遵循
+  `HF_DATASETS_CACHE`，其次是 `HF_HOME/datasets`；`Source.HF_FILES` 遵循
+  `HF_HUB_CACHE`，其次是 `HF_HOME/hub`。`ANYDATASET_HOME` 只保存 AnyDataset
+  自有的 source metadata、锁和派生缓存。
 
 ## 多 worker 和多卡
 

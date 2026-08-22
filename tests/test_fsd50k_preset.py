@@ -1,8 +1,12 @@
 from __future__ import annotations
 
 import json
+import os
+from pathlib import Path
+import sys
 import tempfile
 import threading
+import types
 import unittest
 from unittest import mock
 
@@ -10,6 +14,39 @@ from anydataset.presets.fsd50k import FSD50K
 
 
 class FSD50KPresetTest(unittest.TestCase):
+    def test_download_uses_hf_home_for_hub_files(self):
+        from anydataset.dataset.source.hf_files import (
+            _HuggingFaceFilesDataset,
+            _download_file,
+        )
+
+        calls = []
+        fake_hub = types.ModuleType("huggingface_hub")
+
+        def hf_hub_download(**kwargs):
+            calls.append(kwargs)
+            return "/tmp/example.wav"
+
+        fake_hub.hf_hub_download = hf_hub_download
+        with tempfile.TemporaryDirectory() as tmpdir:
+            hf_home = os.path.join(tmpdir, "hf_home")
+            dataset = _HuggingFaceFilesDataset(
+                repo_id="org/audio",
+                revision="main",
+                repo_type="dataset",
+                path_prefix="clips/dev",
+                suffixes=(".wav",),
+                cache_path=Path(tmpdir) / "anydataset",
+            )
+            with mock.patch.dict(
+                "os.environ",
+                {"HF_HOME": hf_home},
+                clear=True,
+            ), mock.patch.dict(sys.modules, {"huggingface_hub": fake_hub}):
+                _download_file(dataset, "clips/dev/example.wav")
+
+        self.assertEqual(calls[0]["cache_dir"], os.path.join(hf_home, "hub"))
+
     def test_revision_is_part_of_listing_and_cache_identity(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             dataset = FSD50K(revision="refs/convert/parquet")

@@ -203,9 +203,11 @@ tabular Parquet，并显式启用 store validation marker。canonical store 默�
 和文件系统语义约束；`None` 使用各操作的默认 requested mode。流程不会仅因选择该策略而
 chmod 既有路径。
 
-这个策略不会接管 `datasets` / `huggingface_hub` 内部创建的 cache，也不会约束自定义
-source 自行写出的文件。即使第三方 cache 位于同一个物理 cache root，它仍由对应第三方
-库负责权限。
+这个策略不会接管自定义 source 自行写出的文件。Hugging Face source 的下载 cache 遵循
+Hugging Face 的环境约定：`HF_DATASETS_CACHE` / `HF_HUB_CACHE` 优先，否则分别使用
+`HF_HOME/datasets` / `HF_HOME/hub`；未设置这些变量时交给对应库使用默认值。AnyDataset
+仍只在自己的 cache root 保存 prepare metadata、lock 和 source-owned 转换产物，第三方
+cache 的权限仍由对应第三方库负责。
 
 ## Cost-aware dataloader
 
