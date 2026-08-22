@@ -3,6 +3,7 @@ from __future__ import annotations
 import unittest
 from unittest import mock
 
+import anydataset.filter.runtime.writer as filter_writer
 from anydataset._runtime.device_memory import TorchCudaMemoryTracker
 from anydataset._runtime.performance import (
     BatchCostStats,
@@ -45,6 +46,97 @@ class PeriodicPerformanceReporterTest(unittest.TestCase):
             write_info.call_args.kwargs["fields"]["report_kind"],
             "progress",
         )
+
+    def test_default_interval_waits_300_seconds(self):
+        reporter = PeriodicPerformanceReporter(
+            "materializer",
+            "materializer_performance_progress",
+        )
+        fields = {
+            "elapsed_seconds": 2.0,
+            "processed_samples": 4,
+            "wall_clock_samples_per_second": 2.0,
+        }
+        with (
+            mock.patch(
+                "anydataset._runtime.performance.time.perf_counter",
+                side_effect=(0.0, 299.9, 300.0),
+            ),
+            mock.patch("anydataset._runtime.performance.write_info") as write_info,
+            mock.patch(
+                "anydataset._runtime.performance.write_progress_message"
+            ) as write_progress,
+        ):
+            self.assertTrue(reporter.maybe_report(lambda: fields))
+            self.assertFalse(reporter.maybe_report(lambda: fields))
+            self.assertTrue(reporter.maybe_report(lambda: fields))
+
+        self.assertEqual(write_info.call_count, 2)
+        self.assertEqual(write_progress.call_count, 2)
+
+    def test_deduplicates_performance_warnings(self):
+        reporter = PeriodicPerformanceReporter(
+            "materializer",
+            "materializer_performance_progress",
+            interval_seconds=10.0,
+        )
+        fields = {
+            "elapsed_seconds": 2.0,
+            "processed_samples": 4,
+            "wall_clock_samples_per_second": 2.0,
+        }
+        warning = {
+            "code": "reader_wait_dominant",
+            "message": "reader is slow",
+        }
+        with (
+            mock.patch(
+                "anydataset._runtime.performance.time.perf_counter",
+                side_effect=(0.0, 11.0),
+            ),
+            mock.patch(
+                "anydataset._runtime.performance.wait_warnings",
+                return_value=(warning,),
+            ),
+            mock.patch("anydataset._runtime.performance.write_info"),
+            mock.patch("anydataset._runtime.performance.write_progress_message"),
+            mock.patch(
+                "anydataset._runtime.performance.write_warning"
+            ) as write_warning,
+        ):
+            self.assertTrue(reporter.maybe_report(lambda: fields))
+            self.assertTrue(reporter.maybe_report(lambda: fields))
+
+        self.assertEqual(write_warning.call_count, 1)
+
+
+class FilterRunStatsProgressTest(unittest.TestCase):
+    def test_coordinator_reports_on_interval_or_force(self):
+        with (
+            mock.patch(
+                "anydataset.filter.runtime.writer.time.perf_counter",
+                side_effect=(1.0, 300.0, 301.0),
+            ),
+            mock.patch("anydataset.filter.runtime.writer.write_info") as write_info,
+            mock.patch(
+                "anydataset.filter.runtime.writer.write_progress_message"
+            ) as write_progress,
+        ):
+            stats = filter_writer._FilterRunStats(
+                expected_samples=10,
+                resumed_samples=0,
+                started_at=0.0,
+            )
+            stats.record_scan(1)
+            self.assertEqual(write_info.call_count, 0)
+
+            stats.record_scan(1)
+            self.assertEqual(write_info.call_count, 1)
+
+            stats.progress(force=True)
+
+        self.assertEqual(write_info.call_count, 2)
+        self.assertEqual(write_progress.call_count, 2)
 
 
 class TorchCudaMemoryTrackerTest(unittest.TestCase):

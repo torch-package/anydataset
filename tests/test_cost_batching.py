@@ -679,15 +679,17 @@ def test_callable_costs_materialize_in_global_index_order_once() -> None:
 
 
 def test_explicit_cost_materialization_explains_full_scan() -> None:
-    plan = _dataset([1]).loading("cost_aware").costs(
-        lambda row: row,
-        max_batch_memory=1,
-        materialize_callable_costs=True,
+    plan = (
+        _dataset([1])
+        .loading("cost_aware")
+        .costs(
+            lambda row: row,
+            max_batch_memory=1,
+            materialize_callable_costs=True,
+        )
     )
 
-    assert plan.effective_config()["cost_scan"] == (
-        "full_dataset_before_first_batch"
-    )
+    assert plan.effective_config()["cost_scan"] == ("full_dataset_before_first_batch")
     assert any("O(N) first-batch scan" in note for note in plan.explain())
 
 

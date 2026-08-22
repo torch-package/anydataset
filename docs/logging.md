@@ -48,14 +48,18 @@ resume/target counts, writer pending depth, maximum pending depth, accumulated
 writer backpressure, and elapsed time. This event is intentionally throttled
 rather than emitted per batch.
 
-`filter_progress` (the coordinator), `filter_performance_progress`, and
-`materializer_performance_progress` are emitted at most once every 5 minutes
-(the first completed batch also emits a snapshot). The primary worker prints the
-same one-line snapshot to stdout, while every worker writes its structured event.
-Snapshots include current
+`filter_performance_progress` and `materializer_performance_progress` are emitted
+after the first completed batch and then at most once every 5 minutes. The
+coordinator's `filter_progress` is emitted only when scan/writer callbacks cross
+the same interval, plus the forced event at run exit. The primary worker prints
+the same one-line snapshot to stdout, while every worker writes its structured
+event. Snapshots include current
 reader/provider/writer wait totals, wait fractions, the detected bottleneck,
 throughput, and any performance warnings, so a long run can be diagnosed before
 it finishes.
+
+These are stage-boundary reports rather than independent timer heartbeats: a
+stage that remains blocked emits no intermediate event until its next callback.
 
 `filter_worker_summary` is emitted when a single-device scan or multi-device
 worker exits normally or with an error. It records:

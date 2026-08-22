@@ -20,7 +20,7 @@ from .logging import write_info, write_warning
 from .progress import write_progress_message
 
 
-_PERFORMANCE_PROGRESS_INTERVAL = 300.0
+DEFAULT_PERFORMANCE_PROGRESS_INTERVAL = 300.0
 
 
 def mean(total: int | float, count: int | float) -> float:
@@ -37,6 +37,26 @@ def rate(total: int | float, elapsed: int | float) -> float:
     if elapsed <= 0:
         return 0.0
     return total / elapsed
+
+
+def emit_performance_warnings(
+    source: str,
+    warnings: Sequence[Mapping[str, object]],
+    seen_codes: set[str],
+) -> None:
+    """Write each performance warning code at most once per run."""
+
+    for warning in warnings:
+        code = warning.get("code")
+        if not isinstance(code, str) or code in seen_codes:
+            continue
+        seen_codes.add(code)
+        write_warning(
+            source,
+            str(warning["message"]),
+            event=f"{source}_performance_warning",
+            fields=warning,
+        )
 
 
 @dataclass
@@ -203,7 +223,7 @@ class PeriodicPerformanceReporter:
     source: str
     event: str
     worker_id: int | None = None
-    interval_seconds: float = _PERFORMANCE_PROGRESS_INTERVAL
+    interval_seconds: float = DEFAULT_PERFORMANCE_PROGRESS_INTERVAL
     context: Mapping[str, object] = field(default_factory=dict)
     _last_report_at: float | None = field(default=None, init=False, repr=False)
     _warning_codes: set[str] = field(default_factory=set, init=False, repr=False)
@@ -259,17 +279,7 @@ class PeriodicPerformanceReporter:
         write_info(self.source, message, event=self.event, fields=fields)
         if self.worker_id in (None, 0):
             write_progress_message(self.source, message)
-        for warning in warnings:
-            code = warning.get("code")
-            if not isinstance(code, str) or code in self._warning_codes:
-                continue
-            self._warning_codes.add(code)
-            write_warning(
-                self.source,
-                str(warning["message"]),
-                event=f"{self.source}_performance_warning",
-                fields=warning,
-            )
+        emit_performance_warnings(self.source, warnings, self._warning_codes)
         self._last_report_at = now
         return True
 

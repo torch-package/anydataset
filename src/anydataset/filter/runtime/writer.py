@@ -8,7 +8,12 @@ from typing import Callable, cast
 
 from ..._runtime.parallel import can_select_indexes, validate_process_value
 from ..._runtime.logging import write_info, write_warning
-from ..._runtime.performance import add_wait_diagnostics, wait_warnings
+from ..._runtime.performance import (
+    DEFAULT_PERFORMANCE_PROGRESS_INTERVAL,
+    add_wait_diagnostics,
+    emit_performance_warnings,
+    wait_warnings,
+)
 from ..._runtime.progress import Progress, ProgressDashboard, write_progress_message
 from ..._runtime.resume import (
     dataset_sample_count,
@@ -39,7 +44,7 @@ from ..types import (
 
 
 _PROGRESS_STAGES = ("scan", "writer")
-_FILTER_PROGRESS_EVENT_INTERVAL = 300.0
+_FILTER_PROGRESS_EVENT_INTERVAL = DEFAULT_PERFORMANCE_PROGRESS_INTERVAL
 
 
 @dataclass
@@ -138,17 +143,11 @@ class _FilterRunStats:
             fields=fields,
         )
         write_progress_message("filter", message)
-        for warning in performance_warnings:
-            code = warning.get("code")
-            if not isinstance(code, str) or code in self._progress_warning_codes:
-                continue
-            self._progress_warning_codes.add(code)
-            write_warning(
-                "filter",
-                cast(str, warning["message"]),
-                event="filter_performance_warning",
-                fields=warning,
-            )
+        emit_performance_warnings(
+            "filter",
+            performance_warnings,
+            self._progress_warning_codes,
+        )
 
 
 def _log_filter_run_summary(
@@ -207,8 +206,12 @@ def _log_filter_run_summary(
             loader_batches,
         ),
     }
-    fields["reader_wait_seconds"] = cast(float, collection.get("reader_wait_seconds", 0.0))
-    fields["provider_wait_seconds"] = cast(float, collection.get("provider_wait_seconds", 0.0))
+    fields["reader_wait_seconds"] = cast(
+        float, collection.get("reader_wait_seconds", 0.0)
+    )
+    fields["provider_wait_seconds"] = cast(
+        float, collection.get("provider_wait_seconds", 0.0)
+    )
     wait_fractions = {
         "reader": cast(float, collection.get("reader_wait_fraction", 0.0)),
         "provider": cast(float, collection.get("provider_wait_fraction", 0.0)),

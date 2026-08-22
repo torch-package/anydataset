@@ -54,6 +54,10 @@ anydataset = ["py.typed"]
 line-length = 88
 target-version = "py312"
 
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+
 [tool.basedpyright]
 include = ["src", "scripts", "examples"]
 pythonVersion = "3.12"

@@ -202,7 +202,10 @@ class TranslationQualityTest(unittest.TestCase):
 
             def __call__(self, source, target, **kwargs):
                 self.calls.append((source, target, kwargs))
-                return {"input_ids": [[1, 2], [3, 0]], "attention_mask": [[1, 1], [1, 0]]}
+                return {
+                    "input_ids": [[1, 2], [3, 0]],
+                    "attention_mask": [[1, 1], [1, 0]],
+                }
 
         class Model:
             def __init__(self):
@@ -253,7 +256,15 @@ class TranslationQualityTest(unittest.TestCase):
                 )
             ],
         )
-        self.assertEqual(model.calls, [({"input_ids": [[1, 2], [3, 0]], "attention_mask": [[1, 1], [1, 0]]}, {"batch_size": 2, "verbose": 0})])
+        self.assertEqual(
+            model.calls,
+            [
+                (
+                    {"input_ids": [[1, 2], [3, 0]], "attention_mask": [[1, 1], [1, 0]]},
+                    {"batch_size": 2, "verbose": 0},
+                )
+            ],
+        )
 
     def test_bicleaner_ai_scorer_loads_pinned_snapshot_and_metadata(self):
         class Config:
