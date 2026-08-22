@@ -468,11 +468,7 @@ def conversion_progress(
 def convert_file_job(
     job: _ConvertFileJob,
 ) -> tuple[int, JsonMapping]:
-    if len(job) == 6:
-        index, source, target, delimiter, encoding, source_label = job
-        permissions = active_permissions()
-    else:
-        index, source, target, delimiter, encoding, source_label, permissions = job
+    index, source, target, delimiter, encoding, source_label, permissions = job
     with use_permissions(permissions):
         return _convert_file(
             index,
@@ -539,10 +535,7 @@ def _convert_file(
     return index, record
 
 
-_ConvertFileJob = (
-    tuple[int, Path, Path, str, str, str]
-    | tuple[int, Path, Path, str, str, str, WritePermissions | None]
-)
+_ConvertFileJob = tuple[int, Path, Path, str, str, str, WritePermissions | None]
 
 
 def write_record_batches(writer, batches: Iterable[Any], *, schema: Any) -> None:

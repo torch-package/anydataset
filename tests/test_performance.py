@@ -279,6 +279,8 @@ class PipelineWorkerStatsStageTest(unittest.TestCase):
         second.record_postprocess(2, 2.0)
 
         worker = first.fields(status="complete")
+        self.assertNotIn("samples_per_second", worker)
+        self.assertIn("wall_clock_samples_per_second", worker)
         self.assertEqual(worker["identity_batches"], 1)
         self.assertEqual(worker["identity_samples"], 4)
         self.assertEqual(worker["identity_seconds"], 2.0)

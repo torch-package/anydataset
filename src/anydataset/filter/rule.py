@@ -16,6 +16,9 @@ if TYPE_CHECKING:
     from .decision import DecisionSource, DecisionView
 
 _DEFAULT_RUNTIME = Runtime()
+_FILTER_RULE_PICKLE_FIELDS = frozenset(
+    {"_content_id", "_factory", "_name", "_rule_id", "_version"}
+)
 
 
 class FilterRule:
@@ -76,6 +79,11 @@ class FilterRule:
         namespace, slots = state
         if namespace is not None or not isinstance(slots, dict):
             raise TypeError("invalid FilterRule pickle state.")
+        unknown = tuple(key for key in slots if key not in _FILTER_RULE_PICKLE_FIELDS)
+        if unknown:
+            raise ValueError(
+                f"FilterRule pickle state has unknown fields: {unknown!r}."
+            )
         try:
             name = slots["_name"]
             factory = slots["_factory"]

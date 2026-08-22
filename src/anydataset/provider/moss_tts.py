@@ -3,7 +3,6 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
-from warnings import warn
 
 import torch
 
@@ -21,10 +20,14 @@ class MossTTSProvider:
         *,
         options: Any | None = None,
         reference_role: Role | None = None,
-        max_reference_files: int | None = None,
         runtime_kwargs: Mapping[str, object] | None = None,
         **load_options: Any,
     ) -> None:
+        if "max_reference_files" in load_options:
+            raise TypeError(
+                "MossTTSProvider no longer accepts max_reference_files; "
+                "anytrain owns temporary reference-file materialization."
+            )
         try:
             from anytrain.tts import WaveformReference
             from anytrain.tts.moss import MossTTS
@@ -38,14 +41,6 @@ class MossTTSProvider:
         self.options = options
         self.reference_role = _reference_role(reference_role)
         self._waveform_reference = WaveformReference
-        if max_reference_files is not None:
-            _positive_int("max_reference_files", max_reference_files)
-            warn(
-                "max_reference_files is deprecated and ignored; anytrain now "
-                "owns temporary reference-file materialization.",
-                DeprecationWarning,
-                stacklevel=2,
-            )
 
     def __call__(self, views: Mapping[Any, Any]) -> Any:
         text = views[TextView.TEXT]
@@ -198,11 +193,3 @@ def _audio_output(output: Any) -> AudioItem:
             )
         },
     )
-
-
-def _positive_int(name: str, value: int) -> int:
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise TypeError(f"{name} must be an integer.")
-    if value <= 0:
-        raise ValueError(f"{name} must be positive.")
-    return value

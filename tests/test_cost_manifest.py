@@ -49,6 +49,11 @@ def test_manifest_cost_source_computes_once_and_planner_can_use_index(tmp_path: 
     assert source.cost_for(2, 999) == 10
     assert calls == [5]
 
+    # Background producers use the explicit boundary, while the manifest
+    # lookup and persistence remain owned by the canonical indexed operation.
+    assert source.compute_if_missing(3, 7) == 14
+    assert calls == [5, 7]
+
 
 def test_manifest_prefetch_uses_actual_planner_indexes(tmp_path: Path) -> None:
     manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)

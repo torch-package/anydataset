@@ -50,6 +50,7 @@ from anydataset.store.materialize.materializer import (
     _parallel_fragment_samples,
     _wait_for_materialization_prefix,
 )
+from anydataset.store.materialize.resume import prepare_materializer_resume_dir
 from anydataset.store.paths import view_dir
 from anydataset.store.reader import read_store_dataset
 from anydataset._runtime.parallel import iter_shard
@@ -2807,6 +2808,52 @@ class ViewMaterializerTest(unittest.TestCase):
                         ),
                         contents,
                     )
+
+    def test_materializer_resume_metadata_propagates_io_errors(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            target = root / "target"
+            fragments = resume_dir(target, "fragments")
+            fragments.mkdir(parents=True)
+            (fragments / "resume.json").write_text("{}", encoding="utf-8")
+
+            with mock.patch(
+                "anydataset.store.materialize.resume.read_json",
+                side_effect=PermissionError("resume metadata is unreadable"),
+            ), self.assertRaisesRegex(PermissionError, "unreadable"):
+                prepare_materializer_resume_dir(target, {"schema_version": 8})
+
+            self.assertTrue(fragments.is_dir())
+            self.assertEqual(tuple(root.glob(".target.resume.stale-*")), ())
+
+    def test_materializer_resume_metadata_quarantines_corrupt_growth_state(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            target = root / "target"
+            fragments = resume_dir(target, "fragments")
+            fragments.mkdir(parents=True)
+            (fragments / "resume.json").write_text("{", encoding="utf-8")
+
+            prepared = prepare_materializer_resume_dir(
+                target,
+                {"schema_version": 8},
+                allow_input_growth=True,
+                allow_output_contents=True,
+            )
+
+            self.assertEqual(prepared, fragments)
+            stale = tuple(root.glob(".target.resume.stale-*"))
+            self.assertEqual(len(stale), 1)
+            self.assertEqual(
+                (stale[0] / "fragments" / "resume.json").read_text(
+                    encoding="utf-8",
+                ),
+                "{",
+            )
+            self.assertEqual(
+                read_json(fragments / "resume.json"),
+                {"schema_version": 8},
+            )
 
     def test_materializer_resume_metadata_rebuilds_when_provider_changes(self):
         with tempfile.TemporaryDirectory() as tmpdir:

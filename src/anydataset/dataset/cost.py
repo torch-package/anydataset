@@ -265,7 +265,12 @@ class ManifestCostSource:
         return accepted
 
     def compute_if_missing(self, index: int, row: Any) -> int:
-        """Alias intended for background producers."""
+        """Compute a producer miss through the canonical indexed operation.
+
+        Background producers use this explicit boundary so their callback can
+        retain the (index, row) shape while all manifest lookup, validation,
+        and persistence remain in cost_for.
+        """
 
         return self.cost_for(index, row)
 

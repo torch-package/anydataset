@@ -3,6 +3,7 @@ from __future__ import annotations
 import inspect
 import os
 import pickle
+import queue
 import threading
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
@@ -291,6 +292,63 @@ def test_filter_rule_identity_is_immutable_and_pickleable() -> None:
     assert rule != FilterRule("display", _route_factory)
     with pytest.raises(AttributeError):
         rule.name = "changed"  # type: ignore[misc]
+
+
+def test_filter_rule_pickle_state_migrates_optional_fields_at_boundary() -> None:
+    restored = FilterRule("placeholder", _route_factory)
+
+    restored.__setstate__((None, {"_name": "display", "_factory": _route_factory}))
+
+    assert restored.name == "display"
+    assert restored.rule_id == "display"
+    assert restored.version is None
+    assert restored.content_id is None
+
+
+def test_filter_rule_pickle_state_rejects_unknown_fields() -> None:
+    restored = FilterRule("placeholder", _route_factory)
+
+    with pytest.raises(ValueError, match="unknown fields"):
+        restored.__setstate__(
+            (
+                None,
+                {
+                    "_name": "display",
+                    "_factory": _route_factory,
+                    "_future": True,
+                },
+            )
+        )
+
+
+def test_filter_worker_completion_requires_canonical_summary_slot() -> None:
+    output: queue.Queue[object] = queue.Queue()
+    done: set[int] = set()
+    output.put((filter_runtime._DONE, 0, None, None))
+    filter_runtime._read_worker_message(
+        output,
+        (),
+        {},
+        done,
+        rank=0,
+        validate_modulo=False,
+        worker_timeout=None,
+        last_message=0.0,
+    )
+    assert done == {0}
+
+    output.put((filter_runtime._DONE, 0, None))
+    with pytest.raises(RuntimeError, match="unexpected message"):
+        filter_runtime._read_worker_message(
+            output,
+            (),
+            {},
+            set(),
+            rank=0,
+            validate_modulo=False,
+            worker_timeout=None,
+            last_message=0.0,
+        )
 
 
 def test_filter_selection_identity_is_stable_for_downstream_inputs() -> None:

@@ -1160,18 +1160,17 @@ def _read_worker_message(
                 raise RuntimeError(f"Duplicate filtered sample index: {row.index}.")
             buffer[row.index] = row
         return last_message
-    if not _done_message(message):
+    if not isinstance(message, tuple) or len(message) != 4 or message[0] != _DONE:
         raise RuntimeError(
             f"Filter worker {rank} queue received unexpected message: "
             f"{type(message).__name__}."
         )
-    _, message_rank, error, *rest = message
+    _, message_rank, error, summary = message
     if message_rank != rank:
         raise RuntimeError(
             f"Filter worker {rank} queue received completion from worker "
             f"{message_rank}."
         )
-    summary = rest[0] if rest else None
     if summary is not None:
         if not isinstance(summary, Mapping):
             raise RuntimeError(f"Filter worker {rank} returned an invalid summary.")
@@ -1199,7 +1198,3 @@ def _chunk_from_rows(rows: Sequence[_FilterRow]) -> _FilterChunk:
                 )
             )
     return _FilterChunk(partitions=partitions, metrics=metric_rows)
-
-
-def _done_message(message: object) -> bool:
-    return isinstance(message, tuple) and len(message) in (3, 4) and message[0] == _DONE

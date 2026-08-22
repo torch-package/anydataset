@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import time
 from collections.abc import Mapping
@@ -17,6 +18,10 @@ from ..._runtime.resume import (
 from ..jsonio import read_json, write_json
 
 
+class _InvalidResumeMetadata(ValueError):
+    """Resume metadata cannot be normalized into the current mapping shape."""
+
+
 def prepare_materializer_resume_dir(
     output_dir: str | Path,
     metadata: Mapping[str, object],
@@ -29,18 +34,33 @@ def prepare_materializer_resume_dir(
     expected = dict(metadata)
     if staging_dir is not None and not allow_output_contents:
         _validate_output_target(output_dir)
-    stored = _stored_resume_metadata_or_incompatible(path) if path.exists() else None
+    stored = None
+    invalid_stored = False
+    if path.exists():
+        try:
+            stored = stored_resume_metadata(path)
+        except _InvalidResumeMetadata:
+            # A malformed resume record is disposable state; quarantine it below.
+            # Operational errors must escape so a permissions or I/O failure is not
+            # silently converted into a fresh materialization.
+            stored = None
+            invalid_stored = True
     compatible_growth = (
         allow_input_growth
         and stored is not None
         and _growing_input_metadata(stored, expected)
     )
-    if path.exists() and stored != expected and not compatible_growth:
-        if stored is not None and _permissions_changed(stored, expected):
+    incompatible = path.exists() and (invalid_stored or stored != expected)
+    if incompatible and not compatible_growth:
+        if (
+            not invalid_stored
+            and stored is not None
+            and _permissions_changed(stored, expected)
+        ):
             raise ValueError(
                 "Materializer permissions do not match the existing resume state."
             )
-        if allow_input_growth:
+        if not invalid_stored and allow_input_growth:
             raise ValueError(
                 "Materializer identity does not match the existing growing-input "
                 "staging state."
@@ -140,17 +160,15 @@ def stored_resume_metadata(path: Path) -> Mapping[str, object] | None:
     metadata_path = path / "resume.json"
     if not metadata_path.is_file():
         return None
-    data = read_json(metadata_path)
-    if not isinstance(data, Mapping):
-        raise ValueError("Materializer resume metadata must be a mapping.")
-    return data
-
-
-def _stored_resume_metadata_or_incompatible(path: Path) -> Mapping[str, object] | None:
     try:
-        return stored_resume_metadata(path)
-    except (OSError, TypeError, ValueError):
-        return None
+        data = read_json(metadata_path)
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise _InvalidResumeMetadata(
+            "Materializer resume metadata is not valid UTF-8 JSON."
+        ) from exc
+    if not isinstance(data, Mapping):
+        raise _InvalidResumeMetadata("Materializer resume metadata must be a mapping.")
+    return data
 
 
 def _quarantine_materializer_dir(

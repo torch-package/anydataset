@@ -40,6 +40,30 @@ public workflow that owns them rather than retaining private paths or handles.
 materialized-view binding and item-metadata patch contracts. Provider additions
 include pinned audio-tokenizer bindings and waveform-to-file composition.
 
+The removed `MossTTSProvider(max_reference_files=...)` option has no provider
+replacement. Remove it from callers; `anytrain` owns temporary reference-file
+materialization.
+
+## Runtime compatibility boundaries
+
+The following names are no longer emitted or exposed: `MissingSampleIdsError.missing_sample_ids`
+(use `sample_ids`), and the generic worker field `samples_per_second`
+(use the stage-specific `*_service_samples_per_second` or
+`wall_clock_samples_per_second` fields). The producer-facing
+`ManifestCostSource.compute_if_missing(index, row)` remains as an explicit
+boundary for background callers and delegates immediately to canonical
+`cost_for(index, row)`.
+
+Compatibility that protects an external or persisted contract stays at its
+boundary: scalar `sample_id(index)` implementations are expanded only by
+`resolve_sample_ids()`; old runtime pickle state is migrated in
+`__setstate__`; and malformed materializer resume JSON is quarantined at
+metadata loading. A complete filter generation without persisted sample-ID
+lineage is rejected before a source-free selection is opened. Store schema and
+runtime-pickle migrations continue to require their explicit version/policy
+paths; permission and other I/O errors propagate instead of being treated as
+missing resume state.
+
 ## Loading migration
 
 Before:

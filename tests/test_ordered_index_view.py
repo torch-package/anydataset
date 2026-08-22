@@ -257,7 +257,7 @@ def test_select_sample_ids_reports_every_missing_id_in_request_order() -> None:
         )
 
     assert raised.value.sample_ids == ("missing-z", "missing-a")
-    assert raised.value.missing_sample_ids == ("missing-z", "missing-a")
+    assert not hasattr(raised.value, "missing_sample_ids")
 
 
 def test_select_sample_ids_accepts_an_empty_request_without_scanning() -> None:

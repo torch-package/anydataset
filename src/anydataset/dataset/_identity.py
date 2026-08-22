@@ -35,7 +35,12 @@ def resolve_sample_ids(
     identity: SampleIdentity,
     indexes: Sequence[int],
 ) -> tuple[str, ...]:
-    """Resolve one ordered identity batch with a scalar compatibility fallback."""
+    """Normalize one ordered identity batch at the call boundary.
+
+    Batch-aware identities are preferred; canonical scalar ``sample_id``
+    implementations are expanded here when the optional batch operation is not
+    available.
+    """
 
     positions = tuple(indexes)
     batch = getattr(identity, "sample_ids", None)

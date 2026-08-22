@@ -457,6 +457,49 @@ def _load_referenced_complete_generation(
         raise
 
 
+def _reject_legacy_referenced_generation(
+    source: Mapping[str, str | None],
+    identity: Mapping[str, object] | None,
+    rule: _Rule,
+    *,
+    metrics: bool,
+    max_new_samples: int,
+) -> None:
+    """Reject an old complete generation before opening a lineage selection.
+
+    Complete generations written before decision catalogs did not persist
+    sample IDs, so there is no truthful old-to-new conversion.  Keep this
+    probe at the catalog input boundary; selection implementations should only
+    receive a current catalog or proceed with the normal missing-prefix path.
+    """
+
+    if (
+        _load_referenced_decision_catalog(
+            source,
+            rule,
+            metrics=metrics,
+            max_new_samples=max_new_samples,
+            missing_ok=True,
+        )
+        is not None
+    ):
+        return
+    if identity is None:
+        return
+    generation = _load_referenced_complete_generation(
+        identity,
+        rule,
+        metrics=metrics,
+    )
+    if generation is None:
+        return
+    generation.generation.lease.close()
+    raise ValueError(
+        "Complete filter generation has no persisted sample_id lineage; "
+        "publish a DecisionView catalog before source-free mapping."
+    )
+
+
 def _read_decision_catalog(
     path: Path,
     expected_contract: Mapping[str, Any],

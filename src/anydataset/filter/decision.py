@@ -34,8 +34,7 @@ from ._catalog import (
     _decision_lineage_sidecars,
     _generation_path,
     _load_decision_catalog,
-    _load_referenced_complete_generation,
-    _load_referenced_decision_catalog,
+    _reject_legacy_referenced_generation,
     _partition_counts,
     _publish_decision_entry,
     _read_decision_lineage,
@@ -680,33 +679,14 @@ class DecisionView:
                 "source-free decision mapping requires a stable DecisionSource."
             )
         source = self.source.contract(input_id=self.input_id)
-        if (
-            not follow
-            and _load_referenced_decision_catalog(
+        if not follow:
+            _reject_legacy_referenced_generation(
                 source,
+                self.source.complete_generation_identity(),
                 self.rule,
                 metrics=self.metrics,
                 max_new_samples=self.max_new_samples,
-                missing_ok=True,
             )
-            is None
-        ):
-            identity = self.source.complete_generation_identity()
-            legacy = (
-                None
-                if identity is None
-                else _load_referenced_complete_generation(
-                    identity,
-                    self.rule,
-                    metrics=self.metrics,
-                )
-            )
-            if legacy is not None:
-                legacy.generation.lease.close()
-                raise ValueError(
-                    "Complete filter generation has no persisted sample_id lineage; "
-                    "publish a DecisionView catalog before source-free mapping."
-                )
         return _ReferencedDecisionSelection(
             universe=universe,
             source=source,

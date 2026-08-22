@@ -27,6 +27,14 @@ from anydataset.provider.whisper import WhisperASRProvider
 
 
 class ModalityProviderTest(unittest.TestCase):
+    def test_moss_tts_provider_rejects_removed_reference_file_limit(self):
+        with self.assertRaisesRegex(
+            TypeError,
+            "no longer accepts max_reference_files",
+        ):
+            with _fake_anytrain_tts():
+                MossTTSProvider(max_reference_files=2, device="cpu")
+
     def test_moss_tts_provider_loads_preset_and_synthesizes(self):
         FakeMossTTS.calls = []
         FakeMossTTS.loaded = None

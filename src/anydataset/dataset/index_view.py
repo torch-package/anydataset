@@ -154,12 +154,6 @@ class MissingSampleIdsError(LookupError):
         rendered = ", ".join(repr(sample_id) for sample_id in self.sample_ids)
         super().__init__(f"dataset is missing requested sample_id(s): {rendered}.")
 
-    @property
-    def missing_sample_ids(self) -> tuple[str, ...]:
-        """Compatibility spelling for callers that prefer an explicit name."""
-
-        return self.sample_ids
-
 
 def select_sample_ids(
     dataset: Dataset[Sample],

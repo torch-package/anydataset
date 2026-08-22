@@ -651,7 +651,7 @@ class ShardedCsvSourceTest(unittest.TestCase):
             ):
                 with self.assertRaisesRegex(ValueError, "changed while preparing"):
                     tabular_parquet.convert_file_job(
-                        (0, source, target, ",", "utf-8", "sharded CSV")
+                        (0, source, target, ",", "utf-8", "sharded CSV", None)
                     )
 
             self.assertFalse(target.exists())

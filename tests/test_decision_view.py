@@ -1,7 +1,8 @@
 from __future__ import annotations
 
-import threading
 import json
+import pickle
+import threading
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -473,6 +474,98 @@ def test_fixed_decision_mapping_leaves_unpublished_target_suffix_unselected(
         assert selected.contains(4) is False
 
     assert observations == []
+
+
+def test_referenced_selection_pickle_migrates_fixed_target_count(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("ANYDATASET_HOME", str(tmp_path / "home"))
+    view, _observable = _projection_view(range(4), [])
+    _produce_projection(view)
+    selection = view.selection(
+        DatasetUniverse(_Rows("projection-target", range(4))),
+        follow=False,
+    )
+    restored = None
+    migrated = None
+    try:
+        assert selection._fixed_target_count == 4
+        restored = pickle.loads(pickle.dumps(selection))
+        assert restored._fixed_target_count == 4
+        assert restored.contains(0) is True
+        assert restored.contains(1) is False
+
+        legacy_state = selection.__getstate__()
+        legacy_state.pop("_fixed_target_count")
+        migrated = selection_module._ReferencedDecisionSelection.__new__(
+            selection_module._ReferencedDecisionSelection
+        )
+        migrated.__setstate__(legacy_state)
+        assert migrated._fixed_target_count == 4
+        assert migrated.contains(0) is True
+        assert migrated.contains(1) is False
+    finally:
+        selection.close()
+        if restored is not None:
+            restored.close()
+        if migrated is not None:
+            migrated.close()
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "message"),
+    (
+        ("_fixed_target_count", 3, "Fixed decision selection pickle target count"),
+        ("_covered", 3, "covered samples"),
+        ("_mapping_mode", "mapped", "Mapped decision selection pickle"),
+        ("_poll_interval", 0.0, "poll_interval"),
+    ),
+)
+def test_referenced_selection_pickle_rejects_inconsistent_state(
+    tmp_path: Path,
+    monkeypatch,
+    field: str,
+    value: object,
+    message: str,
+) -> None:
+    monkeypatch.setenv("ANYDATASET_HOME", str(tmp_path / "home"))
+    view, _observable = _projection_view(range(4), [])
+    _produce_projection(view)
+    selection = view.selection(
+        DatasetUniverse(_Rows("projection-target", range(4))),
+        follow=False,
+    )
+    try:
+        state = selection.__getstate__()
+        state[field] = value
+        restored = selection_module._ReferencedDecisionSelection.__new__(
+            selection_module._ReferencedDecisionSelection
+        )
+        with pytest.raises((TypeError, ValueError), match=message):
+            restored.__setstate__(state)
+    finally:
+        selection.close()
+
+
+def test_referenced_selection_does_not_lazily_restore_missing_target_count(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("ANYDATASET_HOME", str(tmp_path / "home"))
+    view, _observable = _projection_view(range(2), [])
+    _produce_projection(view)
+    selection = view.selection(
+        DatasetUniverse(_Rows("projection-target", range(2))),
+        follow=False,
+    )
+    try:
+        selection._fixed_target_count = None
+        with pytest.raises(RuntimeError, match="fixed decision target count"):
+            selection._target_count()
+        assert selection._fixed_target_count is None
+    finally:
+        selection.close()
 
 
 def test_decision_mapping_joins_sparse_reordered_target_by_sample_id(

@@ -623,17 +623,7 @@ def _bicleaner_classifier(
     target_lang: Lang,
     device: str,
 ) -> Any:
-    os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
-    os.environ.setdefault("TF_USE_LEGACY_KERAS", "1")
-    try:
-        tf = importlib.import_module("tensorflow")
-        yaml = importlib.import_module("yaml")
-        bicleaner = importlib.import_module("bicleaner_ai")
-        models = importlib.import_module("bicleaner_ai.models")
-    except ImportError as exc:
-        raise ImportError(
-            "BicleanerAIScorer requires bicleaner-ai, TensorFlow, and PyYAML."
-        ) from exc
+    tf, yaml, bicleaner, models = _load_bicleaner_modules()
     installed = bicleaner.__version__
     if installed != package_version:
         raise RuntimeError(
@@ -677,6 +667,26 @@ def _bicleaner_classifier(
     classifier = models.BCXLMRoberta(str(model_dir), dict(settings))
     classifier.load()
     return classifier
+
+
+def _load_bicleaner_modules() -> tuple[Any, Any, Any, Any]:
+    """Load the optional Bicleaner backend under its import-time policy."""
+
+    os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
+    # bicleaner-ai 3.x still imports the TensorFlow 2.x Keras API. Keep this
+    # compatibility setting at the optional backend boundary so callers can
+    # override it before the first Bicleaner load.
+    os.environ.setdefault("TF_USE_LEGACY_KERAS", "1")
+    try:
+        tf = importlib.import_module("tensorflow")
+        yaml = importlib.import_module("yaml")
+        bicleaner = importlib.import_module("bicleaner_ai")
+        models = importlib.import_module("bicleaner_ai.models")
+    except ImportError as exc:
+        raise ImportError(
+            "BicleanerAIScorer requires bicleaner-ai, TensorFlow, and PyYAML."
+        ) from exc
+    return tf, yaml, bicleaner, models
 
 
 def _configure_tensorflow(tf: Any, device: str) -> None:

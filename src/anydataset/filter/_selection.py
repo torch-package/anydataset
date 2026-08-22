@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import operator
 import os
 import time
@@ -9,7 +10,7 @@ from bisect import bisect_left
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from threading import Lock
-from typing import cast
+from typing import TypeGuard, cast
 
 from ..dataset._segment import DatasetSegment
 from ..dataset.abc import MapStyleABC
@@ -37,6 +38,40 @@ from .types import _Index, _Rule
 
 
 _MAX_CACHED_DECISION_SEGMENTS = 8
+
+_REFERENCED_SELECTION_STATE_FIELDS = frozenset(
+    {
+        "_universe",
+        "_source",
+        "_rule",
+        "_labels",
+        "_metrics",
+        "_max_new_samples",
+        "_follow",
+        "_timeout",
+        "_poll_interval",
+        "_entries",
+        "_index",
+        "_covered",
+        "_mapping_mode",
+        "_alignment_checked",
+        "_aligned_target_count",
+        "_aligned_target_ids",
+        "_aligned_source_ids",
+        "_source_positions",
+        "_target_ids",
+        "_target_source_positions",
+        "_selected_targets",
+        "_mapped_covered",
+        "_mapped_target_count",
+        "_fixed_target_count",
+        "_loaded",
+        "_closed",
+    }
+)
+_REFERENCED_SELECTION_TRANSIENT_STATE_FIELDS = frozenset(
+    {"_catalog", "_catalog_signature", "_pid", "_lock"}
+)
 
 
 def selected_index(
@@ -269,6 +304,353 @@ class _DecisionSelection:
         pass
 
 
+def _migrate_referenced_selection_pickle_state(
+    state: dict[str, object],
+) -> dict[str, object]:
+    """Fill fields introduced after the first referenced-selection state."""
+
+    if "_fixed_target_count" in state:
+        return state
+    follow = state.get("_follow")
+    if type(follow) is not bool:
+        raise TypeError("Referenced decision selection pickle follow must be boolean.")
+    if follow:
+        state["_fixed_target_count"] = None
+        return state
+    mapping_mode = state.get("_mapping_mode")
+    if mapping_mode == "mapped":
+        fixed_target_count = state.get("_mapped_target_count")
+    elif mapping_mode == "aligned":
+        fixed_target_count = state.get("_aligned_target_count")
+    else:
+        raise TypeError("Referenced decision selection pickle mapping mode is invalid.")
+    if type(fixed_target_count) is not int or fixed_target_count < 0:
+        raise TypeError(
+            "Referenced decision selection pickle target count must be "
+            "a non-negative integer."
+        )
+    state["_fixed_target_count"] = fixed_target_count
+    return state
+
+
+def _validate_referenced_selection_pickle_state(
+    values: Mapping[str, object],
+) -> None:
+    """Validate the durable invariants of a referenced selection state."""
+
+    universe = values["_universe"]
+    if not isinstance(universe, DatasetUniverse):
+        raise TypeError(
+            "Referenced decision selection pickle universe must be a DatasetUniverse."
+        )
+
+    source = values["_source"]
+    if not isinstance(source, dict) or any(
+        not isinstance(key, str)
+        or not key
+        or (value is not None and (not isinstance(value, str) or not value))
+        for key, value in source.items()
+    ):
+        raise TypeError(
+            "Referenced decision selection pickle source must map non-empty "
+            "strings to strings or None."
+        )
+
+    rule = values["_rule"]
+    if not isinstance(rule, _Rule):
+        raise TypeError("Referenced decision selection pickle rule is invalid.")
+    labels = values["_labels"]
+    if (
+        not isinstance(labels, tuple)
+        or not labels
+        or any(not isinstance(label, str) or not label for label in labels)
+        or len(set(labels)) != len(labels)
+    ):
+        raise TypeError(
+            "Referenced decision selection pickle labels must be a tuple of "
+            "unique non-empty strings."
+        )
+    if type(values["_metrics"]) is not bool:
+        raise TypeError("Referenced decision selection pickle metrics must be boolean.")
+    max_new_samples = values["_max_new_samples"]
+    if type(max_new_samples) is not int or max_new_samples <= 0:
+        raise ValueError(
+            "Referenced decision selection pickle max_new_samples must be positive."
+        )
+
+    timeout_value = values["_timeout"]
+    if timeout_value is not None:
+        if type(timeout_value) not in (int, float):
+            raise ValueError(
+                "Referenced decision selection pickle timeout must be a "
+                "non-negative finite number or None."
+            )
+        timeout = cast(int | float, timeout_value)
+        if not _finite_number(timeout) or timeout < 0:
+            raise ValueError(
+                "Referenced decision selection pickle timeout must be a "
+                "non-negative finite number or None."
+            )
+    poll_interval_value = values["_poll_interval"]
+    if type(poll_interval_value) not in (int, float):
+        raise ValueError(
+            "Referenced decision selection pickle poll_interval must be a "
+            "positive finite number."
+        )
+    poll_interval = cast(int | float, poll_interval_value)
+    if not _finite_number(poll_interval) or poll_interval <= 0:
+        raise ValueError(
+            "Referenced decision selection pickle poll_interval must be a "
+            "positive finite number."
+        )
+
+    entries_value = values["_entries"]
+    if not isinstance(entries_value, tuple):
+        raise TypeError("Referenced decision selection pickle entries must be a tuple.")
+    entries = cast(tuple[_DecisionCatalogEntry, ...], entries_value)
+    expected_start = 0
+    for revision, entry in enumerate(entries):
+        if not isinstance(entry, _DecisionCatalogEntry):
+            raise TypeError("Referenced decision selection pickle entry is invalid.")
+        if (
+            type(entry.revision) is not int
+            or entry.revision != revision
+            or type(entry.start) is not int
+            or entry.start != expected_start
+            or type(entry.sample_count) is not int
+            or entry.sample_count <= 0
+        ):
+            raise ValueError(
+                "Referenced decision selection pickle entries must form a dense "
+                "append-only prefix."
+            )
+        for name in ("segment_id", "identity_key", "rule_key", "generation"):
+            if not isinstance(getattr(entry, name), str) or not getattr(entry, name):
+                raise TypeError(
+                    f"Referenced decision selection pickle entry {name} is invalid."
+                )
+        counts = entry.counts
+        if not isinstance(counts, tuple):
+            raise TypeError(
+                "Referenced decision selection pickle entry counts are invalid."
+            )
+        seen_labels: set[str] = set()
+        total = 0
+        for pair in counts:
+            if (
+                not isinstance(pair, tuple)
+                or len(pair) != 2
+                or not isinstance(pair[0], str)
+                or not pair[0]
+                or pair[0] in seen_labels
+                or type(pair[1]) is not int
+                or pair[1] < 0
+            ):
+                raise ValueError(
+                    "Referenced decision selection pickle entry counts are invalid."
+                )
+            seen_labels.add(pair[0])
+            total += pair[1]
+        if total != entry.sample_count:
+            raise ValueError(
+                "Referenced decision selection pickle entry counts do not cover "
+                "the segment."
+            )
+        expected_start = entry.stop
+    covered_value = values["_covered"]
+    if (
+        type(covered_value) is not int
+        or covered_value < 0
+        or covered_value != expected_start
+    ):
+        raise ValueError(
+            "Referenced decision selection pickle covered samples do not match "
+            "the entry prefix."
+        )
+    covered = cast(int, covered_value)
+
+    index = values["_index"]
+    if not isinstance(index, _DecisionIndex):
+        raise TypeError(
+            "Referenced decision selection pickle index must be a decision index."
+        )
+    if index._entries != entries or index._labels != labels:
+        raise ValueError(
+            "Referenced decision selection pickle index does not match entries."
+        )
+    if index.covered_samples != covered:
+        raise ValueError(
+            "Referenced decision selection pickle index coverage is invalid."
+        )
+
+    alignment_checked_value = values["_alignment_checked"]
+    aligned_target_count_value = values["_aligned_target_count"]
+    for name, value in (
+        ("_alignment_checked", alignment_checked_value),
+        ("_aligned_target_count", aligned_target_count_value),
+    ):
+        if type(value) is not int or value < 0:
+            raise ValueError(f"Referenced decision selection pickle {name} is invalid.")
+    alignment_checked = cast(int, alignment_checked_value)
+    aligned_target_count = cast(int, aligned_target_count_value)
+    if alignment_checked > min(aligned_target_count, covered):
+        raise ValueError(
+            "Referenced decision selection pickle alignment coverage is invalid."
+        )
+
+    mapping_mode = values["_mapping_mode"]
+    if mapping_mode not in ("aligned", "mapped"):
+        raise ValueError(
+            "Referenced decision selection pickle mapping mode is invalid."
+        )
+    aligned_target_ids = values["_aligned_target_ids"]
+    aligned_source_ids = values["_aligned_source_ids"]
+    if not _valid_id_set(aligned_target_ids) or not _valid_id_set(aligned_source_ids):
+        raise TypeError(
+            "Referenced decision selection pickle aligned ID sets are invalid."
+        )
+    if (aligned_target_ids and len(aligned_target_ids) != aligned_target_count) or (
+        not aligned_target_ids and aligned_target_count > covered
+    ):
+        raise ValueError(
+            "Referenced decision selection pickle aligned target IDs are inconsistent."
+        )
+    selected_targets = values["_selected_targets"]
+    if (
+        not isinstance(selected_targets, tuple)
+        or any(type(position) is not int for position in selected_targets)
+        or tuple(sorted(set(selected_targets))) != selected_targets
+    ):
+        raise ValueError(
+            "Referenced decision selection pickle selected targets are invalid."
+        )
+
+    mapped_covered = values["_mapped_covered"]
+    mapped_target_count = values["_mapped_target_count"]
+    if mapping_mode == "aligned":
+        if len(aligned_source_ids) != covered:
+            raise ValueError(
+                "Aligned decision selection pickle lineage coverage is invalid."
+            )
+        if (
+            any(
+                values[name] is not None
+                for name in (
+                    "_source_positions",
+                    "_target_ids",
+                    "_target_source_positions",
+                )
+            )
+            or selected_targets
+        ):
+            raise ValueError("Aligned decision selection pickle contains mapped state.")
+        if mapped_covered != -1 or mapped_target_count != -1:
+            raise ValueError(
+                "Aligned decision selection pickle mapped counts are invalid."
+            )
+    else:
+        source_positions = values["_source_positions"]
+        target_ids = values["_target_ids"]
+        target_source_positions = values["_target_source_positions"]
+        if (
+            not isinstance(source_positions, dict)
+            or not isinstance(target_ids, list)
+            or not isinstance(target_source_positions, list)
+            or type(mapped_covered) is not int
+            or mapped_covered != covered
+            or type(mapped_target_count) is not int
+            or mapped_target_count < 0
+            or len(target_ids) != mapped_target_count
+            or len(target_source_positions) != mapped_target_count
+            or len(set(target_ids)) != len(target_ids)
+            or any(
+                not isinstance(sample_id, str) or not sample_id
+                for sample_id in target_ids
+            )
+            or any(
+                not isinstance(sample_id, str)
+                or not sample_id
+                or type(position) is not int
+                or position < 0
+                or position >= covered
+                for sample_id, position in source_positions.items()
+            )
+            or len(set(source_positions.values())) != len(source_positions)
+            or len(source_positions) != covered
+            or any(
+                position is not None
+                and (type(position) is not int or position < 0 or position >= covered)
+                for position in target_source_positions
+            )
+            or any(
+                position != source_positions.get(sample_id)
+                for sample_id, position in zip(
+                    target_ids,
+                    target_source_positions,
+                    strict=True,
+                )
+            )
+        ):
+            raise ValueError(
+                "Mapped decision selection pickle arrays are inconsistent."
+            )
+        if any(
+            position < 0 or position >= mapped_target_count
+            for position in selected_targets
+        ):
+            raise ValueError(
+                "Mapped decision selection pickle selected targets are invalid."
+            )
+        source_values = tuple(source_positions.values())
+        if covered and (min(source_values) != 0 or max(source_values) != covered - 1):
+            raise ValueError(
+                "Mapped decision selection pickle source positions are not dense."
+            )
+        if aligned_target_ids or aligned_source_ids:
+            raise ValueError("Mapped decision selection pickle contains aligned state.")
+
+    fixed_target_count = values["_fixed_target_count"]
+    if fixed_target_count is not None and (
+        type(fixed_target_count) is not int or fixed_target_count < 0
+    ):
+        raise ValueError(
+            "Referenced decision selection pickle fixed target count is invalid."
+        )
+    follow = values["_follow"]
+    if follow:
+        if fixed_target_count is not None:
+            raise ValueError(
+                "Growing decision selection pickle cannot have a fixed count."
+            )
+    else:
+        expected_count = (
+            mapped_target_count
+            if mapping_mode == "mapped"
+            else values["_aligned_target_count"]
+        )
+        if fixed_target_count != expected_count:
+            raise ValueError(
+                "Fixed decision selection pickle target count is inconsistent."
+            )
+    if type(values["_loaded"]) is not bool or type(values["_closed"]) is not bool:
+        raise TypeError(
+            "Referenced decision selection pickle lifecycle flags must be boolean."
+        )
+
+
+def _finite_number(value: int | float) -> bool:
+    try:
+        return math.isfinite(value)
+    except (OverflowError, TypeError):
+        return False
+
+
+def _valid_id_set(value: object) -> TypeGuard[set[str]]:
+    return isinstance(value, set) and all(
+        isinstance(item, str) and bool(item) for item in value
+    )
+
+
 class _ReferencedDecisionSelection:
     """Decision membership joined onto a target universe by stable sample ID."""
 
@@ -342,6 +724,60 @@ class _ReferencedDecisionSelection:
             raise FileNotFoundError(
                 f"No decision prefix is published for filter {rule.name!r}."
             )
+
+    def __getstate__(self) -> dict[str, object]:
+        """Serialize durable selection state without process-local resources."""
+
+        self._reset_after_fork()
+        return {
+            field: getattr(self, field) for field in _REFERENCED_SELECTION_STATE_FIELDS
+        }
+
+    def __setstate__(self, state: object) -> None:
+        """Restore current state and migrate the pre-fixed-count state shape."""
+
+        if not isinstance(state, Mapping):
+            raise TypeError("Invalid referenced decision selection pickle state.")
+        values = dict(state)
+        allowed = (
+            _REFERENCED_SELECTION_STATE_FIELDS
+            | _REFERENCED_SELECTION_TRANSIENT_STATE_FIELDS
+        )
+        unexpected = set(values) - allowed
+        if unexpected:
+            raise TypeError("Invalid referenced decision selection pickle state.")
+        missing = set(_REFERENCED_SELECTION_STATE_FIELDS) - set(values)
+        missing.discard("_fixed_target_count")
+        if missing:
+            raise TypeError("Invalid referenced decision selection pickle state.")
+        values = _migrate_referenced_selection_pickle_state(values)
+
+        follow = values["_follow"]
+        if type(follow) is not bool:
+            raise TypeError(
+                "Referenced decision selection pickle follow must be boolean."
+            )
+        fixed_target_count = values["_fixed_target_count"]
+        if fixed_target_count is not None and (
+            type(fixed_target_count) is not int or fixed_target_count < 0
+        ):
+            raise TypeError(
+                "Referenced decision selection pickle target count must be "
+                "a non-negative integer or None."
+            )
+        if not follow and fixed_target_count is None:
+            raise TypeError(
+                "Fixed referenced decision selection pickle state must include "
+                "a target count."
+            )
+        _validate_referenced_selection_pickle_state(values)
+
+        for field in _REFERENCED_SELECTION_STATE_FIELDS:
+            setattr(self, field, values[field])
+        self._catalog = None
+        self._catalog_signature = None
+        self._pid = os.getpid()
+        self._lock = Lock()
 
     @property
     def universe(self) -> DatasetUniverse:
@@ -648,10 +1084,9 @@ class _ReferencedDecisionSelection:
             return current
         fixed = self._fixed_target_count
         if fixed is None:
-            # The constructor records this before exposing the selection.  Keep
-            # this fallback for deserialized/legacy instances.
-            self._fixed_target_count = current
-            return current
+            raise RuntimeError(
+                "fixed decision target count is missing from the restored selection."
+            )
         if current != fixed:
             raise ValueError(
                 "fixed decision target universe changed after mapping was opened."

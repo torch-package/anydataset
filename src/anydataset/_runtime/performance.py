@@ -513,8 +513,6 @@ class PipelineWorkerStats:
                 self.processed_samples,
                 elapsed,
             ),
-            # Compatibility with the original filter worker summary.
-            "samples_per_second": rate(self.processed_samples, elapsed),
         }
         if self.device is not None:
             fields["device"] = self.device
