@@ -11,8 +11,9 @@ from __future__ import annotations
 import json
 import os
 import threading
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
+from itertools import islice
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
@@ -248,17 +249,18 @@ class ManifestCostSource:
         self.manifest.put(sample_id, cost)
         return cost
 
-    def prefetch(self, index: int, sample_count: int) -> int:
-        """Submit a bounded suffix of future indexes to a rank-local producer."""
+    def prefetch_indexes(self, indexes: Iterable[int]) -> int:
+        """Submit a bounded suffix in the planner's actual index order."""
 
         if self._prefetch_submit is None or self.prefetch_window == 0:
             return 0
-        index = _non_negative_int(index, "index")
-        sample_count = _non_negative_int(sample_count, "sample_count")
         accepted = 0
-        stop = min(sample_count, index + 1 + self.prefetch_window)
-        for future in range(index + 1, stop):
-            if self.manifest.lookup(self.sample_id(future)) is None and self._prefetch_submit(future):
+        for index in islice(indexes, self.prefetch_window):
+            resolved = _non_negative_int(index, "index")
+            if (
+                self.manifest.lookup(self.sample_id(resolved)) is None
+                and self._prefetch_submit(resolved)
+            ):
                 accepted += 1
         return accepted
 

@@ -49,3 +49,17 @@ def test_manifest_cost_source_computes_once_and_planner_can_use_index(tmp_path: 
     assert source.cost_for(2, 999) == 10
     assert calls == [5]
 
+
+def test_manifest_prefetch_uses_actual_planner_indexes(tmp_path: Path) -> None:
+    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
+    submitted: list[int] = []
+    source = ManifestCostSource(
+        manifest,
+        lambda row: row,
+        lambda index: f"sample-{index}",
+        prefetch=lambda index: submitted.append(index) or True,
+        prefetch_window=2,
+    )
+
+    assert source.prefetch_indexes(iter([8, 3, 5, 1])) == 2
+    assert submitted == [8, 3]

@@ -23,6 +23,7 @@ from anydataset.dataset.batching import (
     _CallableCosts,
     _Plan,
     _Record,
+    _records,
     _plans,
 )
 from anydataset.dataset._ddp import plan_counts, synchronized_plans
@@ -262,6 +263,31 @@ def test_cost_does_not_parse_sample() -> None:
     assert measured == [4, 1, 3, 2]
     assert parsed == [4, 3, 1, 2]
     assert batches == [[40, 30], [10, 20]]
+
+
+def test_indexed_cost_prefetch_follows_planner_order_and_stays_bounded() -> None:
+    class Source:
+        prefetch_window = 2
+
+        def __init__(self) -> None:
+            self.prefetched: list[int] = []
+
+        def cost_for(self, index: int, row: int) -> int:
+            del index
+            return row
+
+        def prefetch_indexes(self, indexes) -> int:
+            values = list(indexes)
+            self.prefetched.extend(values)
+            return len(values)
+
+    source = Source()
+    costs = _CallableCosts(_dataset([1, 2, 3, 4, 5]), source)
+
+    records = list(_records(costs, [4, 1, 3, 0, 2], planning_window=2))
+
+    assert [record.index for record in records] == [4, 1, 3, 0, 2]
+    assert source.prefetched == [3, 0, 2]
 
 
 def test_each_loader_cycle_refreshes_growing_dataset_and_callable_costs() -> None:

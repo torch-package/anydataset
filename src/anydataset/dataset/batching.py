@@ -5,10 +5,11 @@ from __future__ import annotations
 import operator
 import warnings
 from bisect import bisect_left
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from math import isfinite
+from itertools import islice
 from typing import Any, Literal, Optional, Protocol, cast, overload, runtime_checkable
 
 from torch.utils.data import Dataset, Sampler
@@ -77,6 +78,23 @@ class _CallableCosts(Sequence[int]):
     def __len__(self) -> int:
         return self._sample_count
 
+    @property
+    def prefetch_window(self) -> int:
+        """Return the optional source-owned lookahead distance."""
+
+        value = getattr(self.cost_fn, "prefetch_window", 0)
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise TypeError("indexed cost source prefetch_window must be non-negative.")
+        return value
+
+    def prefetch_indexes(self, indexes: Iterable[int]) -> int:
+        """Submit actual planner-order indexes to an indexed cost source."""
+
+        prefetch = getattr(self.cost_fn, "prefetch_indexes", None)
+        if not callable(prefetch):
+            return 0
+        return operator.index(prefetch(indexes))
+
     @overload
     def __getitem__(self, index: int) -> int: ...
 
@@ -105,10 +123,6 @@ class _CallableCosts(Sequence[int]):
                 self._cache.popitem(last=False)
         else:
             self._cache.move_to_end(resolved)
-        if isinstance(self.cost_fn, _IndexedCostSource):
-            prefetch = getattr(self.cost_fn, "prefetch", None)
-            if callable(prefetch):
-                prefetch(resolved, len(self))
         return cached
 
     def materialize(self) -> tuple[int, ...]:
@@ -333,7 +347,11 @@ class _BatchSampler(Sampler[list[int]]):
                 indexes,
                 self.locality_window,
             ):
-                records = (_record(costs, index) for index in local_indexes)
+                records = _records(
+                    costs,
+                    local_indexes,
+                    planning_window=self.planning_window,
+                )
                 yield from _plans(
                     records,
                     max_batch_memory=self.max_batch_memory,
@@ -409,6 +427,39 @@ class _BatchSampler(Sampler[list[int]]):
                 f"rank={rank_id} world_size={num_replicas} "
                 f"dataset_length={len(self.dataset)}"
             )
+
+
+def _records(
+    costs: _Costs,
+    indexes: Iterable[int],
+    *,
+    planning_window: int,
+) -> Iterator[_Record]:
+    if not isinstance(costs, _CallableCosts) or costs.prefetch_window == 0:
+        yield from (_record(costs, index) for index in indexes)
+        return
+
+    # Keep the producer strictly ahead of the planner's pending window. The
+    # indexes are already in the rank-local shuffled order, so this avoids
+    # guessing from raw dataset indexes and prevents overlapping windows from
+    # multiplying background work.
+    source = iter(indexes)
+    buffered: deque[int] = deque(
+        islice(source, planning_window + costs.prefetch_window)
+    )
+    if len(buffered) > planning_window:
+        costs.prefetch_indexes(islice(buffered, planning_window, None))
+    while buffered:
+        index = buffered.popleft()
+        try:
+            future = next(source)
+        except StopIteration:
+            pass
+        else:
+            buffered.append(future)
+            if len(buffered) > planning_window:
+                costs.prefetch_indexes((future,))
+        yield _record(costs, index)
 
 
 class _DataLoader(TorchDataLoader):
