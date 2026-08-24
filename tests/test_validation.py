@@ -3,7 +3,11 @@ from __future__ import annotations
 import unittest
 
 from anydataset._runtime.devices import resolve_devices
-from anydataset._validation import optional_positive_float
+from anydataset._validation import (
+    non_negative_float,
+    optional_non_negative_float,
+    optional_positive_float,
+)
 
 
 class ValidationTest(unittest.TestCase):
@@ -26,6 +30,16 @@ class ValidationTest(unittest.TestCase):
             optional_positive_float("timeout", 10**400)
         with self.assertRaisesRegex(ValueError, "must be positive"):
             optional_positive_float("timeout", -(10**400))
+
+    def test_optional_non_negative_float_rejects_invalid_values(self):
+        for value in (float("nan"), float("inf"), float("-inf"), 10**400):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(ValueError, "must be finite"):
+                    optional_non_negative_float("timeout", value)
+        with self.assertRaisesRegex(ValueError, "must be non-negative"):
+            non_negative_float("timeout", -1)
+        with self.assertRaisesRegex(TypeError, "must be a number"):
+            non_negative_float("timeout", True)
 
 
 if __name__ == "__main__":

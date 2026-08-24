@@ -352,6 +352,35 @@ def test_fixed_and_live_selection_batch_identity_remaps_once() -> None:
     assert dataset.scalar_identity_calls == 0
 
 
+@pytest.mark.parametrize(
+    ("timeout", "poll_interval", "message"),
+    (
+        (float("nan"), 0.1, "timeout.*finite"),
+        (True, 0.1, "timeout.*number"),
+        (-1, 0.1, "timeout.*non-negative"),
+        (None, float("inf"), "poll_interval.*finite"),
+        (None, False, "poll_interval.*number"),
+        (None, 0, "poll_interval.*positive"),
+    ),
+)
+def test_live_selection_rejects_invalid_wait_options(
+    timeout: float | None,
+    poll_interval: float,
+    message: str,
+) -> None:
+    universe = DatasetUniverse(_Dataset((10,), ("a",)))
+    selected = DecisionSet(universe, (True,)).select(True)
+
+    with pytest.raises((TypeError, ValueError), match=message):
+        _LiveSelectionView(
+            universe,
+            (selected,),
+            resources=(universe, selected),
+            timeout=timeout,
+            poll_interval=poll_interval,
+        )
+
+
 def test_universe_context_exit_and_close_share_one_ownership_claim() -> None:
     dataset = _ContextDataset((10,), ("a",))
     universe = DatasetUniverse(dataset)

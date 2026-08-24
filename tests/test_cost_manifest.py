@@ -36,7 +36,9 @@ def test_manifest_context_is_a_cache_namespace(tmp_path: Path) -> None:
         CostManifest(path, CostContext("v2"), rank=0)
 
 
-def test_manifest_cost_source_computes_once_and_planner_can_use_index(tmp_path: Path) -> None:
+def test_manifest_cost_source_computes_once_and_planner_can_use_index(
+    tmp_path: Path,
+) -> None:
     manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
     calls: list[int] = []
     source = ManifestCostSource(

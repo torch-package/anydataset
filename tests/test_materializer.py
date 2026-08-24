@@ -2817,10 +2817,13 @@ class ViewMaterializerTest(unittest.TestCase):
             fragments.mkdir(parents=True)
             (fragments / "resume.json").write_text("{}", encoding="utf-8")
 
-            with mock.patch(
-                "anydataset.store.materialize.resume.read_json",
-                side_effect=PermissionError("resume metadata is unreadable"),
-            ), self.assertRaisesRegex(PermissionError, "unreadable"):
+            with (
+                mock.patch(
+                    "anydataset.store.materialize.resume.read_json",
+                    side_effect=PermissionError("resume metadata is unreadable"),
+                ),
+                self.assertRaisesRegex(PermissionError, "unreadable"),
+            ):
                 prepare_materializer_resume_dir(target, {"schema_version": 8})
 
             self.assertTrue(fragments.is_dir())

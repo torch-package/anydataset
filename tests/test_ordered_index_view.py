@@ -328,6 +328,32 @@ def test_select_sample_ids_timeout_names_every_still_missing_id() -> None:
     assert "'missing-z', 'missing-a'" in str(raised.value)
 
 
+@pytest.mark.parametrize(
+    ("timeout", "poll_interval", "message"),
+    (
+        (float("nan"), 0.1, "timeout.*finite"),
+        (True, 0.1, "timeout.*number"),
+        (-1, 0.1, "timeout.*non-negative"),
+        (None, float("inf"), "poll_interval.*finite"),
+        (None, False, "poll_interval.*number"),
+        (None, 0, "poll_interval.*positive"),
+    ),
+)
+def test_select_sample_ids_rejects_invalid_follow_options(
+    timeout: float | None,
+    poll_interval: float,
+    message: str,
+) -> None:
+    with pytest.raises((TypeError, ValueError), match=message):
+        select_sample_ids(
+            _LiveDataset(("sample-0",)),
+            ("missing",),
+            follow=True,
+            timeout=timeout,
+            poll_interval=poll_interval,
+        )
+
+
 def test_select_sample_ids_follow_requires_live_reader_contract() -> None:
     with pytest.raises(TypeError, match="live dataset with sealed and wait_until"):
         select_sample_ids(_Dataset(range(3)), ("sample-1",), follow=True)

@@ -19,6 +19,7 @@ from threading import Lock
 from types import TracebackType
 from typing import Any, Protocol, cast, runtime_checkable
 
+from .._validation import optional_non_negative_float, positive_float
 from ..types.item import Sample
 from ._segment import GrowingSegmentPartitioned, SegmentPartitioned
 from ._identity import IndexIdentity, SampleIdentity, resolve_sample_ids
@@ -875,10 +876,8 @@ class _LiveSelectionView(LiveMapStyleABC):
                 raise TypeError("selections must implement the Selection protocol.")
             if selection.universe is not universe:
                 raise ValueError("every selection must belong to the view universe.")
-        if timeout is not None and timeout < 0:
-            raise ValueError("timeout must be non-negative or None.")
-        if poll_interval <= 0:
-            raise ValueError("poll_interval must be positive.")
+        timeout = optional_non_negative_float("timeout", timeout)
+        poll_interval = positive_float("poll_interval", poll_interval)
         self._universe = universe
         self._selections = resolved
         self._resources = tuple(resources)
@@ -950,8 +949,14 @@ class _LiveSelectionView(LiveMapStyleABC):
         self._universe = universe
         self._selections = selections
         self._resources = resources
-        self._timeout = state["timeout"]
-        self._poll_interval = state["poll_interval"]
+        self._timeout = optional_non_negative_float(
+            "timeout",
+            state["timeout"],
+        )
+        self._poll_interval = positive_float(
+            "poll_interval",
+            state["poll_interval"],
+        )
         self._covered = covered
         self._indices = list(indices)
         self._sealed = sealed
@@ -970,6 +975,8 @@ class _LiveSelectionView(LiveMapStyleABC):
     ) -> _LiveSelectionView:
         """Project one live selection onto an aligned one-to-one target."""
 
+        timeout = optional_non_negative_float("timeout", timeout)
+        poll_interval = positive_float("poll_interval", poll_interval)
         selected = live_selection(source)
         if selected is None:
             if not isinstance(source, Selection):
@@ -1121,8 +1128,7 @@ class _LiveSelectionView(LiveMapStyleABC):
             raise TypeError("count must be an integer.")
         if count < 0:
             raise ValueError("count must be non-negative.")
-        if timeout is not None and timeout < 0:
-            raise ValueError("timeout must be non-negative or None.")
+        timeout = optional_non_negative_float("timeout", timeout)
         deadline = None if timeout is None else time.monotonic() + timeout
         while True:
             self._ensure_open()
@@ -1366,6 +1372,7 @@ class _AppendOnlyProjectedSelection:
             raise TypeError("source must implement the Selection protocol.")
         if not isinstance(universe, DatasetUniverse):
             raise TypeError("universe must be a DatasetUniverse.")
+        poll_interval = positive_float("poll_interval", poll_interval)
         self.source = source
         self._universe = universe
         self._poll_interval = poll_interval
@@ -1418,7 +1425,10 @@ class _AppendOnlyProjectedSelection:
             )
         self.source = source
         self._universe = universe
-        self._poll_interval = state["poll_interval"]
+        self._poll_interval = positive_float(
+            "poll_interval",
+            state["poll_interval"],
+        )
         self._validated = validated
         self._resolved = resolved
         self._indices = list(indices)

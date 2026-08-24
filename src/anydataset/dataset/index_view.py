@@ -7,6 +7,7 @@ from typing import Any, Callable, cast
 
 from torch.utils.data import Dataset
 
+from .._validation import optional_non_negative_float, positive_float
 from ..types.item import Sample
 from ._identity import SampleIdentity, resolve_sample_ids
 from ._selection import selected_index_groups
@@ -179,7 +180,11 @@ def select_sample_ids(
 
     _validate_sample_id_dataset(dataset)
     requested = _requested_sample_ids(sample_ids)
-    _validate_follow_options(follow, timeout, poll_interval)
+    timeout, poll_interval = _validate_follow_options(
+        follow,
+        timeout,
+        poll_interval,
+    )
     if not requested:
         return OrderedIndexView(dataset, ())
     positions: dict[str, int] = {}
@@ -341,13 +346,12 @@ def _validate_follow_options(
     follow: bool,
     timeout: float | None,
     poll_interval: float,
-) -> None:
+) -> tuple[float | None, float]:
     if type(follow) is not bool:
         raise TypeError("follow must be a boolean.")
-    if timeout is not None and timeout < 0:
-        raise ValueError("timeout must be non-negative or None.")
-    if poll_interval <= 0:
-        raise ValueError("poll_interval must be positive.")
+    normalized_timeout = optional_non_negative_float("timeout", timeout)
+    normalized_poll_interval = positive_float("poll_interval", poll_interval)
+    return normalized_timeout, normalized_poll_interval
 
 
 def _indices(values: Sequence[int], length: int) -> tuple[int, ...]:

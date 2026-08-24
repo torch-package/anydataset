@@ -157,6 +157,19 @@ def _reader_selection_factory() -> SelectionView:
     return SelectionView(universe, (selected,))
 
 
+def _serial_materialization_options(
+    **overrides: Any,
+) -> ViewMaterializationOptions:
+    """Use in tests that do not exercise worker parallelism."""
+
+    return ViewMaterializationOptions(
+        fragment_samples=1,
+        num_workers=0,
+        write_workers=0,
+        **overrides,
+    )
+
+
 def _binding(
     tmp_path: Path,
     *,
@@ -300,7 +313,7 @@ def test_read_binding_can_ignore_named_identity_mismatch_and_reuse_catalog_hash(
 ) -> None:
     write = _reader_binding(tmp_path, access=MaterializedViewAccess.WRITE)
     status = write.produce(
-        ViewMaterializationOptions(fragment_samples=1, write_workers=0),
+        _serial_materialization_options(),
         max_new_samples=1,
     )
     assert status.completed_samples == 1
@@ -331,7 +344,7 @@ def test_read_binding_reports_all_mismatches_and_can_ignore_multiple_keys(
 ) -> None:
     write = _reader_binding(tmp_path, access=MaterializedViewAccess.WRITE)
     write.produce(
-        ViewMaterializationOptions(fragment_samples=1, write_workers=0),
+        _serial_materialization_options(),
         max_new_samples=1,
     )
     strict = replace(
@@ -394,7 +407,7 @@ def test_compatible_live_reader_waits_for_observed_identity(
         assert dataset.universe_id() is None
 
         write.produce(
-            ViewMaterializationOptions(fragment_samples=1, write_workers=0),
+            _serial_materialization_options(),
             max_new_samples=1,
         )
 
@@ -414,7 +427,7 @@ def test_output_contract_identity_remains_strict(
 ) -> None:
     write = _reader_binding(tmp_path, access=MaterializedViewAccess.WRITE)
     write.produce(
-        ViewMaterializationOptions(fragment_samples=1, write_workers=0),
+        _serial_materialization_options(),
         max_new_samples=1,
     )
     schema = cast(
@@ -447,7 +460,7 @@ def test_segment_store_identity_error_reports_expected_and_observed_fields(
 ) -> None:
     write = _reader_binding(tmp_path, access=MaterializedViewAccess.WRITE)
     write.produce(
-        ViewMaterializationOptions(fragment_samples=1, write_workers=0),
+        _serial_materialization_options(),
         max_new_samples=1,
     )
     root = Path(write.output_dir)
@@ -475,7 +488,7 @@ def test_compatible_reader_pickle_preserves_observed_identity_anchor(
 ) -> None:
     write = _reader_binding(tmp_path, access=MaterializedViewAccess.WRITE)
     write.produce(
-        ViewMaterializationOptions(fragment_samples=1, write_workers=0),
+        _serial_materialization_options(),
         max_new_samples=1,
     )
     compatible = replace(
@@ -511,7 +524,7 @@ def test_segment_reader_pickle_migrates_legacy_strict_state(
 ) -> None:
     write = _reader_binding(tmp_path, access=MaterializedViewAccess.WRITE)
     write.produce(
-        ViewMaterializationOptions(fragment_samples=1, write_workers=0),
+        _serial_materialization_options(),
         max_new_samples=1,
     )
     dataset = _reader_binding(
@@ -537,7 +550,7 @@ def test_segment_reader_rejects_compatibility_pickle_without_observed_identity(
 ) -> None:
     write = _reader_binding(tmp_path, access=MaterializedViewAccess.WRITE)
     write.produce(
-        ViewMaterializationOptions(fragment_samples=1, write_workers=0),
+        _serial_materialization_options(),
         max_new_samples=1,
     )
     dataset = replace(
@@ -582,7 +595,7 @@ def test_fixed_reader_maps_bound_pipeline_without_opening_source(
         input_id=input_id,
         max_new_samples=2,
     )
-    produced = decisions.produce(device="cpu", write_workers=0)
+    produced = decisions.produce(device="cpu", num_workers=0, write_workers=0)
     assert produced.completed_samples == produced.total_samples == 2
     selection = (
         FilterPipeline()
@@ -633,7 +646,7 @@ def test_fixed_reader_requires_stable_decision_source_without_opening_factory(
         dataset_factory=source,
         input_id=input_id,
         max_new_samples=2,
-    ).produce(device="cpu", write_workers=0)
+    ).produce(device="cpu", num_workers=0, write_workers=0)
     assert produced.completed_samples == produced.total_samples == 2
     source_calls = 0
     selection = (
@@ -694,7 +707,7 @@ def _open_real_reader(tmp_path: Path, kind: str) -> tuple[Path, MapStyleABC]:
     else:
         write = _reader_binding(tmp_path, access=MaterializedViewAccess.WRITE)
         status = write.produce(
-            ViewMaterializationOptions(fragment_samples=1, write_workers=0),
+            _serial_materialization_options(),
             max_new_samples=1,
         )
         assert status.completed_samples == 1
@@ -1103,7 +1116,7 @@ def test_read_paths_do_not_modify_read_only_store_or_filter_trees(
     monkeypatch.setenv("ANYDATASET_HOME", str(home))
     write = _reader_binding(tmp_path, access=MaterializedViewAccess.WRITE)
     produced = write.produce(
-        ViewMaterializationOptions(fragment_samples=1, write_workers=0),
+        _serial_materialization_options(),
         max_new_samples=2,
     )
     assert produced.completed_samples == 2
@@ -1126,7 +1139,7 @@ def test_read_paths_do_not_modify_read_only_store_or_filter_trees(
             dataset_factory=source,
             input_id=input_id,
             max_new_samples=1,
-        ).produce(device="cpu", write_workers=0)
+        ).produce(device="cpu", num_workers=0, write_workers=0)
         assert decision.completed_samples == 1
         selection = (
             FilterPipeline()
@@ -1175,7 +1188,7 @@ def test_fixed_reader_reuses_decisions_produced_from_live_sibling(
     monkeypatch.setenv("ANYDATASET_HOME", str(tmp_path / "home"))
     write = _reader_binding(tmp_path, access=MaterializedViewAccess.WRITE)
     status = write.produce(
-        ViewMaterializationOptions(fragment_samples=1, write_workers=0),
+        _serial_materialization_options(),
         max_new_samples=1,
     )
     assert status.completed_samples == 1
@@ -1193,7 +1206,7 @@ def test_fixed_reader_reuses_decisions_produced_from_live_sibling(
         lambda: lambda _sample: "accept",
     ).bind(dataset_factory=source, max_new_samples=1)
 
-    produced = decisions.produce(device="cpu", write_workers=0)
+    produced = decisions.produce(device="cpu", num_workers=0, write_workers=0)
     assert produced.completed_samples == produced.total_samples == 1
 
     reader_kind = "fixed"
@@ -1241,7 +1254,7 @@ def test_provider_failure_releases_write_lease(tmp_path: Path) -> None:
 
     with pytest.raises(RuntimeError, match="reader provider failed"):
         binding.produce(
-            ViewMaterializationOptions(fragment_samples=1, write_workers=0),
+            _serial_materialization_options(),
             max_new_samples=1,
         )
 
@@ -1255,7 +1268,7 @@ def test_write_binding_starts_background_producer(tmp_path: Path) -> None:
     )
 
     handle = binding.start(
-        ViewMaterializationOptions(fragment_samples=1, write_workers=0),
+        _serial_materialization_options(),
         max_new_samples=1,
     )
     try:

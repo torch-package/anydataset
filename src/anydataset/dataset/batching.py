@@ -68,7 +68,9 @@ class CostBatching:
 
 
 class _CallableCosts(Sequence[int]):
-    def __init__(self, dataset: _BatchDataset, cost_fn: _CostFn | _IndexedCostSource) -> None:
+    def __init__(
+        self, dataset: _BatchDataset, cost_fn: _CostFn | _IndexedCostSource
+    ) -> None:
         self.dataset = dataset
         self.cost_fn = cost_fn
         self._sample_count = len(dataset)
@@ -128,10 +130,7 @@ class _CallableCosts(Sequence[int]):
     def materialize(self) -> tuple[int, ...]:
         if self._materialized is not None:
             return self._materialized
-        materialized = tuple(
-            self._compute(index)
-            for index in range(len(self))
-        )
+        materialized = tuple(self._compute(index) for index in range(len(self)))
         self._cache.clear()
         self._materialized = materialized
         return materialized
@@ -148,8 +147,7 @@ class _CallableCosts(Sequence[int]):
             return
         if self._materialized is not None:
             suffix = tuple(
-                self._compute(index)
-                for index in range(self._sample_count, current)
+                self._compute(index) for index in range(self._sample_count, current)
             )
             self._materialized += suffix
         self._sample_count = current

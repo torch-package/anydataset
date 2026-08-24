@@ -48,7 +48,9 @@ class CostContext:
             or not value
             for key, value in normalized.items()
         ):
-            raise TypeError("cost context metadata must map non-empty strings to strings.")
+            raise TypeError(
+                "cost context metadata must map non-empty strings to strings."
+            )
         object.__setattr__(self, "metadata", normalized)
 
     def to_dict(self) -> dict[str, object]:
@@ -159,9 +161,13 @@ class CostManifest:
             try:
                 actual = json.loads(self._metadata_path.read_text(encoding="utf-8"))
             except json.JSONDecodeError as error:
-                raise ValueError(f"invalid cost manifest metadata: {self._metadata_path}") from error
+                raise ValueError(
+                    f"invalid cost manifest metadata: {self._metadata_path}"
+                ) from error
             if not isinstance(actual, Mapping):
-                raise ValueError(f"invalid cost manifest metadata: {self._metadata_path}")
+                raise ValueError(
+                    f"invalid cost manifest metadata: {self._metadata_path}"
+                )
             if actual != expected:
                 raise CostManifestMismatch(
                     "cost manifest context does not match: "
@@ -189,7 +195,9 @@ class CostManifest:
                     f"invalid cost manifest row: {shard}:{line_number}"
                 ) from error
             if not isinstance(row, Mapping):
-                raise TypeError(f"cost manifest row must be an object: {shard}:{line_number}")
+                raise TypeError(
+                    f"cost manifest row must be an object: {shard}:{line_number}"
+                )
             sample_id = _nonempty_string(row.get("sample_id"), "sample_id")
             cost = _positive_int(row.get("cost"), "cost")
             existing = self._records.get(sample_id)
@@ -257,10 +265,9 @@ class ManifestCostSource:
         accepted = 0
         for index in islice(indexes, self.prefetch_window):
             resolved = _non_negative_int(index, "index")
-            if (
-                self.manifest.lookup(self.sample_id(resolved)) is None
-                and self._prefetch_submit(resolved)
-            ):
+            if self.manifest.lookup(
+                self.sample_id(resolved)
+            ) is None and self._prefetch_submit(resolved):
                 accepted += 1
         return accepted
 

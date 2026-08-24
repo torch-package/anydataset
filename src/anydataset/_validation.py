@@ -49,6 +49,29 @@ def optional_positive_float(name: str, value: float | None) -> float | None:
     return positive_float(name, value)
 
 
+def non_negative_float(name: str, value: float) -> float:
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        raise TypeError(f"{name} must be a number.")
+    try:
+        result = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"{name} must be finite.") from exc
+    if not isfinite(result):
+        raise ValueError(f"{name} must be finite.")
+    if result < 0:
+        raise ValueError(f"{name} must be non-negative.")
+    return result
+
+
+def optional_non_negative_float(
+    name: str,
+    value: float | None,
+) -> float | None:
+    if value is None:
+        return None
+    return non_negative_float(name, value)
+
+
 def validate_path_segment(name: str, value: str) -> None:
     if not isinstance(value, str):
         raise TypeError(f"{name} must be a string.")

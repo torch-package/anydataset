@@ -38,11 +38,14 @@ class FSD50KPresetTest(unittest.TestCase):
                 suffixes=(".wav",),
                 cache_path=Path(tmpdir) / "anydataset",
             )
-            with mock.patch.dict(
-                "os.environ",
-                {"HF_HOME": hf_home},
-                clear=True,
-            ), mock.patch.dict(sys.modules, {"huggingface_hub": fake_hub}):
+            with (
+                mock.patch.dict(
+                    "os.environ",
+                    {"HF_HOME": hf_home},
+                    clear=True,
+                ),
+                mock.patch.dict(sys.modules, {"huggingface_hub": fake_hub}),
+            ):
                 _download_file(dataset, "clips/dev/example.wav")
 
         self.assertEqual(calls[0]["cache_dir"], os.path.join(hf_home, "hub"))
