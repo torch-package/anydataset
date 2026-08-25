@@ -203,11 +203,11 @@ tabular Parquet，并显式启用 store validation marker。canonical store 默�
 和文件系统语义约束；`None` 使用各操作的默认 requested mode。流程不会仅因选择该策略而
 chmod 既有路径。
 
-这个策略不会接管自定义 source 自行写出的文件。Hugging Face source 的下载 cache 遵循
-Hugging Face 的环境约定：`HF_DATASETS_CACHE` / `HF_HUB_CACHE` 优先，否则分别使用
-`HF_HOME/datasets` / `HF_HOME/hub`；未设置这些变量时交给对应库使用默认值。AnyDataset
-仍只在自己的 cache root 保存 prepare metadata、lock 和 source-owned 转换产物，第三方
-cache 的权限仍由对应第三方库负责。
+Hugging Face `Source.HF` 将 `datasets.load_dataset(cache_dir=...)` 绑定到当前
+`$ANYDATASET_HOME/cache/sources/<spec_id>`，因此完整 source cache、prepare metadata 和
+锁都由同一个物理 `Spec` 目录复用。`HF_DATASETS_CACHE` 仍保留给直接调用 Hugging Face
+的代码；`Source.HF_FILES` 的 Hub 下载仍遵循 `HF_HUB_CACHE`，其次是 `HF_HOME/hub`。
+AnyDataset 不会把不同 `Spec` 的 source 下载混入全局 datasets cache。
 
 ## Cost-aware dataloader
 

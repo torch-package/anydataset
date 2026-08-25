@@ -10,7 +10,7 @@ from anydataset import AnyDataset, IterableAnyDataset, Source, Spec
 
 
 class HuggingFaceDatasetTest(unittest.TestCase):
-    def test_prepare_uses_hf_home_for_dataset_downloads(self):
+    def test_prepare_uses_per_spec_source_cache_for_dataset_downloads(self):
         calls = []
         fake_datasets = types.ModuleType("datasets")
 
@@ -20,13 +20,12 @@ class HuggingFaceDatasetTest(unittest.TestCase):
 
         fake_datasets.load_dataset = load_dataset
         with tempfile.TemporaryDirectory() as tmpdir:
-            hf_home = Path(tmpdir) / "hf_home"
             anydataset_home = Path(tmpdir) / "anydataset"
             with mock.patch.dict(
                 "os.environ",
                 {
                     "ANYDATASET_HOME": str(anydataset_home),
-                    "HF_HOME": str(hf_home),
+                    "HF_HOME": str(Path(tmpdir) / "hf_home"),
                 },
                 clear=True,
             ):
@@ -40,10 +39,12 @@ class HuggingFaceDatasetTest(unittest.TestCase):
                 with mock.patch.dict(sys.modules, {"datasets": fake_datasets}):
                     dataset.prepare()
 
-        self.assertEqual(calls[0][1]["cache_dir"], str(hf_home / "datasets"))
-        self.assertNotIn(str(anydataset_home), calls[0][1].values())
+        self.assertEqual(
+            calls[0][1]["cache_dir"],
+            str(anydataset_home / "cache" / "sources" / dataset.spec.cache_relpath),
+        )
 
-    def test_prepare_prefers_explicit_hf_datasets_cache(self):
+    def test_prepare_ignores_global_hf_datasets_cache(self):
         calls = []
         fake_datasets = types.ModuleType("datasets")
 
@@ -53,13 +54,13 @@ class HuggingFaceDatasetTest(unittest.TestCase):
 
         fake_datasets.load_dataset = load_dataset
         with tempfile.TemporaryDirectory() as tmpdir:
-            hf_home = Path(tmpdir) / "hf_home"
             datasets_cache = Path(tmpdir) / "datasets-cache"
+            anydataset_home = Path(tmpdir) / "anydataset"
             with mock.patch.dict(
                 "os.environ",
                 {
-                    "ANYDATASET_HOME": str(Path(tmpdir) / "anydataset"),
-                    "HF_HOME": str(hf_home),
+                    "ANYDATASET_HOME": str(anydataset_home),
+                    "HF_HOME": str(Path(tmpdir) / "hf_home"),
                     "HF_DATASETS_CACHE": str(datasets_cache),
                 },
                 clear=True,
@@ -70,7 +71,10 @@ class HuggingFaceDatasetTest(unittest.TestCase):
                 with mock.patch.dict(sys.modules, {"datasets": fake_datasets}):
                     dataset.prepare()
 
-        self.assertEqual(calls[0][1]["cache_dir"], str(datasets_cache))
+        self.assertEqual(
+            calls[0][1]["cache_dir"],
+            str(anydataset_home / "cache" / "sources" / dataset.spec.cache_relpath),
+        )
 
     def test_prepare_maps_config_name_to_load_dataset_name(self):
         calls = []
