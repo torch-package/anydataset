@@ -208,6 +208,7 @@ def commit_store_fragments(
     max_shard_samples: int | None = None,
     max_shard_bytes: int | None = None,
     provenance: Mapping[str, str] | None = None,
+    validate_manifests: bool = False,
     progress: CommitProgress | None = None,
 ) -> Path:
     if isinstance(sample_start, bool) or not isinstance(sample_start, int):
@@ -235,6 +236,7 @@ def commit_store_fragments(
             fragments_root,
             dataset_id=dataset_id,
             split=split,
+            validate_manifests=validate_manifests,
             progress=progress,
         )
         if fragments_root.is_dir()
@@ -309,6 +311,7 @@ def commit_fragment_part(
     max_shard_samples: int | None = None,
     max_shard_bytes: int | None = None,
     provenance: Mapping[str, str] | None = None,
+    validate_manifests: bool = False,
     progress: CommitProgress | None = None,
 ) -> Path:
     validate_shard(num_shards, shard_id)
@@ -325,6 +328,7 @@ def commit_fragment_part(
         tuple(Path(path) for path in fragments),
         dataset_id=dataset_id,
         split=split,
+        validate_manifests=validate_manifests,
         progress=progress,
         validate_payloads=True,
     )
@@ -392,23 +396,68 @@ def compact_completed_fragment_indexes(
     dataset_id: str,
     expected: int,
     split: str | None = None,
+    validate_manifests: bool = False,
 ) -> CompactIndexes:
     root = Path(fragments_dir)
     if not root.is_dir():
         return CompactIndexes(expected, array("q"))
     fragment_paths = _fragment_paths(root)
-    entries = tuple(
-        (
-            path.name,
-            _validated_fragment_info(
-                path,
-                dataset_id=dataset_id,
-                split=split,
-            ).indexes,
+    if validate_manifests:
+        entries = tuple(
+            (
+                path.name,
+                _validated_fragment_info(
+                    path,
+                    dataset_id=dataset_id,
+                    split=split,
+                    validate_manifest=True,
+                ).indexes,
+            )
+            for path in fragment_paths
         )
-        for path in fragment_paths
-    )
+    else:
+        # Resume only needs the compact index in fragment.json.  In
+        # particular, do not open store manifests or iterate samples.parquet
+        # here; a full consistency check is an explicit maintenance action.
+        entries = tuple(
+            (
+                path.name,
+                _read_fragment_indexes(
+                    path,
+                    dataset_id=dataset_id,
+                    split=split,
+                ),
+            )
+            for path in fragment_paths
+        )
     return compact_completed_index_entries(entries, expected=expected)
+
+
+def validate_fragment_manifests(
+    fragments_dir: str | Path,
+    *,
+    dataset_id: str,
+    split: str | None = None,
+    progress: CommitProgress | None = None,
+) -> tuple[Path, ...]:
+    """Validate fragment metadata against every row in its sample manifest.
+
+    Normal materialization and resume paths intentionally trust the compact
+    ``fragment.json`` index.  Call this explicit maintenance helper when a
+    full manifest consistency check is required.
+    """
+
+    root = Path(fragments_dir).expanduser()
+    if not root.is_dir():
+        return ()
+    infos = _fragment_infos(
+        root,
+        dataset_id=dataset_id,
+        split=split,
+        progress=progress,
+        validate_manifests=True,
+    )
+    return tuple(info.path for info in infos)
 
 
 def store_fragments(
@@ -418,6 +467,7 @@ def store_fragments(
     split: str | None = None,
     shard_id: int | None = None,
     num_shards: int | None = None,
+    validate_manifests: bool = False,
 ) -> tuple[Path, ...]:
     if (shard_id is None) != (num_shards is None):
         raise ValueError("shard_id and num_shards must be provided together.")
@@ -435,6 +485,7 @@ def store_fragments(
                     root,
                     dataset_id=dataset_id,
                     split=split,
+                    validate_manifests=validate_manifests,
                 )[shard_id::num_shards]
             keyed.append((key, path))
         ordered = tuple(path for _key, path in sorted(keyed, key=lambda item: item[0]))
@@ -445,12 +496,14 @@ def store_fragments(
                 paths,
                 dataset_id=dataset_id,
                 split=split,
+                validate_manifests=validate_manifests,
             )
         )
     return _fragment_roots(
         fragments_dir,
         dataset_id=dataset_id,
         split=split,
+        validate_manifests=validate_manifests,
     )
 
 
@@ -1067,6 +1120,7 @@ def _fragment_roots(
     dataset_id: str,
     split: str | None,
     progress: CommitProgress | None = None,
+    validate_manifests: bool = False,
 ) -> tuple[Path, ...]:
     root = Path(fragments_dir).expanduser()
     if not root.is_dir():
@@ -1077,6 +1131,7 @@ def _fragment_roots(
             root,
             dataset_id=dataset_id,
             split=split,
+            validate_manifests=validate_manifests,
             progress=progress,
         )
     )
@@ -1088,6 +1143,7 @@ def _fragment_infos(
     dataset_id: str,
     split: str | None,
     progress: CommitProgress | None = None,
+    validate_manifests: bool = False,
     validate_payloads: bool = False,
 ) -> tuple[_FragmentInfo, ...]:
     fragments = _fragment_paths(root)
@@ -1096,6 +1152,7 @@ def _fragment_infos(
         fragments,
         dataset_id=dataset_id,
         split=split,
+        validate_manifests=validate_manifests,
         progress=progress,
         validate_payloads=validate_payloads,
     )
@@ -1137,6 +1194,7 @@ def _fragment_infos_from_paths(
     dataset_id: str,
     split: str | None,
     progress: CommitProgress | None = None,
+    validate_manifests: bool = False,
     validate_payloads: bool = False,
 ) -> tuple[_FragmentInfo, ...]:
     infos: list[_FragmentInfo] = []
@@ -1146,6 +1204,7 @@ def _fragment_infos_from_paths(
                 fragment,
                 dataset_id=dataset_id,
                 split=split,
+                validate_manifest=validate_manifests,
                 validate_payloads=validate_payloads,
             )
         )
@@ -1159,12 +1218,14 @@ def _fragment_info_roots(
     dataset_id: str,
     split: str | None,
     progress: CommitProgress | None = None,
+    validate_manifests: bool = False,
     validate_payloads: bool = False,
 ) -> tuple[tuple[_FragmentInfo, ...], tuple[Path, ...]]:
     infos = _fragment_infos_from_paths(
         fragments,
         dataset_id=dataset_id,
         split=split,
+        validate_manifests=validate_manifests,
         progress=progress,
         validate_payloads=validate_payloads,
     )
@@ -1243,13 +1304,12 @@ def _validate_parts(
     return provenance
 
 
-def _read_fragment_info(
+def _read_fragment_indexes(
     path: Path,
     *,
     dataset_id: str,
     split: str | None,
-    validation_id: str,
-) -> _FragmentInfo:
+) -> tuple[int, ...]:
     data = _read_metadata(_fragment_json_path(path), "Fragment")
     if data.get("dataset_id") != dataset_id:
         raise ValueError(f"Fragment {path} dataset_id does not match {dataset_id!r}.")
@@ -1257,20 +1317,36 @@ def _read_fragment_info(
         raise ValueError(f"Fragment {path} split does not match {split!r}.")
     if data.get("fragment_id") != path.name:
         raise ValueError(f"Fragment {path} id does not match its directory name.")
-    indexes = _fragment_sample_indexes(data, path=path)
+    return _fragment_sample_indexes(data, path=path)
+
+
+def _read_fragment_info(
+    path: Path,
+    *,
+    dataset_id: str,
+    split: str | None,
+    validation_id: str,
+    validate_manifest: bool = False,
+) -> _FragmentInfo:
+    indexes = _read_fragment_indexes(
+        path,
+        dataset_id=dataset_id,
+        split=split,
+    )
     manifest = read_store_manifest(path, legacy_policy="reject")
-    if manifest.dataset_id != data.get("dataset_id"):
+    if manifest.dataset_id != dataset_id:
         raise ValueError(
             f"Fragment {path} store manifest dataset_id does not match metadata."
         )
-    if manifest.split != data.get("split"):
+    if manifest.split != split:
         raise ValueError(
             f"Fragment {path} store manifest split does not match metadata."
         )
     if manifest.sample_count != len(indexes):
         raise ValueError(f"Fragment {path} sample indexes do not match its metadata.")
     _validate_manifest_sample_count(path, manifest.sample_count, kind="Fragment")
-    _validate_fragment_sample_manifest(path, indexes)
+    if validate_manifest:
+        _validate_fragment_sample_manifest(path, indexes)
     return _FragmentInfo(
         path=path,
         dataset_id=manifest.dataset_id,
@@ -1286,25 +1362,28 @@ def _validated_fragment_info(
     *,
     dataset_id: str,
     split: str | None,
+    validate_manifest: bool = False,
     validate_payloads: bool = False,
 ) -> _FragmentInfo:
     validation_id = _fragment_validation_id(path)
-    cached = _cached_fragment_info(
-        path,
-        validation_id=validation_id,
-        dataset_id=dataset_id,
-        split=split,
-    )
-    if cached is not None:
-        if _fragment_validation_id(path) != validation_id:
-            raise ValueError(f"Fragment changed while validating: {path}")
-        return cached
+    if not validate_manifest:
+        cached = _cached_fragment_info(
+            path,
+            validation_id=validation_id,
+            dataset_id=dataset_id,
+            split=split,
+        )
+        if cached is not None:
+            if _fragment_validation_id(path) != validation_id:
+                raise ValueError(f"Fragment changed while validating: {path}")
+            return cached
 
     info = _read_fragment_info(
         path,
         dataset_id=dataset_id,
         split=split,
         validation_id=validation_id,
+        validate_manifest=validate_manifest,
     )
     if _fragment_validation_id(path) != validation_id:
         raise ValueError(f"Fragment changed while validating: {path}")
@@ -1488,6 +1567,8 @@ def _validate_manifest_sample_count(path: Path, expected: int, *, kind: str) -> 
 
 
 def _validate_fragment_sample_manifest(path: Path, indexes: tuple[int, ...]) -> None:
+    """Perform the opt-in row-by-row fragment/sample index check."""
+
     samples = iter(read_samples_manifest(path))
     for expected in indexes:
         try:
