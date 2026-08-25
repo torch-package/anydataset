@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import operator
+import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
@@ -26,6 +27,7 @@ from ..types._sample import select as select_sample
 from ..types.item import Modality, Role, View
 from ..resolver import resolve_spec, split_name_and_split
 from ._ddp import broadcast_rank_length, minimum_rank_length
+from .audit import audit_event
 from ._identity import SampleIdentity, resolve_sample_ids
 from ._shuffle import (
     active_shuffle_prefix,
@@ -132,15 +134,34 @@ class _Base(_DatasetOperations, ABC):
         if self._dataset is not None:
             return self._dataset
 
+        started = time.perf_counter_ns()
+        audit_event("prepare_start", dataset=self.spec.id, source=self.spec.source.value)
         source = self.source
-        with use_permissions(self.cache_permissions):
-            from .source.protocol import DirectDatasetSource
+        try:
+            with use_permissions(self.cache_permissions):
+                from .source.protocol import DirectDatasetSource
 
-            if isinstance(source, DirectDatasetSource):
-                self._dataset = source.open(self.spec)
-            else:
-                cache = self.cache_manager.prepare(self.spec)
-                self._dataset = source.prepare(self.spec, cache.cache_path)
+                if isinstance(source, DirectDatasetSource):
+                    self._dataset = source.open(self.spec)
+                else:
+                    cache = self.cache_manager.prepare(self.spec)
+                    self._dataset = source.prepare(self.spec, cache.cache_path)
+        except BaseException as error:
+            audit_event(
+                "prepare_error",
+                dataset=self.spec.id,
+                source=self.spec.source.value,
+                latency_ms=(time.perf_counter_ns() - started) / 1_000_000.0,
+                error_type=type(error).__name__,
+                error=str(error)[:500],
+            )
+            raise
+        audit_event(
+            "prepare_done",
+            dataset=self.spec.id,
+            source=self.spec.source.value,
+            latency_ms=(time.perf_counter_ns() - started) / 1_000_000.0,
+        )
         return self._dataset
 
     @property
@@ -558,7 +579,64 @@ class AnyDataset(_Base, MapStyleABC):
         return len(self.dataset)
 
     def __getitem__(self, index: int) -> Sample:
-        return self.transform_sample(self.parse_fn(self.dataset[index]))
+        started = time.perf_counter_ns()
+        audit_event(
+            "parse_start",
+            dataset=self.spec.id,
+            index=index,
+            global_index=self.global_index(index),
+        )
+        try:
+            raw_started = time.perf_counter_ns()
+            audit_event(
+                "raw_read_start",
+                dataset=self.spec.id,
+                source=self.spec.source.value,
+                index=index,
+                global_index=self.global_index(index),
+            )
+            try:
+                raw = self.dataset[index]
+            except BaseException as error:
+                audit_event(
+                    "raw_read_error",
+                    dataset=self.spec.id,
+                    source=self.spec.source.value,
+                    index=index,
+                    global_index=self.global_index(index),
+                    latency_ms=(time.perf_counter_ns() - raw_started) / 1_000_000.0,
+                    error_type=type(error).__name__,
+                    error=str(error)[:500],
+                )
+                raise
+            audit_event(
+                "raw_read_done",
+                dataset=self.spec.id,
+                source=self.spec.source.value,
+                index=index,
+                global_index=self.global_index(index),
+                latency_ms=(time.perf_counter_ns() - raw_started) / 1_000_000.0,
+            )
+            sample = self.transform_sample(self.parse_fn(raw))
+        except BaseException as error:
+            audit_event(
+                "parse_error",
+                dataset=self.spec.id,
+                index=index,
+                global_index=self.global_index(index),
+                latency_ms=(time.perf_counter_ns() - started) / 1_000_000.0,
+                error_type=type(error).__name__,
+                error=str(error)[:500],
+            )
+            raise
+        audit_event(
+            "parse_done",
+            dataset=self.spec.id,
+            index=index,
+            global_index=self.global_index(index),
+            latency_ms=(time.perf_counter_ns() - started) / 1_000_000.0,
+        )
+        return sample
 
     def sample_id(self, index: int) -> str:
         position = _map_position(index, len(self))

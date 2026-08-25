@@ -1,6 +1,16 @@
 from ._version import __version__
 from .cache import anydataset_home
 from .dataset.abc import AnyDataset, IterableAnyDataset
+from .dataset.audit import (
+    AuditedCollate,
+    AuditedMapDataset,
+    JsonlAuditSink,
+    audit_collate,
+    audit_dataset,
+    audit_directory,
+    audit_enabled,
+    audit_event,
+)
 from .dataset.cost import (
     CostContext,
     CostManifest,
@@ -21,6 +31,8 @@ from .translation import (
 
 __all__ = [
     "AnyDataset",
+    "AuditedCollate",
+    "AuditedMapDataset",
     "CostContext",
     "CostManifest",
     "CostManifestMismatch",
@@ -29,6 +41,7 @@ __all__ = [
     "IterableAnyDataset",
     "Lang",
     "ManifestCostSource",
+    "JsonlAuditSink",
     "MachineTranslation",
     "Preset",
     "Source",
@@ -37,6 +50,11 @@ __all__ = [
     "TranslationSource",
     "__version__",
     "anydataset_home",
+    "audit_collate",
+    "audit_dataset",
+    "audit_directory",
+    "audit_enabled",
+    "audit_event",
     "machine_translation",
     "register_source",
     "remap_lang",

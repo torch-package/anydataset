@@ -13,10 +13,10 @@ from itertools import islice
 from typing import Any, Literal, Optional, Protocol, cast, overload, runtime_checkable
 
 from torch.utils.data import Dataset, Sampler
-from torch.utils.data import DataLoader as TorchDataLoader
 
 from ._ddp import debug_plans_enabled, log_debug_plan, rank, synchronized_plans
 from ._map_style import _BatchDataset
+from .audit import AuditSink, AuditedDataLoader, BatchReporter
 
 
 _CostFn = Callable[[Any], int]
@@ -460,7 +460,7 @@ def _records(
         yield _record(costs, index)
 
 
-class _DataLoader(TorchDataLoader):
+class _DataLoader(AuditedDataLoader):
     """Materialize batches planned from index-level sample costs."""
 
     def __init__(
@@ -485,6 +485,10 @@ class _DataLoader(TorchDataLoader):
         drop_distributed_tail: bool = True,
         plan_observer: Callable[[Sequence[int], Sequence[int], int, int], None]
         | None = None,
+        audit_name: str | None = None,
+        audit_sink: AuditSink | None = None,
+        batch_report: BatchReporter | None = None,
+        wait_recorder: Callable[[object, float], None] | None = None,
         **loader_kwargs: Any,
     ) -> None:
         conflicts = {"batch_sampler", "batch_size", "drop_last"} & loader_kwargs.keys()
@@ -517,6 +521,10 @@ class _DataLoader(TorchDataLoader):
         super().__init__(
             dataset=cast(Dataset[Any], dataset),
             batch_sampler=batch_sampler,
+            audit_name=audit_name,
+            audit_sink=audit_sink,
+            batch_report=batch_report,
+            wait_recorder=wait_recorder,
             **loader_kwargs,
         )
 

@@ -16,6 +16,21 @@ from .cost import (
     ManifestCostSource,
 )
 from .collate import FieldGroup, FieldRef, SchemaBatch, collate_fn
+from .audit import (
+    AuditFields,
+    AuditSink,
+    AuditedCollate,
+    AuditedMapDataset,
+    BatchReporter,
+    JsonlAuditSink,
+    audit_collate,
+    audit_dataset,
+    audit_directory,
+    audit_enabled,
+    audit_event,
+    audit_worker_init,
+    set_audit_step,
+)
 from .composition import AudioWaveformView, NamespacedConcatDataset
 from .index_view import MissingSampleIdsError, OrderedIndexView, select_sample_ids
 from .loading import LoadingPlan
@@ -68,6 +83,19 @@ __all__ = [
     "IncrementalSelection",
     "IndexIdentity",
     "LoadingPlan",
+    "AuditFields",
+    "AuditSink",
+    "AuditedCollate",
+    "AuditedMapDataset",
+    "BatchReporter",
+    "JsonlAuditSink",
+    "audit_collate",
+    "audit_dataset",
+    "audit_directory",
+    "audit_enabled",
+    "audit_event",
+    "audit_worker_init",
+    "set_audit_step",
     "LiveMapStyleABC",
     "MapStyleABC",
     "ManifestCostSource",
