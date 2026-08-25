@@ -14,7 +14,6 @@ from .dataset.audit import (
     audit_flush,
     audit_flush_interval,
     audit_keep_steps,
-    audit_max_events,
 )
 from .dataset.cost import (
     CostContext,
@@ -64,7 +63,6 @@ __all__ = [
     "audit_flush",
     "audit_flush_interval",
     "audit_keep_steps",
-    "audit_max_events",
     "machine_translation",
     "register_source",
     "remap_lang",
