@@ -605,7 +605,7 @@ class DatasetWriterTest(unittest.TestCase):
 
             self.assertIn(str(fragment), str(raised.exception))
 
-    def test_compact_fragment_indexes_rechecks_fragment_on_every_scan(self):
+    def test_compact_fragment_indexes_validates_fragment_index_range(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             fragments = Path(tmpdir) / "fragments"
             fragment = fragments / "batch-000000000000-000000000000-a"
@@ -641,7 +641,7 @@ class DatasetWriterTest(unittest.TestCase):
             write_json(metadata_path, metadata)
             with self.assertRaisesRegex(
                 ValueError,
-                "sample indexes do not match its metadata",
+                "Completed fragment index is outside dataset",
             ):
                 compact_completed_fragment_indexes(
                     fragments,
@@ -649,7 +649,7 @@ class DatasetWriterTest(unittest.TestCase):
                     expected=1,
                 )
 
-    def test_fragment_validation_cache_reuses_only_unchanged_full_validation(self):
+    def test_fragment_validation_certificate_reuses_immutable_fragment(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             fragments = Path(tmpdir) / "fragments"
             fragment = fragments / "batch-000000000000-000000000000-a"
@@ -681,18 +681,56 @@ class DatasetWriterTest(unittest.TestCase):
                     wraps=store_parts._read_fragment_info,
                 ) as read_info,
             ):
-                for run in range(2):
+                commit_store_fragments(
+                    Path(tmpdir) / "output-cold",
+                    fragments,
+                    dataset_id="toy-audio",
+                    expected_sample_count=1,
+                    max_shard_samples=2,
+                )
+                self.assertEqual(validate.call_count, 1)
+                cold_read_count = read_info.call_count
+                self.assertGreater(cold_read_count, 0)
+
+                certificate_path = store_parts._fragment_validation_path(fragment)
+                certificate = read_json(certificate_path)
+                self.assertEqual(certificate["version"], 3)
+                self.assertEqual(
+                    set(certificate),
+                    {
+                        "version",
+                        "fragment_id",
+                        "dataset_id",
+                        "split",
+                        "sample_count",
+                        "minimum",
+                        "maximum",
+                        "provenance",
+                        "index_digest",
+                        "record_id",
+                    },
+                )
+                self.assertEqual(certificate["fragment_id"], fragment.name)
+                self.assertEqual(certificate["sample_count"], 1)
+                self.assertEqual(certificate["minimum"], 0)
+                self.assertEqual(certificate["maximum"], 0)
+
+                with mock.patch.object(
+                    store_parts.Path,
+                    "rglob",
+                    side_effect=AssertionError("warm certificate hit must not scan"),
+                ):
                     commit_store_fragments(
-                        Path(tmpdir) / f"output-{run}",
+                        Path(tmpdir) / "output-warm",
                         fragments,
                         dataset_id="toy-audio",
                         expected_sample_count=1,
                         max_shard_samples=2,
                     )
                 self.assertEqual(validate.call_count, 1)
-                self.assertEqual(read_info.call_count, 1)
+                self.assertEqual(read_info.call_count, cold_read_count)
 
-                store_parts._fragment_validation_path(fragment).write_text(
+                certificate_path.write_text(
                     "not json",
                     encoding="utf-8",
                 )
@@ -705,38 +743,55 @@ class DatasetWriterTest(unittest.TestCase):
                 )
                 self.assertEqual(validate.call_count, 2)
 
-                validation_id = store_parts._fragment_validation_id(fragment)
-                self.assertEqual(
-                    store_parts._fragment_validation_id(fragment),
-                    validation_id,
-                )
-
                 extra = fragment / "extra.bin"
                 extra.write_bytes(b"extra")
                 commit_store_fragments(
-                    Path(tmpdir) / "output-extra-file",
+                    Path(tmpdir) / "output-extra-warm",
                     fragments,
                     dataset_id="toy-audio",
                     expected_sample_count=1,
                     max_shard_samples=2,
                 )
-                self.assertEqual(validate.call_count, 3)
+                self.assertEqual(validate.call_count, 2)
                 extra.unlink()
 
                 view = (Role.DEFAULT, Modality.AUDIO, AudioView.WAVEFORM)
                 entry = next(read_view_manifest(fragment, view))
                 view_shard_path(fragment, view, entry.shard).write_bytes(b"corrupt")
                 with self.assertRaisesRegex(ValueError, "valid tar archive"):
-                    commit_store_fragments(
-                        Path(tmpdir) / "output-corrupt-payload",
-                        fragments,
-                        dataset_id="toy-audio",
-                        expected_sample_count=1,
-                        max_shard_samples=2,
-                    )
+                    store_parts.validate_store_payloads((fragment,))
+                self.assertEqual(validate.call_count, 3)
+
+                replacement = Path(tmpdir) / "replacement"
+                DatasetFragmentWriter(
+                    replacement,
+                    dataset_id="toy-audio",
+                    fragment_id=fragment.name,
+                ).write(
+                    [
+                        (
+                            0,
+                            audio_sample(
+                                waveform=torch.tensor([[2.0]]),
+                                sample_rate=4,
+                            ),
+                        )
+                    ]
+                )
+                fragment.replace(Path(tmpdir) / "retired-fragment")
+                replacement.replace(fragment)
+                self.assertFalse(certificate_path.exists())
+
+                commit_store_fragments(
+                    Path(tmpdir) / "output-replaced",
+                    fragments,
+                    dataset_id="toy-audio",
+                    expected_sample_count=1,
+                    max_shard_samples=2,
+                )
                 self.assertEqual(validate.call_count, 4)
 
-    def test_fragment_validation_cache_rejects_changed_metadata(self):
+    def test_fragment_validation_certificate_strictly_checks_changed_metadata(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             fragments = Path(tmpdir) / "fragments"
             fragment = fragments / "batch-000000000000-000000000000-a"
@@ -779,9 +834,10 @@ class DatasetWriterTest(unittest.TestCase):
                     dataset_id="toy-audio",
                     expected_sample_count=1,
                     max_shard_samples=2,
+                    validate_manifests=True,
                 )
 
-    def test_fragment_validation_cache_survives_default_publication(self):
+    def test_fragment_validation_certificate_survives_default_publication(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
             fragments = root / "fragments"
@@ -816,6 +872,133 @@ class DatasetWriterTest(unittest.TestCase):
                     )
 
             self.assertEqual(validate.call_count, 1)
+
+    def test_commit_selected_fragments_does_not_discover_siblings(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            fragments = root / "fragments"
+            selected = fragments / "selected"
+            sibling = fragments / "sibling"
+            for path, index in ((selected, 1), (sibling, 0)):
+                DatasetFragmentWriter(
+                    path,
+                    dataset_id="toy-audio",
+                    fragment_id=path.name,
+                ).write(
+                    [
+                        (
+                            index,
+                            audio_sample(
+                                waveform=torch.tensor([[float(index)]]),
+                                sample_rate=4,
+                            ),
+                        )
+                    ]
+                )
+
+            with mock.patch.object(
+                store_parts,
+                "fragment_paths",
+                side_effect=AssertionError(
+                    "selected commit must not discover siblings"
+                ),
+            ):
+                commit_store_fragments(
+                    root / "output",
+                    fragments,
+                    dataset_id="toy-audio",
+                    expected_sample_count=1,
+                    sample_start=1,
+                    fragment_paths=(selected,),
+                )
+
+            self.assertTrue(store_parts._fragment_validation_path(selected).is_file())
+            self.assertFalse(store_parts._fragment_validation_path(sibling).exists())
+            self.assertEqual(
+                [
+                    entry.sample_index
+                    for entry in read_samples_manifest(root / "output")
+                ],
+                [0],
+            )
+
+    def test_commit_selected_fragments_accepts_supported_path_forms(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            fragments = root / "fragments"
+            selected = fragments / "selected"
+            DatasetFragmentWriter(
+                selected,
+                dataset_id="toy-audio",
+                fragment_id=selected.name,
+            ).write(
+                [
+                    (
+                        0,
+                        audio_sample(
+                            waveform=torch.tensor([[0.0]]),
+                            sample_rate=4,
+                        ),
+                    )
+                ]
+            )
+
+            relative_root = Path(os.path.relpath(fragments, Path.cwd()))
+            relative_selected = Path(os.path.relpath(selected, Path.cwd()))
+            cases = (
+                (fragments, Path("selected")),
+                (fragments, Path("fragments") / "selected"),
+                (fragments, selected),
+                (relative_root, relative_selected),
+            )
+            for run, (fragments_dir, fragment_path) in enumerate(cases):
+                with self.subTest(fragment_path=fragment_path):
+                    commit_store_fragments(
+                        root / f"output-{run}",
+                        fragments_dir,
+                        dataset_id="toy-audio",
+                        expected_sample_count=1,
+                        fragment_paths=(fragment_path,),
+                    )
+
+            with self.assertRaisesRegex(ValueError, "Duplicate fragment path"):
+                commit_store_fragments(
+                    root / "output-duplicate",
+                    fragments,
+                    dataset_id="toy-audio",
+                    expected_sample_count=1,
+                    fragment_paths=("selected", selected),
+                )
+
+    def test_commit_selected_fragments_rejects_paths_outside_root(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            fragments = root / "fragments"
+            fragments.mkdir()
+            outside = root / "outside"
+            DatasetFragmentWriter(
+                outside,
+                dataset_id="toy-audio",
+                fragment_id=outside.name,
+            ).write(
+                [
+                    (
+                        0,
+                        audio_sample(
+                            waveform=torch.tensor([[0.0]]),
+                            sample_rate=4,
+                        ),
+                    )
+                ]
+            )
+
+            with self.assertRaisesRegex(ValueError, "direct child"):
+                commit_store_fragments(
+                    root / "output",
+                    fragments,
+                    dataset_id="toy-audio",
+                    fragment_paths=(outside,),
+                )
 
     def test_fragment_manifest_merge_reads_one_row_per_store_lazily(self):
         stores = (Path("fragment-a"), Path("fragment-b"))

@@ -409,7 +409,10 @@ worker 还只看到分配给自己的单卡），不会被 vLLM 等 runtime 误�
 view/modality bindings 默认使用可续跑的 fragment 流水线：
 库把完成的 provider batch 聚合到 checkpoint chunk 后写成 ready fragment，并按当前
 universe/store 内的 dense `sample_index` 跳过已完成样本；所有样本覆盖后再原子提交最终
-store 并清理 resume 目录。fragment 仍使用普通 store 校验，损坏或语义不匹配时显式报错。
+store 并清理 resume 目录。fragment 首次提交时执行完整 payload 校验并在 fragment 内写入
+`.payload-validation.json`（当前证书 schema v3）证书；后续复用只读取证书，证书缺失、损坏或版本不支持时才
+重新执行完整校验。原子发布后的 fragment 视为不可变；需要主动审计原地修改时使用显式
+完整性维护入口。
 
 - `fragment_samples` 是每个 device worker 私有 durable fragment 的样本阈值，默认
   `max(batch_size, 1024)`；多设备执行不会再按 worker 数量把该值除小。最终提交按

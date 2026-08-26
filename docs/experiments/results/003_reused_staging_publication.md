@@ -2,6 +2,13 @@
 
 Date: 2026-08-13
 
+Status: Historical result for a superseded validation-cache implementation. The
+implementation now uses a v3 `.payload-validation.json` certificate inside each
+immutable fragment. Warm publication no longer computes a complete file-set
+fingerprint; see [`performance.md`](../../performance.md#L98-L104) for the current
+contract. The measurements below remain useful only as a record of the old
+merge/publication experiment and must not be read as current open-path numbers.
+
 ## Environment
 
 - Local MacBook Air, Apple M5 (10 cores), 24 GiB memory, macOS 26.6.1.
@@ -25,18 +32,23 @@ PYTHONPATH=src /Users/zhuyin/miniconda3/envs/py312/bin/python -c \
   'import json; from scripts.benchmark_hot_paths import bench_reused_staging_commit; print(json.dumps(bench_reused_staging_commit(samples=512, fragment_samples=8, payload_bytes=4096, reopens=2), ensure_ascii=True, sort_keys=True))'
 ```
 
-The implementation changes the default manifest merge fan-in from 32 to 64,
-scans only the shards present in each input store, and caches successful fragment
-validation behind a durable fingerprint of the complete immutable file set. A
-cache hit still checks device, inode, size, mtime, and ctime for every file.
-Missing, changed, or corrupt cache data falls back to full validation.
+At the time of this experiment, the implementation changed the default manifest
+merge fan-in from 32 to 64, scanned only the shards present in each input store,
+and cached successful fragment validation behind a durable fingerprint of the
+complete immutable file set. A cache hit still checked device, inode, size, mtime,
+and ctime for every file. Missing, changed, or corrupt cache data fell back to
+full validation. This fingerprint design was later replaced by the fragment-local
+certificate contract described above.
 
-Fragment publication copies payload shards and indexes instead of hardlinking
-them. Creating a hardlink changes the source inode ctime and therefore invalidates
-the staging fingerprint as a side effect of publication; copying keeps the
-immutable staging tree unchanged across reopens. A range commit that selects only
-part of a fragment repacks that fragment so the published shard cannot retain
-payloads outside the final manifest.
+Under the historical fingerprint implementation, fragment publication copied
+payload shards and indexes instead of hardlinking them. Creating a hardlink changed
+the source inode ctime and therefore invalidated the staging fingerprint as a side
+effect of publication; copying kept the immutable staging tree unchanged across
+reopens. A range commit that selected only part of a fragment repacked that
+fragment so the published shard could not retain payloads outside the final
+manifest. The current certificate implementation keeps the same copy and partial
+range rules, but its warm validation no longer depends on a complete file-set
+fingerprint.
 
 ## Measurements
 
@@ -54,13 +66,12 @@ evidence for the final implementation.
 | Before | reuse 2 | 0.019758 s | 0.357170 s | 0.376928 s | baseline | baseline |
 | Final | reuse 2 | 0.087093 s | 0.271312 s | 0.358405 s | 24.0% faster | 4.9% faster |
 
-The final repeated commit path is about 24% faster, but the complete reopen path
-improves by only about 5%. The stricter full-file stat fingerprint raises repeated
-discovery from about 20 ms to 87 ms, roughly 4.4x, and consumes most of the commit
-saving. Cold discovery is 111 ms and the full cold finalize is 480 ms, so this is
-not a cold-open optimization. The discovery regression is accepted here to keep
-the cache tied to the complete immutable file set rather than silently reuse
-changed or corrupt staging data.
+Historically, the repeated commit path was about 24% faster, but the complete
+reopen path improved by only about 5%. The stricter full-file stat fingerprint
+raised repeated discovery from about 20 ms to 87 ms, roughly 4.4x, and consumed
+most of the commit saving. Cold discovery was 111 ms and the full cold finalize
+was 480 ms. These figures describe the superseded fingerprint implementation,
+not the current certificate warm path.
 
 ## Progress and integrity
 
@@ -85,21 +96,23 @@ indeterminate stages.
 
 ## Recommendation
 
-Keep the default fan-in at 64 for the tested local-SSD workload with tens of
-small fragments. It reduced repeated commit time without increasing asymptotic
-memory or open-file growth, and 64 inputs remain a bounded descriptor set. Do
-not copy that setting into a network-filesystem tuning claim without a benchmark
-on that storage tier.
+For the historical local-SSD workload, the default fan-in of 64 reduced repeated
+commit time without increasing asymptotic memory or open-file growth, and 64
+inputs remained a bounded descriptor set. Do not copy that setting into a
+network-filesystem tuning claim without a benchmark on that storage tier. This
+fan-in observation remains historical; the validation-cache recommendation below
+is superseded.
 
-Treat the improvement as a merge/publication result: repeated commit is
-24.0%-24.1% faster, while measured end-to-end reopen/finalize improvement is only
-4.9%-5.0%. Correctness takes priority over retaining hardlink publication or the
-invalidated earlier benchmark. Further end-to-end work would need to reduce the
-cost of the complete stat fingerprint without weakening mutation and corruption
-detection; this result does not justify skipping those checks.
+Treat the improvement as a historical merge/publication result: repeated commit
+was 24.0%-24.1% faster, while measured end-to-end reopen/finalize improvement was
+only 4.9%-5.0%. Correctness took priority over retaining hardlink publication or
+the invalidated earlier benchmark. The subsequent v3 fragment-local certificate
+design removes the complete stat-fingerprint scan from the warm path by relying
+on the existing atomic-publish-and-immutable-fragment contract; explicit
+maintenance APIs remain available for mutation and corruption detection.
 
 ## Verification
 
-- Focused store-writer suite: 60 tests and 27 subtests passed.
+- Focused store-writer suite: 65 tests and 31 subtests passed.
 - Ruff passed for the changed source and tests.
 - BasedPyright completed with zero errors, warnings, or notes.

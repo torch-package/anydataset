@@ -7,15 +7,15 @@ from hashlib import sha256
 from array import array
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from heapq import heappop, heappush
 from itertools import chain
 from pathlib import Path
 from tempfile import mkdtemp
-from typing import TypeVar
+from typing import TypeVar, cast
 
 from ..._io.atomic import cleanup_dir, replace_dir
-from ..._io.files import stat_fingerprint
+from ..._io.locking import FileLock
 from ..._io.permissions import (
     active_permissions,
     create_file,
@@ -35,9 +35,10 @@ from ..config import DEFAULT_MAX_SHARD_SAMPLES
 from ..payload.integrity import validate_store_payloads
 from .._discovery import read_store_manifest, read_store_views
 from ..payload.groups import write_payload_groups
+from ._fragments import fragment_paths, read_fragment_indexes
 from .writer import (
     DatasetPartWriter,
-    fragment_json_path as _fragment_json_path,
+    fragment_json_path,
     part_json_path as _part_json_path,
 )
 from .sample_write import UniqueSampleIds
@@ -78,8 +79,10 @@ T = TypeVar("T")
 CommitProgress = Callable[[str, int], None]
 _MERGE_FAN_IN = 64
 _PROGRESS_BATCH_SIZE = 1024
-_FRAGMENT_VALIDATION_VERSION = 1
-_FRAGMENT_VALIDATION_DIRNAME = ".validation-cache"
+_FRAGMENT_VALIDATION_VERSION = 3
+_FRAGMENT_VALIDATION_FILENAME = ".payload-validation.json"
+_FRAGMENT_VALIDATION_LOCK_DIRNAME = ".validation-locks"
+_FRAGMENT_VALIDATION_LOCK_TIMEOUT = 3600.0
 
 
 @dataclass(frozen=True)
@@ -87,9 +90,13 @@ class _FragmentInfo:
     path: Path
     dataset_id: str
     split: str | None
-    indexes: tuple[int, ...]
+    sample_count: int
+    minimum: int
+    maximum: int
     provenance: Mapping[str, str]
-    validation_id: str
+    index_digest: str
+    indexes: tuple[int, ...] | None = None
+    payloads_validated: bool = False
 
 
 @dataclass(frozen=True)
@@ -209,6 +216,7 @@ def commit_store_fragments(
     max_shard_bytes: int | None = None,
     provenance: Mapping[str, str] | None = None,
     validate_manifests: bool = False,
+    fragment_paths: Sequence[str | Path] | None = None,
     progress: CommitProgress | None = None,
 ) -> Path:
     if isinstance(sample_start, bool) or not isinstance(sample_start, int):
@@ -231,32 +239,45 @@ def commit_store_fragments(
         max_shard_bytes,
     )
     fragments_root = Path(fragments_dir).expanduser()
-    fragment_infos = (
-        _fragment_infos(
-            fragments_root,
+    if fragment_paths is None:
+        fragment_infos = (
+            _fragment_infos(
+                fragments_root,
+                dataset_id=dataset_id,
+                split=split,
+                validate_manifests=validate_manifests,
+                progress=progress,
+            )
+            if fragments_root.is_dir()
+            else ()
+        )
+    else:
+        selected_paths = _selected_fragment_paths(fragments_root, fragment_paths)
+        _put_progress(progress, "scan", len(selected_paths))
+        fragment_infos = _fragment_infos_from_paths(
+            selected_paths,
             dataset_id=dataset_id,
             split=split,
             validate_manifests=validate_manifests,
             progress=progress,
         )
-        if fragments_root.is_dir()
-        else ()
-    )
     if expected_sample_count is not None:
         sample_stop = sample_start + expected_sample_count
         fragment_infos = tuple(
             info
             for info in fragment_infos
-            if any(sample_start <= index < sample_stop for index in info.indexes)
+            if info.minimum < sample_stop and info.maximum >= sample_start
         )
         partial_fragments = any(
-            any(index < sample_start or index >= sample_stop for index in info.indexes)
+            info.minimum < sample_start or info.maximum >= sample_stop
             for info in fragment_infos
         )
     else:
         partial_fragments = False
-    for info in fragment_infos:
-        _validate_fragment_payloads(info)
+    # Apply the expensive payload walk only after the optional range filter.
+    # In a live segment commit, most sibling fragments are outside the newly
+    # published range and must not be opened merely because they exist.
+    fragment_infos = tuple(_validate_fragment_payloads(info) for info in fragment_infos)
     fragments = tuple(info.path for info in fragment_infos)
     if not fragments:
         raise ValueError(f"No materialized fragments found: {fragments_dir}")
@@ -349,7 +370,7 @@ def commit_fragment_part(
             provenance=commit_provenance,
         ).write(())
     views = _store_views(roots)
-    sample_count = sum(len(fragment.indexes) for fragment in fragment_infos)
+    sample_count = sum(fragment.sample_count for fragment in fragment_infos)
 
     with _bounded_store_roots(
         output_dir,
@@ -401,34 +422,36 @@ def compact_completed_fragment_indexes(
     root = Path(fragments_dir)
     if not root.is_dir():
         return CompactIndexes(expected, array("q"))
-    fragment_paths = _fragment_paths(root)
+    paths = fragment_paths(root)
     if validate_manifests:
-        entries = tuple(
-            (
-                path.name,
-                _validated_fragment_info(
+
+        def strict_entries() -> Iterator[tuple[str, Sequence[int]]]:
+            for path in paths:
+                indexes = _validated_fragment_info(
                     path,
                     dataset_id=dataset_id,
                     split=split,
                     validate_manifest=True,
-                ).indexes,
-            )
-            for path in fragment_paths
-        )
+                ).indexes
+                if indexes is None:
+                    raise RuntimeError("Strict fragment validation lost exact indexes.")
+                yield path.name, indexes
+
+        entries: Iterable[tuple[str, Sequence[int]]] = strict_entries()
     else:
         # Resume only needs the compact index in fragment.json.  In
         # particular, do not open store manifests or iterate samples.parquet
         # here; a full consistency check is an explicit maintenance action.
-        entries = tuple(
+        entries = (
             (
                 path.name,
-                _read_fragment_indexes(
+                read_fragment_indexes(
                     path,
                     dataset_id=dataset_id,
                     split=split,
                 ),
             )
-            for path in fragment_paths
+            for path in paths
         )
     return compact_completed_index_entries(entries, expected=expected)
 
@@ -476,7 +499,7 @@ def store_fragments(
         root = Path(fragments_dir).expanduser()
         if not root.is_dir():
             return ()
-        paths = _fragment_paths(root)
+        paths = fragment_paths(root)
         keyed: list[tuple[tuple[int, str], Path]] = []
         for path in paths:
             key = _materializer_fragment_sort_key(path)
@@ -1146,7 +1169,7 @@ def _fragment_infos(
     validate_manifests: bool = False,
     validate_payloads: bool = False,
 ) -> tuple[_FragmentInfo, ...]:
-    fragments = _fragment_paths(root)
+    fragments = fragment_paths(root)
     _put_progress(progress, "scan", len(fragments))
     return _fragment_infos_from_paths(
         fragments,
@@ -1158,19 +1181,48 @@ def _fragment_infos(
     )
 
 
-def _fragment_paths(root: Path) -> tuple[Path, ...]:
-    return tuple(
-        sorted(
-            (
-                path
-                for path in root.iterdir()
-                if path.is_dir()
-                if not path.name.startswith(".")
-                if _fragment_json_path(path).is_file()
-            ),
-            key=lambda path: path.name,
-        )
-    )
+def _selected_fragment_paths(
+    root: Path,
+    paths: Sequence[str | Path],
+) -> tuple[Path, ...]:
+    """Normalize an explicitly supplied fragment set without discovering siblings.
+
+    The online publisher keeps a small in-memory fragment inventory and passes
+    only the fragments that can contribute to the requested dense range.  Keep
+    this boundary strict so an accidental path outside the staging directory
+    cannot be pulled into a commit.
+    """
+
+    if not root.is_dir():
+        return ()
+    root_resolved = root.resolve()
+    selected: list[Path] = []
+    seen: set[str] = set()
+    for raw in paths:
+        path = Path(raw).expanduser()
+        if path.is_absolute():
+            candidates = (path,)
+        else:
+            # Accept a cwd-relative path, a direct child name (``fragment-a``),
+            # and a path relative to the parent of ``root``
+            # (``fragments/fragment-a``). Resolve before checking containment
+            # so ``..`` and symlinks cannot escape the staging root.
+            candidates = (path, root / path, root.parent / path)
+        resolved: Path | None = None
+        for candidate in candidates:
+            candidate_resolved = candidate.resolve()
+            if candidate_resolved.parent == root_resolved:
+                resolved = candidate_resolved
+                break
+        if resolved is None:
+            raise ValueError(f"Fragment path must be a direct child of {root}: {path}")
+        if resolved.name in seen:
+            raise ValueError(f"Duplicate fragment path: {path}")
+        seen.add(resolved.name)
+        if not resolved.is_dir() or not fragment_json_path(resolved).is_file():
+            raise ValueError(f"Materialized fragment does not exist: {path}")
+        selected.append(resolved)
+    return tuple(sorted(selected, key=lambda path: path.name))
 
 
 def _materializer_fragment_sort_key(path: Path) -> tuple[int, str] | None:
@@ -1199,17 +1251,19 @@ def _fragment_infos_from_paths(
 ) -> tuple[_FragmentInfo, ...]:
     infos: list[_FragmentInfo] = []
     for fragment in fragments:
-        infos.append(
-            _validated_fragment_info(
-                fragment,
-                dataset_id=dataset_id,
-                split=split,
-                validate_manifest=validate_manifests,
-                validate_payloads=validate_payloads,
-            )
+        info = _validated_fragment_info(
+            fragment,
+            dataset_id=dataset_id,
+            split=split,
+            validate_manifest=validate_manifests,
+            validate_payloads=validate_payloads,
         )
+        # Exact sample indexes are needed only while validating one fragment.
+        # Keep the aggregate inventory summary-only so a ten-million-sample
+        # run does not retain a second Python tuple of every index.
+        infos.append(replace(info, indexes=None))
         _put_progress(progress, "validate", 1)
-    return tuple(sorted(infos, key=lambda info: (min(info.indexes), info.path.name)))
+    return tuple(sorted(infos, key=lambda info: (info.minimum, info.path.name)))
 
 
 def _fragment_info_roots(
@@ -1304,31 +1358,14 @@ def _validate_parts(
     return provenance
 
 
-def _read_fragment_indexes(
-    path: Path,
-    *,
-    dataset_id: str,
-    split: str | None,
-) -> tuple[int, ...]:
-    data = _read_metadata(_fragment_json_path(path), "Fragment")
-    if data.get("dataset_id") != dataset_id:
-        raise ValueError(f"Fragment {path} dataset_id does not match {dataset_id!r}.")
-    if data.get("split") != split:
-        raise ValueError(f"Fragment {path} split does not match {split!r}.")
-    if data.get("fragment_id") != path.name:
-        raise ValueError(f"Fragment {path} id does not match its directory name.")
-    return _fragment_sample_indexes(data, path=path)
-
-
 def _read_fragment_info(
     path: Path,
     *,
     dataset_id: str,
     split: str | None,
-    validation_id: str,
     validate_manifest: bool = False,
 ) -> _FragmentInfo:
-    indexes = _read_fragment_indexes(
+    indexes = read_fragment_indexes(
         path,
         dataset_id=dataset_id,
         split=split,
@@ -1351,9 +1388,12 @@ def _read_fragment_info(
         path=path,
         dataset_id=manifest.dataset_id,
         split=manifest.split,
-        indexes=indexes,
+        sample_count=len(indexes),
+        minimum=min(indexes),
+        maximum=max(indexes),
         provenance=manifest.provenance,
-        validation_id=validation_id,
+        index_digest=_fragment_index_digest(indexes),
+        indexes=indexes,
     )
 
 
@@ -1365,71 +1405,91 @@ def _validated_fragment_info(
     validate_manifest: bool = False,
     validate_payloads: bool = False,
 ) -> _FragmentInfo:
-    validation_id = _fragment_validation_id(path)
     if not validate_manifest:
-        cached = _cached_fragment_info(
-            path,
-            validation_id=validation_id,
-            dataset_id=dataset_id,
-            split=split,
-        )
+        cached = _cached_fragment_info(path, dataset_id=dataset_id, split=split)
         if cached is not None:
-            if _fragment_validation_id(path) != validation_id:
-                raise ValueError(f"Fragment changed while validating: {path}")
             return cached
 
     info = _read_fragment_info(
         path,
         dataset_id=dataset_id,
         split=split,
-        validation_id=validation_id,
         validate_manifest=validate_manifest,
     )
-    if _fragment_validation_id(path) != validation_id:
-        raise ValueError(f"Fragment changed while validating: {path}")
     if validate_payloads:
-        _validate_fragment_payloads(info)
+        return _validate_fragment_payloads(info)
     return info
 
 
 def _validate_fragment_payloads(
     info: _FragmentInfo,
-) -> None:
-    if _fragment_validation_cached(info.path, info.validation_id):
-        if _fragment_validation_id(info.path) != info.validation_id:
-            raise ValueError(f"Fragment changed while validating: {info.path}")
-        return
-    validate_store_payloads((info.path,))
-    if _fragment_validation_id(info.path) != info.validation_id:
-        raise ValueError(f"Fragment changed while validating: {info.path}")
-    record = _fragment_validation_record(info)
-    write_json(
-        _fragment_validation_path(info.path),
-        {**record, "record_id": _fragment_validation_record_id(record)},
+) -> _FragmentInfo:
+    """Validate a fragment once, then reuse its immutable certificate.
+
+    A fragment is atomically published and immutable after that point. Keep the
+    certificate inside the fragment so replacing a fragment at the same name
+    cannot reuse an old certificate. Normal commits intentionally trust that
+    contract; an out-of-band in-place edit must be caught by the explicit
+    integrity maintenance APIs.
+    """
+
+    if info.payloads_validated:
+        return info
+
+    cached = _cached_fragment_info(
+        info.path,
+        dataset_id=info.dataset_id,
+        split=info.split,
     )
+    if cached is not None and _fragment_info_matches(info, cached):
+        return replace(info, indexes=None, payloads_validated=True)
+
+    with FileLock(
+        _fragment_validation_lock_path(info.path),
+        wait_timeout=_FRAGMENT_VALIDATION_LOCK_TIMEOUT,
+    ):
+        # Another process may have issued the certificate while we waited.
+        cached = _cached_fragment_info(
+            info.path,
+            dataset_id=info.dataset_id,
+            split=info.split,
+        )
+        if cached is not None and _fragment_info_matches(info, cached):
+            return replace(info, indexes=None, payloads_validated=True)
+
+        # The caller may have read metadata before waiting for the lock. Read
+        # it again so the certificate describes the fragment we validated.
+        certified = _read_fragment_info(
+            info.path,
+            dataset_id=info.dataset_id,
+            split=info.split,
+        )
+        validate_store_payloads((certified.path,))
+        certified = replace(certified, payloads_validated=True)
+        record = _fragment_validation_record(certified)
+        write_json(
+            _fragment_validation_path(certified.path),
+            {**record, "record_id": _fragment_validation_record_id(record)},
+        )
+        return replace(certified, indexes=None)
 
 
-def _fragment_validation_id(path: Path) -> str:
-    digest = sha256()
-    files = sorted(
-        (candidate for candidate in path.rglob("*") if candidate.is_file()),
-        key=lambda candidate: candidate.relative_to(path).as_posix(),
+def _fragment_info_matches(left: _FragmentInfo, right: _FragmentInfo) -> bool:
+    return (
+        left.path == right.path
+        and left.dataset_id == right.dataset_id
+        and left.split == right.split
+        and left.sample_count == right.sample_count
+        and left.minimum == right.minimum
+        and left.maximum == right.maximum
+        and left.provenance == right.provenance
+        and left.index_digest == right.index_digest
     )
-    for file in files:
-        relative = file.relative_to(path).as_posix()
-        fingerprint = stat_fingerprint(file.stat())
-        digest.update(relative.encode("utf-8"))
-        digest.update(b"\0")
-        for value in fingerprint:
-            digest.update(str(value).encode("ascii"))
-            digest.update(b"\0")
-    return digest.hexdigest()
 
 
 def _cached_fragment_info(
     path: Path,
     *,
-    validation_id: str,
     dataset_id: str,
     split: str | None,
 ) -> _FragmentInfo | None:
@@ -1441,7 +1501,6 @@ def _cached_fragment_info(
         return _fragment_info_from_validation_record(
             data,
             path=path,
-            validation_id=validation_id,
             dataset_id=dataset_id,
             split=split,
         )
@@ -1449,45 +1508,37 @@ def _cached_fragment_info(
         return None
 
 
-def _fragment_validation_cached(path: Path, validation_id: str) -> bool:
-    try:
-        data = read_json(_fragment_validation_path(path))
-        record = _fragment_validation_record_data(data)
-    except (OSError, TypeError, ValueError):
-        return False
-    return (
-        record["fragment_id"] == path.name and record["validation_id"] == validation_id
-    )
-
-
 def _fragment_info_from_validation_record(
     data: object,
     *,
     path: Path,
-    validation_id: str,
     dataset_id: str,
     split: str | None,
 ) -> _FragmentInfo:
     record = _fragment_validation_record_data(data)
     if record["fragment_id"] != path.name:
         raise ValueError("Cached fragment id does not match its path.")
-    if record["validation_id"] != validation_id:
-        raise ValueError("Cached fragment snapshot does not match.")
     if record["dataset_id"] != dataset_id:
         raise ValueError(f"Fragment {path} dataset_id does not match {dataset_id!r}.")
     if record["split"] != split:
         raise ValueError(f"Fragment {path} split does not match {split!r}.")
-    indexes = record["indexes"]
     provenance = record["provenance"]
-    if not isinstance(indexes, tuple) or not isinstance(provenance, Mapping):
+    if not isinstance(provenance, Mapping):
         raise RuntimeError("Validated fragment cache record was not normalized.")
+    sample_count = cast(int, record["sample_count"])
+    minimum = cast(int, record["minimum"])
+    maximum = cast(int, record["maximum"])
+    index_digest = cast(str, record["index_digest"])
     return _FragmentInfo(
         path=path,
         dataset_id=dataset_id,
         split=split,
-        indexes=indexes,
+        sample_count=sample_count,
+        minimum=minimum,
+        maximum=maximum,
         provenance=provenance,
-        validation_id=validation_id,
+        index_digest=index_digest,
+        payloads_validated=True,
     )
 
 
@@ -1495,38 +1546,49 @@ def _fragment_validation_record_data(data: object) -> Mapping[str, object]:
     if not isinstance(data, Mapping) or set(data) != {
         "version",
         "fragment_id",
-        "validation_id",
         "dataset_id",
         "split",
-        "indexes",
+        "sample_count",
+        "minimum",
+        "maximum",
         "provenance",
+        "index_digest",
         "record_id",
     }:
         raise ValueError("Fragment validation cache has invalid fields.")
     record = {key: value for key, value in data.items() if key != "record_id"}
     if data.get("record_id") != _fragment_validation_record_id(record):
         raise ValueError("Fragment validation cache record does not match its digest.")
-    if type(record.get("version")) is not int or record["version"] != 1:
-        raise ValueError("Fragment validation cache has an unsupported version.")
-    if not isinstance(record.get("fragment_id"), str) or not isinstance(
-        record.get("validation_id"), str
+    if (
+        type(record.get("version")) is not int
+        or record["version"] != _FRAGMENT_VALIDATION_VERSION
     ):
-        raise ValueError("Fragment validation cache ids must be strings.")
+        raise ValueError("Fragment validation cache has an unsupported version.")
+    if not isinstance(record.get("fragment_id"), str):
+        raise ValueError("Fragment validation cache fragment_id must be a string.")
     if record.get("split") is not None and not isinstance(record["split"], str):
         raise ValueError("Fragment validation cache split must be a string or null.")
     if not isinstance(record.get("dataset_id"), str):
         raise ValueError("Fragment validation cache dataset_id must be a string.")
-    indexes = record.get("indexes")
-    if not isinstance(indexes, list) or not indexes:
-        raise ValueError("Fragment validation cache indexes must be a non-empty list.")
-    if any(type(index) is not int for index in indexes):
-        raise ValueError("Fragment validation cache indexes must be integers.")
+    sample_count = record.get("sample_count")
+    minimum = record.get("minimum")
+    maximum = record.get("maximum")
+    if type(sample_count) is not int or sample_count <= 0:
+        raise ValueError("Fragment validation cache sample_count must be positive.")
+    if type(minimum) is not int or type(maximum) is not int or minimum > maximum:
+        raise ValueError("Fragment validation cache index bounds are invalid.")
+    index_digest = record.get("index_digest")
+    if (
+        not isinstance(index_digest, str)
+        or len(index_digest) != 64
+        or any(character not in "0123456789abcdef" for character in index_digest)
+    ):
+        raise ValueError("Fragment validation cache index_digest is invalid.")
     provenance = record.get("provenance")
     if not isinstance(provenance, Mapping):
         raise ValueError("Fragment validation cache provenance must be a mapping.")
     return {
         **record,
-        "indexes": tuple(indexes),
         "provenance": normalize_provenance(provenance),
     }
 
@@ -1535,12 +1597,19 @@ def _fragment_validation_record(info: _FragmentInfo) -> dict[str, object]:
     return {
         "version": _FRAGMENT_VALIDATION_VERSION,
         "fragment_id": info.path.name,
-        "validation_id": info.validation_id,
         "dataset_id": info.dataset_id,
         "split": info.split,
-        "indexes": list(info.indexes),
+        "sample_count": info.sample_count,
+        "minimum": info.minimum,
+        "maximum": info.maximum,
         "provenance": dict(info.provenance),
+        "index_digest": info.index_digest,
     }
+
+
+def _fragment_index_digest(indexes: Sequence[int]) -> str:
+    encoded = ",".join(str(index) for index in indexes).encode("ascii")
+    return sha256(encoded).hexdigest()
 
 
 def _fragment_validation_record_id(record: Mapping[str, object]) -> str:
@@ -1554,7 +1623,11 @@ def _fragment_validation_record_id(record: Mapping[str, object]) -> str:
 
 
 def _fragment_validation_path(path: Path) -> Path:
-    return path.parent / _FRAGMENT_VALIDATION_DIRNAME / f"{path.name}.json"
+    return path / _FRAGMENT_VALIDATION_FILENAME
+
+
+def _fragment_validation_lock_path(path: Path) -> Path:
+    return path.parent / _FRAGMENT_VALIDATION_LOCK_DIRNAME / f"{path.name}.lock"
 
 
 def _validate_manifest_sample_count(path: Path, expected: int, *, kind: str) -> None:
@@ -1586,26 +1659,6 @@ def _validate_fragment_sample_manifest(path: Path, indexes: tuple[int, ...]) -> 
     except StopIteration:
         return
     raise ValueError(f"Fragment {path} sample indexes do not match its metadata.")
-
-
-def _fragment_sample_indexes(
-    data: Mapping[str, object],
-    *,
-    path: Path,
-) -> tuple[int, ...]:
-    raw = data.get("sample_indexes")
-    if not isinstance(raw, list):
-        raise ValueError("Fragment sample_indexes must be a list.")
-    if not raw:
-        raise ValueError(f"Fragment {path} sample_indexes must not be empty.")
-    indexes: list[int] = []
-    for value in raw:
-        if type(value) is not int:
-            raise ValueError("Fragment sample_indexes entries must be integers.")
-        indexes.append(value)
-    if _metadata_integer(data, "sample_count", kind="Fragment") != len(indexes):
-        raise ValueError("Fragment sample_count does not match sample_indexes.")
-    return tuple(indexes)
 
 
 def _validate_copied_view_shards(

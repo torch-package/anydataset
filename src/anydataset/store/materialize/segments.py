@@ -54,6 +54,8 @@ from .._identity import (
 from .._lifecycle import ResourceStack
 from ..jsonio import read_json, write_json
 from ..manifest.schema import normalize_provenance
+from ..._runtime.resume import CompactIndexes, index_batch_id
+from ..part._fragments import fragment_paths, read_fragment_indexes
 from ..part.commit import commit_store_fragments
 from ..paths import dataset_ready_path
 from ..reader import StoreDataset, read_store_dataset
@@ -918,10 +920,31 @@ class SegmentPublisher:
             validated.close()
         self.catalog: SegmentCatalog = catalog
         self.commit_seconds = 0.0
-        self._completed = set(completed)
-        self._dense_stop = 0
-        while self._dense_stop in self._completed:
-            self._dense_stop += 1
+        # ``compact_completed_fragment_indexes`` returns a packed sequence for
+        # large materializations. Keep it packed and put only newly reported
+        # batches in a Python set; expanding millions of completed indexes here
+        # needlessly duplicates the resume state.
+        if isinstance(completed, CompactIndexes):
+            self._completed_compact: list[CompactIndexes] = [completed]
+            self._completed_new: set[int] = set()
+            self._dense_stop = _compact_dense_prefix(completed)
+        else:
+            self._completed_compact = []
+            self._completed_new = set(completed)
+            self._dense_stop = 0
+        self._advance_dense_stop()
+        # Fragment directories are immutable once published.  Keep their
+        # compact indexes in memory so each online segment commit can pass a
+        # selected path set instead of rediscovering and validating every
+        # sibling under ``fragments``.  The initial metadata-only reconcile is
+        # also what makes a resumed publisher aware of fragments written by a
+        # previous process.
+        # Store only a compact range summary.  The commit helper reads the
+        # exact index list from each selected fragment and performs the final
+        # overlap filter; retaining every sample index here would duplicate
+        # millions of Python integers for large materializations.
+        self._fragment_ranges: dict[Path, tuple[int, int, int]] = {}
+        self._refresh_fragment_inventory()
         if self.catalog.sample_count > self._dense_stop:
             raise ValueError(
                 "Materialization catalog contains samples missing from staging."
@@ -932,10 +955,36 @@ class SegmentPublisher:
         return self.catalog.sample_count
 
     def record(self, indexes: Sequence[int]) -> None:
-        self._completed.update(indexes)
-        while self._dense_stop in self._completed:
-            self._dense_stop += 1
+        if isinstance(indexes, CompactIndexes):
+            # A packed value comes from a fresh full fragment scan and is the
+            # authoritative completion snapshot. Replace the older snapshot
+            # and transient callback set instead of retaining duplicate O(N)
+            # state for the rest of the run.
+            dense_stop = _compact_dense_prefix(indexes)
+            if dense_stop < self.catalog.sample_count:
+                raise ValueError(
+                    "Materialization catalog contains samples missing from staging."
+                )
+            self._completed_compact = [indexes]
+            self._completed_new.clear()
+            self._dense_stop = dense_stop
+        else:
+            self._completed_new.update(
+                index for index in indexes if index >= self._dense_stop
+            )
+        self._register_fragment(indexes)
+        self._advance_dense_stop()
         self.publish()
+
+    def _advance_dense_stop(self) -> None:
+        while self._contains_completed(self._dense_stop):
+            self._completed_new.discard(self._dense_stop)
+            self._dense_stop += 1
+
+    def _contains_completed(self, index: int) -> bool:
+        return index in self._completed_new or any(
+            index in compact for compact in self._completed_compact
+        )
 
     def publish(self) -> None:
         """Publish every newly durable sample in the dense staging prefix."""
@@ -974,6 +1023,7 @@ class SegmentPublisher:
                         max_shard_samples=self.max_shard_samples,
                         max_shard_bytes=self.max_shard_bytes,
                         provenance=self.provenance,
+                        fragment_paths=self._fragment_paths_for_range(start, stop),
                     )
                 entry = SegmentEntry(revision, start, count, relative)
                 self.catalog = SegmentCatalog(
@@ -990,6 +1040,73 @@ class SegmentPublisher:
                 )
             finally:
                 self.commit_seconds += time.perf_counter() - started
+
+    def _refresh_fragment_inventory(self) -> None:
+        """Reconcile compact fragment metadata once (or after a miss)."""
+
+        if not self.fragments_dir.is_dir():
+            self._fragment_ranges = {}
+            return
+        inventory: dict[Path, tuple[int, int, int]] = {}
+        for path in fragment_paths(self.fragments_dir):
+            # Materializer fragments use a deterministic id whose first two
+            # fields are the exact batch bounds.  Avoid parsing a potentially
+            # 10k-entry sample_indexes list just to build the overlap catalog.
+            bounds = _materializer_fragment_bounds(path)
+            if bounds is not None:
+                minimum, maximum = bounds
+                inventory[path] = (minimum, maximum, -1)
+                continue
+            indexes = read_fragment_indexes(
+                path,
+                dataset_id=self.dataset_id,
+                split=self.split,
+            )
+            inventory[path] = (min(indexes), max(indexes), len(indexes))
+        self._fragment_ranges = inventory
+
+    def _register_fragment(self, indexes: Sequence[int]) -> None:
+        """Register a newly durable materializer fragment without a scan."""
+
+        if not indexes:
+            return
+        # The built-in fragment writer derives this stable name from the exact
+        # sorted index tuple. ``record(completed)`` at the end of a run passes
+        # a packed aggregate rather than one fragment; avoid constructing a
+        # candidate for that notification. Large ordinary tuples are still
+        # valid fragment completions and must be registered.
+        if isinstance(indexes, CompactIndexes):
+            return
+        normalized = tuple(indexes)
+        candidate = self.fragments_dir / index_batch_id(normalized)
+        if not candidate.is_dir() or not (candidate / "fragment.json").is_file():
+            # Direct users may choose arbitrary fragment ids.  Reconcile once
+            # when a callback cannot be mapped to the deterministic id.
+            self._refresh_fragment_inventory()
+            return
+        self._fragment_ranges[candidate] = (
+            min(normalized),
+            max(normalized),
+            len(normalized),
+        )
+
+    def _fragment_paths_for_range(self, start: int, stop: int) -> tuple[Path, ...]:
+        selected = tuple(
+            path
+            for path, (minimum, maximum, _count) in self._fragment_ranges.items()
+            if minimum < stop and maximum >= start
+        )
+        if not selected:
+            # A fragment may have been created by an external writer between
+            # callbacks.  Reconcile only on this exceptional miss, then keep
+            # using the in-memory inventory for subsequent publishes.
+            self._refresh_fragment_inventory()
+            selected = tuple(
+                path
+                for path, (minimum, maximum, _count) in self._fragment_ranges.items()
+                if minimum < stop and maximum >= start
+            )
+        return tuple(sorted(selected, key=lambda path: path.name))
 
     def seal(self) -> None:
         with _use_explicit_permissions(self.permissions):
@@ -1010,6 +1127,42 @@ class SegmentPublisher:
                 self.catalog,
                 permissions=self.permissions,
             )
+
+
+def _compact_dense_prefix(indexes: CompactIndexes) -> int:
+    """Return the dense ``[0, stop)`` prefix without scanning all indexes."""
+
+    low = 0
+    high = len(indexes)
+    while low < high:
+        middle = (low + high) // 2
+        if indexes[middle] == middle:
+            low = middle + 1
+        else:
+            high = middle
+    return low
+
+
+def _materializer_fragment_bounds(path: Path) -> tuple[int, int] | None:
+    """Read deterministic fragment bounds without opening fragment metadata."""
+
+    parts = path.name.split("-", 3)
+    if (
+        len(parts) != 4
+        or parts[0] != "batch"
+        or len(parts[1]) != 12
+        or len(parts[2]) != 12
+        or not parts[1].isdigit()
+        or not parts[2].isdigit()
+        or len(parts[3]) != 16
+        or any(character not in "0123456789abcdef" for character in parts[3])
+    ):
+        return None
+    minimum = int(parts[1])
+    maximum = int(parts[2])
+    if minimum > maximum:
+        return None
+    return minimum, maximum
 
 
 def producer_lock_path(root: str | Path) -> Path:

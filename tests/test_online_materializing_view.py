@@ -5,15 +5,18 @@ import os
 import stat
 import threading
 import time
+from array import array
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
+from unittest import mock
 
 import pytest
 import torch
 
 from anydataset._io.locking import FileLock, FileLockError
 from anydataset._io.permissions import use_permissions
+from anydataset._runtime.resume import CompactIndexes
 from anydataset.dataset import CostBatching
 from anydataset.dataset.abc import MapStyleABC
 from anydataset.dataset.universe import DatasetUniverse
@@ -23,6 +26,7 @@ from anydataset.runtime import Runtime
 from anydataset.store import DatasetWriter, MaterializationStatus
 from anydataset.permissions import WritePermissions
 from anydataset.store.materialize.materializer import ViewMaterializer
+from anydataset.store.materialize import segments as segment_module
 from anydataset.store.materialize.segments import (
     CATALOG_FILENAME,
     CATALOG_SCHEMA_VERSION,
@@ -748,6 +752,107 @@ def test_each_durable_fragment_publishes_its_dense_prefix(tmp_path: Path) -> Non
         assert [_codes(live[index]) for index in range(4)] == [10, 11, 12, 13]
     finally:
         live.close()
+
+
+def test_segment_publisher_passes_only_overlapping_fragments(
+    tmp_path: Path,
+) -> None:
+    output = tmp_path / "output"
+    fragments = tmp_path / "staging" / "fragments"
+    fragments.mkdir(parents=True)
+    provenance = {"input_id": "source-v1"}
+
+    def write_fragment(name: str, indexes: tuple[int, ...]) -> None:
+        DatasetFragmentWriter(
+            fragments / name,
+            dataset_id="train",
+            split="train",
+            fragment_id=name,
+            max_shard_samples=10,
+            max_shard_bytes=None,
+            provenance=provenance,
+        ).write(
+            tuple(
+                (index, f"source-{index}", _materialized_sample(index))
+                for index in indexes
+            )
+        )
+
+    write_fragment("first", (0, 1))
+    write_fragment("middle", (2, 3))
+    write_fragment("last", (4, 5))
+    publisher = SegmentPublisher(
+        output,
+        fragments,
+        dataset_id="train",
+        split="train",
+        provenance=provenance,
+        schema=_SCHEMA,
+        max_shard_samples=10,
+        max_shard_bytes=None,
+        completed=(),
+    )
+
+    original_commit = segment_module.commit_store_fragments
+    calls: list[tuple[Path, ...]] = []
+
+    def capture_commit(*args: Any, **kwargs: Any) -> Path:
+        selected = kwargs.get("fragment_paths")
+        assert selected is not None
+        calls.append(tuple(Path(path) for path in selected))
+        return original_commit(*args, **kwargs)
+
+    with mock.patch.object(segment_module, "commit_store_fragments", capture_commit):
+        publisher.record((0, 1, 2, 3))
+
+    assert calls == [(fragments / "first", fragments / "middle")]
+    assert publisher.sample_count == 4
+
+
+def test_segment_publisher_replaces_completion_state_with_compact_snapshot(
+    tmp_path: Path,
+) -> None:
+    output = tmp_path / "output"
+    fragments = tmp_path / "staging" / "fragments"
+    fragments.mkdir(parents=True)
+    provenance = {"input_id": "source-v1"}
+
+    for name, indexes in (("prefix", (0, 1)), ("suffix", (2, 3))):
+        DatasetFragmentWriter(
+            fragments / name,
+            dataset_id="train",
+            split="train",
+            fragment_id=name,
+            max_shard_samples=10,
+            max_shard_bytes=None,
+            provenance=provenance,
+        ).write(
+            tuple(
+                (index, f"source-{index}", _materialized_sample(index))
+                for index in indexes
+            )
+        )
+
+    publisher = SegmentPublisher(
+        output,
+        fragments,
+        dataset_id="train",
+        split="train",
+        provenance=provenance,
+        schema=_SCHEMA,
+        max_shard_samples=10,
+        max_shard_bytes=None,
+        completed=(),
+    )
+    publisher.record((2, 3))
+    assert publisher._completed_new == {2, 3}
+
+    snapshot = CompactIndexes(4, array("q", range(4)))
+    publisher.record(snapshot)
+
+    assert publisher.sample_count == 4
+    assert publisher._completed_new == set()
+    assert publisher._completed_compact == [snapshot]
 
 
 def test_provider_failure_keeps_committed_prefix_readable(tmp_path: Path) -> None:

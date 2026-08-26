@@ -95,10 +95,15 @@
 - 大量 part/fragment 的 manifest 使用固定 fan-in 的分层归并，打开的 parquet 文件数不再
   随输入数线性增长。最终发布 `.ready` 前还会核对声明的 sample 行数、view shard tar
   文件，以及 manifest 引用的全部 payload key。
-- immutable staging fragment 的完整 payload 校验按全文件集合及 device/inode/size/mtime/ctime
-  指纹持久化复用；缺失、变化或损坏的 cache 会回退完整校验。fragment 发布复制 shard 和
-  index，不使用会改变 staging inode ctime 的 hardlink；范围只覆盖 fragment 一部分时会
-  repack，避免最终 shard 保留 manifest 外 payload。这里正确性优先于 discovery 和复制成本。
+- immutable staging fragment 在首次提交时执行完整 payload 校验，并在 fragment 内写入
+  `.payload-validation.json` 证书；后续打开只读取证书，不再遍历 fragment 文件树。证书
+  缺失、损坏或版本不支持时才重新校验；需要主动核对 metadata 时使用
+  `commit_store_fragments(..., validate_manifests=True)`（或内部维护 helper），主动检查
+  payload 内容时使用公开的 `validate_store_payloads`。
+  该快速路径依赖 fragment 原子
+  发布后不可原地修改。在线 segment 发布还会只传入与目标 sample range 相交的
+  fragment，避免每个 segment 重新发现并校验全部 sibling；范围只覆盖 fragment 一部分时
+  会 repack，避免最终 shard 保留 manifest 外 payload。
 - `BackgroundWriteSink` 支持 thread 和 process backend；materializer/filter 默认使用
   thread writer，保留 provider/filter 计算和落盘重叠，同时避免把大 write job 通过
   process pipe pickle 传输。
@@ -194,12 +199,15 @@ PYTHONPATH=src python scripts/benchmark_hot_paths.py
 - `filter_parallel`: 多 device filter 扫描、partition cache 写入和提交成本。
 - `writer_pipeline`: inline、thread、spawn process 和 fork process 后台写入对比。
 
-`reused_staging_commit` 的本地 SSD 基准使用 64 个八样本 fragment、每样本两个约 4 KiB
-payload view。默认 merge fan-in 64 且 fragment 用 copy 发布时，重复 commit 比旧实现快
-24.0%-24.1%，但严格的完整文件指纹扫描把重复 discovery 从约 20 ms 增加到约 87 ms，
-因此 discovery 加 commit 的端到端收益只有 4.9%-5.0%。cold discovery 是 111 ms，cold
-finalize 是 480 ms；这不是网络文件系统或冷启动性能结论。修复 hardlink 自失效和范围
-提交完整性之前的 optimized capture 已失效，不能与最终实现混用；环境、逐阶段数据和适用范围见
+`reused_staging_commit` 的本地 SSD 数字来自历史实验 003：64 个八样本 fragment、每样本
+两个约 4 KiB payload view。该实验测量的是已经废弃的完整文件集 fingerprint cache；其中
+重复 commit 比旧实现快 24.0%-24.1%，但 fingerprint 扫描把重复 discovery 从约 20 ms 增加到
+约 87 ms，因此 discovery 加 commit 的端到端收益只有 4.9%-5.0%。这些数字不是当前 warm
+open 性能结论。当前实现首次提交时在每个 fragment 内写入 v3
+`.payload-validation.json`，后续提交只读证书；证书缺失、损坏或版本不支持时才回退完整
+payload 校验。cold discovery 是 111 ms、cold finalize 是 480 ms 的旧实现测量，不应外推到
+网络文件系统或当前冷启动。修复 hardlink 自失效和范围提交完整性之前的 optimized capture
+已失效，不能与最终实现混用；历史环境、逐阶段数据和适用范围见
 [`003_reused_staging_publication.md`](experiments/results/003_reused_staging_publication.md)。
 
 `sample_index_loader` 默认候选：
