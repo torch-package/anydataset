@@ -14,3 +14,16 @@ cost. This is important for shuffled datasets: prefetching index+1 from each
 lookup would create overlapping windows and overproduce metadata. Changing the
 context signature requires a new manifest namespace and is rejected when
 opening an existing directory.
+
+When `rank` is omitted, the shard number is resolved once at construction: an
+initialized `torch.distributed` process group is preferred, then `RANK`, and
+finally `0` for single-process use. The resolved rank is stored on the
+manifest, so workers using that manifest keep the main process's target shard;
+distributed callers must still pass the resolved rank when a child reconstructs
+a new manifest after changing its process environment.
+
+`CostManifest.refresh()` keeps a byte cursor for each shard and reads only the
+newly appended suffix. It parses newline-terminated rows and retries an
+incomplete trailing row on the next refresh, so a growing manifest does not
+require rescanning its historical rows. A replaced or truncated shard causes a
+full index rebuild because previously observed rows may have disappeared.

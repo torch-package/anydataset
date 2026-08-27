@@ -17,7 +17,9 @@ from itertools import islice
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
-from .._io.files import atomic_write_text
+import torch.distributed as dist
+
+from .._io.files import StatFingerprint, atomic_write_text, stat_fingerprint
 from .._io.permissions import make_directory
 
 
@@ -65,6 +67,15 @@ class CostManifestMismatch(ValueError):
     """Raised when a manifest is opened with a different cost context."""
 
 
+@dataclass
+class _ShardState:
+    """Read cursor for one append-only JSONL shard."""
+
+    fingerprint: StatFingerprint
+    offset: int
+    line_number: int
+
+
 class CostManifest:
     """Read and append cost rows in a rank-sharded JSONL manifest.
 
@@ -92,7 +103,7 @@ class CostManifest:
         self._shard_path = self.path / f"costs.rank-{self.rank}.jsonl"
         self._lock = threading.RLock()
         self._records: dict[str, int] = {}
-        self._shard_state: dict[Path, tuple[int, int]] = {}
+        self._shard_state: dict[Path, _ShardState] = {}
         self._ensure_metadata()
         self.refresh()
 
@@ -134,18 +145,39 @@ class CostManifest:
                 handle.write(payload + "\n")
                 handle.flush()
             self._records[sample_id] = cost
-            self._remember_shard(self._shard_path)
 
     def refresh(self) -> None:
         """Merge rows appended by other ranks or a background producer."""
 
         with self._lock:
+            snapshots: list[tuple[Path, StatFingerprint]] = []
             for shard in sorted(self.path.glob("costs.rank-*.jsonl")):
-                state = _file_state(shard)
-                if self._shard_state.get(shard) == state:
+                fingerprint = _file_state(shard)
+                if fingerprint is not None:
+                    snapshots.append((shard, fingerprint))
+            snapshot_by_shard = dict(snapshots)
+            requires_rebuild = any(
+                shard not in snapshot_by_shard
+                or _requires_shard_reload(previous, snapshot_by_shard[shard])
+                for shard, previous in self._shard_state.items()
+            )
+            if requires_rebuild:
+                # A shard is append-only. If it is replaced or shrinks, the
+                # records that came from it may have disappeared, so rebuild
+                # the merged index instead of retaining stale values.
+                self._records.clear()
+                self._shard_state.clear()
+
+            for shard, fingerprint in snapshots:
+                previous = self._shard_state.get(shard)
+                if previous is not None and previous.fingerprint == fingerprint:
                     continue
-                self._read_shard(shard)
-                self._shard_state[shard] = state
+                self._read_shard(
+                    shard,
+                    fingerprint=fingerprint,
+                    offset=0 if previous is None else previous.offset,
+                    line_number=0 if previous is None else previous.line_number,
+                )
 
     def __len__(self) -> int:
         with self._lock:
@@ -180,14 +212,38 @@ class CostManifest:
             json.dumps(expected, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
         )
 
-    def _read_shard(self, shard: Path) -> None:
+    def _read_shard(
+        self,
+        shard: Path,
+        *,
+        fingerprint: StatFingerprint,
+        offset: int,
+        line_number: int,
+    ) -> None:
+        """Read complete JSONL rows from ``offset`` to the current EOF."""
+
         try:
-            lines = shard.read_text(encoding="utf-8").splitlines()
+            with shard.open("rb") as handle:
+                handle.seek(offset)
+                payload = handle.read()
         except FileNotFoundError:
             return
-        for line_number, line in enumerate(lines, start=1):
-            if not line:
+
+        # A producer can be observed between its write and newline. Leave the
+        # incomplete suffix at ``offset`` so the next refresh rereads it with
+        # the newly appended bytes.
+        lines = payload.split(b"\n")
+        if payload.endswith(b"\n"):
+            lines.pop()
+            trailing = b""
+        else:
+            trailing = lines.pop()
+        consumed = len(payload) - len(trailing)
+        for raw_line in lines:
+            line_number += 1
+            if not raw_line:
                 continue
+            line = raw_line.decode("utf-8")
             try:
                 row = json.loads(line)
             except json.JSONDecodeError as error:
@@ -206,9 +262,11 @@ class CostManifest:
                     f"manifest contains conflicting costs for sample_id={sample_id!r}."
                 )
             self._records[sample_id] = cost
-
-    def _remember_shard(self, shard: Path) -> None:
-        self._shard_state[shard] = _file_state(shard)
+        self._shard_state[shard] = _ShardState(
+            fingerprint=fingerprint,
+            offset=offset + consumed,
+            line_number=line_number,
+        )
 
 
 @runtime_checkable
@@ -287,15 +345,46 @@ class ManifestCostSource:
         )
 
 
-def _file_state(path: Path) -> tuple[int, int]:
+def _file_state(path: Path) -> StatFingerprint | None:
     try:
         stat = path.stat()
     except FileNotFoundError:
-        return (-1, -1)
-    return (stat.st_mtime_ns, stat.st_size)
+        return None
+    return stat_fingerprint(stat)
+
+
+def _requires_shard_reload(
+    previous: _ShardState,
+    fingerprint: StatFingerprint,
+) -> bool:
+    """Return whether an append-only cursor can no longer be trusted."""
+
+    device, inode, size, mtime_ns, ctime_ns = fingerprint
+    (
+        previous_device,
+        previous_inode,
+        previous_size,
+        previous_mtime_ns,
+        previous_ctime_ns,
+    ) = previous.fingerprint
+    return (
+        (device, inode) != (previous_device, previous_inode)
+        or size < previous.offset
+        or (
+            size <= previous_size
+            and (mtime_ns, ctime_ns) != (previous_mtime_ns, previous_ctime_ns)
+        )
+    )
 
 
 def _rank() -> int:
+    try:
+        if dist.is_available() and dist.is_initialized():
+            return _non_negative_int(dist.get_rank(), "DDP rank")
+    except RuntimeError:
+        # A process group can be torn down while a child is starting. The
+        # launcher environment remains the next reliable identity source.
+        pass
     value = os.environ.get("RANK", "0")
     try:
         return _non_negative_int(int(value), "RANK")
