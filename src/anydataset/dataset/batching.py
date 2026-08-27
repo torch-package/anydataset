@@ -10,7 +10,16 @@ from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from math import isfinite
 from itertools import islice
-from typing import Any, Literal, Optional, Protocol, cast, overload, runtime_checkable
+from typing import (
+    Any,
+    Literal,
+    Optional,
+    Protocol,
+    SupportsIndex,
+    cast,
+    overload,
+    runtime_checkable,
+)
 
 from torch.utils.data import Dataset, Sampler
 
@@ -95,7 +104,8 @@ class _CallableCosts(Sequence[int]):
         prefetch = getattr(self.cost_fn, "prefetch_indexes", None)
         if not callable(prefetch):
             return 0
-        return operator.index(prefetch(indexes))
+        typed_prefetch = cast(Callable[[Iterable[int]], SupportsIndex], prefetch)
+        return operator.index(typed_prefetch(indexes))
 
     @overload
     def __getitem__(self, index: int) -> int: ...

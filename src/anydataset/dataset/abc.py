@@ -22,7 +22,7 @@ from .._runtime.sharding import (
 )
 from .._io.permissions import use_permissions, validate_permissions
 from ..permissions import WritePermissions
-from ..types import Preset, Source, Spec
+from ..types import Preset, Source, Spec, source_key
 from ..types._sample import select as select_sample
 from ..types.item import Modality, Role, View
 from ..resolver import resolve_spec, split_name_and_split
@@ -135,7 +135,9 @@ class _Base(_DatasetOperations, ABC):
             return self._dataset
 
         started = time.perf_counter_ns()
-        audit_event("prepare_start", dataset=self.spec.id, source=self.spec.source.value)
+        audit_event(
+            "prepare_start", dataset=self.spec.id, source=source_key(self.spec.source)
+        )
         source = self.source
         try:
             with use_permissions(self.cache_permissions):
@@ -150,7 +152,7 @@ class _Base(_DatasetOperations, ABC):
             audit_event(
                 "prepare_error",
                 dataset=self.spec.id,
-                source=self.spec.source.value,
+                source=source_key(self.spec.source),
                 latency_ms=(time.perf_counter_ns() - started) / 1_000_000.0,
                 error_type=type(error).__name__,
                 error=str(error)[:500],
@@ -159,7 +161,7 @@ class _Base(_DatasetOperations, ABC):
         audit_event(
             "prepare_done",
             dataset=self.spec.id,
-            source=self.spec.source.value,
+            source=source_key(self.spec.source),
             latency_ms=(time.perf_counter_ns() - started) / 1_000_000.0,
         )
         return self._dataset
@@ -591,7 +593,7 @@ class AnyDataset(_Base, MapStyleABC):
             audit_event(
                 "raw_read_start",
                 dataset=self.spec.id,
-                source=self.spec.source.value,
+                source=source_key(self.spec.source),
                 index=index,
                 global_index=self.global_index(index),
             )
@@ -601,7 +603,7 @@ class AnyDataset(_Base, MapStyleABC):
                 audit_event(
                     "raw_read_error",
                     dataset=self.spec.id,
-                    source=self.spec.source.value,
+                    source=source_key(self.spec.source),
                     index=index,
                     global_index=self.global_index(index),
                     latency_ms=(time.perf_counter_ns() - raw_started) / 1_000_000.0,
@@ -612,7 +614,7 @@ class AnyDataset(_Base, MapStyleABC):
             audit_event(
                 "raw_read_done",
                 dataset=self.spec.id,
-                source=self.spec.source.value,
+                source=source_key(self.spec.source),
                 index=index,
                 global_index=self.global_index(index),
                 latency_ms=(time.perf_counter_ns() - raw_started) / 1_000_000.0,
