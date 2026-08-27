@@ -15,6 +15,14 @@ lookup would create overlapping windows and overproduce metadata. Changing the
 context signature requires a new manifest namespace and is rejected when
 opening an existing directory.
 
+`put()` and `refresh()` take an OS-level `flock` on `.costs.lock`, so separate
+processes may safely use independent `CostManifest` instances for the same
+directory and context. The lock is held while a row is appended or shard bytes
+are read, which prevents a reader from parsing a row between the producer's
+payload and newline writes. The manifest object itself is not a process-shared
+handle; for a process-backed producer, construct the manifest inside the
+worker (or pass only its path, context, and rank).
+
 When `rank` is omitted, the shard number is resolved once at construction: an
 initialized `torch.distributed` process group is preferred, then `RANK`, and
 finally `0` for single-process use. The resolved rank is stored on the

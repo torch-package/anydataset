@@ -12,14 +12,16 @@ import json
 import os
 import threading
 from collections.abc import Callable, Iterable, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from itertools import islice
 from pathlib import Path
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Iterator, Protocol, runtime_checkable
 
 import torch.distributed as dist
 
 from .._io.files import StatFingerprint, atomic_write_text, stat_fingerprint
+from .._io.locking import FileLock
 from .._io.permissions import make_directory
 
 
@@ -79,9 +81,10 @@ class _ShardState:
 class CostManifest:
     """Read and append cost rows in a rank-sharded JSONL manifest.
 
-    One writer should own each rank shard. Different ranks can append
-    independently without a shared lock; readers merge all completed rows and
-    refresh shard files when a background producer publishes new values.
+    One writer should own each rank shard. The manifest lock also protects
+    readers and background producers when they share a process rank; different
+    ranks still append to independent shards. Readers merge all completed rows
+    and refresh shard files when a background producer publishes new values.
     """
 
     schema_version = 1
@@ -101,11 +104,13 @@ class CostManifest:
         make_directory(self.path, parents=True, exist_ok=True)
         self._metadata_path = self.path / "metadata.json"
         self._shard_path = self.path / f"costs.rank-{self.rank}.jsonl"
+        self._lock_path = self.path / ".costs.lock"
         self._lock = threading.RLock()
         self._records: dict[str, int] = {}
         self._shard_state: dict[Path, _ShardState] = {}
-        self._ensure_metadata()
-        self.refresh()
+        with self._process_lock():
+            self._ensure_metadata()
+            self._refresh_unlocked()
 
     @property
     def shard_path(self) -> Path:
@@ -118,8 +123,9 @@ class CostManifest:
 
         sample_id = _nonempty_string(sample_id, "sample_id")
         with self._lock:
-            self.refresh()
-            return self._records.get(sample_id)
+            with self._process_lock():
+                self._refresh_unlocked()
+                return self._records.get(sample_id)
 
     def put(self, sample_id: str, cost: int) -> None:
         """Append one validated row, preserving an existing value."""
@@ -127,57 +133,32 @@ class CostManifest:
         sample_id = _nonempty_string(sample_id, "sample_id")
         cost = _positive_int(cost, "cost")
         with self._lock:
-            self.refresh()
-            existing = self._records.get(sample_id)
-            if existing is not None:
-                if existing != cost:
-                    raise ValueError(
-                        f"manifest cost conflict for sample_id={sample_id!r}: "
-                        f"existing={existing}, new={cost}."
-                    )
-                return
-            payload = json.dumps(
-                {"sample_id": sample_id, "cost": cost},
-                ensure_ascii=False,
-                separators=(",", ":"),
-            )
-            with self._shard_path.open("a", encoding="utf-8") as handle:
-                handle.write(payload + "\n")
-                handle.flush()
-            self._records[sample_id] = cost
+            with self._process_lock():
+                self._refresh_unlocked()
+                existing = self._records.get(sample_id)
+                if existing is not None:
+                    if existing != cost:
+                        raise ValueError(
+                            f"manifest cost conflict for sample_id={sample_id!r}: "
+                            f"existing={existing}, new={cost}."
+                        )
+                    return
+                payload = json.dumps(
+                    {"sample_id": sample_id, "cost": cost},
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                )
+                with self._shard_path.open("a", encoding="utf-8") as handle:
+                    handle.write(payload + "\n")
+                    handle.flush()
+                self._records[sample_id] = cost
 
     def refresh(self) -> None:
         """Merge rows appended by other ranks or a background producer."""
 
         with self._lock:
-            snapshots: list[tuple[Path, StatFingerprint]] = []
-            for shard in sorted(self.path.glob("costs.rank-*.jsonl")):
-                fingerprint = _file_state(shard)
-                if fingerprint is not None:
-                    snapshots.append((shard, fingerprint))
-            snapshot_by_shard = dict(snapshots)
-            requires_rebuild = any(
-                shard not in snapshot_by_shard
-                or _requires_shard_reload(previous, snapshot_by_shard[shard])
-                for shard, previous in self._shard_state.items()
-            )
-            if requires_rebuild:
-                # A shard is append-only. If it is replaced or shrinks, the
-                # records that came from it may have disappeared, so rebuild
-                # the merged index instead of retaining stale values.
-                self._records.clear()
-                self._shard_state.clear()
-
-            for shard, fingerprint in snapshots:
-                previous = self._shard_state.get(shard)
-                if previous is not None and previous.fingerprint == fingerprint:
-                    continue
-                self._read_shard(
-                    shard,
-                    fingerprint=fingerprint,
-                    offset=0 if previous is None else previous.offset,
-                    line_number=0 if previous is None else previous.line_number,
-                )
+            with self._process_lock():
+                self._refresh_unlocked()
 
     def __len__(self) -> int:
         with self._lock:
@@ -211,6 +192,44 @@ class CostManifest:
             self._metadata_path,
             json.dumps(expected, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
         )
+
+    @contextmanager
+    def _process_lock(self) -> Iterator[None]:
+        # A bounded wait lets a foreground lookup overlap safely with a
+        # background process append without turning transient contention into
+        # a cache failure.
+        with FileLock(self._lock_path, wait_timeout=60.0):
+            yield
+
+    def _refresh_unlocked(self) -> None:
+        snapshots: list[tuple[Path, StatFingerprint]] = []
+        for shard in sorted(self.path.glob("costs.rank-*.jsonl")):
+            fingerprint = _file_state(shard)
+            if fingerprint is not None:
+                snapshots.append((shard, fingerprint))
+        snapshot_by_shard = dict(snapshots)
+        requires_rebuild = any(
+            shard not in snapshot_by_shard
+            or _requires_shard_reload(previous, snapshot_by_shard[shard])
+            for shard, previous in self._shard_state.items()
+        )
+        if requires_rebuild:
+            # A shard is append-only. If it is replaced or shrinks, the
+            # records that came from it may have disappeared, so rebuild the
+            # merged index instead of retaining stale values.
+            self._records.clear()
+            self._shard_state.clear()
+
+        for shard, fingerprint in snapshots:
+            previous = self._shard_state.get(shard)
+            if previous is not None and previous.fingerprint == fingerprint:
+                continue
+            self._read_shard(
+                shard,
+                fingerprint=fingerprint,
+                offset=0 if previous is None else previous.offset,
+                line_number=0 if previous is None else previous.line_number,
+            )
 
     def _read_shard(
         self,
