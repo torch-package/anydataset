@@ -8,6 +8,7 @@ import pytest
 import anydataset.dataset.cost as cost_module
 
 from anydataset._io.files import StatFingerprint
+from anydataset._io.locking import FileLock
 from anydataset.dataset import (
     CostContext,
     CostManifest,
@@ -109,6 +110,17 @@ def test_manifest_refresh_retries_an_incomplete_tail_row(tmp_path: Path) -> None
     with shard.open("a", encoding="utf-8") as handle:
         handle.write("\n")
     assert manifest.lookup("sample-b") == 13
+
+
+def test_manifest_reads_do_not_wait_for_process_writer_lock(tmp_path: Path) -> None:
+    path = tmp_path / "costs"
+    manifest = CostManifest(path, CostContext("v1"), rank=0)
+    manifest.put("sample", 11)
+
+    with FileLock(path / ".costs.lock"):
+        assert manifest.lookup("sample") == 11
+        manifest.refresh()
+        assert len(manifest) == 1
 
 
 def test_manifest_refresh_rebuilds_after_shard_replacement(tmp_path: Path) -> None:

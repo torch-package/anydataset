@@ -81,10 +81,11 @@ class _ShardState:
 class CostManifest:
     """Read and append cost rows in a rank-sharded JSONL manifest.
 
-    One writer should own each rank shard. The manifest lock also protects
-    readers and background producers when they share a process rank; different
-    ranks still append to independent shards. Readers merge all completed rows
-    and refresh shard files when a background producer publishes new values.
+    One writer should own each rank shard. A process-wide manifest lock
+    serializes writers and protects the metadata/append transaction; readers
+    refresh append-only shards without taking that lock. Different ranks still
+    append to independent shards, and readers merge all completed rows when a
+    background producer publishes new values.
     """
 
     schema_version = 1
@@ -123,9 +124,8 @@ class CostManifest:
 
         sample_id = _nonempty_string(sample_id, "sample_id")
         with self._lock:
-            with self._process_lock():
-                self._refresh_unlocked()
-                return self._records.get(sample_id)
+            self._refresh_unlocked()
+            return self._records.get(sample_id)
 
     def put(self, sample_id: str, cost: int) -> None:
         """Append one validated row, preserving an existing value."""
@@ -157,8 +157,7 @@ class CostManifest:
         """Merge rows appended by other ranks or a background producer."""
 
         with self._lock:
-            with self._process_lock():
-                self._refresh_unlocked()
+            self._refresh_unlocked()
 
     def __len__(self) -> int:
         with self._lock:
@@ -195,9 +194,8 @@ class CostManifest:
 
     @contextmanager
     def _process_lock(self) -> Iterator[None]:
-        # A bounded wait lets a foreground lookup overlap safely with a
-        # background process append without turning transient contention into
-        # a cache failure.
+        # Writers wait briefly for another producer rather than turning normal
+        # cross-process contention into an immediate cache failure.
         with FileLock(self._lock_path, wait_timeout=60.0):
             yield
 
