@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from collections import deque
 from dataclasses import dataclass, field
+from itertools import islice
 from pathlib import Path
 from typing import Protocol
 
@@ -72,10 +74,11 @@ class FragmentOutputSink:
         default=None,
         repr=False,
     )
-    _pending_outputs: list[SampleRecord] = field(
+    deduplicate: bool = field(default=True, repr=False)
+    _pending_outputs: deque[SampleRecord] = field(
         init=False,
         repr=False,
-        default_factory=list,
+        default_factory=deque,
     )
     _reserved_indexes: set[int] = field(
         init=False,
@@ -137,13 +140,23 @@ class FragmentOutputSink:
             raise RuntimeError("fragment output sink is already closed.")
         for index, _sample in outputs:
             self._validate_index(index)
-        accepted: list[tuple[int, Sample]] = []
-        reserved = set(self._reserved_indexes)
-        for index, sample in outputs:
-            if index in self.completed or index in reserved:
-                continue
-            reserved.add(index)
-            accepted.append((index, sample))
+        accepted: list[tuple[int, Sample]]
+        accepted_indexes: set[int] = set()
+        if self.deduplicate:
+            accepted = []
+            for index, sample in outputs:
+                if index in self.completed or index in self._reserved_indexes:
+                    continue
+                if index in accepted_indexes:
+                    continue
+                accepted_indexes.add(index)
+                accepted.append((index, sample))
+        else:
+            accepted = [
+                (index, sample)
+                for index, sample in outputs
+                if index not in self.completed
+            ]
         if not accepted:
             return
         identity_start = time.perf_counter()
@@ -153,9 +166,9 @@ class FragmentOutputSink:
                 len(records),
                 time.perf_counter() - identity_start,
             )
+        if self.deduplicate:
+            self._reserved_indexes.update(accepted_indexes)
         for record in records:
-            index = record[0]
-            self._reserved_indexes.add(index)
             self._pending_outputs.append(record)
         while len(self._pending_outputs) >= self.config.fragment_samples:
             self._submit_pending(self.config.fragment_samples)
@@ -198,7 +211,8 @@ class FragmentOutputSink:
         self._closed = True
 
     def _submit_pending(self, count: int) -> None:
-        samples = tuple(sorted(self._pending_outputs[:count], key=lambda item: item[0]))
+        pending = tuple(islice(self._pending_outputs, count))
+        samples = tuple(sorted(pending, key=lambda item: item[0]))
         indexes = tuple(record[0] for record in samples)
         job = FragmentWriteJob(
             fragments_dir=self.fragments_dir,
@@ -212,7 +226,8 @@ class FragmentOutputSink:
             permissions=self.config.permissions,
         )
         self._background.submit(job)
-        del self._pending_outputs[:count]
+        for _ in range(count):
+            self._pending_outputs.popleft()
 
     def _validate_index(self, index: int) -> None:
         if isinstance(index, bool) or not isinstance(index, int):
@@ -381,6 +396,7 @@ class FragmentBatchWriter:
             worker_id=self.worker_id,
             performance=self.performance,
             on_fragment_complete=self.on_fragment_complete,
+            deduplicate=False,
         )
 
 

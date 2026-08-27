@@ -6,6 +6,7 @@ import pickle
 import stat
 import tempfile
 import unittest
+from collections import deque
 from contextlib import redirect_stdout
 from dataclasses import dataclass
 from functools import partial
@@ -623,6 +624,36 @@ class ViewMaterializerTest(unittest.TestCase):
             with sink:
                 with self.assertRaisesRegex(ValueError, "outside dataset: 1"):
                     sink.submit(((1, sample),))
+
+    def test_fragment_output_sink_drains_large_submission_without_front_deletes(self):
+        sample = _audio_sample(torch.tensor([[1.0]]))
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with mock.patch.object(
+                materialize_fragments,
+                "write_fragment",
+            ) as write_fragment:
+                sink = materialize_fragments.FragmentOutputSink(
+                    config=materialize_fragments.FragmentBatchConfig(
+                        dataset_id="toy-audio",
+                        split="train",
+                        provenance={},
+                        max_shard_samples=10,
+                        max_shard_bytes=None,
+                        fragment_samples=2,
+                        write_workers=0,
+                        write_prefetch=None,
+                        writer_start_method="spawn",
+                    ),
+                    fragments_dir=Path(tmpdir) / "fragments",
+                    completed=frozenset(),
+                )
+                self.assertIsInstance(sink._pending_outputs, deque)
+                with sink:
+                    sink.submit(tuple((index, sample) for index in range(5)))
+
+        jobs = tuple(call.args[0] for call in write_fragment.call_args_list)
+        self.assertEqual([job.indexes for job in jobs], [(0, 1), (2, 3), (4,)])
 
     def test_callable_id_ignores_function_memory_address(self):
         first = partial(_factory_identity_target, 1, option="value")
