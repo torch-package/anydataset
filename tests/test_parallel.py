@@ -20,6 +20,7 @@ from anydataset._runtime.parallel import (
     isolated_worker_device,
     iter_shard,
     map_style_sample_index_loader,
+    multiprocessing_context,
     _cap_selected_indexes,
     restore_environment,
     set_isolated_worker_environment,
@@ -32,6 +33,20 @@ from anydataset.dataset._shuffle import planned_shuffle_length
 
 
 class ParallelRuntimeTest(unittest.TestCase):
+    def test_multiprocessing_context_rejects_fork_with_multiple_threads(self):
+        with mock.patch(
+            "anydataset._runtime.parallel.threading.active_count", return_value=2
+        ):
+            with self.assertRaisesRegex(RuntimeError, "fork is not allowed"):
+                multiprocessing_context("fork")
+
+    def test_multiprocessing_context_allows_fork_with_one_thread(self):
+        with mock.patch(
+            "anydataset._runtime.parallel.threading.active_count", return_value=1
+        ):
+            context = multiprocessing_context("fork")
+        self.assertEqual(context.get_start_method(), "fork")
+
     def test_iter_shard_accepts_dense_global_indexes(self):
         rows = ((1, "one"), (3, "three"))
 

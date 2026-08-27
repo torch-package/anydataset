@@ -12,6 +12,7 @@ import multiprocessing
 import os
 import pickle
 import socket
+import threading
 from bisect import bisect_left
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -905,6 +906,11 @@ def worker_configs(
 
 
 def multiprocessing_context(start_method: StartMethod = "spawn") -> ProcessContext:
+    if start_method == "fork" and threading.active_count() > 1:
+        raise RuntimeError(
+            "fork is not allowed when multiple threads are active; use spawn "
+            "or forkserver instead."
+        )
     return cast(ProcessContext, multiprocessing.get_context(start_method))
 
 

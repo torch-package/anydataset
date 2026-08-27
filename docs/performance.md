@@ -11,7 +11,8 @@
   不应为了 DataLoader 读取性能把外层进程模型改成 fork。
 - 外层扫描 worker、server 和 reader 的 start method 分开配置。
   reader/writer 的 `auto` 始终使用 spawn；即使 provider 由独立 server 持有，也只有调用方
-  验证目标平台和设备边界后才显式选择 fork。显式 reader/writer 配置始终覆盖 `auto`。
+  验证目标平台和设备边界后才显式选择 fork。多线程进程中显式 fork 会被运行时拒绝；
+  此时使用 spawn 或 forkserver。显式 reader/writer 配置始终覆盖 `auto`。
   后台 writer 默认使用 thread backend；只有显式使用 process writer backend 时才读取
   `writer_start_method`。
 - 过滤和物化生产入口默认用两个 reader worker、每个 worker 预取四批；其他公开默认值
@@ -61,7 +62,8 @@
   实现该路径。`Source.HF` 拒绝 `streaming=True`；Hub 文件树使用
   `Source.HF_FILES`。
 - reader/writer worker 的 `auto` 始终使用 spawn，避免静默继承 torch/CUDA/provider
-  状态。独立 server 拓扑若已验证 fork 安全，可由调用方显式覆盖 start method。
+  状态。独立 server 拓扑若已验证 fork 安全，可由调用方显式覆盖 start method；
+  多线程进程中的显式 fork 会被拒绝。
 - `StoreDataset` 打开时不再把 `samples.parquet` 全量转成 Python tuple；`samples` 保留
   sequence 接口，并按 parquet row group 懒加载完整 sample manifest 行。
 - `AnyDataset.from_store(..., views=...)` 在顶层选择训练所需 view，pickle/spawn 后仍保留

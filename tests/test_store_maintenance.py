@@ -11,6 +11,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+import warnings
 from contextlib import redirect_stdout
 from io import BytesIO
 from pathlib import Path
@@ -1003,7 +1004,9 @@ class StoreFilesCleanupTest(unittest.TestCase):
                 target=_close_store_files_lease,
                 args=(dataset, closed),
             )
-            process.start()
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", DeprecationWarning)
+                process.start()
             self.assertTrue(closed.wait(timeout=5))
             process.join(timeout=5)
             self.assertEqual(process.exitcode, 0)
@@ -1031,7 +1034,9 @@ class StoreFilesCleanupTest(unittest.TestCase):
                 target=_use_store_files_after_release,
                 args=(dataset, ready, release),
             )
-            process.start()
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", DeprecationWarning)
+                process.start()
             self.assertTrue(ready.wait(timeout=5))
 
             del dataset

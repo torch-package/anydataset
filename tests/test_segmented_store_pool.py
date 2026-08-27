@@ -321,16 +321,17 @@ def test_live_segment_shuffle_waits_for_setup_prefix_when_reader_lags(
     live._wait_for = wait
     try:
         with shuffle_prefix(3):
-            groups = tuple(
-                tuple(group)
-                for group in live._shuffle(
-                    shuffle=False,
-                    seed=0,
-                    epoch=0,
-                    num_replicas=1,
-                    rank=0,
+            with pytest.warns(RuntimeWarning, match="not committed yet"):
+                groups = tuple(
+                    tuple(group)
+                    for group in live._shuffle(
+                        shuffle=False,
+                        seed=0,
+                        epoch=0,
+                        num_replicas=1,
+                        rank=0,
+                    )
                 )
-            )
         assert groups == ((0,), (1,), (2,))
         assert waits == [3]
     finally:

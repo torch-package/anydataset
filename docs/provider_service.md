@@ -21,7 +21,10 @@ owns device state, so the local scan process does not set the torch device. It
 does not change worker start-method defaults: `reader_start_method="auto"` and
 `writer_start_method="auto"` always resolve to `spawn`. Explicit reader or
 writer settings override `auto`; select `fork` only after validating the target
-platform and objects involved.
+platform and objects involved. AnyDataset rejects an explicit `fork` context when
+the calling process has more than one active Python thread, because Python 3.12
+warns that forking such a process can deadlock. Use `spawn` or `forkserver` in
+that case.
 
 Built-in background writers currently use threads by default, so
 `writer_start_method` matters only when a process-backed writer is selected.
