@@ -17,7 +17,6 @@ from .batching import (
     CostAggregation,
     CostBatching,
     LengthBucketOrder,
-    OldestPendingPolicy,
 )
 from .cost import CostSource
 
@@ -132,7 +131,7 @@ class LoadingPlan:
         length_bucket: LengthBucketOrder | None = None,
         max_padding_ratio: float | None = None,
         cost_aggregation: CostAggregation | None = None,
-        oldest_pending_policy: OldestPendingPolicy | None = None,
+        ordered: bool | None = None,
         distributed_plan_window: int | None = None,
         distributed_plan_sync: DistributedPlanSync | None = None,
         drop_distributed_tail: bool | None = None,
@@ -174,10 +173,10 @@ class LoadingPlan:
                 if max_padding_ratio is None
                 else _non_negative_float("max_padding_ratio", max_padding_ratio)
             ),
-            oldest_pending_policy=(
-                self.cost_batching.oldest_pending_policy
-                if oldest_pending_policy is None
-                else oldest_pending_policy
+            ordered=(
+                self.cost_batching.ordered
+                if ordered is None
+                else _bool("ordered", ordered)
             ),
         )
         return replace(
@@ -258,7 +257,7 @@ class LoadingPlan:
             max_batch_samples=self.max_batch_samples,
             length_bucket=self.length_bucket,
             max_padding_ratio=self.cost_batching.max_padding_ratio,
-            oldest_pending_policy=self.cost_batching.oldest_pending_policy,
+            ordered=self.cost_batching.ordered,
             drop_distributed_tail=self.drop_distributed_tail,
             plan_observer=self.plan_observer,
             **self.loader_kwargs,
@@ -326,15 +325,12 @@ class LoadingPlan:
             ),
             f"max_batch_memory={self.max_batch_memory}",
             f"planning_window={self.cost_batching.planning_window}",
-            f"oldest_pending_policy={self.cost_batching.oldest_pending_policy}",
+            f"ordered={self.cost_batching.ordered}",
         ]
         if self.locality_window is not None:
             notes.append(f"locality_window={self.locality_window}")
         if self.length_bucket is not None:
-            notes.append(
-                "bounded length bucket ordering"
-                + (" with async prefetch" if self.length_bucket.async_prefetch else "")
-            )
+            notes.append("bounded asynchronous length bucket ordering")
         if self.materialize_callable_costs:
             notes.append(
                 "callable costs materialized once per loader (O(N) first-batch scan)"

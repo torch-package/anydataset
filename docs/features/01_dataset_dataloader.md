@@ -283,10 +283,10 @@ dataloader = plan.build()
 - `planning_window`：planner 只维护有界 lookahead；提前结束 epoch 不读取 unseen tail
   的 cost。完整 epoch 必然读每个选中样本 cost 一次，所以昂贵 length 应持久化在 row
   metadata 中，而不是通过物化样本推导。
-- `oldest_pending_policy`：控制当前 planning window 中最早到达的 sample 没被最优 packing 选中时
-  的发布策略。`singleton`（默认）单独发布它并保持历史行为；`include` 强制把它装入一个
-  可行的 filled batch；`defer` 保留吞吐优先的 unconstrained candidate，可能延迟 dense
-  prefix。物化等要求前缀持续推进的调用方应使用 `singleton` 或 `include`。
+- `ordered`：是否保序。`False`（默认）从整个 planning window 自由挑选，早期 sample
+  可以被饿死，只要最终全部发出；`True` 只取到达顺序的连续前缀（从窗口头开始）。
+  两种都在硬预算内最大化有效 sample cost。物化等需要 dense prefix 推进的调用方使用
+  `ordered=True`。
 - `locality_window`：可选地把 dataset-owned index group 切成更小的 source-order
   window，再在每个窗口内复用同一个 planner，限制 cost 重排造成的跨文件随机读取；它
   不预读 payload，也不改变 rank sample ownership 或 batch 内部顺序。
@@ -314,7 +314,6 @@ loader = (
         cost_aggregation="padded_max",
         length_bucket=LengthBucketOrder(
             pool_size=2_048,
-            async_prefetch=True,
             prefetch_pools=1,
         ),
     )
@@ -322,9 +321,9 @@ loader = (
 )
 ```
 
-分桶不会为了首批排序扫描整个 epoch。同步模式只读取当前 pool；异步模式使用单个后台线程，
-最多排队当前 pool 加 `prefetch_pools` 个未来 pool，并在 planner 消费当前 pool 时计算后续
-cost。首个 pool 的长度是排序首批所必需的，因此首批仍需等待该 pool；
+分桶不会为了首批排序扫描整个 epoch。它固定使用单个后台线程，最多排队当前 pool 加
+`prefetch_pools` 个未来 pool，并在 planner 消费当前 pool 时计算后续 cost。首个 pool 的长度
+是排序首批所必需的，因此首批仍需等待该 pool；
 `materialize_callable_costs=True` 仍会显式触发全量扫描。`shuffle_ties=True` 只在相同 cost
 之间用 `seed` 和 `epoch` 做确定性打散。
 
@@ -334,7 +333,7 @@ cost。首个 pool 的长度是排序首批所必需的，因此首批仍需等�
 
 需要跨 dataset loader 和 materializer 复用 planner 参数时，使用公开的不可变
 `anydataset.dataset.CostBatching`；它只包含 `cost_aggregation`、`planning_window`、
-`max_padding_ratio` 和 `oldest_pending_policy`，不开放 sampler、collate 或 tail-drop 所有权。
+`max_padding_ratio` 和 `ordered`，不开放 sampler、collate 或 tail-drop 所有权。
 `LengthBucketOrder` 是独立的 ordering 配置，不属于 budget planner 参数。
 
 ### DDP 分布式规划

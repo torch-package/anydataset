@@ -133,7 +133,7 @@ def test_loading_effective_config_records_preset_and_overrides() -> None:
             planning_window=512,
             locality_window=128,
             max_padding_ratio=0.1,
-            oldest_pending_policy="include",
+            ordered=True,
         )
         .runtime(num_workers=2, collate_fn=list)
     )
@@ -145,7 +145,7 @@ def test_loading_effective_config_records_preset_and_overrides() -> None:
     assert config["locality_window"] == 128
     assert config["cost_batching"]["cost_aggregation"] == "padded_max"
     assert config["cost_batching"]["max_padding_ratio"] == 0.1
-    assert config["cost_batching"]["oldest_pending_policy"] == "include"
+    assert config["cost_batching"]["ordered"] is True
     assert config["loader_kwargs"] == {
         "collate_fn": "builtins.list",
         "num_workers": 2,
@@ -154,7 +154,7 @@ def test_loading_effective_config_records_preset_and_overrides() -> None:
         cost_aggregation="padded_max",
         planning_window=512,
         max_padding_ratio=0.1,
-        oldest_pending_policy="include",
+        ordered=True,
     )
     assert "locality_window=128" in plan.explain()
 
@@ -175,7 +175,7 @@ def test_locality_window_bounds_cost_planner_reordering() -> None:
     assert list(dataloader.batch_sampler) == [[0, 1], [2, 3]]
 
 
-def test_cost_planner_does_not_starve_oldest_pending_record() -> None:
+def test_cost_planner_default_preserves_effective_batching() -> None:
     plans = list(
         _plans(
             (_Record(index, cost) for index, cost in enumerate([100, 1, 1, 1])),
@@ -186,20 +186,19 @@ def test_cost_planner_does_not_starve_oldest_pending_record() -> None:
         )
     )
 
-    assert [record.index for record in plans[0].records] == [0]
-    assert [record.index for record in plans[1].records] == [1, 2]
+    assert [record.index for record in plans[0].records] == [1, 2]
+    assert [record.index for record in plans[1].records] == [0, 3]
 
 
 @pytest.mark.parametrize(
-    ("oldest_pending_policy", "expected"),
+    ("ordered", "expected"),
     [
-        ("singleton", [0]),
-        ("include", [0, 3]),
-        ("defer", [1, 2]),
+        (True, [0, 1]),
+        (False, [1, 2]),
     ],
 )
-def test_cost_planner_oldest_pending_policy(
-    oldest_pending_policy: str,
+def test_cost_planner_ordered_packing(
+    ordered: bool,
     expected: list[int],
 ) -> None:
     first = next(
@@ -209,7 +208,7 @@ def test_cost_planner_oldest_pending_policy(
             planning_window=4,
             max_batch_samples=2,
             max_padding_ratio=0.0,
-            oldest_pending_policy=oldest_pending_policy,  # type: ignore[arg-type]
+            ordered=ordered,
         )
     )
 
@@ -221,17 +220,17 @@ def test_cost_batching_validates_and_serializes_fields() -> None:
         cost_aggregation="padded_max",
         planning_window=32,
         max_padding_ratio=0.05,
-        oldest_pending_policy="defer",
+        ordered=True,
     )
 
     assert batching.fields() == {
         "cost_aggregation": "padded_max",
         "planning_window": 32,
         "max_padding_ratio": 0.05,
-        "oldest_pending_policy": "defer",
+        "ordered": True,
     }
-    with pytest.raises(ValueError, match="oldest_pending_policy"):
-        CostBatching(oldest_pending_policy="oldest")  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="ordered"):
+        CostBatching(ordered=1)  # type: ignore[arg-type]
 
 
 def test_requires_positive_locality_window() -> None:
@@ -946,7 +945,7 @@ def test_length_bucket_reorders_a_bounded_pool_before_planning() -> None:
 
     batches = list(loader.batch_sampler)
 
-    assert next(iter(baseline.batch_sampler)) == [0]
+    assert next(iter(baseline.batch_sampler)) == [1, 3]
     assert batches == [[1, 3], [5, 7], [0, 2], [4, 6]]
     assert all(len({costs[index] for index in batch}) == 1 for batch in batches)
 
@@ -973,7 +972,7 @@ def test_length_bucket_sync_reads_only_the_first_pool_for_first_batch() -> None:
     iterator.close()
 
 
-def test_length_bucket_async_prefetch_stays_bounded() -> None:
+def test_length_bucket_prefetch_stays_bounded() -> None:
     dataset = _CostRowDataset(list(range(1, 101)))
     plan = (
         dataset.loading("cost_aware")
@@ -984,7 +983,6 @@ def test_length_bucket_async_prefetch_stays_bounded() -> None:
             length_bucket=LengthBucketOrder(
                 pool_size=4,
                 shuffle_ties=False,
-                async_prefetch=True,
                 prefetch_pools=1,
             ),
         )
@@ -999,34 +997,34 @@ def test_length_bucket_async_prefetch_stays_bounded() -> None:
     assert plan.effective_config()["length_bucket"] == {
         "pool_size": 4,
         "shuffle_ties": False,
-        "async_prefetch": True,
         "prefetch_pools": 1,
     }
-    assert any("async prefetch" in note for note in plan.explain())
+    assert any("asynchronous length bucket" in note for note in plan.explain())
 
 
-def test_length_bucket_async_matches_synchronous_order() -> None:
+def test_length_bucket_is_always_asynchronous_and_deterministic() -> None:
     costs = [1, 9, 2, 8, 3, 7, 4, 6, 5, 10, 5, 10]
-
-    def batches(*, async_prefetch: bool) -> list[list[int]]:
-        return list(
-            _dataset(list(range(len(costs))))
-            .loading("cost_aware")
-            .costs(costs, max_batch_memory=20)
-            .batching(
-                planning_window=3,
-                max_batch_samples=2,
-                length_bucket=LengthBucketOrder(
-                    pool_size=4,
-                    shuffle_ties=False,
-                    async_prefetch=async_prefetch,
-                ),
-            )
-            .build()
-            .batch_sampler
+    order = LengthBucketOrder(pool_size=4, shuffle_ties=False)
+    assert order.fields() == {
+        "pool_size": 4,
+        "shuffle_ties": False,
+        "prefetch_pools": 1,
+    }
+    batches = list(
+        _dataset(list(range(len(costs))))
+        .loading("cost_aware")
+        .costs(costs, max_batch_memory=20)
+        .batching(
+            planning_window=3,
+            max_batch_samples=2,
+            length_bucket=order,
         )
-
-    assert batches(async_prefetch=True) == batches(async_prefetch=False)
+        .build()
+        .batch_sampler
+    )
+    assert sorted(index for batch in batches for index in batch) == list(
+        range(len(costs))
+    )
 
 
 def test_length_bucket_preserves_dataset_index_group_boundaries() -> None:
@@ -1067,20 +1065,16 @@ def test_length_bucket_validates_and_serializes_fields() -> None:
     order = LengthBucketOrder(
         pool_size=32,
         shuffle_ties=False,
-        async_prefetch=True,
         prefetch_pools=2,
     )
 
     assert order.fields() == {
         "pool_size": 32,
         "shuffle_ties": False,
-        "async_prefetch": True,
         "prefetch_pools": 2,
     }
     with pytest.raises(ValueError, match="length_bucket.pool_size"):
         LengthBucketOrder(pool_size=0)
-    with pytest.raises(TypeError, match="length_bucket.async_prefetch"):
-        LengthBucketOrder(async_prefetch=1)  # type: ignore[arg-type]
 
 
 def test_distributed_planning_syncs_once_before_first_yield() -> None:
@@ -1832,12 +1826,12 @@ def test_streaming_planner_matches_randomized_reference(
 
 
 @pytest.mark.parametrize("cost_aggregation", ["sum", "padded_max"])
-@pytest.mark.parametrize("oldest_pending_policy", ["include", "defer"])
-def test_oldest_pending_policy_matches_randomized_reference(
+@pytest.mark.parametrize("ordered", [True, False])
+def test_ordered_packing_matches_randomized_reference(
     cost_aggregation: str,
-    oldest_pending_policy: str,
+    ordered: bool,
 ) -> None:
-    randomizer = random.Random(f"{cost_aggregation}:{oldest_pending_policy}")
+    randomizer = random.Random(f"{cost_aggregation}:{ordered}")
     for _ in range(200):
         costs = [randomizer.randint(1, 20) for _ in range(randomizer.randint(1, 30))]
         budget = randomizer.randint(max(costs), max(costs) * 5)
@@ -1853,7 +1847,7 @@ def test_oldest_pending_policy_matches_randomized_reference(
                 planning_window=window,
                 max_batch_samples=max_samples,
                 max_padding_ratio=max_padding_ratio,
-                oldest_pending_policy=oldest_pending_policy,  # type: ignore[arg-type]
+                ordered=ordered,
             )
         ]
 
@@ -1864,7 +1858,7 @@ def test_oldest_pending_policy_matches_randomized_reference(
             window=window,
             max_samples=max_samples,
             max_padding_ratio=max_padding_ratio,
-            oldest_pending_policy=oldest_pending_policy,
+            ordered=ordered,
         )
 
 
@@ -1944,7 +1938,7 @@ def _reference_plans(
     window: int,
     max_samples: int | None,
     max_padding_ratio: float = 0.2,
-    oldest_pending_policy: str = "singleton",
+    ordered: bool = False,
 ) -> list[list[int]]:
     pending: list[tuple[int, _Record]] = []
     source = iter(enumerate(costs))
@@ -1963,48 +1957,36 @@ def _reference_plans(
             next_arrival += 1
         if not pending:
             return plans
-        candidates = _reference_candidates(
-            pending,
-            budget=budget,
-            cost_aggregation=cost_aggregation,
-            max_samples=max_samples,
-            min_count=2,
-        )
-        if candidates:
-            selected = _reference_select(candidates, max_padding_ratio)
+        if ordered:
+            selected = _reference_ordered_prefix(
+                pending,
+                budget=budget,
+                cost_aggregation=cost_aggregation,
+                max_samples=max_samples,
+                max_padding_ratio=max_padding_ratio,
+            )
         else:
-            selected = max(
-                _reference_candidates(
-                    pending,
-                    budget=budget,
-                    cost_aggregation=cost_aggregation,
-                    max_samples=max_samples,
-                    min_count=1,
-                    max_count=1,
-                ),
-                key=lambda candidate: (candidate[1], -candidate[3]),
+            candidates = _reference_candidates(
+                pending,
+                budget=budget,
+                cost_aggregation=cost_aggregation,
+                max_samples=max_samples,
+                min_count=2,
             )
-        oldest_arrival = min(arrival for arrival, _record in pending)
-        selected_arrivals = {arrival for arrival, _record in selected[0]}
-        if oldest_arrival not in selected_arrivals:
-            oldest_record = next(
-                record for arrival, record in pending if arrival == oldest_arrival
-            )
-            if oldest_pending_policy == "include":
-                containing_oldest = [
-                    candidate
-                    for candidate in candidates
-                    if oldest_arrival in {arrival for arrival, _record in candidate[0]}
-                ]
-                if containing_oldest:
-                    selected = _reference_select(
-                        containing_oldest,
-                        max_padding_ratio,
-                    )
-                else:
-                    selected = _reference_single(oldest_arrival, oldest_record)
-            elif oldest_pending_policy == "singleton":
-                selected = _reference_single(oldest_arrival, oldest_record)
+            if candidates:
+                selected = _reference_select(candidates, max_padding_ratio)
+            else:
+                selected = max(
+                    _reference_candidates(
+                        pending,
+                        budget=budget,
+                        cost_aggregation=cost_aggregation,
+                        max_samples=max_samples,
+                        min_count=1,
+                        max_count=1,
+                    ),
+                    key=lambda candidate: (candidate[1], -candidate[3]),
+                )
         selected_arrivals = {arrival for arrival, _record in selected[0]}
         pending = [item for item in pending if item[0] not in selected_arrivals]
         plans.append(
@@ -2014,6 +1996,60 @@ def _reference_plans(
             ]
         )
     return plans
+
+
+def _reference_ordered_prefix(
+    pending: Sequence[tuple[int, _Record]],
+    *,
+    budget: int,
+    cost_aggregation: str,
+    max_samples: int | None,
+    max_padding_ratio: float,
+) -> tuple[tuple[tuple[int, _Record], ...], int, float, int]:
+    ordered_pending = sorted(pending, key=lambda item: item[0])
+    best_threshold = None
+    best_fallback = None
+    singleton = None
+    total = 0
+    max_cost = 0
+    for stop, item in enumerate(ordered_pending):
+        count = stop + 1
+        if max_samples is not None and count > max_samples:
+            break
+        _arrival, record = item
+        total += record.cost
+        max_cost = max(max_cost, record.cost)
+        memory = total if cost_aggregation == "sum" else max_cost * count
+        if memory > budget:
+            break
+        padded = max_cost * count
+        padding_ratio = 0.0 if padded == 0 else (padded - total) / padded
+        candidate = (
+            tuple(ordered_pending[:count]),
+            total,
+            padding_ratio,
+            ordered_pending[0][0],
+        )
+        if count == 1:
+            singleton = candidate
+            continue
+        if padding_ratio <= max_padding_ratio:
+            if best_threshold is None or (candidate[1], -candidate[2]) > (
+                best_threshold[1],
+                -best_threshold[2],
+            ):
+                best_threshold = candidate
+        elif best_fallback is None or (-candidate[2], candidate[1]) > (
+            -best_fallback[2],
+            best_fallback[1],
+        ):
+            best_fallback = candidate
+    if best_threshold is not None:
+        return best_threshold
+    if best_fallback is not None:
+        return best_fallback
+    assert singleton is not None
+    return singleton
 
 
 def _reference_select(
@@ -2040,13 +2076,6 @@ def _reference_select(
             -candidate[3],
         ),
     )
-
-
-def _reference_single(
-    arrival: int,
-    record: _Record,
-) -> tuple[tuple[tuple[int, _Record], ...], int, float, int]:
-    return (((arrival, record),), record.cost, 0.0, arrival)
 
 
 def _reference_candidates(

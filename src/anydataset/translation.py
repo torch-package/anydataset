@@ -625,7 +625,11 @@ def machine_translation(
             max_shard_samples=max_shard_samples,
             max_shard_bytes=max_shard_bytes,
             batch_size=batch_size,
-            cost_batching=CostBatching() if cost_batching is None else cost_batching,
+            cost_batching=(
+                CostBatching(ordered=True)
+                if cost_batching is None
+                else cost_batching
+            ),
             shuffle=shuffle,
             seed=seed,
             fragment_samples=fragment_samples,

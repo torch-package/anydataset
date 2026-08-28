@@ -481,7 +481,7 @@ def test_source_uses_cost_aware_provider_batches(tmp_path: Path) -> None:
 def test_branch_passes_named_cost_and_work_metrics_to_binding_options(
     tmp_path: Path,
 ) -> None:
-    batching = CostBatching(oldest_pending_policy="include")
+    batching = CostBatching(ordered=True)
     translations = _translations(
         tmp_path,
         cost_batching=batching,

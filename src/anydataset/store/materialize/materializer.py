@@ -180,6 +180,10 @@ _COMMIT_PROGRESS_STAGES = (
 DEFAULT_FRAGMENT_SAMPLES = 1024
 
 
+def _default_materialization_cost_batching() -> CostBatching:
+    return CostBatching(ordered=True)
+
+
 def _include_catalog_prefix(
     completed: CompactIndexes,
     *,
@@ -266,7 +270,9 @@ class ViewMaterializer:
     costs: Sequence[int] | Callable[[Any], int] | None = None
     cost_name: str = "cost"
     max_batch_memory: int | None = None
-    cost_batching: CostBatching = field(default_factory=CostBatching)
+    cost_batching: CostBatching = field(
+        default_factory=_default_materialization_cost_batching
+    )
     work_metrics: Mapping[str, Callable[[Any], int | float]] = field(
         default_factory=dict
     )

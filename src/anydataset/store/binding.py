@@ -33,6 +33,10 @@ from .payload.integrity import IntegrityLevel
 _MaterializerT = TypeVar("_MaterializerT", bound=ViewMaterializer)
 
 
+def _default_materialization_cost_batching() -> CostBatching:
+    return CostBatching(ordered=True)
+
+
 class MaterializedViewAccess(_StrEnum):
     """Permission role held by one materialized-view binding."""
 
@@ -50,7 +54,9 @@ class ViewMaterializationOptions:
     costs: Sequence[int] | Callable[[Any], int] | None = None
     cost_name: str = "cost"
     max_batch_memory: int | None = None
-    cost_batching: CostBatching = field(default_factory=CostBatching)
+    cost_batching: CostBatching = field(
+        default_factory=_default_materialization_cost_batching
+    )
     work_metrics: Mapping[str, Callable[[Any], int | float]] = field(
         default_factory=dict
     )

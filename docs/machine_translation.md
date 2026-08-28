@@ -66,7 +66,7 @@ translations = machine_translation(
     provider_factory=TranslationProviderFactory(backend_factory),
     provider_id="qwen-translation-v3",
     batch_size=32,
-    cost_batching=CostBatching(oldest_pending_policy="include"),
+    cost_batching=CostBatching(ordered=True),
     shuffle=True,
     seed=0,
     fragment_samples=1024,

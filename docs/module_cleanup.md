@@ -625,7 +625,7 @@ Implemented for 2.0: `LoadingPlan` owns one nested `CostBatching`
 value and no longer duplicates its four policy fields.
 
 `LoadingPlan` currently stores `cost_aggregation`, `planning_window`,
-`max_padding_ratio`, and `oldest_pending_policy` as its own fields, then its
+`max_padding_ratio`, and `ordered` as its own fields, then its
 `cost_batching` property reconstructs a `CostBatching` from those values.
 `LoadingPlan.batching(...)` also creates a temporary `CostBatching` only to
 validate the same values before copying them back into the plan.

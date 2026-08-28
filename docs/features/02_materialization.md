@@ -602,7 +602,7 @@ write_binding.produce(
     ViewMaterializationOptions(
         costs=costs,
         max_batch_memory=64_000,
-        cost_batching=CostBatching(oldest_pending_policy="include"),
+        cost_batching=CostBatching(ordered=True),
     ),
     device="cuda:0",
     max_new_samples=50_000,
