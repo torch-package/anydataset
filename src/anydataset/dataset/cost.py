@@ -11,10 +11,13 @@ from __future__ import annotations
 import json
 import os
 import threading
+import time
+import uuid
 from collections.abc import Callable, Iterable, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from itertools import islice
+from math import isfinite
 from pathlib import Path
 from typing import Any, Iterator, Protocol, runtime_checkable
 
@@ -23,6 +26,7 @@ import torch.distributed as dist
 from .._io.files import StatFingerprint, atomic_write_text, stat_fingerprint
 from .._io.locking import FileLock
 from .._io.permissions import make_directory
+from .._validation import optional_non_negative_float, positive_float
 
 
 @dataclass(frozen=True)
@@ -78,17 +82,37 @@ class _ShardState:
     line_number: int
 
 
+@dataclass(frozen=True)
+class _CostClaim:
+    """An ownership token for one in-flight cost calculation."""
+
+    sample_id: str
+    token: str
+    expires_at: float
+
+
+@dataclass
+class _ClaimState:
+    """Read cursor for the append-only claim event log."""
+
+    fingerprint: StatFingerprint
+    offset: int
+    line_number: int
+
+
 class CostManifest:
     """Read and append cost rows in a rank-sharded JSONL manifest.
 
     One writer should own each rank shard. A process-wide manifest lock
-    serializes writers and protects the metadata/append transaction; readers
-    refresh append-only shards without taking that lock. Different ranks still
-    append to independent shards, and readers merge all completed rows when a
-    background producer publishes new values.
+    serializes writers and protects metadata, cost appends, and short-lived
+    in-flight claims; readers refresh append-only files without taking that
+    lock. Different ranks still append to independent cost shards, while the
+    claim log is shared so the same sample cannot be computed twice during an
+    active lease.
     """
 
     schema_version = 1
+    snapshot_schema_version = 1
 
     def __init__(
         self,
@@ -104,14 +128,23 @@ class CostManifest:
         self.rank = _rank() if rank is None else _non_negative_int(rank, "rank")
         make_directory(self.path, parents=True, exist_ok=True)
         self._metadata_path = self.path / "metadata.json"
+        self._snapshot_path = self.path / "costs.index.json"
         self._shard_path = self.path / f"costs.rank-{self.rank}.jsonl"
+        self._claims_path = self.path / "claims.jsonl"
         self._lock_path = self.path / ".costs.lock"
         self._lock = threading.RLock()
         self._records: dict[str, int] = {}
         self._shard_state: dict[Path, _ShardState] = {}
+        self._claims: dict[str, _CostClaim] = {}
+        self._claims_state: _ClaimState | None = None
+        # Metadata creation/validation is the only initialization operation
+        # that needs the writer lock. Append-only readers must be able to
+        # refresh while another process is publishing a cost.
         with self._process_lock():
             self._ensure_metadata()
+        with self._lock:
             self._refresh_unlocked()
+            self._refresh_claims_unlocked()
 
     @property
     def shard_path(self) -> Path:
@@ -135,6 +168,7 @@ class CostManifest:
         with self._lock:
             with self._process_lock():
                 self._refresh_unlocked()
+                self._refresh_claims_unlocked()
                 existing = self._records.get(sample_id)
                 if existing is not None:
                     if existing != cost:
@@ -142,16 +176,112 @@ class CostManifest:
                             f"manifest cost conflict for sample_id={sample_id!r}: "
                             f"existing={existing}, new={cost}."
                         )
+                    current = self._claims.get(sample_id)
+                    if current is not None:
+                        self._release_claim_unlocked(current)
                     return
-                payload = json.dumps(
-                    {"sample_id": sample_id, "cost": cost},
-                    ensure_ascii=False,
-                    separators=(",", ":"),
+                self._append_cost_unlocked(sample_id, cost)
+                current = self._claims.get(sample_id)
+                if current is not None:
+                    self._release_claim_unlocked(current)
+
+    def _try_claim(
+        self,
+        sample_id: str,
+        *,
+        lease_seconds: float,
+    ) -> _CostClaim | None:
+        """Claim a missing sample, or return ``None`` when it is busy.
+
+        The process lock covers only the state transition. The caller must do
+        the expensive calculation after this method returns.
+        """
+
+        sample_id = _nonempty_string(sample_id, "sample_id")
+        lease_seconds = positive_float("lease_seconds", lease_seconds)
+        with self._lock:
+            with self._process_lock():
+                self._refresh_unlocked()
+                self._refresh_claims_unlocked()
+                if sample_id in self._records:
+                    return None
+                now = time.time()
+                current = self._claims.get(sample_id)
+                if current is not None and current.expires_at > now:
+                    return None
+                claim = _CostClaim(
+                    sample_id=sample_id,
+                    token=uuid.uuid4().hex,
+                    expires_at=now + lease_seconds,
                 )
-                with self._shard_path.open("a", encoding="utf-8") as handle:
-                    handle.write(payload + "\n")
-                    handle.flush()
-                self._records[sample_id] = cost
+                self._append_claim_event_unlocked(
+                    {
+                        "op": "claim",
+                        "sample_id": claim.sample_id,
+                        "token": claim.token,
+                        "expires_at": claim.expires_at,
+                    }
+                )
+                self._claims[sample_id] = claim
+                return claim
+
+    def _has_active_claim(self, sample_id: str) -> bool:
+        """Return whether another owner currently holds a sample claim."""
+
+        sample_id = _nonempty_string(sample_id, "sample_id")
+        with self._lock:
+            self._refresh_claims_unlocked()
+            claim = self._claims.get(sample_id)
+            return claim is not None and claim.expires_at > time.time()
+
+    def _publish_claim(self, claim: _CostClaim, cost: int) -> int | None:
+        """Publish a claimed cost if the ownership token is still current.
+
+        ``None`` means the lease was lost before publication; the caller must
+        wait for or acquire the current owner rather than returning its stale
+        result. An already persisted equal value is safe to return even when a
+        late owner has lost its lease.
+        """
+
+        if not isinstance(claim, _CostClaim):
+            raise TypeError("claim must be a CostManifest claim.")
+        cost = _positive_int(cost, "cost")
+        with self._lock:
+            with self._process_lock():
+                self._refresh_unlocked()
+                self._refresh_claims_unlocked()
+                existing = self._records.get(claim.sample_id)
+                current = self._claims.get(claim.sample_id)
+                owns_claim = current is not None and current.token == claim.token
+                if not owns_claim:
+                    if existing is None:
+                        return None
+                    if existing != cost:
+                        raise ValueError(
+                            "manifest cost conflict for sample_id="
+                            f"{claim.sample_id!r}: existing={existing}, new={cost}."
+                        )
+                    return existing
+                if existing is not None:
+                    if existing != cost:
+                        raise ValueError(
+                            "manifest cost conflict for sample_id="
+                            f"{claim.sample_id!r}: existing={existing}, new={cost}."
+                        )
+                else:
+                    self._append_cost_unlocked(claim.sample_id, cost)
+                self._release_claim_unlocked(claim)
+                return cost
+
+    def _release_claim(self, claim: _CostClaim) -> None:
+        """Release an owned claim after a failed calculation."""
+
+        if not isinstance(claim, _CostClaim):
+            raise TypeError("claim must be a CostManifest claim.")
+        with self._lock:
+            with self._process_lock():
+                self._refresh_claims_unlocked()
+                self._release_claim_unlocked(claim)
 
     def refresh(self) -> None:
         """Merge rows appended by other ranks or a background producer."""
@@ -199,6 +329,47 @@ class CostManifest:
         with FileLock(self._lock_path, wait_timeout=60.0):
             yield
 
+    def _append_cost_unlocked(self, sample_id: str, cost: int) -> None:
+        payload = json.dumps(
+            {"sample_id": sample_id, "cost": cost},
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        _repair_incomplete_tail(self._shard_path)
+        with self._shard_path.open("a", encoding="utf-8") as handle:
+            handle.write(payload + "\n")
+            handle.flush()
+        self._records[sample_id] = cost
+        fingerprint = _file_state(self._shard_path)
+        if fingerprint is not None:
+            previous = self._shard_state.get(self._shard_path)
+            line_number = 1 if previous is None else previous.line_number + 1
+            self._shard_state[self._shard_path] = _ShardState(
+                fingerprint=fingerprint,
+                offset=fingerprint[2],
+                line_number=line_number,
+            )
+
+    def _append_claim_event_unlocked(self, event: Mapping[str, object]) -> None:
+        payload = json.dumps(event, ensure_ascii=False, separators=(",", ":"))
+        _repair_incomplete_tail(self._claims_path)
+        with self._claims_path.open("a", encoding="utf-8") as handle:
+            handle.write(payload + "\n")
+            handle.flush()
+
+    def _release_claim_unlocked(self, claim: _CostClaim) -> None:
+        current = self._claims.get(claim.sample_id)
+        if current is None or current.token != claim.token:
+            return
+        self._append_claim_event_unlocked(
+            {
+                "op": "release",
+                "sample_id": claim.sample_id,
+                "token": claim.token,
+            }
+        )
+        self._claims.pop(claim.sample_id, None)
+
     def _refresh_unlocked(self) -> None:
         snapshots: list[tuple[Path, StatFingerprint]] = []
         for shard in sorted(self.path.glob("costs.rank-*.jsonl")):
@@ -229,6 +400,90 @@ class CostManifest:
                 line_number=0 if previous is None else previous.line_number,
             )
 
+    def _refresh_claims_unlocked(self) -> None:
+        fingerprint = _file_state(self._claims_path)
+        previous = self._claims_state
+        if fingerprint is None:
+            if previous is not None:
+                self._claims.clear()
+                self._claims_state = None
+            return
+        if previous is not None:
+            if previous.fingerprint == fingerprint:
+                return
+            if _requires_shard_reload(previous, fingerprint):
+                self._claims.clear()
+                previous = None
+        self._read_claims(
+            fingerprint=fingerprint,
+            offset=0 if previous is None else previous.offset,
+            line_number=0 if previous is None else previous.line_number,
+        )
+
+    def _read_claims(
+        self,
+        *,
+        fingerprint: StatFingerprint,
+        offset: int,
+        line_number: int,
+    ) -> None:
+        try:
+            with self._claims_path.open("rb") as handle:
+                handle.seek(offset)
+                consumed = offset
+                while True:
+                    raw_line = handle.readline()
+                    if not raw_line:
+                        break
+                    if not raw_line.endswith(b"\n"):
+                        break
+                    consumed = handle.tell()
+                    line_number += 1
+                    raw_line = raw_line[:-1]
+                    if not raw_line:
+                        continue
+                    line = raw_line.decode("utf-8")
+                    try:
+                        event = json.loads(line)
+                    except json.JSONDecodeError as error:
+                        raise ValueError(
+                            f"invalid cost claim row: {self._claims_path}:{line_number}"
+                        ) from error
+                    self._apply_claim_event(event, line_number=line_number)
+        except FileNotFoundError:
+            return
+        current_fingerprint = _file_state(self._claims_path)
+        if current_fingerprint is not None and current_fingerprint[2] == consumed:
+            fingerprint = current_fingerprint
+        self._claims_state = _ClaimState(
+            fingerprint=fingerprint,
+            offset=consumed,
+            line_number=line_number,
+        )
+
+    def _apply_claim_event(self, event: object, *, line_number: int) -> None:
+        if not isinstance(event, Mapping):
+            raise TypeError(
+                f"cost claim row must be an object: {self._claims_path}:{line_number}"
+            )
+        operation = event.get("op")
+        sample_id = _nonempty_string(event.get("sample_id"), "sample_id")
+        token = _nonempty_string(event.get("token"), "claim token")
+        if operation == "claim":
+            expires_at = _finite_positive_float(
+                event.get("expires_at"), "claim expires_at"
+            )
+            self._claims[sample_id] = _CostClaim(sample_id, token, expires_at)
+            return
+        if operation == "release":
+            current = self._claims.get(sample_id)
+            if current is not None and current.token == token:
+                self._claims.pop(sample_id, None)
+            return
+        raise ValueError(
+            f"invalid cost claim operation at {self._claims_path}:{line_number}"
+        )
+
     def _read_shard(
         self,
         shard: Path,
@@ -242,46 +497,47 @@ class CostManifest:
         try:
             with shard.open("rb") as handle:
                 handle.seek(offset)
-                payload = handle.read()
+                consumed = offset
+                while True:
+                    raw_line = handle.readline()
+                    if not raw_line:
+                        break
+                    if not raw_line.endswith(b"\n"):
+                        break
+                    consumed = handle.tell()
+                    line_number += 1
+                    raw_line = raw_line[:-1]
+                    if not raw_line:
+                        continue
+                    line = raw_line.decode("utf-8")
+                    try:
+                        row = json.loads(line)
+                    except json.JSONDecodeError as error:
+                        raise ValueError(
+                            f"invalid cost manifest row: {shard}:{line_number}"
+                        ) from error
+                    if not isinstance(row, Mapping):
+                        raise TypeError(
+                            "cost manifest row must be an object: "
+                            f"{shard}:{line_number}"
+                        )
+                    sample_id = _nonempty_string(row.get("sample_id"), "sample_id")
+                    cost = _positive_int(row.get("cost"), "cost")
+                    existing = self._records.get(sample_id)
+                    if existing is not None and existing != cost:
+                        raise ValueError(
+                            "manifest contains conflicting costs for sample_id="
+                            f"{sample_id!r}."
+                        )
+                    self._records[sample_id] = cost
         except FileNotFoundError:
             return
-
-        # A producer can be observed between its write and newline. Leave the
-        # incomplete suffix at ``offset`` so the next refresh rereads it with
-        # the newly appended bytes.
-        lines = payload.split(b"\n")
-        if payload.endswith(b"\n"):
-            lines.pop()
-            trailing = b""
-        else:
-            trailing = lines.pop()
-        consumed = len(payload) - len(trailing)
-        for raw_line in lines:
-            line_number += 1
-            if not raw_line:
-                continue
-            line = raw_line.decode("utf-8")
-            try:
-                row = json.loads(line)
-            except json.JSONDecodeError as error:
-                raise ValueError(
-                    f"invalid cost manifest row: {shard}:{line_number}"
-                ) from error
-            if not isinstance(row, Mapping):
-                raise TypeError(
-                    f"cost manifest row must be an object: {shard}:{line_number}"
-                )
-            sample_id = _nonempty_string(row.get("sample_id"), "sample_id")
-            cost = _positive_int(row.get("cost"), "cost")
-            existing = self._records.get(sample_id)
-            if existing is not None and existing != cost:
-                raise ValueError(
-                    f"manifest contains conflicting costs for sample_id={sample_id!r}."
-                )
-            self._records[sample_id] = cost
+        current_fingerprint = _file_state(shard)
+        if current_fingerprint is not None and current_fingerprint[2] == consumed:
+            fingerprint = current_fingerprint
         self._shard_state[shard] = _ShardState(
             fingerprint=fingerprint,
-            offset=offset + consumed,
+            offset=consumed,
             line_number=line_number,
         )
 
@@ -303,6 +559,10 @@ class ManifestCostSource:
         sample_id: Callable[[int], str],
         prefetch: Callable[[int], bool] | None = None,
         prefetch_window: int = 0,
+        *,
+        claim_timeout: float = 300.0,
+        wait_timeout: float | None = None,
+        poll_interval: float = 0.05,
     ) -> None:
         if not isinstance(manifest, CostManifest):
             raise TypeError("manifest must be a CostManifest.")
@@ -316,21 +576,66 @@ class ManifestCostSource:
             raise TypeError("prefetch_window must be an integer.")
         if prefetch_window < 0:
             raise ValueError("prefetch_window must be non-negative.")
+        claim_timeout = positive_float("claim_timeout", claim_timeout)
+        wait_timeout = optional_non_negative_float("wait_timeout", wait_timeout)
+        poll_interval = positive_float("poll_interval", poll_interval)
         self.manifest = manifest
         self.cost_fn = cost_fn
         self.sample_id = sample_id
         self._prefetch_submit = prefetch
         self.prefetch_window = prefetch_window
+        self.claim_timeout = claim_timeout
+        self.wait_timeout = wait_timeout
+        self.poll_interval = poll_interval
 
     def cost_for(self, index: int, row: Any) -> int:
         resolved_index = _non_negative_int(index, "index")
         sample_id = _nonempty_string(self.sample_id(resolved_index), "sample_id")
-        cached = self.manifest.lookup(sample_id)
-        if cached is not None:
-            return cached
-        cost = _positive_int(self.cost_fn(row), "cost")
-        self.manifest.put(sample_id, cost)
-        return cost
+        deadline = (
+            None if self.wait_timeout is None else time.monotonic() + self.wait_timeout
+        )
+        while True:
+            cached = self.manifest.lookup(sample_id)
+            if cached is not None:
+                return cached
+            claim = self.manifest._try_claim(
+                sample_id,
+                lease_seconds=self.claim_timeout,
+            )
+            if claim is None:
+                self._wait_for_claim(sample_id, deadline=deadline)
+                continue
+            try:
+                cost = _positive_int(self.cost_fn(row), "cost")
+                published = self.manifest._publish_claim(claim, cost)
+            except BaseException:
+                self.manifest._release_claim(claim)
+                raise
+            if published is not None:
+                return published
+            # The lease expired or was taken over while cost_fn was running.
+            # Never return an uncommitted value from a stale owner.
+            self._wait_for_claim(sample_id, deadline=deadline)
+
+    def _wait_for_claim(
+        self,
+        sample_id: str,
+        *,
+        deadline: float | None,
+    ) -> None:
+        if deadline is not None and time.monotonic() >= deadline:
+            # A zero-length wait can race with the owner publishing just
+            # before this check. Re-read once before reporting a timeout.
+            if self.manifest.lookup(sample_id) is not None:
+                return
+            raise TimeoutError(
+                f"timed out waiting for cost claim for sample_id={sample_id!r}."
+            )
+        delay = self.poll_interval
+        if deadline is not None:
+            delay = min(delay, max(0.0, deadline - time.monotonic()))
+        if delay > 0.0:
+            time.sleep(delay)
 
     def prefetch_indexes(self, indexes: Iterable[int]) -> int:
         """Submit a bounded suffix in the planner's actual index order."""
@@ -340,9 +645,12 @@ class ManifestCostSource:
         accepted = 0
         for index in islice(indexes, self.prefetch_window):
             resolved = _non_negative_int(index, "index")
-            if self.manifest.lookup(
-                self.sample_id(resolved)
-            ) is None and self._prefetch_submit(resolved):
+            sample_id = _nonempty_string(self.sample_id(resolved), "sample_id")
+            if (
+                self.manifest.lookup(sample_id) is None
+                and not self.manifest._has_active_claim(sample_id)
+                and self._prefetch_submit(resolved)
+            ):
                 accepted += 1
         return accepted
 
@@ -370,8 +678,35 @@ def _file_state(path: Path) -> StatFingerprint | None:
     return stat_fingerprint(stat)
 
 
+def _repair_incomplete_tail(path: Path) -> None:
+    """Drop an unterminated JSONL suffix before appending a new row."""
+
+    try:
+        with path.open("r+b") as handle:
+            handle.seek(0, os.SEEK_END)
+            size = handle.tell()
+            if size == 0:
+                return
+            handle.seek(-1, os.SEEK_END)
+            if handle.read(1) == b"\n":
+                return
+            search_end = size
+            while search_end > 0:
+                chunk_start = max(0, search_end - 64 * 1024)
+                handle.seek(chunk_start)
+                chunk = handle.read(search_end - chunk_start)
+                newline = chunk.rfind(b"\n")
+                if newline >= 0:
+                    handle.truncate(chunk_start + newline + 1)
+                    return
+                search_end = chunk_start
+            handle.truncate(0)
+    except FileNotFoundError:
+        return
+
+
 def _requires_shard_reload(
-    previous: _ShardState,
+    previous: _ShardState | _ClaimState,
     fingerprint: StatFingerprint,
 ) -> bool:
     """Return whether an append-only cursor can no longer be trusted."""
@@ -429,6 +764,15 @@ def _positive_int(value: object, name: str) -> int:
     if value <= 0:
         raise ValueError(f"{name} must be a positive integer.")
     return value
+
+
+def _finite_positive_float(value: object, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"{name} must be a number.")
+    result = float(value)
+    if not isfinite(result) or result <= 0.0:
+        raise ValueError(f"{name} must be finite and positive.")
+    return result
 
 
 __all__ = [

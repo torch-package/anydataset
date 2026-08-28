@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import json
 import os
+import time
+from multiprocessing import get_context
 from pathlib import Path
+from typing import Any
 
 import pytest
 import anydataset.dataset.cost as cost_module
@@ -15,6 +18,37 @@ from anydataset.dataset import (
     CostManifestMismatch,
     ManifestCostSource,
 )
+
+
+def _single_flight_cost_worker(
+    path: str,
+    role: str,
+    started: Any,
+    release: Any,
+    output: Any,
+) -> None:
+    manifest = CostManifest(path, CostContext("v1"), rank=0)
+
+    def cost_fn(row: int) -> int:
+        started.set()
+        if role == "owner":
+            release.wait(timeout=10.0)
+        return row
+
+    source = ManifestCostSource(
+        manifest,
+        cost_fn,
+        lambda _index: "shared-sample",
+        claim_timeout=5.0,
+        wait_timeout=10.0,
+        poll_interval=0.01,
+    )
+    try:
+        result = source.cost_for(0, 23)
+    except BaseException as error:
+        output.put(("error", type(error).__name__, str(error)))
+    else:
+        output.put(("ok", result))
 
 
 def test_manifest_round_trip_and_rank_refresh(tmp_path: Path) -> None:
@@ -97,6 +131,15 @@ def test_manifest_refresh_reads_only_appended_bytes(
     assert offsets == [end_of_first_row]
 
 
+def test_manifest_complete_malformed_row_is_explicit_error(tmp_path: Path) -> None:
+    path = tmp_path / "costs"
+    manifest = CostManifest(path, CostContext("v1"), rank=0)
+    manifest.shard_path.write_text('{"sample_id":"broken"} nope\n', encoding="utf-8")
+
+    with pytest.raises(ValueError, match="invalid cost manifest row"):
+        manifest.refresh()
+
+
 def test_manifest_refresh_retries_an_incomplete_tail_row(tmp_path: Path) -> None:
     manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
     shard = manifest.shard_path
@@ -110,6 +153,53 @@ def test_manifest_refresh_retries_an_incomplete_tail_row(tmp_path: Path) -> None
     with shard.open("a", encoding="utf-8") as handle:
         handle.write("\n")
     assert manifest.lookup("sample-b") == 13
+
+
+def test_manifest_put_repairs_an_incomplete_cost_tail(tmp_path: Path) -> None:
+    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
+    shard = manifest.shard_path
+    first = json.dumps({"sample_id": "sample-a", "cost": 11})
+    shard.write_text(first + '\n{"sample_id":"partial', encoding="utf-8")
+
+    assert manifest.lookup("sample-a") == 11
+    assert manifest.lookup("partial") is None
+
+    manifest.put("sample-b", 13)
+
+    assert manifest.lookup("sample-b") == 13
+    assert shard.read_text(encoding="utf-8") == (
+        first
+        + "\n"
+        + json.dumps(
+            {"sample_id": "sample-b", "cost": 13},
+            separators=(",", ":"),
+        )
+        + "\n"
+    )
+
+
+def test_manifest_claim_recovers_after_incomplete_tail(tmp_path: Path) -> None:
+    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
+    claim_path = manifest.path / "claims.jsonl"
+    claim_path.write_text(
+        json.dumps(
+            {
+                "op": "claim",
+                "sample_id": "sample-a",
+                "token": "token-a",
+                "expires_at": time.time() + 60.0,
+            }
+        )
+        + '\n{"op":"claim","sample_id":"partial',
+        encoding="utf-8",
+    )
+
+    claim = manifest._try_claim("sample-b", lease_seconds=1.0)
+
+    assert claim is not None
+    assert manifest._has_active_claim("sample-a")
+    manifest._release_claim(claim)
+    assert "partial" not in claim_path.read_text(encoding="utf-8")
 
 
 def test_manifest_reads_do_not_wait_for_process_writer_lock(tmp_path: Path) -> None:
@@ -183,6 +273,91 @@ def test_manifest_cost_source_computes_once_and_planner_can_use_index(
     assert calls == [5, 7]
 
 
+def test_manifest_cost_source_single_flight_across_processes(tmp_path: Path) -> None:
+    context = get_context("spawn")
+    owner_started = context.Event()
+    waiter_started = context.Event()
+    release_owner = context.Event()
+    output = context.Queue()
+    owner = context.Process(
+        target=_single_flight_cost_worker,
+        args=(
+            str(tmp_path / "costs"),
+            "owner",
+            owner_started,
+            release_owner,
+            output,
+        ),
+    )
+    waiter = context.Process(
+        target=_single_flight_cost_worker,
+        args=(
+            str(tmp_path / "costs"),
+            "waiter",
+            waiter_started,
+            release_owner,
+            output,
+        ),
+    )
+    owner.start()
+    waiter_started.clear()
+    try:
+        assert owner_started.wait(timeout=5.0)
+        waiter.start()
+        assert not waiter_started.wait(timeout=0.25)
+        release_owner.set()
+        owner.join(timeout=10.0)
+        waiter.join(timeout=10.0)
+    finally:
+        release_owner.set()
+        if owner.is_alive():
+            owner.terminate()
+        if waiter.is_alive():
+            waiter.terminate()
+        owner.join(timeout=5.0)
+        waiter.join(timeout=5.0)
+
+    assert owner.exitcode == 0
+    assert waiter.exitcode == 0
+    results = [output.get(timeout=5.0), output.get(timeout=5.0)]
+    assert results.count(("ok", 23)) == 2
+
+
+def test_manifest_claim_takeover_rejects_stale_owner(tmp_path: Path) -> None:
+    path = tmp_path / "costs"
+    first = CostManifest(path, CostContext("v1"), rank=0)
+    second = CostManifest(path, CostContext("v1"), rank=1)
+
+    first_claim = first._try_claim("sample", lease_seconds=0.01)
+    assert first_claim is not None
+    time.sleep(0.03)
+    second_claim = second._try_claim("sample", lease_seconds=1.0)
+    assert second_claim is not None
+    assert first._publish_claim(first_claim, 3) is None
+    assert second._publish_claim(second_claim, 5) == 5
+    assert first.lookup("sample") == 5
+
+
+def test_manifest_cost_source_releases_failed_claim(tmp_path: Path) -> None:
+    path = tmp_path / "costs"
+    manifest = CostManifest(path, CostContext("v1"), rank=0)
+
+    def fail(_row: object) -> int:
+        raise RuntimeError("cost failed")
+
+    failing = ManifestCostSource(manifest, fail, lambda _index: "sample")
+    with pytest.raises(RuntimeError, match="cost failed"):
+        failing.cost_for(0, object())
+    assert not manifest._has_active_claim("sample")
+
+    succeeding = ManifestCostSource(
+        manifest,
+        lambda _row: 7,
+        lambda _index: "sample",
+    )
+    assert succeeding.cost_for(0, object()) == 7
+
+
 def test_manifest_prefetch_uses_actual_planner_indexes(tmp_path: Path) -> None:
     manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
     submitted: list[int] = []
@@ -196,3 +371,21 @@ def test_manifest_prefetch_uses_actual_planner_indexes(tmp_path: Path) -> None:
 
     assert source.prefetch_indexes(iter([8, 3, 5, 1])) == 2
     assert submitted == [8, 3]
+
+
+def test_manifest_prefetch_skips_an_active_claim(tmp_path: Path) -> None:
+    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
+    submitted: list[int] = []
+    source = ManifestCostSource(
+        manifest,
+        lambda row: row,
+        lambda index: f"sample-{index}",
+        prefetch=lambda index: submitted.append(index) or True,
+        prefetch_window=2,
+    )
+    claim = manifest._try_claim("sample-8", lease_seconds=5.0)
+    assert claim is not None
+
+    assert source.prefetch_indexes(iter([8, 3])) == 1
+    assert submitted == [3]
+    manifest._release_claim(claim)
