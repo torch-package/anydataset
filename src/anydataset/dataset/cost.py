@@ -112,7 +112,6 @@ class CostManifest:
     """
 
     schema_version = 1
-    snapshot_schema_version = 1
 
     def __init__(
         self,
@@ -128,7 +127,6 @@ class CostManifest:
         self.rank = _rank() if rank is None else _non_negative_int(rank, "rank")
         make_directory(self.path, parents=True, exist_ok=True)
         self._metadata_path = self.path / "metadata.json"
-        self._snapshot_path = self.path / "costs.index.json"
         self._shard_path = self.path / f"costs.rank-{self.rank}.jsonl"
         self._claims_path = self.path / "claims.jsonl"
         self._lock_path = self.path / ".costs.lock"
