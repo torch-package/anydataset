@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Make the `locality_aware` loading preset keep callable costs lazy and use
+  windowed DDP plan synchronization by default, so first-batch planning stays
+  bounded. Dense callable-cost materialization remains an explicit opt-in.
+- Persist `CostManifest` cost and active-claim indexes in a shared SQLite
+  sidecar, so stable reopen and live cross-task reuse do not replay historical
+  JSONL rows. Existing manifests are imported once and then advance by suffix.
 - Add explicit `CostBatching.drop_oversized` policy: strict mode remains the
   default, while opt-in mode warns and drops samples whose cost exceeds the
   batch budget. Materializers reject drop mode to preserve complete coverage.

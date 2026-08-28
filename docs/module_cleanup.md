@@ -624,11 +624,11 @@ than moving it elsewhere unchanged. `LoadingPlan.build()` may call the private
 Implemented for 2.0: `LoadingPlan` owns one nested `CostBatching`
 value and no longer duplicates its five policy fields.
 
-`LoadingPlan` currently stores `cost_aggregation`, `planning_window`,
-`max_padding_ratio`, and `ordered` as its own fields, then its
-`cost_batching` property reconstructs a `CostBatching` from those values.
-`LoadingPlan.batching(...)` also creates a temporary `CostBatching` only to
-validate the same values before copying them back into the plan.
+The pre-2.0 implementation stored `cost_aggregation`, `planning_window`,
+`max_padding_ratio`, and `ordered` as its own fields, then reconstructed a
+`CostBatching` from those values. `LoadingPlan.batching(...)` also created a
+temporary `CostBatching` only to validate the same values before copying them
+back into the plan.
 
 Those fields have one semantic owner: `CostBatching`. The loading plan will
 contain that value instead of denormalizing it:
@@ -663,7 +663,8 @@ audio collation, or worker behavior. Its actual policy is generic:
 
 - require explicit costs;
 - use larger planning and locality windows;
-- materialize callable metadata costs once;
+- keep callable metadata costs lazy by default (dense materialization is an
+  explicit opt-in);
 - keep the ordinary padding-ratio bound.
 
 The same access pattern applies to images, video, large arrays, and any
@@ -676,10 +677,13 @@ The recommended preset vocabulary is:
 
 - `sequential`: unit-cost source order by default;
 - `cost_aware`: generic cost-aware packing;
-- `locality_aware`: cost-aware packing constrained to source-local windows.
+- `locality_aware`: cost-aware packing constrained to source-local windows,
+  with bounded lazy cost planning by default.
 
 This renames `remote_audio` to `locality_aware` without a compatibility alias.
-It does not change the defaults or move audio loading into the generic planner.
+The preset keeps its generic planner boundary; its callable-cost and DDP
+planning defaults are bounded and do not move audio loading into the generic
+planner.
 
 #### Generic schema batch versus morphology batches
 

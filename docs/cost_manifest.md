@@ -15,18 +15,26 @@ index+1 from each lookup would create overlapping windows and overproduce
 metadata. Changing the context signature requires a new manifest namespace and
 is rejected when opening an existing directory.
 
+The JSONL shards and `claims.jsonl` are append-only recovery logs.
+`costs.index.sqlite3` is a persistent random-access index over those logs. It
+stores costs, active claims, and durable byte cursors with file fingerprints.
+Reopening a stable manifest uses that index for point lookups and does not
+parse either historical log. An older manifest directory without the SQLite
+sidecar is imported once under `.costs.lock`; later opens reuse the index.
+Appends import only the suffix after the durable cursor. Replacing or
+truncating a cost shard invalidates that shard's rows and rebuilds only that
+shard from offset zero.
+
 Metadata creation/validation and `put()` take an OS-level `flock` on
 `.costs.lock`, so separate processes may safely use independent
-`CostManifest` instances for the same directory and context. Initialization
-holds the lock only for metadata; the merged index refresh happens outside it.
-`lookup()` and `refresh()` intentionally do not take that process lock: shards
-are append-only, and the reader leaves an incomplete EOF row at its byte cursor
-to retry on the next refresh. This keeps concurrent readers from serializing
-behind a producer while still making each append and its conflict check atomic.
-Shard replacement, truncation, or compaction is outside this read-without-lock
-contract and must be quiesced against readers. The manifest object itself is
-not a process-shared handle; for a process-backed producer, construct the
-manifest inside the worker (or pass only its path, context, and rank).
+`CostManifest` instances for the same directory and context. Stable indexed
+lookups do not acquire that process lock. When a shard fingerprint changes,
+the reader briefly takes the lock to import its new complete rows and advance
+the SQLite cursor atomically; an incomplete EOF row remains pending for the
+next refresh. Cost calculation still runs outside the lock. The manifest
+object itself is not a process-shared handle; for a process-backed producer,
+construct the manifest inside the worker (or pass only its path, context, and
+rank).
 
 `ManifestCostSource` also coordinates misses across processes. It records a
 short-lived ownership claim in `claims.jsonl` under the same `.costs.lock`, then
@@ -61,8 +69,12 @@ manifest, so workers using that manifest keep the main process's target shard;
 distributed callers must still pass the resolved rank when a child reconstructs
 a new manifest after changing its process environment.
 
-`CostManifest.refresh()` keeps a byte cursor for each shard and streams only
+The locking and incomplete-tail guarantees apply to writes through
+`CostManifest`. Directly editing or appending to the JSONL files bypasses the
+manifest lock and is unsupported; a complete malformed newline-terminated row
+still raises `ValueError` by design.
+
+`CostManifest.refresh()` persists a byte cursor for each shard and streams only
 the newly appended suffix. It parses newline-terminated rows and retries an
 incomplete trailing row on the next refresh, so a growing manifest does not
-require rescanning its historical rows. A replaced or truncated shard causes a
-full index rebuild because previously observed rows may have disappeared.
+require rescanning its historical rows.

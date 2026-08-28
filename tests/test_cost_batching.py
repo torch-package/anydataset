@@ -116,11 +116,25 @@ def test_locality_aware_requires_costs() -> None:
     config = _dataset([1]).loading("locality_aware").effective_config()
     assert config["cost_batching"]["planning_window"] == 2048
     assert config["locality_window"] == 2048
-    assert config["materialize_callable_costs"] is True
-    assert config["cost_scan"] == "full_dataset_before_first_batch"
+    assert config["materialize_callable_costs"] is False
+    assert config["cost_scan"] == "lazy_planning_window"
+    assert config["distributed_plan_sync"] == "window"
 
     with pytest.raises(ValueError, match="requires explicit costs"):
         _dataset([1]).loading("locality_aware").batching(max_batch_memory=1).build()
+
+
+def test_locality_aware_keeps_callable_costs_bounded_by_default() -> None:
+    dataset = _CostRowDataset([1] * 100)
+    loader = (
+        dataset.loading("locality_aware")
+        .costs(lambda row: row["cost"], max_batch_memory=1)
+        .batching(max_batch_samples=1, planning_window=4)
+        .build()
+    )
+
+    assert next(iter(loader.batch_sampler)) == [0]
+    assert dataset.cost_rows == [0]
 
 
 def test_loading_effective_config_records_preset_and_overrides() -> None:

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import time
 from multiprocessing import get_context
 from pathlib import Path
@@ -131,6 +132,99 @@ def test_manifest_refresh_reads_only_appended_bytes(
     assert offsets == [end_of_first_row]
 
 
+def test_manifest_reopen_uses_persistent_index_without_scanning_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "costs"
+    with CostManifest(path, CostContext("v1"), rank=0) as manifest:
+        manifest.put("sample-a", 11)
+        manifest.put("sample-b", 13)
+
+    def fail_scan(*_args: Any, **_kwargs: Any) -> None:
+        raise AssertionError("a stable manifest must not rescan historical rows")
+
+    monkeypatch.setattr(CostManifest, "_read_shard", fail_scan)
+    with CostManifest(path, CostContext("v1"), rank=1) as reopened:
+        assert (path / "costs.index.sqlite3").is_file()
+        assert reopened.lookup("sample-a") == 11
+        assert reopened.lookup("sample-b") == 13
+        assert len(reopened) == 2
+
+
+def test_manifest_live_reader_reuses_cursor_advanced_by_another_instance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "costs"
+    reader = CostManifest(path, CostContext("v1"), rank=1)
+    writer = CostManifest(path, CostContext("v1"), rank=0)
+    writer.put("sample", 11)
+
+    def fail_scan(*_args: Any, **_kwargs: Any) -> None:
+        raise AssertionError("a live reader must reuse the shared durable cursor")
+
+    monkeypatch.setattr(reader, "_read_shard", fail_scan)
+    assert reader.lookup("sample") == 11
+
+
+def test_manifest_reopen_does_not_replay_claim_history(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "costs"
+    live_reader = CostManifest(path, CostContext("v1"), rank=1)
+    owner = CostManifest(path, CostContext("v1"), rank=0)
+    claim = owner._try_claim("sample", lease_seconds=5.0)
+    assert claim is not None
+
+    def fail_scan(*_args: Any, **_kwargs: Any) -> None:
+        raise AssertionError("indexed claim history must not be replayed")
+
+    monkeypatch.setattr(live_reader, "_read_claims", fail_scan)
+    assert live_reader._has_active_claim("sample")
+
+    owner._release_claim(claim)
+    monkeypatch.setattr(CostManifest, "_read_claims", fail_scan)
+    with CostManifest(path, CostContext("v1"), rank=2) as reopened:
+        assert not reopened._has_active_claim("sample")
+
+
+def test_manifest_imports_legacy_logs_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "costs"
+    with CostManifest(path, CostContext("v1"), rank=0):
+        pass
+    (path / "costs.index.sqlite3").unlink()
+    (path / "costs.rank-0.jsonl").write_text(
+        json.dumps({"sample_id": "sample", "cost": 11}) + "\n",
+        encoding="utf-8",
+    )
+    (path / "claims.jsonl").write_text(
+        json.dumps(
+            {
+                "op": "claim",
+                "sample_id": "pending",
+                "token": "legacy-token",
+                "expires_at": time.time() + 60.0,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    with CostManifest(path, CostContext("v1"), rank=1) as migrated:
+        assert migrated.lookup("sample") == 11
+        assert migrated._has_active_claim("pending")
+
+    def fail_scan(*_args: Any, **_kwargs: Any) -> None:
+        raise AssertionError("legacy logs must only be imported once")
+
+    monkeypatch.setattr(CostManifest, "_read_shard", fail_scan)
+    monkeypatch.setattr(CostManifest, "_read_claims", fail_scan)
+    with CostManifest(path, CostContext("v1"), rank=2) as reopened:
+        assert reopened.lookup("sample") == 11
+        assert reopened._has_active_claim("pending")
+
+
 def test_manifest_complete_malformed_row_is_explicit_error(tmp_path: Path) -> None:
     path = tmp_path / "costs"
     manifest = CostManifest(path, CostContext("v1"), rank=0)
@@ -211,6 +305,114 @@ def test_manifest_reads_do_not_wait_for_process_writer_lock(tmp_path: Path) -> N
         assert manifest.lookup("sample") == 11
         manifest.refresh()
         assert len(manifest) == 1
+
+
+def test_manifest_reader_waits_for_a_complete_cost_append(tmp_path: Path) -> None:
+    path = tmp_path / "costs"
+    reader = CostManifest(path, CostContext("v1"), rank=1)
+    writer = CostManifest(path, CostContext("v1"), rank=0)
+    started = threading.Event()
+    release = threading.Event()
+    read_started = threading.Event()
+    read_done = threading.Event()
+    result: list[object] = []
+
+    def append_in_two_parts() -> None:
+        payload = json.dumps(
+            {"sample_id": "sample", "cost": 17},
+            separators=(",", ":"),
+        ).encode("utf-8")
+        with FileLock(path / ".costs.lock"):
+            with writer.shard_path.open("wb") as handle:
+                split = len(payload) // 2
+                handle.write(payload[:split])
+                handle.flush()
+                started.set()
+                assert release.wait(timeout=5.0)
+                handle.write(payload[split:] + b"\n")
+                handle.flush()
+
+    def read_during_append() -> None:
+        read_started.set()
+        try:
+            result.append(reader.lookup("sample"))
+        except BaseException as error:
+            result.append(error)
+        finally:
+            read_done.set()
+
+    writer_thread = threading.Thread(target=append_in_two_parts)
+    reader_thread = threading.Thread(target=read_during_append)
+    writer_thread.start()
+    assert started.wait(timeout=5.0)
+    reader_thread.start()
+    assert read_started.wait(timeout=5.0)
+    try:
+        assert not read_done.wait(timeout=0.05)
+    finally:
+        release.set()
+        writer_thread.join(timeout=5.0)
+        reader_thread.join(timeout=5.0)
+
+    assert not writer_thread.is_alive()
+    assert not reader_thread.is_alive()
+    assert result == [17]
+
+
+def test_manifest_reader_waits_for_a_complete_claim_append(tmp_path: Path) -> None:
+    path = tmp_path / "costs"
+    reader = CostManifest(path, CostContext("v1"), rank=1)
+    started = threading.Event()
+    release = threading.Event()
+    read_started = threading.Event()
+    read_done = threading.Event()
+    result: list[object] = []
+
+    def append_in_two_parts() -> None:
+        payload = json.dumps(
+            {
+                "op": "claim",
+                "sample_id": "sample",
+                "token": "token",
+                "expires_at": time.time() + 60.0,
+            },
+            separators=(",", ":"),
+        ).encode("utf-8")
+        with FileLock(path / ".costs.lock"):
+            with (path / "claims.jsonl").open("wb") as handle:
+                split = len(payload) // 2
+                handle.write(payload[:split])
+                handle.flush()
+                started.set()
+                assert release.wait(timeout=5.0)
+                handle.write(payload[split:] + b"\n")
+                handle.flush()
+
+    def read_during_append() -> None:
+        read_started.set()
+        try:
+            result.append(reader._has_active_claim("sample"))
+        except BaseException as error:
+            result.append(error)
+        finally:
+            read_done.set()
+
+    writer_thread = threading.Thread(target=append_in_two_parts)
+    reader_thread = threading.Thread(target=read_during_append)
+    writer_thread.start()
+    assert started.wait(timeout=5.0)
+    reader_thread.start()
+    assert read_started.wait(timeout=5.0)
+    try:
+        assert not read_done.wait(timeout=0.05)
+    finally:
+        release.set()
+        writer_thread.join(timeout=5.0)
+        reader_thread.join(timeout=5.0)
+
+    assert not writer_thread.is_alive()
+    assert not reader_thread.is_alive()
+    assert result == [True]
 
 
 def test_manifest_refresh_rebuilds_after_shard_replacement(tmp_path: Path) -> None:

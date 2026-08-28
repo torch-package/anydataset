@@ -264,10 +264,12 @@ config = plan.effective_config()
 dataloader = plan.build()
 ```
 
-`locality_aware` 当前使用 2,048-sample planning 和 locality windows，并主动选择一次
-全量 metadata 扫描，以换取 locality 与跨 epoch 的 cost lookup 复用；构建该预设时会显式
-报告首批延迟和 `O(N)` cost 存储代价。一次性物化或超大数据集应改用普通 `cost_aware`，
-或显式设置 `materialize_callable_costs=False`。
+`locality_aware` 当前使用 2,048-sample planning 和 locality windows，并保持 callable
+cost 惰性读取；首批只读取当前 bounded planning window。多卡时该 preset 默认使用
+`distributed_plan_sync="window"`，避免在首 batch 前消费完整 rank-local plan。需要复用跨任务
+cost 时，可把相同 `CostManifest` / `CostContext` 的 `ManifestCostSource` 传给多个 loader，
+并通过 producer 异步填充后续窗口。小数据集且明确接受首批延迟时，仍可显式设置
+`materialize_callable_costs=True`。
 
 ### Planner 语义
 
@@ -332,13 +334,14 @@ loader = (
 `materialize_callable_costs=True` 仍会显式触发全量扫描。`shuffle_ties=True` 只在相同 cost
 之间用 `seed` 和 `epoch` 做确定性打散。
 
-默认的 DDP `distributed_plan_sync="epoch"` 会在首个 batch 前消费完整 rank-local plan，
-因此即使启用 bounded bucket，也会因同步协议读取该 rank 的全部 cost。需要 DDP 首批规划保持
-有界时，应同时选择 `distributed_plan_sync="window"`，并接受训练过程中存在后续 collective。
+普通 `cost_aware` 的 DDP 默认仍是 `distributed_plan_sync="epoch"`，会在首个 batch 前消费完整
+rank-local plan；需要首批规划保持有界时，应选择 `distributed_plan_sync="window"`，并接受训练
+过程中存在后续 collective。`locality_aware` 已默认选择该 bounded 模式。
 
 需要跨 dataset loader 和 materializer 复用 planner 参数时，使用公开的不可变
 `anydataset.dataset.CostBatching`；它只包含 `cost_aggregation`、`planning_window`、
-`max_padding_ratio` 和 `ordered`，不开放 sampler、collate 或 tail-drop 所有权。
+`max_padding_ratio`、`ordered` 和 `drop_oversized`，不开放 sampler、collate 或
+tail-drop 所有权。
 `LengthBucketOrder` 是独立的 ordering 配置，不属于 budget planner 参数。
 
 ### DDP 分布式规划

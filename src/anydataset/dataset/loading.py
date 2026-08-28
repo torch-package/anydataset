@@ -93,7 +93,10 @@ class LoadingPlan:
                 max_padding_ratio=0.2,
             ),
             locality_window=2048,
-            materialize_callable_costs=True,
+            # Keep first-batch planning bounded. Callers that have a small,
+            # repeatedly reused dataset can still opt into a dense cost scan
+            # through ``costs(..., materialize_callable_costs=True)``.
+            distributed_plan_sync="window",
         )
 
     def costs(
