@@ -60,6 +60,7 @@ from ..._runtime.resume import CompactIndexes, index_batch_id
 from ..._runtime.logging import write_warning
 from ..part._fragments import fragment_paths, read_fragment_indexes
 from ..part.commit import commit_store_fragments
+from ..payload.integrity import IntegrityLevel
 from ..paths import dataset_ready_path
 from ..reader import StoreDataset, read_store_dataset
 
@@ -870,6 +871,7 @@ class SegmentPublisher:
         max_shard_samples: int | None,
         max_shard_bytes: int | None,
         completed: Collection[int],
+        payload_integrity_level: IntegrityLevel = "full",
         cache_permissions: WritePermissions | None = None,
         permissions: WritePermissions | None = None,
     ) -> None:
@@ -881,6 +883,7 @@ class SegmentPublisher:
         self.views = _schema_views(schema)
         self.max_shard_samples = max_shard_samples
         self.max_shard_bytes = max_shard_bytes
+        self.payload_integrity_level = payload_integrity_level
         self.cache_permissions = validate_permissions(cache_permissions)
         self.permissions = validate_permissions(permissions)
         # Context variables do not cross thread boundaries.  Keep the
@@ -1209,6 +1212,7 @@ class SegmentPublisher:
                         max_shard_samples=self.max_shard_samples,
                         max_shard_bytes=self.max_shard_bytes,
                         provenance=self.provenance,
+                        payload_integrity_level=self.payload_integrity_level,
                         fragment_paths=fragment_paths,
                     )
                 entry = SegmentEntry(revision, start, count, relative)

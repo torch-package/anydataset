@@ -27,6 +27,7 @@ from .materialize.materializer import (
     SampleMaterializer,
     ViewMaterializer,
 )
+from .payload.integrity import IntegrityLevel
 
 
 _MaterializerT = TypeVar("_MaterializerT", bound=ViewMaterializer)
@@ -63,6 +64,7 @@ class ViewMaterializationOptions:
     # workflow opts into source-owned shuffling explicitly.
     shuffle: bool = False
     seed: int = 0
+    payload_integrity_level: IntegrityLevel = "full"
 
 
 @dataclass(frozen=True)
@@ -169,6 +171,7 @@ class _MaterializedBinding:
             work_metrics=selected.work_metrics,
             shuffle=selected.shuffle,
             seed=selected.seed,
+            payload_integrity_level=selected.payload_integrity_level,
             fragment_samples=selected.fragment_samples,
             num_workers=selected.num_workers,
             prefetch_factor=selected.prefetch_factor,

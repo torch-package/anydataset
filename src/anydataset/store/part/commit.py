@@ -32,7 +32,7 @@ from ..._validation import optional_positive_int, positive_int
 from ...types.item import Modality, Role, View
 from .._refs import validate_entry_ref, view_path
 from ..config import DEFAULT_MAX_SHARD_SAMPLES
-from ..payload.integrity import validate_store_payloads
+from ..payload.integrity import IntegrityLevel, validate_store_payloads
 from .._discovery import read_store_manifest, read_store_views
 from ..payload.groups import write_payload_groups
 from ._fragments import fragment_paths, read_fragment_indexes
@@ -215,10 +215,16 @@ def commit_store_fragments(
     max_shard_samples: int | None = None,
     max_shard_bytes: int | None = None,
     provenance: Mapping[str, str] | None = None,
+    payload_integrity_level: IntegrityLevel = "full",
     validate_manifests: bool = False,
     fragment_paths: Sequence[str | Path] | None = None,
     progress: CommitProgress | None = None,
 ) -> Path:
+    if payload_integrity_level not in {"fast", "normal", "full"}:
+        raise ValueError(
+            "payload_integrity_level must be 'fast', 'normal', or 'full', "
+            f"got {payload_integrity_level!r}."
+        )
     if isinstance(sample_start, bool) or not isinstance(sample_start, int):
         raise TypeError("sample_start must be an integer.")
     if sample_start < 0:
@@ -277,7 +283,10 @@ def commit_store_fragments(
     # Apply the expensive payload walk only after the optional range filter.
     # In a live segment commit, most sibling fragments are outside the newly
     # published range and must not be opened merely because they exist.
-    fragment_infos = tuple(_validate_fragment_payloads(info) for info in fragment_infos)
+    fragment_infos = tuple(
+        _validate_fragment_payloads(info, level=payload_integrity_level)
+        for info in fragment_infos
+    )
     fragments = tuple(info.path for info in fragment_infos)
     if not fragments:
         raise ValueError(f"No materialized fragments found: {fragments_dir}")
@@ -1423,6 +1432,8 @@ def _validated_fragment_info(
 
 def _validate_fragment_payloads(
     info: _FragmentInfo,
+    *,
+    level: IntegrityLevel = "full",
 ) -> _FragmentInfo:
     """Validate a fragment once, then reuse its immutable certificate.
 
@@ -1464,13 +1475,18 @@ def _validate_fragment_payloads(
             dataset_id=info.dataset_id,
             split=info.split,
         )
-        validate_store_payloads((certified.path,))
+        validate_store_payloads((certified.path,), level=level)
         certified = replace(certified, payloads_validated=True)
-        record = _fragment_validation_record(certified)
-        write_json(
-            _fragment_validation_path(certified.path),
-            {**record, "record_id": _fragment_validation_record_id(record)},
-        )
+        # The certificate format records that the historical default full
+        # validation completed, but not which weaker policy was used.  Do not
+        # persist fast/normal results: otherwise a later full commit could
+        # incorrectly treat a weaker certificate as sufficient.
+        if level == "full":
+            record = _fragment_validation_record(certified)
+            write_json(
+                _fragment_validation_path(certified.path),
+                {**record, "record_id": _fragment_validation_record_id(record)},
+            )
         return replace(certified, indexes=None)
 
 

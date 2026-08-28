@@ -141,6 +141,7 @@ from ..part.commit import (
     compact_completed_fragment_indexes,
 )
 from ..part.sample_write import inherited_sample_id, sample_id, sample_id_prefix
+from ..payload.integrity import IntegrityLevel
 from ..writer import DatasetWriter
 
 DatasetFactory = Callable[[], Any]
@@ -290,6 +291,7 @@ class ViewMaterializer:
     # random plan (for example machine translation) opt in at their boundary.
     shuffle: bool = False
     seed: int = 0
+    payload_integrity_level: IntegrityLevel = "full"
 
     def __post_init__(self) -> None:
         self.max_shard_samples = positive_int(
@@ -330,6 +332,11 @@ class ViewMaterializer:
             raise TypeError("shuffle must be a boolean.")
         if isinstance(self.seed, bool) or not isinstance(self.seed, int):
             raise TypeError("seed must be an integer.")
+        if self.payload_integrity_level not in {"fast", "normal", "full"}:
+            raise ValueError(
+                "payload_integrity_level must be 'fast', 'normal', or 'full', "
+                f"got {self.payload_integrity_level!r}."
+            )
         if self.fragment_samples is None:
             self.fragment_samples = max(self.batch_size, DEFAULT_FRAGMENT_SAMPLES)
         else:
@@ -851,6 +858,7 @@ class ViewMaterializer:
                 completed=(),
                 cache_permissions=self.cache_permissions,
                 permissions=self.permissions,
+                payload_integrity_level=self.payload_integrity_level,
             )
             committed_before = publisher.sample_count
             completed = compact_completed_fragment_indexes(
@@ -1191,6 +1199,7 @@ class ViewMaterializer:
                 max_shard_samples=self.max_shard_samples,
                 max_shard_bytes=self.max_shard_bytes,
                 provenance=self._provenance,
+                payload_integrity_level=self.payload_integrity_level,
             )
         finally:
             _close_resource(dataset)
@@ -1836,6 +1845,7 @@ class ViewMaterializer:
                 max_shard_samples=self.max_shard_samples,
                 max_shard_bytes=self.max_shard_bytes,
                 provenance=self._provenance,
+                payload_integrity_level=self.payload_integrity_level,
                 progress=_commit_progress(progress),
             )
         cleanup_materializer_resume_dir(
