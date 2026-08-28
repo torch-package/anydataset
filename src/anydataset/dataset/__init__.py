@@ -36,7 +36,12 @@ from .audit import (
     set_audit_step,
 )
 from .composition import AudioWaveformView, NamespacedConcatDataset
-from .index_view import MissingSampleIdsError, OrderedIndexView, select_sample_ids
+from .index_view import (
+    MissingSampleIdsError,
+    OrderedIndexView,
+    SampleIdLookupUnavailableError,
+    select_sample_ids,
+)
 from .loading import LoadingPlan
 from .morphology import (
     AudioBatch,
@@ -109,6 +114,7 @@ __all__ = [
     "MapStyleABC",
     "ManifestCostSource",
     "MissingSampleIdsError",
+    "SampleIdLookupUnavailableError",
     "NamespacedConcatDataset",
     "OrderedIndexView",
     "SampleIdentity",

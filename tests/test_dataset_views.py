@@ -436,6 +436,22 @@ def test_unknown_decision_is_not_rejection() -> None:
         len(view)
 
 
+def test_resolved_selection_cardinality_never_waits_for_completion() -> None:
+    universe = DatasetUniverse(_Dataset((10, 20, 30), ("a", "b", "c")))
+    pending = _DeferredSelection(universe, (True, False, True))
+    view = SelectionView(universe, (pending,))
+
+    assert view.resolved_length() == 0
+    assert view.resolved_indices == ()
+    assert pending.complete_waits == 0
+
+    pending.wait_decision(0)
+
+    assert view.resolved_length() == 1
+    assert view.resolved_indices == (0,)
+    assert pending.complete_waits == 0
+
+
 def test_false_in_intersection_dominates_unknown() -> None:
     universe = DatasetUniverse(_Dataset((10, 20), ("a", "b")))
     pending = DecisionSet(universe, (None, "ok")).select("ok")

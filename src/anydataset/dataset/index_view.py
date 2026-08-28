@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Iterator, Sequence, Sized
+from collections.abc import Iterator, Mapping, Sequence, Sized
 from contextlib import nullcontext
 from typing import Any, Callable, cast
 
@@ -13,6 +13,30 @@ from ._identity import SampleIdentity, resolve_sample_ids
 from ._selection import selected_index_groups
 from ._shuffle import active_shuffle_prefix, planned_shuffle_length, shuffle_prefix
 from .abc import MapStyleABC
+
+
+# A forward ``sample_id`` implementation cannot answer an arbitrary ID query
+# without walking the dataset.  Keep the compatibility fallback deliberately
+# bounded; persistent readers should expose one of the lookup contracts below.
+_MAX_UNINDEXED_SAMPLE_ID_SCAN = 4096
+_SAMPLE_ID_LOOKUP_METHODS = (
+    "lookup_sample_ids",
+    "sample_id_lookup",
+    "sample_id_positions",
+    "lookup_sample_id_positions",
+    "positions_for_sample_ids",
+)
+_SAMPLE_ID_SINGLE_LOOKUP_METHODS = (
+    "lookup_sample_id",
+    "position_for_sample_id",
+    "sample_id_to_position",
+)
+_SAMPLE_ID_LOOKUP_ATTRIBUTES = (
+    "sample_id_index",
+    "sample_id_to_index",
+    "_sample_id_index",
+    "_sample_id_to_index",
+)
 
 
 class OrderedIndexView(MapStyleABC):
@@ -72,6 +96,26 @@ class OrderedIndexView(MapStyleABC):
         if not isinstance(self.dataset, SampleIdentity):
             raise TypeError("OrderedIndexView dataset does not provide sample_id().")
         return resolve_sample_ids(self.dataset, positions)
+
+    def lookup_sample_ids(self, sample_ids: Sequence[str]) -> Mapping[str, int] | None:
+        """Project an underlying bounded ID index into view positions."""
+
+        lookup = _sample_id_lookup(self.dataset)
+        if lookup is None:
+            return None
+        base_positions: dict[str, int] = {}
+        _merge_lookup_positions(
+            self.dataset,
+            sample_ids,
+            base_positions,
+            lookup(sample_ids),
+        )
+        view_positions = {base: view for view, base in enumerate(self._indices)}
+        return {
+            sample_id: view_positions[base]
+            for sample_id, base in base_positions.items()
+            if base in view_positions
+        }
 
     def universe_id(self) -> str | None:
         method = getattr(self.dataset, "universe_id", None)
@@ -156,6 +200,25 @@ class MissingSampleIdsError(LookupError):
         super().__init__(f"dataset is missing requested sample_id(s): {rendered}.")
 
 
+class SampleIdLookupUnavailableError(LookupError):
+    """Raised when an unindexed dataset cannot answer an ID query safely.
+
+    A forward-only ``sample_id(index)`` contract has no bounded way to find an
+    arbitrary ID.  Callers can either provide a persistent lookup on the
+    dataset or explicitly opt into the legacy full scan with ``allow_scan``.
+    """
+
+    def __init__(self, sample_count: int, max_scan: int) -> None:
+        self.sample_count = sample_count
+        self.max_scan = max_scan
+        super().__init__(
+            "sample_id lookup requires an indexed dataset for "
+            f"{sample_count} samples; scanned at most {max_scan}. "
+            "Expose lookup_sample_ids()/sample_id_positions() or pass "
+            "allow_scan=True for an explicit full scan."
+        )
+
+
 def select_sample_ids(
     dataset: Dataset[Sample],
     sample_ids: Sequence[str],
@@ -163,22 +226,30 @@ def select_sample_ids(
     follow: bool = False,
     timeout: float | None = None,
     poll_interval: float = 0.1,
+    allow_scan: bool = False,
 ) -> OrderedIndexView:
     """Return a view for unique lineage IDs in the requested order.
 
-    The dataset is scanned through its forward ``sample_id`` contract and the
-    resolved dense positions are passed to :class:`OrderedIndexView`.  The
-    caller's order is preserved, duplicate requests are rejected, and all
+    Indexed readers should expose ``lookup_sample_ids(ids)`` (or the equivalent
+    ``sample_id_positions(ids)``) and return a mapping from IDs to dense
+    positions.  The lookup is used before any forward identity reads.  For
+    legacy forward-only datasets, at most a small prefix is scanned by default;
+    callers must pass ``allow_scan=True`` to authorize a full fallback scan.
+    The caller's order is preserved, duplicate requests are rejected, and all
     missing IDs are reported together through :class:`MissingSampleIdsError`.
 
     With ``follow=True``, the dataset must expose the public append-only live
     reader contract: ``sealed`` and ``wait_until(count, timeout=...)``.  The
-    lookup scans only each newly published suffix.  Missing IDs remain pending
-    while the dataset can grow, become :class:`MissingSampleIdsError` once it is
-    sealed, and are included in the message of a timeout.
+    lookup is repeated after each newly published suffix.  Forward-only
+    fallbacks scan only bounded suffixes unless ``allow_scan=True``.  Missing
+    IDs remain pending while the dataset can grow, become
+    :class:`MissingSampleIdsError` once it is sealed, and are included in the
+    message of a timeout.
     """
 
     _validate_sample_id_dataset(dataset)
+    if type(allow_scan) is not bool:
+        raise TypeError("allow_scan must be a boolean.")
     requested = _requested_sample_ids(sample_ids)
     timeout, poll_interval = _validate_follow_options(
         follow,
@@ -188,7 +259,51 @@ def select_sample_ids(
     if not requested:
         return OrderedIndexView(dataset, ())
     positions: dict[str, int] = {}
-    scanned = _extend_sample_id_positions(dataset, positions, start=0)
+    lookup = _sample_id_lookup(dataset)
+    if lookup is not None:
+        lookup_result = lookup(requested)
+        if lookup_result is None:
+            # DatasetUniverse and similar transparent wrappers return None when
+            # their underlying dataset has no bounded index of its own.
+            lookup = None
+        else:
+            _merge_lookup_positions(dataset, requested, positions, lookup_result)
+            scanned = len(cast(Sized, dataset))
+    if lookup is None and not positions:
+        sample_count = len(cast(Sized, dataset))
+        if (
+            not allow_scan
+            and sample_count > _MAX_UNINDEXED_SAMPLE_ID_SCAN
+            and not follow
+        ):
+            # A bounded prefix can still satisfy IDs near the head without
+            # turning an arbitrary query into an unbounded operation.
+            scanned = _extend_sample_id_positions(
+                dataset,
+                positions,
+                start=0,
+                stop=min(sample_count, _MAX_UNINDEXED_SAMPLE_ID_SCAN),
+                requested=requested,
+                stop_when_found=True,
+            )
+            if _missing_sample_ids(requested, positions):
+                raise SampleIdLookupUnavailableError(
+                    sample_count,
+                    _MAX_UNINDEXED_SAMPLE_ID_SCAN,
+                )
+        else:
+            scanned = _extend_sample_id_positions(
+                dataset,
+                positions,
+                start=0,
+                stop=(
+                    None
+                    if allow_scan or not follow
+                    else min(sample_count, _MAX_UNINDEXED_SAMPLE_ID_SCAN)
+                ),
+                requested=requested,
+                stop_when_found=not allow_scan,
+            )
     if follow:
         scanned = _follow_sample_ids(
             dataset,
@@ -197,6 +312,8 @@ def select_sample_ids(
             scanned=scanned,
             timeout=timeout,
             poll_interval=poll_interval,
+            lookup=lookup,
+            allow_scan=allow_scan,
         )
     missing = _missing_sample_ids(requested, positions)
     if missing:
@@ -242,6 +359,9 @@ def _extend_sample_id_positions(
     positions: dict[str, int],
     *,
     start: int,
+    stop: int | None = None,
+    requested: Sequence[str] | None = None,
+    stop_when_found: bool = False,
 ) -> int:
     identity = cast(SampleIdentity, dataset)
     length = len(cast(Sized, dataset))
@@ -249,21 +369,36 @@ def _extend_sample_id_positions(
         raise RuntimeError(
             "live dataset length decreased while resolving sample_id values."
         )
+    end = length if stop is None else min(stop, length)
+    if end < start:
+        return start
+    requested_set = None if requested is None else frozenset(requested)
     duplicates: dict[str, list[int]] = {}
-    resolved = resolve_sample_ids(identity, range(start, length))
-    for position, sample_id in enumerate(resolved, start=start):
-        previous = positions.get(sample_id)
-        if previous is not None:
-            duplicates.setdefault(sample_id, [previous]).append(position)
-            continue
-        positions[sample_id] = position
+    # Resolve bounded batches so a request satisfied near the head does not
+    # force ``sample_ids`` to materialize the remainder of a large dataset.
+    batch_size = 1024
+    scanned = start
+    while scanned < end:
+        batch_stop = min(scanned + batch_size, end)
+        resolved = resolve_sample_ids(identity, range(scanned, batch_stop))
+        for position, sample_id in enumerate(resolved, start=scanned):
+            previous = positions.get(sample_id)
+            if previous is not None:
+                duplicates.setdefault(sample_id, [previous]).append(position)
+                continue
+            positions[sample_id] = position
+        scanned = batch_stop
+        if stop_when_found and requested_set is not None and requested_set.issubset(
+            positions
+        ):
+            break
     if duplicates:
         rendered = ", ".join(
             f"{sample_id!r} at positions {tuple(positions_list)!r}"
             for sample_id, positions_list in duplicates.items()
         )
         raise ValueError(f"dataset contains duplicate sample_id(s): {rendered}.")
-    return length
+    return scanned
 
 
 def _follow_sample_ids(
@@ -274,6 +409,8 @@ def _follow_sample_ids(
     scanned: int,
     timeout: float | None,
     poll_interval: float,
+    lookup: Callable[[Sequence[str]], object] | None,
+    allow_scan: bool,
 ) -> int:
     wait_until = getattr(dataset, "wait_until", None)
     if not callable(wait_until) or not hasattr(dataset, "sealed"):
@@ -300,11 +437,31 @@ def _follow_sample_ids(
             wait(scanned + 1, timeout=wait_timeout)
         except TimeoutError:
             if deadline is not None and time.monotonic() >= deadline:
-                scanned = _extend_sample_id_positions(
-                    dataset,
-                    positions,
-                    start=scanned,
-                )
+                if lookup is not None:
+                    _merge_lookup_positions(
+                        dataset,
+                        requested,
+                        positions,
+                        lookup(requested),
+                    )
+                    scanned = len(cast(Sized, dataset))
+                else:
+                    sample_count = len(cast(Sized, dataset))
+                    scanned = _extend_sample_id_positions(
+                        dataset,
+                        positions,
+                        start=scanned,
+                        requested=requested,
+                        stop=(
+                            None
+                            if allow_scan
+                            else min(
+                                sample_count,
+                                scanned + _MAX_UNINDEXED_SAMPLE_ID_SCAN,
+                            )
+                        ),
+                        stop_when_found=not allow_scan,
+                    )
                 missing = _missing_sample_ids(requested, positions)
                 if not missing:
                     return scanned
@@ -314,7 +471,121 @@ def _follow_sample_ids(
         except IndexError:
             if not _dataset_sealed(dataset):
                 raise
-        scanned = _extend_sample_id_positions(dataset, positions, start=scanned)
+        if lookup is not None:
+            _merge_lookup_positions(
+                dataset,
+                requested,
+                positions,
+                lookup(requested),
+            )
+            scanned = len(cast(Sized, dataset))
+        else:
+            sample_count = len(cast(Sized, dataset))
+            scanned = _extend_sample_id_positions(
+                dataset,
+                positions,
+                start=scanned,
+                requested=requested,
+                stop=(
+                    None
+                    if allow_scan
+                    else min(
+                        sample_count,
+                        scanned + _MAX_UNINDEXED_SAMPLE_ID_SCAN,
+                    )
+                ),
+                stop_when_found=not allow_scan,
+            )
+
+
+def _sample_id_lookup(
+    dataset: object,
+) -> Callable[[Sequence[str]], object] | None:
+    """Find an explicit, bounded sample-ID lookup without invoking a scan."""
+
+    for name in _SAMPLE_ID_LOOKUP_METHODS:
+        method = getattr(dataset, name, None)
+        if callable(method):
+            return cast(Callable[[Sequence[str]], object], method)
+    for name in _SAMPLE_ID_SINGLE_LOOKUP_METHODS:
+        method = getattr(dataset, name, None)
+        if callable(method):
+            def single_lookup(
+                requested: Sequence[str],
+                lookup: Callable[[str], object] = method,
+            ) -> Mapping[str, object]:
+                values: dict[str, object] = {}
+                for sample_id in requested:
+                    try:
+                        values[sample_id] = lookup(sample_id)
+                    except KeyError:
+                        continue
+                return values
+
+            return single_lookup
+    for name in _SAMPLE_ID_LOOKUP_ATTRIBUTES:
+        value = getattr(dataset, name, None)
+        if isinstance(value, Mapping):
+            return lambda requested, index=value: {
+                sample_id: index[sample_id]
+                for sample_id in requested
+                if sample_id in index
+            }
+        if callable(value):
+            return lambda requested, index=value: index()
+    return None
+
+
+def _merge_lookup_positions(
+    dataset: Dataset[Sample],
+    requested: Sequence[str],
+    positions: dict[str, int],
+    result: object,
+) -> None:
+    """Validate and merge one bounded lookup response."""
+
+    if result is None:
+        return
+    values: Mapping[object, object] | None = None
+    if isinstance(result, Mapping):
+        values = result
+    elif isinstance(result, Sequence) and not isinstance(
+        result,
+        (str, bytes, bytearray),
+    ):
+        raw = tuple(result)
+        if all(
+            isinstance(pair, Sequence)
+            and not isinstance(pair, (str, bytes, bytearray))
+            and len(pair) == 2
+            for pair in raw
+        ):
+            values = dict(cast(Sequence[tuple[object, object]], raw))
+        elif len(raw) == len(requested):
+            values = dict(zip(requested, raw, strict=True))
+    if values is None:
+        raise TypeError(
+            "sample ID lookup must return a mapping or one position per request."
+        )
+    length = len(cast(Sized, dataset))
+    for sample_id in requested:
+        if sample_id not in values:
+            continue
+        value = values[sample_id]
+        if value is None:
+            continue
+        if type(value) is not int:
+            raise TypeError("sample ID lookup positions must be integers or None.")
+        if value < 0 or value >= length:
+            raise IndexError(
+                f"sample ID lookup position {value} is outside dataset length {length}."
+            )
+        previous = positions.get(sample_id)
+        if previous is not None and previous != value:
+            raise ValueError(
+                f"sample ID lookup returned conflicting positions for {sample_id!r}."
+            )
+        positions[sample_id] = value
 
 
 def _dataset_sealed(dataset: object) -> bool:
@@ -377,4 +648,9 @@ def _indices(values: Sequence[int], length: int) -> tuple[int, ...]:
     return tuple(output)
 
 
-__all__ = ["MissingSampleIdsError", "OrderedIndexView", "select_sample_ids"]
+__all__ = [
+    "MissingSampleIdsError",
+    "OrderedIndexView",
+    "SampleIdLookupUnavailableError",
+    "select_sample_ids",
+]

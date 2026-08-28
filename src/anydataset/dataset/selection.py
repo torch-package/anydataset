@@ -42,6 +42,17 @@ class IndexSelection:
     def __len__(self) -> int:
         return len(self.indices)
 
+    def resolved_length(self) -> int:
+        """Return the already materialized selected cardinality."""
+
+        return len(self._indices)
+
+    @property
+    def resolved_indices(self) -> tuple[int, ...]:
+        """Return the already materialized selected positions."""
+
+        return self._indices
+
     def rebase(self, universe: DatasetUniverse) -> Selection:
         if not isinstance(universe, DatasetUniverse):
             raise TypeError("universe must be a DatasetUniverse.")

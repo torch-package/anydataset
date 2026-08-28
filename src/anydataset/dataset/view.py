@@ -96,6 +96,51 @@ class DatasetUniverse(MapStyleABC):
             positions = tuple(_position(index, length) for index in raw)
         return resolve_sample_ids(self._sample_identity, positions)
 
+    def lookup_sample_ids(
+        self,
+        sample_ids: Sequence[str],
+    ) -> Mapping[str, int] | None:
+        """Delegate an optional bounded sample-ID index from the base dataset."""
+
+        for name in (
+            "lookup_sample_ids",
+            "sample_id_lookup",
+            "sample_id_positions",
+            "lookup_sample_id_positions",
+            "positions_for_sample_ids",
+        ):
+            method = getattr(self.dataset, name, None)
+            if callable(method):
+                result = method(sample_ids)
+                return cast(Mapping[str, int] | None, result)
+        for name in (
+            "lookup_sample_id",
+            "position_for_sample_id",
+            "sample_id_to_position",
+        ):
+            method = getattr(self.dataset, name, None)
+            if callable(method):
+                return {
+                    sample_id: cast(int | None, method(sample_id))
+                    for sample_id in sample_ids
+                }
+        for name in (
+            "sample_id_index",
+            "sample_id_to_index",
+            "_sample_id_index",
+            "_sample_id_to_index",
+        ):
+            value = getattr(self.dataset, name, None)
+            if isinstance(value, Mapping):
+                return {
+                    sample_id: cast(int, value[sample_id])
+                    for sample_id in sample_ids
+                    if sample_id in value
+                }
+            if callable(value):
+                return cast(Mapping[str, int] | None, value())
+        return None
+
     def global_index(self, index: int) -> int:
         position = _position(index, len(self))
         if self._index_identity is None:
@@ -657,20 +702,86 @@ class SelectionView(MapStyleABC):
             return tuple(range(len(self.universe)))
         if len(self.selections) == 1:
             selection = self.selections[0]
+            indexed = getattr(selection, "indices", None)
+            if indexed is not None:
+                if callable(indexed):
+                    indexed = indexed()
+                return tuple(indexed)
             return tuple(
                 selection.selected_index(position) for position in range(len(selection))
             )
+        indexed_intersection = _indexed_selection_intersection(self.selections)
+        if indexed_intersection is not None:
+            return indexed_intersection
         self._wait_complete_index()
         self._fill_index(None)
+        return tuple(self._index_state.indices)
+
+    @property
+    def resolved_indices(self) -> tuple[int, ...]:
+        """Return currently resolved indexes without waiting for live inputs."""
+
+        if not self.selections:
+            return tuple(range(len(self.universe)))
+        if len(self.selections) == 1:
+            selection = self.selections[0]
+            indexed = getattr(selection, "resolved_indices", None)
+            if indexed is not None:
+                if callable(indexed):
+                    indexed = indexed()
+                return tuple(indexed)
+            state = getattr(selection, "_index_state", None)
+            if isinstance(state, _SelectionIndexState):
+                _fill_cached_selection(selection, state, None, blocking=False)
+                return tuple(state.indices)
+            return _resolved_selection_indices(selection)
+        resolved_intersection = _resolved_indexed_selection_intersection(
+            self.selections
+        )
+        if resolved_intersection is not None:
+            return resolved_intersection
+        self._fill_index(None, blocking=False)
         return tuple(self._index_state.indices)
 
     def __len__(self) -> int:
         if not self.selections:
             return len(self.universe)
         if len(self.selections) == 1:
-            return len(self.selections[0])
+            selection = self.selections[0]
+            if isinstance(selection, IncrementalSelection):
+                return _resolved_selection_length(selection)
+            return len(selection)
+        indexed_intersection = _indexed_selection_intersection(self.selections)
+        if indexed_intersection is not None:
+            return len(indexed_intersection)
+        if all(
+            isinstance(selection, IncrementalSelection)
+            for selection in self.selections
+        ):
+            resolved_intersection = _resolved_indexed_selection_intersection(
+                self.selections
+            )
+            if resolved_intersection is not None:
+                return len(resolved_intersection)
+            self._fill_index(None, blocking=False)
+            return len(self._index_state.indices)
         self._wait_complete_index()
         self._fill_index(None)
+        return len(self._index_state.indices)
+
+    def resolved_length(self) -> int:
+        """Return cardinality available without waiting for unresolved decisions."""
+
+        if not self.selections:
+            return len(self.universe)
+        if len(self.selections) == 1:
+            return _resolved_selection_length(self.selections[0])
+        resolved_intersection = _resolved_indexed_selection_intersection(
+            self.selections
+        )
+        if resolved_intersection is not None:
+            return len(resolved_intersection)
+        self._fill_index(None, blocking=False)
         return len(self._index_state.indices)
 
     def __getitem__(self, index: int) -> Sample:
@@ -744,7 +855,12 @@ class SelectionView(MapStyleABC):
             self.resources,
         )
 
-    def _fill_index(self, selected_count: int | None) -> None:
+    def _fill_index(
+        self,
+        selected_count: int | None,
+        *,
+        blocking: bool = True,
+    ) -> None:
         state = self._index_state
         with state.lock:
             sample_count = len(self.universe)
@@ -752,7 +868,13 @@ class SelectionView(MapStyleABC):
                 selected_count is None or len(state.indices) < selected_count
             ):
                 position = state.covered
-                if _blocking_contains(self, position):
+                if blocking:
+                    selected = _blocking_contains(self, position)
+                else:
+                    selected = self.contains(position)
+                    if selected is None:
+                        break
+                if selected:
                     state.indices.append(position)
                 state.covered += 1
 
@@ -889,7 +1011,9 @@ class _LiveSelectionView(LiveMapStyleABC):
         self._closed = False
         self._pid = os.getpid()
         self._lock = Lock()
-        self._refresh()
+        # Opening a live reader should publish only a bounded prefix.  Exact
+        # cardinality remains available through the explicit blocking APIs.
+        self._refresh(limit=1024)
 
     def __getstate__(self) -> dict[str, Any]:
         self._reset_after_fork()
@@ -1005,7 +1129,7 @@ class _LiveSelectionView(LiveMapStyleABC):
     def selections(self) -> tuple[Selection, ...]:
         return self._selections
 
-    def _refresh(self) -> None:
+    def _refresh(self, *, limit: int | None = None) -> None:
         self._reset_after_fork()
         if self._sealed or self._closed:
             return
@@ -1013,13 +1137,22 @@ class _LiveSelectionView(LiveMapStyleABC):
             if self._sealed or self._closed:
                 return
             sample_count = len(self.universe)
+            refresh_stop = (
+                sample_count
+                if limit is None
+                else min(sample_count, max(self._covered + 1024, limit))
+            )
             direct = self._direct_selection()
             if not self.selections:
-                self._covered = sample_count
+                self._covered = refresh_stop
             elif direct is not None:
-                self._covered = direct.resolved_length()
+                full_refresh = getattr(direct, "_resolved_length_full", None)
+                if limit is None and callable(full_refresh):
+                    self._covered = full_refresh()
+                else:
+                    self._covered = min(direct.resolved_length(), refresh_stop)
             else:
-                while self._covered < sample_count:
+                while self._covered < refresh_stop:
                     position = self._covered
                     states = tuple(
                         selection.contains(position) for selection in self.selections
@@ -1087,7 +1220,7 @@ class _LiveSelectionView(LiveMapStyleABC):
     def contains(self, universe_index: int) -> bool | None:
         self._ensure_open()
         position = _position(universe_index, len(self.universe))
-        self._refresh()
+        self._refresh(limit=position + 1)
         if not self.selections:
             return True
         direct = self._direct_selection()
@@ -1100,7 +1233,7 @@ class _LiveSelectionView(LiveMapStyleABC):
 
     def _wait_for(self, count: int) -> None:
         self._ensure_open()
-        self._refresh()
+        self._refresh(limit=count)
         if self._visible_count() >= count:
             return
         warnings.warn(
@@ -1112,7 +1245,7 @@ class _LiveSelectionView(LiveMapStyleABC):
         deadline = None if self._timeout is None else time.monotonic() + self._timeout
         while True:
             time.sleep(self._poll_interval)
-            self._refresh()
+            self._refresh(limit=count)
             if self._visible_count() >= count or self._sealed:
                 return
             if deadline is not None and time.monotonic() >= deadline:
@@ -1132,7 +1265,7 @@ class _LiveSelectionView(LiveMapStyleABC):
         deadline = None if timeout is None else time.monotonic() + timeout
         while True:
             self._ensure_open()
-            self._refresh()
+            self._refresh(limit=count)
             if self.__len__() >= count:
                 return
             if self._sealed:
@@ -1176,12 +1309,12 @@ class _LiveSelectionView(LiveMapStyleABC):
         self._ensure_open()
         logical = operator.index(position)
         if logical < 0:
-            self._refresh()
+            self._refresh(limit=self._visible_count())
             logical += self._visible_count()
         if logical < 0:
             raise IndexError("live selection index out of range")
         if logical >= self._visible_count():
-            self._refresh()
+            self._refresh(limit=logical + 1)
         if logical >= self._visible_count():
             self._wait_for(logical + 1)
         if logical >= self._visible_count():
@@ -1210,9 +1343,30 @@ class _LiveSelectionView(LiveMapStyleABC):
             )
         return tuple(self._indices)
 
+    @property
+    def resolved_indices(self) -> tuple[int, ...]:
+        """Return the current append-only index prefix without waiting."""
+
+        self._ensure_open()
+        self._refresh(limit=1024)
+        if not self.selections:
+            return tuple(range(self._visible_count()))
+        direct = self._direct_selection()
+        if direct is not None:
+            indexes = getattr(direct, "resolved_indices", None)
+            if indexes is not None:
+                if callable(indexes):
+                    indexes = indexes()
+                return tuple(indexes)
+            return tuple(
+                direct.selected_index(position)
+                for position in range(self._visible_count())
+            )
+        return tuple(self._indices)
+
     def __len__(self) -> int:
         self._ensure_open()
-        self._refresh()
+        self._refresh(limit=1024)
         return self._visible_count()
 
     def __getitem__(self, index: int) -> Sample:
@@ -1229,7 +1383,8 @@ class _LiveSelectionView(LiveMapStyleABC):
         self._ensure_open()
         visible = self._visible_count()
         if any(index < 0 or index >= visible for index in raw):
-            self._refresh()
+            positive = tuple(index for index in raw if index >= 0)
+            self._refresh(limit=(max(positive, default=0) + 1))
             visible = self._visible_count()
         pending = tuple(index for index in raw if index >= visible)
         if pending:
@@ -1550,8 +1705,31 @@ class _AppendOnlyProjectedSelection:
     def resolved_length(self) -> int:
         """Return the currently resolved projected selection prefix."""
 
+        self._refresh(
+            limit=min(
+                len(self.universe),
+                max(self._validated + 1024, self._resolved + 1),
+            )
+        )
+        return len(self._indices)
+
+    def _resolved_length_full(self) -> int:
+        """Refresh the complete currently visible prefix for exact readers."""
+
         self._refresh()
         return len(self._indices)
+
+    @property
+    def resolved_indices(self) -> tuple[int, ...]:
+        """Return the currently resolved projected indexes without waiting."""
+
+        self._refresh(
+            limit=min(
+                len(self.universe),
+                max(self._validated + 1024, self._resolved + 1),
+            )
+        )
+        return tuple(self._indices)
 
     def rebase(self, universe: DatasetUniverse) -> Selection:
         if universe is self.universe:
@@ -1593,13 +1771,15 @@ def _cached_selected_index(
 def _cached_selected_length(
     selection: Selection,
     state: _SelectionIndexState,
+    *,
+    wait: bool = True,
 ) -> int:
     state.ensure_current_process()
     with state.lock:
-        if not state.complete_waited:
+        if wait and not state.complete_waited:
             _wait_complete(selection)
             state.complete_waited = True
-    _fill_cached_selection(selection, state, None)
+    _fill_cached_selection(selection, state, None, blocking=wait)
     return len(state.indices)
 
 
@@ -1607,6 +1787,8 @@ def _fill_cached_selection(
     selection: Selection,
     state: _SelectionIndexState,
     selected_count: int | None,
+    *,
+    blocking: bool = True,
 ) -> None:
     state.ensure_current_process()
     with state.lock:
@@ -1615,7 +1797,13 @@ def _fill_cached_selection(
             selected_count is None or len(state.indices) < selected_count
         ):
             position = state.covered
-            if _blocking_contains(selection, position):
+            if blocking:
+                selected = _blocking_contains(selection, position)
+            else:
+                selected = selection.contains(position)
+                if selected is None:
+                    break
+            if selected:
                 state.indices.append(position)
             state.covered += 1
 
@@ -1676,6 +1864,104 @@ def _selected_length(selection: Selection) -> int:
             raise UnknownDecisionError(universe_index)
         count += state
     return count
+
+
+def _indexed_selection_intersection(
+    selections: Sequence[Selection],
+) -> tuple[int, ...] | None:
+    """Intersect selections from materialized sorted indexes when available."""
+
+    if not selections:
+        return ()
+    materialized: list[tuple[int, ...]] = []
+    for selection in selections:
+        try:
+            indexes = getattr(selection, "indices")
+            if callable(indexes):
+                indexes = indexes()
+            values = tuple(indexes)
+        except (AttributeError, TypeError, UnknownDecisionError):
+            return None
+        if any(type(index) is not int for index in values):
+            return None
+        materialized.append(values)
+    common = set(materialized[0])
+    for values in materialized[1:]:
+        common.intersection_update(values)
+    return tuple(index for index in materialized[0] if index in common)
+
+
+def _resolved_indexed_selection_intersection(
+    selections: Sequence[Selection],
+) -> tuple[int, ...] | None:
+    """Intersect non-blocking resolved indexes when every input exposes them."""
+
+    if not selections:
+        return ()
+    materialized: list[tuple[int, ...]] = []
+    for selection in selections:
+        indexes = getattr(selection, "resolved_indices", None)
+        if indexes is None:
+            return None
+        if callable(indexes):
+            indexes = indexes()
+        values = tuple(indexes)
+        if any(type(index) is not int for index in values):
+            return None
+        materialized.append(values)
+    common = set(materialized[0])
+    for values in materialized[1:]:
+        common.intersection_update(values)
+    return tuple(index for index in materialized[0] if index in common)
+
+
+def _validated_resolved_length(value: object, universe: DatasetUniverse) -> int:
+    if type(value) is not int or value < 0:
+        raise TypeError("resolved_length() must return a non-negative integer.")
+    if value > len(universe):
+        raise ValueError("resolved_length() exceeds the universe length.")
+    return value
+
+
+def _resolved_selection_length(selection: Selection) -> int:
+    method = getattr(selection, "resolved_length", None)
+    if callable(method):
+        return _validated_resolved_length(method(), selection.universe)
+    state = getattr(selection, "_index_state", None)
+    if isinstance(state, _SelectionIndexState):
+        return _cached_selected_length(selection, state, wait=False)
+    count = 0
+    for universe_index in range(len(selection.universe)):
+        state_value = selection.contains(universe_index)
+        if state_value is None:
+            break
+        if state_value:
+            count += 1
+    return count
+
+
+def _resolved_selection_indices(selection: Selection) -> tuple[int, ...]:
+    indexes = getattr(selection, "resolved_indices", None)
+    if indexes is not None:
+        if callable(indexes):
+            indexes = indexes()
+        return tuple(indexes)
+    resolved_length = getattr(selection, "resolved_length", None)
+    if callable(resolved_length):
+        count = _validated_resolved_length(resolved_length(), selection.universe)
+        return tuple(selection.selected_index(position) for position in range(count))
+    state = getattr(selection, "_index_state", None)
+    if isinstance(state, _SelectionIndexState):
+        _fill_cached_selection(selection, state, None, blocking=False)
+        return tuple(state.indices)
+    output: list[int] = []
+    for universe_index in range(len(selection.universe)):
+        state_value = selection.contains(universe_index)
+        if state_value is None:
+            break
+        if state_value:
+            output.append(universe_index)
+    return tuple(output)
 
 
 def _blocking_contains(selection: Selection, universe_index: int) -> bool:

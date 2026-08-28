@@ -7,11 +7,13 @@ import pytest
 from torch.utils.data import Dataset
 
 from anydataset.dataset import (
+    DatasetUniverse,
     MapStyleABC,
     MissingSampleIdsError,
     OrderedIndexView,
     select_sample_ids,
 )
+from anydataset.dataset.index_view import SampleIdLookupUnavailableError
 from anydataset.types import AudioItem, AudioView, Modality, Role, Sample
 
 
@@ -231,6 +233,90 @@ def test_select_sample_ids_preserves_request_order_and_uses_batch_identity() -> 
     assert selected.indices == (4, 1)
     assert _values(selected) == [4, 1]
     assert source.requests == [(0, 1, 2, 3, 4)]
+
+
+def test_select_sample_ids_prefers_explicit_index_without_forward_scan() -> None:
+    class _IndexedDataset(_Dataset):
+        def __init__(self) -> None:
+            super().__init__(range(100_000))
+            self.lookup_requests: list[tuple[str, ...]] = []
+            self.forward_calls = 0
+
+        def sample_id(self, index: int) -> str:
+            self.forward_calls += 1
+            return super().sample_id(index)
+
+        def lookup_sample_ids(
+            self,
+            sample_ids: Sequence[str],
+        ) -> dict[str, int]:
+            request = tuple(sample_ids)
+            self.lookup_requests.append(request)
+            return {
+                sample_id: int(sample_id.removeprefix("sample-"))
+                for sample_id in request
+                if sample_id in {"sample-99999", "sample-2"}
+            }
+
+    source = _IndexedDataset()
+
+    selected = select_sample_ids(source, ("sample-99999", "sample-2"))
+
+    assert selected.indices == (99_999, 2)
+    assert source.lookup_requests == [("sample-99999", "sample-2")]
+    assert source.forward_calls == 0
+
+
+def test_select_sample_ids_uses_index_through_dataset_universe() -> None:
+    class _IndexedDataset(_Dataset):
+        def __init__(self) -> None:
+            super().__init__(range(100_000))
+            self.forward_calls = 0
+
+        def sample_id(self, index: int) -> str:
+            self.forward_calls += 1
+            return super().sample_id(index)
+
+        sample_id_index = {"sample-90000": 90_000}
+
+    source = _IndexedDataset()
+    selected = select_sample_ids(
+        DatasetUniverse(source),
+        ("sample-90000",),
+    )
+
+    assert selected.indices == (90_000,)
+    assert source.forward_calls == 0
+
+
+def test_select_sample_ids_bounds_forward_fallback_for_large_dataset() -> None:
+    class _ObservedDataset(_Dataset):
+        def __init__(self) -> None:
+            super().__init__(range(100_000))
+            self.forward_calls = 0
+
+        def sample_id(self, index: int) -> str:
+            self.forward_calls += 1
+            return super().sample_id(index)
+
+    source = _ObservedDataset()
+
+    with pytest.raises(SampleIdLookupUnavailableError):
+        select_sample_ids(source, ("sample-99999",))
+
+    assert source.forward_calls <= 4096
+
+
+def test_select_sample_ids_requires_explicit_opt_in_for_full_fallback_scan() -> None:
+    source = _Dataset(range(100_000))
+
+    selected = select_sample_ids(
+        source,
+        ("sample-99999",),
+        allow_scan=True,
+    )
+
+    assert selected.indices == (99_999,)
 
 
 def test_select_sample_ids_rejects_duplicate_requests_before_scanning() -> None:
