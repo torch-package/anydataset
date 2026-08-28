@@ -18,7 +18,9 @@ from .io import (
     ManifestParquetCache,
     manifest_parquet_cache,
     read_samples_manifest_row_group,
-    read_view_manifest_indexes,
+    # Kept as a module alias for callers/tests that introspect the legacy
+    # eager-index helper.  New readers never invoke it during normal lookup.
+    read_view_manifest_indexes,  # noqa: F401
     read_view_manifest_row_group,
     view_manifest_layout,
 )
@@ -132,7 +134,8 @@ class ViewEntryIndex:
         *,
         sample_count: int,
         row_groups: Sequence[int],
-        sample_indexes: array[int],
+        sample_indexes: Sequence[int] | None = None,
+        row_group_bounds: Sequence[tuple[int, int] | None] | None = None,
         max_cached_groups: int = 2,
         manifest_cache: ManifestParquetCache | None = None,
     ) -> None:
@@ -141,7 +144,28 @@ class ViewEntryIndex:
         self._sample_count = sample_count
         self._row_groups = tuple(row_groups)
         self._offsets = offsets(self._row_groups)
-        self._sample_indexes = sample_indexes
+        # ``sample_indexes`` is retained for old pickles.  New indexes use
+        # Parquet row-group statistics and load only the group containing a
+        # requested sample.
+        self._sample_indexes = (
+            None if sample_indexes is None else array("q", sample_indexes)
+        )
+        self._row_group_bounds = (
+            tuple(row_group_bounds)
+            if row_group_bounds is not None
+            else (None,) * len(self._row_groups)
+        )
+        if len(self._row_group_bounds) != len(self._row_groups):
+            raise ValueError("View manifest row-group bounds do not match layout.")
+        max_indexes = tuple(
+            bound[1] for bound in self._row_group_bounds if bound is not None
+        )
+        self._max_indexes = (
+            max_indexes
+            if len(max_indexes) == len(self._row_groups)
+            and all(left <= right for left, right in zip(max_indexes, max_indexes[1:]))
+            else None
+        )
         self._max_cached_groups = max_cached_groups
         self._manifest_cache = (
             manifest_parquet_cache() if manifest_cache is None else manifest_cache
@@ -162,19 +186,21 @@ class ViewEntryIndex:
         path = view_manifest_parquet_path(root, view)
         fingerprint = stat_fingerprint(path.stat())
         with manifest_cache.activate():
-            row_count, row_groups = view_manifest_layout(root, view)
-            sample_indexes = array("q", read_view_manifest_indexes(root, view))
-        if len(sample_indexes) != row_count:
-            raise ValueError("View manifest row count changed while loading index.")
+            _row_count, row_groups = view_manifest_layout(root, view)
+            row_group_bounds = _view_manifest_row_group_bounds(
+                root,
+                view,
+                row_groups,
+                cache=manifest_cache,
+            )
         if stat_fingerprint(path.stat()) != fingerprint:
             raise ValueError("View manifest changed while loading index.")
-        validate_view_indexes(view, sample_indexes, sample_count)
         return cls(
             root,
             view,
             sample_count=sample_count,
             row_groups=row_groups,
-            sample_indexes=sample_indexes,
+            row_group_bounds=row_group_bounds,
             manifest_cache=manifest_cache,
         )
 
@@ -186,42 +212,70 @@ class ViewEntryIndex:
             sample_index += self._sample_count
         if sample_index < 0 or sample_index >= self._sample_count:
             raise IndexError("view entry index out of range.")
-        position = bisect_left(self._sample_indexes, sample_index)
-        if position >= len(self._sample_indexes):
-            return None
-        if self._sample_indexes[position] != sample_index:
-            return None
-        row_group = bisect_right(self._offsets, position) - 1
-        rows = self._row_group(row_group)
-        entry = rows[position - self._offsets[row_group]]
-        if entry.sample_index != sample_index:
+        if self._sample_indexes is not None:
+            position = bisect_left(self._sample_indexes, sample_index)
+            if position >= len(self._sample_indexes):
+                return None
+            if self._sample_indexes[position] != sample_index:
+                return None
+            row_group = bisect_right(self._offsets, position) - 1
+            rows = self._row_group(row_group)
+            return rows[position - self._offsets[row_group]]
+
+        if self._max_indexes is None:
             raise ValueError(
-                f"View {view_path(self.view)} index changed while reading."
+                f"View {view_path(self.view)} has no usable row-group "
+                "sample_index statistics; rebuild the store manifest."
             )
-        return entry
+        row_group = self._candidate_row_group(sample_index)
+        for row_group_index in range(row_group, len(self._row_groups)):
+            bounds = self._row_group_bounds[row_group_index]
+            if bounds is not None:
+                lower, upper = bounds
+                if sample_index < lower:
+                    return None
+                if sample_index > upper:
+                    continue
+            rows = self._row_group(row_group_index)
+            for entry in rows:
+                if entry.sample_index == sample_index:
+                    return entry
+                if entry.sample_index > sample_index:
+                    return None
+            if bounds is not None and sample_index <= bounds[1]:
+                return None
+        return None
 
     def validate_coverage(self, expected_indexes: Iterable[int]) -> None:
-        actual_position = 0
-        actual_count = len(self._sample_indexes)
+        actual_indexes = iter(self._iter_sample_indexes())
         for expected in expected_indexes:
-            if actual_position >= actual_count:
+            actual = next(actual_indexes, None)
+            if actual is None:
                 raise_view_coverage_error(self.view, missing=expected, extra=None)
-            actual = int(self._sample_indexes[actual_position])
+                continue
             if actual < expected:
                 raise_view_coverage_error(self.view, missing=None, extra=actual)
             if actual > expected:
                 raise_view_coverage_error(self.view, missing=expected, extra=None)
-            actual_position += 1
-        if actual_position < actual_count:
+        extra = next(actual_indexes, None)
+        if extra is not None:
             raise_view_coverage_error(
                 self.view,
                 missing=None,
-                extra=int(self._sample_indexes[actual_position]),
+                extra=extra,
             )
 
     def validate_entries(self) -> None:
-        for row_group in range(len(self._row_groups)):
-            self._row_group(row_group)
+        previous: int | None = None
+        for index in self._iter_sample_indexes():
+            if previous is not None:
+                if index == previous:
+                    raise ValueError(f"Duplicate view entry for sample_index {index}.")
+                if index < previous:
+                    raise ValueError(
+                        "View manifest entries must be ordered by sample_index."
+                    )
+            previous = index
 
     def __getstate__(self) -> dict[str, Any]:
         return {
@@ -230,6 +284,7 @@ class ViewEntryIndex:
             "sample_count": self._sample_count,
             "row_groups": self._row_groups,
             "sample_indexes": self._sample_indexes,
+            "row_group_bounds": self._row_group_bounds,
             "max_cached_groups": self._max_cached_groups,
             "manifest_cache": self._manifest_cache,
         }
@@ -240,10 +295,32 @@ class ViewEntryIndex:
             state["view"],
             sample_count=state["sample_count"],
             row_groups=state["row_groups"],
-            sample_indexes=state["sample_indexes"],
+            sample_indexes=state.get("sample_indexes"),
+            row_group_bounds=state.get("row_group_bounds"),
             max_cached_groups=state["max_cached_groups"],
             manifest_cache=state.get("manifest_cache"),
         )
+
+    def _candidate_row_group(self, sample_index: int) -> int:
+        if self._max_indexes is None:
+            return 0
+        return bisect_left(self._max_indexes, sample_index)
+
+    def _iter_sample_indexes(self) -> Iterator[int]:
+        previous: int | None = None
+        for row_group in range(len(self._row_groups)):
+            for entry in self._row_group(row_group):
+                index = entry.sample_index
+                if previous is not None and index <= previous:
+                    if index == previous:
+                        raise ValueError(
+                            f"Duplicate view entry for sample_index {index}."
+                        )
+                    raise ValueError(
+                        "View manifest entries must be ordered by sample_index."
+                    )
+                previous = index
+                yield index
 
     def _row_group(self, row_group: int) -> tuple[ViewManifestEntry, ...]:
         cached = self._cache.get(row_group)
@@ -252,16 +329,40 @@ class ViewEntryIndex:
             return cached
         with self._manifest_cache.activate():
             rows = read_view_manifest_row_group(self.root, self.view, row_group)
+        if len(rows) != self._row_groups[row_group]:
+            raise ValueError(f"View {view_path(self.view)} changed while reading.")
+        previous: int | None = None
         start = self._offsets[row_group]
         for offset, entry in enumerate(rows):
             validate_entry_ref(
                 (entry.role, entry.modality, entry.view),
                 self.view,
             )
-            if entry.sample_index != self._sample_indexes[start + offset]:
+            if entry.sample_index < 0 or entry.sample_index >= self._sample_count:
                 raise ValueError(
-                    f"View {view_path(self.view)} index changed while reading."
+                    f"View {view_path(self.view)} has sample_index outside dataset: "
+                    f"{entry.sample_index}."
                 )
+            if previous is not None and entry.sample_index <= previous:
+                if entry.sample_index == previous:
+                    raise ValueError(
+                        f"Duplicate view entry for sample_index {entry.sample_index}."
+                    )
+                raise ValueError(
+                    "View manifest entries must be ordered by sample_index."
+                )
+            if self._sample_indexes is not None:
+                try:
+                    expected = int(self._sample_indexes[start + offset])
+                except IndexError as exc:
+                    raise ValueError(
+                        f"View {view_path(self.view)} index changed while reading."
+                    ) from exc
+                if entry.sample_index != expected:
+                    raise ValueError(
+                        f"View {view_path(self.view)} index changed while reading."
+                    )
+            previous = entry.sample_index
         self._cache[row_group] = rows
         while len(self._cache) > self._max_cached_groups:
             self._cache.popitem(last=False)
@@ -361,6 +462,37 @@ def offsets(counts: Sequence[int]) -> tuple[int, ...]:
     for count in counts:
         values.append(values[-1] + count)
     return tuple(values)
+
+
+def _view_manifest_row_group_bounds(
+    root: Path,
+    view: tuple[item.Role, item.Modality, item.View],
+    row_groups: Sequence[int],
+    *,
+    cache: ManifestParquetCache,
+) -> tuple[tuple[int, int] | None, ...]:
+    """Read row-group min/max metadata without materializing the index column."""
+
+    path = view_manifest_parquet_path(root, view)
+    parquet = cache.get(path)
+    column_index = parquet.schema_arrow.get_field_index("sample_index")
+    if column_index < 0:
+        return (None,) * len(row_groups)
+    metadata = parquet.metadata
+    bounds: list[tuple[int, int] | None] = []
+    for row_group in range(len(row_groups)):
+        statistics = metadata.row_group(row_group).column(column_index).statistics
+        if statistics is None or not statistics.has_min_max:
+            bounds.append(None)
+            continue
+        try:
+            lower = int(statistics.min)
+            upper = int(statistics.max)
+        except (TypeError, ValueError, OverflowError):
+            bounds.append(None)
+            continue
+        bounds.append((lower, upper) if lower <= upper else None)
+    return tuple(bounds)
 
 
 def load_view(

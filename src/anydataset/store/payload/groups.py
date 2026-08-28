@@ -7,6 +7,7 @@ import heapq
 import json
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
+from math import gcd
 from pathlib import Path
 from typing import Any
 
@@ -146,11 +147,18 @@ def payload_groups(
     samples: SampleManifestSequence,
     views: StoreViews,
     cache: PayloadGroupCache,
+    *,
+    allow_scan: bool = False,
 ) -> PayloadGroups:
     fingerprint = layout_fingerprint(root, views)
     return cache.get(
         fingerprint,
-        lambda: load_payload_groups(root, samples, views),
+        lambda: load_payload_groups(
+            root,
+            samples,
+            views,
+            allow_scan=allow_scan,
+        ),
     )
 
 
@@ -158,13 +166,22 @@ def load_payload_groups(
     root: Path,
     samples: SampleManifestSequence,
     views: StoreViews,
+    *,
+    allow_scan: bool = False,
 ) -> PayloadGroups:
+    if len(samples) == 0:
+        return ()
     sidecar = read_payload_groups(root)
     if sidecar is not None:
         groups = groups_from_sidecar(root, len(samples), views, sidecar)
         if groups is not None:
             return groups
-    return scan_payload_groups(samples, views)
+    if allow_scan:
+        return scan_payload_groups(samples, views)
+    raise ValueError(
+        "Store payload groups sidecar is missing or invalid; "
+        "rebuild the store payload groups before shuffling."
+    )
 
 
 def groups_from_sidecar(
@@ -432,12 +449,61 @@ def _bucket_indexes(bucket: tuple[PayloadGroup, ...]) -> Iterator[int]:
 
 
 def _covers_dense_indexes(groups: PayloadGroups, sample_count: int) -> bool:
-    expected = 0
-    for index in heapq.merge(*(_bucket_indexes(bucket) for bucket in groups)):
-        if index != expected:
-            return False
-        expected += 1
-    return expected == sample_count
+    if sample_count == 0:
+        return not groups
+
+    progressions: list[PayloadGroup] = []
+    covered = 0
+    for bucket in groups:
+        for group in bucket:
+            if group.start < 0 or group.step <= 0 or group.count <= 0:
+                return False
+            last = group.start + group.step * (group.count - 1)
+            if last >= sample_count:
+                return False
+            covered += group.count
+            progressions.append(group)
+    if covered != sample_count or not progressions:
+        return False
+
+    # Every progression is bounded to [0, sample_count).  If the progressions
+    # are pairwise disjoint and contain sample_count values, their union is the
+    # dense sample-index universe.  This validates the sidecar in O(G^2) in the
+    # number of compressed groups, without expanding O(N) indexes.
+    for index, group in enumerate(progressions):
+        for other in progressions[index + 1 :]:
+            if _progressions_overlap(group, other):
+                return False
+    return True
+
+
+def _progressions_overlap(left: PayloadGroup, right: PayloadGroup) -> bool:
+    """Return whether two finite arithmetic progressions share an index."""
+
+    left_last = left.start + left.step * (left.count - 1)
+    right_last = right.start + right.step * (right.count - 1)
+    lower = max(left.start, right.start)
+    upper = min(left_last, right_last)
+    if lower > upper:
+        return False
+
+    common = gcd(left.step, right.step)
+    delta = right.start - left.start
+    if delta % common:
+        return False
+
+    right_period = right.step // common
+    if right_period == 1:
+        multiplier = 0
+    else:
+        multiplier = (
+            (delta // common) * pow(left.step // common, -1, right_period)
+        ) % right_period
+    first = left.start + left.step * multiplier
+    period = left.step * right_period
+    if first < lower:
+        first += (lower - first + period - 1) // period * period
+    return first <= upper
 
 
 def _groups_checksum(groups: list[Any]) -> str:

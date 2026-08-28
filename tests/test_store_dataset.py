@@ -41,7 +41,6 @@ from anydataset.store.manifest.schema import (
 )
 from anydataset.store.manifest.io import (
     read_sample_manifest_index,
-    read_view_manifest_indexes,
     write_samples_manifest,
 )
 from anydataset.store.payload.groups import PayloadGroupCache, read_payload_groups
@@ -1413,17 +1412,18 @@ class StoreSourceTest(unittest.TestCase):
                     manifest_path,
                     ns=(manifest_stat.st_atime_ns, manifest_stat.st_mtime_ns + 1),
                 )
-                list(
-                    dataset._shuffle(
-                        shuffle=True,
-                        seed=0,
-                        epoch=2,
-                        num_replicas=1,
-                        rank=0,
+                with self.assertRaisesRegex(ValueError, "payload groups sidecar"):
+                    list(
+                        dataset._shuffle(
+                            shuffle=True,
+                            seed=0,
+                            epoch=2,
+                            num_replicas=1,
+                            rank=0,
+                        )
                     )
-                )
 
-            self.assertEqual(scan.call_count, 1)
+            self.assertEqual(scan.call_count, 0)
 
     def test_store_shuffle_uses_persisted_payload_groups(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -1443,6 +1443,40 @@ class StoreSourceTest(unittest.TestCase):
             with mock.patch(
                 "anydataset.store.payload.groups.scan_payload_groups",
                 side_effect=AssertionError("payload group sidecar was ignored"),
+            ):
+                groups = list(
+                    dataset._shuffle(
+                        shuffle=True,
+                        seed=0,
+                        epoch=0,
+                        num_replicas=1,
+                        rank=0,
+                    )
+                )
+
+            self.assertEqual(
+                sorted(sorted(group) for group in groups),
+                [[0, 1], [2, 3]],
+            )
+
+    def test_store_shuffle_validates_sidecar_without_expanding_indexes(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            output = Path(tmpdir) / "dataset"
+            DatasetWriter(
+                output,
+                dataset_id="toy-audio",
+                max_shard_samples=2,
+            ).write(
+                [
+                    _audio_sample(waveform=torch.tensor([[float(index)]]))
+                    for index in range(4)
+                ]
+            )
+            dataset = read_store_dataset(output)
+
+            with mock.patch(
+                "anydataset.store.payload.groups.heapq.merge",
+                side_effect=AssertionError("payload indexes were expanded"),
             ):
                 groups = list(
                     dataset._shuffle(
@@ -1538,7 +1572,7 @@ class StoreSourceTest(unittest.TestCase):
 
             self.assertIsNone(read_payload_groups(output))
 
-    def test_store_shuffle_scans_when_payload_group_checksum_is_invalid(self):
+    def test_store_shuffle_rejects_invalid_payload_group_checksum(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             output = Path(tmpdir) / "dataset"
             DatasetWriter(
@@ -1557,14 +1591,8 @@ class StoreSourceTest(unittest.TestCase):
             write_json(sidecar_path, sidecar)
             dataset = read_store_dataset(output)
 
-            with mock.patch(
-                "anydataset.store.payload.groups.scan_payload_groups",
-                wraps=__import__(
-                    "anydataset.store.payload.groups",
-                    fromlist=["scan_payload_groups"],
-                ).scan_payload_groups,
-            ) as scan:
-                groups = list(
+            with self.assertRaisesRegex(ValueError, "payload groups sidecar"):
+                list(
                     dataset._shuffle(
                         shuffle=True,
                         seed=0,
@@ -1574,13 +1602,7 @@ class StoreSourceTest(unittest.TestCase):
                     )
                 )
 
-            scan.assert_called_once()
-            self.assertEqual(
-                sorted(sorted(group) for group in groups),
-                [[0, 1], [2, 3]],
-            )
-
-    def test_store_shuffle_scans_when_payload_groups_overlap(self):
+    def test_store_shuffle_rejects_overlapping_payload_groups(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             output = Path(tmpdir) / "dataset"
             DatasetWriter(output, dataset_id="toy-audio").write(
@@ -1598,11 +1620,8 @@ class StoreSourceTest(unittest.TestCase):
             write_json(sidecar_path, sidecar)
             dataset = read_store_dataset(output)
 
-            with mock.patch(
-                "anydataset.store.payload.groups.scan_payload_groups",
-                wraps=payload_groups_module.scan_payload_groups,
-            ) as scan:
-                groups = list(
+            with self.assertRaisesRegex(ValueError, "payload groups sidecar"):
+                list(
                     dataset._shuffle(
                         shuffle=True,
                         seed=0,
@@ -1611,12 +1630,6 @@ class StoreSourceTest(unittest.TestCase):
                         rank=0,
                     )
                 )
-
-            scan.assert_called_once()
-            self.assertEqual(
-                sorted(sorted(group) for group in groups),
-                [[0, 1, 2, 3]],
-            )
 
     def test_store_shuffle_uses_sidecar_for_selected_view_subset(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -1704,6 +1717,7 @@ class StoreSourceTest(unittest.TestCase):
                 side_effect=AssertionError("view index loaded"),
             ):
                 dataset = read_store_dataset(output)
+                dataset[0]
 
         self.assertEqual(
             set(dataset.views),
@@ -2005,7 +2019,7 @@ class StoreSourceTest(unittest.TestCase):
             dataset_ready_path(output).touch()
 
             with self.assertRaises(ValueError):
-                read_store_dataset(output)
+                read_store_dataset(output, preload=True)
 
     def test_reader_reuses_sample_index_validation(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -2019,9 +2033,23 @@ class StoreSourceTest(unittest.TestCase):
                 wraps=read_sample_manifest_index,
             ) as read_index:
                 for _ in range(3):
-                    read_store_dataset(output)
+                    read_store_dataset(output, preload=True)
 
             self.assertEqual(read_index.call_count, 1)
+
+    def test_reader_defers_sample_index_validation_until_preload(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            output = Path(tmpdir) / "dataset"
+            DatasetWriter(output, dataset_id="toy-audio").write(
+                [_audio_sample(waveform=torch.tensor([[1.0]]))]
+            )
+
+            with mock.patch(
+                "anydataset.store.reader.read_sample_manifest_index",
+                side_effect=AssertionError("sample index was eagerly validated"),
+            ):
+                dataset = read_store_dataset(output)
+                dataset.close()
 
     def test_default_reader_does_not_create_anydataset_home(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -2054,6 +2082,7 @@ class StoreSourceTest(unittest.TestCase):
             try:
                 dataset = read_store_dataset(
                     output,
+                    preload=True,
                     cache_permissions=permissions,
                 )
                 dataset.close()
@@ -2083,7 +2112,7 @@ class StoreSourceTest(unittest.TestCase):
                     _audio_sample(waveform=torch.tensor([[2.0]])),
                 ]
             )
-            read_store_dataset(output)
+            read_store_dataset(output, preload=True)
 
             write_samples_manifest(
                 output,
@@ -2094,7 +2123,7 @@ class StoreSourceTest(unittest.TestCase):
             )
 
             with self.assertRaisesRegex(ValueError, "Duplicate sample_id 'same'"):
-                read_store_dataset(output)
+                read_store_dataset(output, preload=True)
 
     def test_reader_rejects_sample_manifest_changed_during_validation(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -2116,7 +2145,7 @@ class StoreSourceTest(unittest.TestCase):
                     ValueError,
                     "Sample manifest changed while validating index",
                 ):
-                    read_store_dataset(output)
+                    read_store_dataset(output, preload=True)
 
     def test_reader_rejects_view_manifest_with_missing_sample(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -2144,13 +2173,19 @@ class StoreSourceTest(unittest.TestCase):
             path = view_manifest_parquet_path(output, view)
             dataset = read_store_dataset(output)
 
-            def changing_indexes(root, selected_view):
-                yield from read_view_manifest_indexes(root, selected_view)
+            original = __import__(
+                "anydataset.store.manifest.index",
+                fromlist=["_view_manifest_row_group_bounds"],
+            )._view_manifest_row_group_bounds
+
+            def changing_bounds(root, selected_view, row_groups, *, cache):
+                bounds = original(root, selected_view, row_groups, cache=cache)
                 path.write_bytes(path.read_bytes() + b"changed")
+                return bounds
 
             with mock.patch(
-                "anydataset.store.manifest.index.read_view_manifest_indexes",
-                side_effect=changing_indexes,
+                "anydataset.store.manifest.index._view_manifest_row_group_bounds",
+                side_effect=changing_bounds,
             ):
                 with self.assertRaisesRegex(
                     ValueError,

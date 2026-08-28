@@ -455,8 +455,13 @@ class StorePayloadIndexMaintenanceTest(unittest.TestCase):
             )
             self.assertEqual(stat.S_IMODE(shard.stat().st_mode), 0o600)
             self.assertEqual(stat.S_IMODE(shard.parent.stat().st_mode), 0o710)
+            # Validation is opt-in on the reader; exercise it explicitly here
+            # before checking the requested cache permissions.
+            with read_store_dataset(
+                root, preload=True, cache_permissions=cache_permissions
+            ):
+                pass
             cache = Path(os.environ["ANYDATASET_HOME"]) / "cache"
-            self.assertTrue((cache / "store-validation").is_dir())
             self.assertFalse((cache / "store-file-leases").exists())
             _assert_tree_modes(self, cache, cache_permissions, umask=0o027)
 

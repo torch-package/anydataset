@@ -531,13 +531,17 @@ def _read_store_dataset(
             raise ValueError(
                 "sample manifest row count must match dataset.json sample_count."
             )
-        _validate_sample_manifest_index(
-            root,
-            manifest.sample_count,
-            fingerprint,
-            cache=manifest_cache,
-            persistent=cache_permissions is not None,
-        )
+        # Opening a store only needs the Parquet layout and schema.  Full
+        # sample-index/ID validation is an explicit ``preload`` operation so a
+        # first sample or DataLoader worker never scans the complete manifest.
+        if preload:
+            _validate_sample_manifest_index(
+                root,
+                manifest.sample_count,
+                fingerprint,
+                cache=manifest_cache,
+                persistent=cache_permissions is not None,
+            )
         if stat_fingerprint(samples_path.stat()) != fingerprint:
             raise ValueError("Sample manifest changed while opening store.")
         samples = SampleManifestSequence(
