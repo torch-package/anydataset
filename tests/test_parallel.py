@@ -8,6 +8,8 @@ from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from unittest import mock
 
+from torch.utils.data import IterableDataset
+
 from anydataset._runtime.parallel import (
     CostAwareSampleIndexDataset,
     DeviceWorker,
@@ -81,6 +83,14 @@ class ParallelRuntimeTest(unittest.TestCase):
                 "requires a source-native.*contract",
             ):
                 list(RuntimeSampleIndexDataset(lambda: dataset))
+
+    def test_strict_iterable_shard_does_not_probe_length(self):
+        dataset = _LengthProbeIterableDataset()
+
+        self.assertEqual(
+            list(iter_shard(dataset, 2, 1, allow_scan_fallback=False)),
+            [(1, "one")],
+        )
 
     def test_iter_shard_rejects_malformed_global_indexes(self):
         cases = (
@@ -803,6 +813,27 @@ class _LegacyIterableDataset(IterableAnyDataset):
         del num_shards, shard_id
         for index, row in enumerate(self.dataset):
             yield index, self.parse_fn(row)
+
+
+class _LengthProbeIterableDataset(IterableDataset):
+    def __iter__(self):
+        raise AssertionError("strict iterable sharding must use native rows")
+
+    def __len__(self):
+        raise AssertionError("strict iterable sharding must not probe length")
+
+    def __getitem__(self, index):
+        raise AssertionError(f"strict iterable sharding loaded index {index}")
+
+    def iter_shard(
+        self,
+        num_shards: int,
+        shard_id: int,
+        *,
+        allow_scan_fallback: bool = True,
+    ):
+        assert not allow_scan_fallback
+        return ((shard_id, "one"),)
 
 
 @dataclass(frozen=True)

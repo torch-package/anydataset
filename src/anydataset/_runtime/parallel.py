@@ -613,7 +613,14 @@ def iter_shard(
         raise TypeError("allow_scan_fallback must be a bool or None.")
     iter_shard = getattr(dataset, "iter_shard", None)
     if callable(iter_shard):
-        sample_count = len(dataset) if can_select_indexes(dataset) else None
+        # An IterableDataset may expose ``__len__`` for an estimate or an
+        # expensive source cardinality probe.  Runtime sharding must not invoke
+        # that probe before the first native shard is yielded.
+        sample_count = (
+            None
+            if isinstance(dataset, IterableDataset)
+            else len(dataset) if can_select_indexes(dataset) else None
+        )
         method = cast(Callable[..., Any], iter_shard)
         if allow_scan_fallback is False:
             rows = _strict_iter_shard(method, num_shards, shard_id)
