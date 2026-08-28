@@ -9,11 +9,11 @@ layout, or store writing rules.
 from __future__ import annotations
 
 import multiprocessing
+import inspect
 import os
 import pickle
 import socket
 import threading
-import inspect
 from bisect import bisect_left
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -614,10 +614,7 @@ def iter_shard(
     iter_shard = getattr(dataset, "iter_shard", None)
     if callable(iter_shard):
         sample_count = len(dataset) if can_select_indexes(dataset) else None
-        method = cast(
-            Callable[[int, int], Any],
-            iter_shard,
-        )
+        method = cast(Callable[..., Any], iter_shard)
         if allow_scan_fallback is False:
             rows = _strict_iter_shard(method, num_shards, shard_id)
         else:
@@ -641,7 +638,7 @@ def iter_shard(
 
 
 def _strict_iter_shard(
-    method: Callable[[int, int], Any],
+    method: Callable[..., Any],
     num_shards: int,
     shard_id: int,
 ) -> Any:
@@ -655,7 +652,14 @@ def _strict_iter_shard(
             "iter_shard(..., allow_scan_fallback=False) method."
         ) from exc
     accepts_keyword = any(
-        parameter.name == "allow_scan_fallback"
+        (
+            parameter.name == "allow_scan_fallback"
+            and parameter.kind
+            in {
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                inspect.Parameter.KEYWORD_ONLY,
+            }
+        )
         or parameter.kind is inspect.Parameter.VAR_KEYWORD
         for parameter in parameters
     )
