@@ -132,6 +132,7 @@ class LoadingPlan:
         max_padding_ratio: float | None = None,
         cost_aggregation: CostAggregation | None = None,
         ordered: bool | None = None,
+        drop_oversized: bool | None = None,
         distributed_plan_window: int | None = None,
         distributed_plan_sync: DistributedPlanSync | None = None,
         drop_distributed_tail: bool | None = None,
@@ -177,6 +178,11 @@ class LoadingPlan:
                 self.cost_batching.ordered
                 if ordered is None
                 else _bool("ordered", ordered)
+            ),
+            drop_oversized=(
+                self.cost_batching.drop_oversized
+                if drop_oversized is None
+                else _bool("drop_oversized", drop_oversized)
             ),
         )
         return replace(
@@ -258,6 +264,7 @@ class LoadingPlan:
             length_bucket=self.length_bucket,
             max_padding_ratio=self.cost_batching.max_padding_ratio,
             ordered=self.cost_batching.ordered,
+            drop_oversized=self.cost_batching.drop_oversized,
             drop_distributed_tail=self.drop_distributed_tail,
             plan_observer=self.plan_observer,
             **self.loader_kwargs,
@@ -326,6 +333,7 @@ class LoadingPlan:
             f"max_batch_memory={self.max_batch_memory}",
             f"planning_window={self.cost_batching.planning_window}",
             f"ordered={self.cost_batching.ordered}",
+            f"drop_oversized={self.cost_batching.drop_oversized}",
         ]
         if self.locality_window is not None:
             notes.append(f"locality_window={self.locality_window}")

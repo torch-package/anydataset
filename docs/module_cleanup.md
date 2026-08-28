@@ -622,7 +622,7 @@ than moving it elsewhere unchanged. `LoadingPlan.build()` may call the private
 #### Duplicated batching policy fields
 
 Implemented for 2.0: `LoadingPlan` owns one nested `CostBatching`
-value and no longer duplicates its four policy fields.
+value and no longer duplicates its five policy fields.
 
 `LoadingPlan` currently stores `cost_aggregation`, `planning_window`,
 `max_padding_ratio`, and `ordered` as its own fields, then its
@@ -645,7 +645,7 @@ class LoadingPlan:
 `LoadingPlan.batching(...)` remains the ergonomic immutable builder, but updates
 the nested `CostBatching` value. Named loading presets construct their chosen
 policy explicitly. `effective_config()` can report the policy under one
-`cost_batching` mapping instead of pretending the four fields are independent
+`cost_batching` mapping instead of pretending the policy fields are independent
 loader settings.
 
 The memory budget, maximum sample count, locality window, distributed plan

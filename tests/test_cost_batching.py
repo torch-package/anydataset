@@ -228,9 +228,12 @@ def test_cost_batching_validates_and_serializes_fields() -> None:
         "planning_window": 32,
         "max_padding_ratio": 0.05,
         "ordered": True,
+        "drop_oversized": False,
     }
     with pytest.raises(TypeError, match="ordered"):
         CostBatching(ordered=1)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="drop_oversized"):
+        CostBatching(drop_oversized=1)  # type: ignore[arg-type]
 
 
 def test_requires_positive_locality_window() -> None:
@@ -619,6 +622,34 @@ def test_rejects_oversized_sample() -> None:
 
     with pytest.raises(ValueError, match="index=0 memory=9 budget=8"):
         list(loader)
+
+
+def test_drop_oversized_sample_warns_and_continues() -> None:
+    loader = (
+        _dataset([9, 2, 1])
+        .loading("cost_aware")
+        .costs([9, 2, 1], max_batch_memory=8)
+        .batching(planning_window=3, drop_oversized=True)
+        .runtime(collate_fn=list)
+        .build()
+    )
+
+    with pytest.warns(RuntimeWarning, match="Dropped oversized sample.*index=0"):
+        assert list(loader) == [[2, 1]]
+
+
+def test_drop_oversized_sample_handles_non_oldest_pending_record() -> None:
+    loader = (
+        _dataset([1, 9, 2])
+        .loading("cost_aware")
+        .costs([1, 9, 2], max_batch_memory=3)
+        .batching(planning_window=3, drop_oversized=True)
+        .runtime(collate_fn=list)
+        .build()
+    )
+
+    with pytest.warns(RuntimeWarning, match="Dropped oversized sample.*index=1"):
+        assert list(loader) == [[1, 2]]
 
 
 def test_rejects_non_positive_sample_cost() -> None:

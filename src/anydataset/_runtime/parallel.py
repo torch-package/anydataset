@@ -785,6 +785,11 @@ def cost_aware_sample_index_loader(
     batching = CostBatching() if cost_batching is None else cost_batching
     if not isinstance(batching, CostBatching):
         raise TypeError("cost_batching must be CostBatching or None.")
+    if batching.drop_oversized:
+        raise ValueError(
+            "materialization cost loaders require drop_oversized=False because "
+            "every input index must produce a committed output sample."
+        )
     if not isinstance(dataset, _BatchDataset):
         raise TypeError("cost-aware materialization requires MapStyleABC.")
     resolved_count = resolve_setup_sample_count(dataset, sample_count)
@@ -839,6 +844,7 @@ def cost_aware_sample_index_loader(
         max_batch_samples=max_batch_samples,
         max_padding_ratio=batching.max_padding_ratio,
         ordered=batching.ordered,
+        drop_oversized=batching.drop_oversized,
         drop_distributed_tail=False,
         plan_observer=plan_observer,
         **kwargs,

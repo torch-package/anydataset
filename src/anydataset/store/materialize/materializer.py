@@ -326,6 +326,11 @@ class ViewMaterializer:
             raise ValueError("max_batch_memory is required when costs are configured.")
         if not isinstance(self.cost_batching, CostBatching):
             raise TypeError("cost_batching must be CostBatching.")
+        if self.max_batch_memory is not None and self.cost_batching.drop_oversized:
+            raise ValueError(
+                "materializers require drop_oversized=False because every "
+                "input index must produce a committed output sample."
+            )
         if not isinstance(self.work_metrics, Mapping):
             raise TypeError("work_metrics must be a mapping.")
         for name, metric in self.work_metrics.items():

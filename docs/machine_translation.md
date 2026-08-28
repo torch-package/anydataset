@@ -176,7 +176,10 @@ Role projection delegates source `sample_id`, `global_index`, `cost_row`, and
 dataset-owned shuffle ordering. `costs` receives the lightweight
 `cost_row(index)` value. `max_batch_memory` controls the cost budget and the
 collection's `batch_size` remains the maximum number of samples per provider
-call. `machine_translation()` passes `shuffle` and `seed` to every branch
+call. Oversized samples are rejected by default; an ordinary DataLoader may
+opt into `CostBatching(drop_oversized=True)` to warn and skip them, but
+materialization keeps the strict default because it requires complete index
+coverage. `machine_translation()` passes `shuffle` and `seed` to every branch
 materializer; the defaults ask each source for its deterministic seed-0 shuffle
 plan, while `shuffle=False` keeps source order. Resume and fragment publication
 continue to use global source indexes even when planning changes batch composition.

@@ -54,7 +54,12 @@ class _IndexedCostSource(Protocol):
 
 @dataclass(frozen=True)
 class CostBatching:
-    """Dataset-independent options for cost-aware batch planning."""
+    """Dataset-independent options for cost-aware batch planning.
+
+    ``drop_oversized`` is intentionally opt-in: strict mode surfaces a cost
+    or budget mismatch, while drop mode warns and emits a sparse sample
+    sequence for callers that explicitly accept missing samples.
+    """
 
     cost_aggregation: CostAggregation = "sum"
     planning_window: int = 256
@@ -63,6 +68,9 @@ class CostBatching:
     # True: pack a contiguous arrival-order prefix (materializer prefix progress).
     # Both maximize effective sample cost within the hard budget.
     ordered: bool = False
+    # By default an oversized sample is a configuration/data error.  Callers
+    # that can tolerate sparse output may explicitly opt into warning+drop.
+    drop_oversized: bool = False
 
     def __post_init__(self) -> None:
         _cost_aggregation(self.cost_aggregation)
@@ -70,6 +78,8 @@ class CostBatching:
         _non_negative_float("max_padding_ratio", self.max_padding_ratio)
         if not isinstance(self.ordered, bool):
             raise TypeError("ordered must be a bool.")
+        if not isinstance(self.drop_oversized, bool):
+            raise TypeError("drop_oversized must be a bool.")
 
     def fields(self) -> dict[str, object]:
         """Return JSON-compatible planner configuration fields."""
@@ -79,6 +89,7 @@ class CostBatching:
             "planning_window": self.planning_window,
             "max_padding_ratio": self.max_padding_ratio,
             "ordered": self.ordered,
+            "drop_oversized": self.drop_oversized,
         }
 
 
@@ -296,6 +307,7 @@ class _BatchSampler(Sampler[list[int]]):
         length_bucket: LengthBucketOrder | None = None,
         max_padding_ratio: float = 0.2,
         ordered: bool = False,
+        drop_oversized: bool = False,
         drop_distributed_tail: bool = True,
         plan_observer: Callable[[Sequence[int], Sequence[int], int, int], None]
         | None = None,
@@ -345,6 +357,9 @@ class _BatchSampler(Sampler[list[int]]):
         if not isinstance(ordered, bool):
             raise TypeError("ordered must be a bool.")
         self.ordered = ordered
+        if not isinstance(drop_oversized, bool):
+            raise TypeError("drop_oversized must be a bool.")
+        self.drop_oversized = drop_oversized
         if not isinstance(drop_distributed_tail, bool):
             raise TypeError("drop_distributed_tail must be a bool.")
         if plan_observer is not None and not callable(plan_observer):
@@ -440,6 +455,7 @@ class _BatchSampler(Sampler[list[int]]):
                     max_batch_samples=self.max_batch_samples,
                     max_padding_ratio=self.max_padding_ratio,
                     ordered=self.ordered,
+                    drop_oversized=self.drop_oversized,
                 )
 
     def __len__(self) -> int:
@@ -659,6 +675,7 @@ class _DataLoader(AuditedDataLoader):
         length_bucket: LengthBucketOrder | None = None,
         max_padding_ratio: float = 0.2,
         ordered: bool = False,
+        drop_oversized: bool = False,
         drop_distributed_tail: bool = True,
         plan_observer: Callable[[Sequence[int], Sequence[int], int, int], None]
         | None = None,
@@ -692,6 +709,7 @@ class _DataLoader(AuditedDataLoader):
             length_bucket=length_bucket,
             max_padding_ratio=max_padding_ratio,
             ordered=ordered,
+            drop_oversized=drop_oversized,
             drop_distributed_tail=drop_distributed_tail,
             plan_observer=plan_observer,
         )
@@ -723,9 +741,12 @@ def _plans(
     max_batch_samples: int | None,
     max_padding_ratio: float = 0.2,
     ordered: bool = False,
+    drop_oversized: bool = False,
 ) -> Iterator[_Plan]:
     if not isinstance(ordered, bool):
         raise TypeError("ordered must be a bool.")
+    if not isinstance(drop_oversized, bool):
+        raise TypeError("drop_oversized must be a bool.")
     source = iter(records)
     pending: list[_PendingRecord] = []
     next_arrival = 0
@@ -744,6 +765,18 @@ def _plans(
             return
         oldest = min(pending, key=lambda item: item.arrival)
         if oldest.record.cost > max_batch_memory:
+            if drop_oversized:
+                warnings.warn(
+                    "Dropped oversized sample: "
+                    f"index={oldest.record.index} memory={oldest.record.cost} "
+                    f"budget={max_batch_memory}.",
+                    RuntimeWarning,
+                    stacklevel=3,
+                )
+                pending = [
+                    item for item in pending if item.arrival != oldest.arrival
+                ]
+                continue
             raise ValueError(
                 "A sample exceeds max_batch_memory: "
                 f"index={oldest.record.index} memory={oldest.record.cost} "

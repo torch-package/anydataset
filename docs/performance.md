@@ -87,7 +87,9 @@
   或当前 batch size 重复放大。callable cost 默认按 planning window 惰性读取；只有显式
   `materialize_callable_costs=True` 才会按全局 index 顺序一次物化，以顺序 manifest 扫描
   替代 shuffle 后的随机 row-group 读取，并明确承担 `O(N)` 首批延迟和 cost 存储。batch budget 默认按 cost 求和，
-  也可显式按 `count * max(cost)` 约束 padded tensor 的硬上限。DDP 默认在首个 batch 前
+  也可显式按 `count * max(cost)` 约束 padded tensor 的硬上限。单样本超过 budget 时默认
+  报错；普通 DataLoader 可通过 `CostBatching(drop_oversized=True)` 选择告警并丢弃，
+  materializer 仍要求严格模式。DDP 默认在首个 batch 前
   完整生成 rank-local plans，仅通过一次 tensor collective 同步 plan count，并裁剪
   rank-local 最终尾部；首个 batch 后不再进入 planner collective。对 `padded_max`，
   保留的 plans 会在同步后按 padded cost 稳定排序，使相同 cost 分位在跨 rank 同步执行

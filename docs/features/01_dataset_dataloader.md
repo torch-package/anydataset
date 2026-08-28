@@ -287,6 +287,11 @@ dataloader = plan.build()
   可以被饿死，只要最终全部发出；`True` 只取到达顺序的连续前缀（从窗口头开始）。
   两种都在硬预算内最大化有效 sample cost。物化等需要 dense prefix 推进的调用方使用
   `ordered=True`。
+- `drop_oversized`：超出 `max_batch_memory` 的单样本处理方式。默认 `False`，发现
+  `cost > budget` 时抛出 `ValueError`；设置为 `True` 时发出 `RuntimeWarning` 并丢弃该
+  sample，planner 继续处理后续样本。丢弃会使输出变成稀疏子集，只适用于调用方明确接受
+  缺失样本的普通 DataLoader；materializer 为保证输入 index 完整覆盖，始终要求保持
+  `False`。
 - `locality_window`：可选地把 dataset-owned index group 切成更小的 source-order
   window，再在每个窗口内复用同一个 planner，限制 cost 重排造成的跨文件随机读取；它
   不预读 payload，也不改变 rank sample ownership 或 batch 内部顺序。

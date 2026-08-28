@@ -575,6 +575,11 @@ tokenizer 或成本规则写进 AnyDataset。调用方还可以用 `work_metrics
 命名工作量；AnyDataset 统一汇总单位总量及 provider/wall throughput，指标提取规则仍由
 provider 或 workspace 持有。
 
+`CostBatching(drop_oversized=True)` 的告警并丢弃模式只用于接受稀疏输出的普通
+DataLoader。materializer 必须为每个输入 index 提交一个输出 sample，因此要求
+`drop_oversized=False`（默认的严格模式）；超预算样本应通过增大 budget 或在进入
+materializer 前显式筛选。
+
 ```python
 from anydataset.dataset import CostBatching
 from anydataset.store import (

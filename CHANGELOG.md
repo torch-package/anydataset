@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Add explicit `CostBatching.drop_oversized` policy: strict mode remains the
+  default, while opt-in mode warns and drops samples whose cost exceeds the
+  batch budget. Materializers reject drop mode to preserve complete coverage.
 - Double the default data-read capacity of filter and materialization production
   entrances to two reader workers with four prefetched batches per worker.
 - Add process-backed `start()` entrances for materialized bindings and

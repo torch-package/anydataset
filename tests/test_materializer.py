@@ -17,6 +17,7 @@ import torch
 import anydataset.store.materialize.fragments as materialize_fragments
 
 from anydataset import AnyDataset, Source, Spec
+from anydataset.dataset import CostBatching
 from anydataset.dataset.collate import FieldGroup, FieldRef
 from anydataset.provider_service import ProviderServer, RemoteProviderFactory
 from anydataset.runtime import Runtime
@@ -60,6 +61,15 @@ from anydataset._runtime.resume import missing_indexes, resume_dir
 
 
 class ViewMaterializerTest(unittest.TestCase):
+    def test_materializer_rejects_oversized_drop_mode(self):
+        with self.assertRaisesRegex(ValueError, "drop_oversized=False"):
+            ViewMaterializer(
+                "unused",
+                costs=(1,),
+                max_batch_memory=1,
+                cost_batching=CostBatching(drop_oversized=True),
+            )
+
     def test_parallel_workers_keep_configured_fragment_size(self):
         self.assertEqual(_parallel_fragment_samples(1024, 1), 1024)
         self.assertEqual(_parallel_fragment_samples(1024, 8), 1024)

@@ -29,10 +29,22 @@ from anydataset._runtime.parallel import (
 )
 from anydataset._runtime.sharding import runtime_rank
 from anydataset._runtime.resume import missing_indexes
+from anydataset.dataset import CostBatching
 from anydataset.dataset._shuffle import planned_shuffle_length
 
 
 class ParallelRuntimeTest(unittest.TestCase):
+    def test_cost_loader_rejects_oversized_drop_mode(self):
+        with self.assertRaisesRegex(ValueError, "drop_oversized=False"):
+            cost_aware_sample_index_loader(
+                _DatasetFactory(1),
+                costs=None,
+                max_batch_memory=1,
+                max_batch_samples=1,
+                cost_batching=CostBatching(drop_oversized=True),
+                num_workers=0,
+            )
+
     def test_multiprocessing_context_rejects_fork_with_multiple_threads(self):
         with mock.patch(
             "anydataset._runtime.parallel.threading.active_count", return_value=2
