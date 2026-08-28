@@ -98,6 +98,18 @@ class _CallableCosts(Sequence[int]):
             raise TypeError("indexed cost source prefetch_window must be non-negative.")
         return value
 
+    @property
+    def prefetch_supported(self) -> bool:
+        """Return whether the indexed source accepts prefetch submissions."""
+
+        prefetch = getattr(self.cost_fn, "prefetch_indexes", None)
+        if not callable(prefetch):
+            return False
+        # Some indexed sources expose the method unconditionally but only
+        # enable it when constructed with a producer callback.  Preserve the
+        # historical default for custom sources that do not expose this flag.
+        return bool(getattr(self.cost_fn, "prefetch_enabled", True))
+
     def prefetch_indexes(self, indexes: Iterable[int]) -> int:
         """Submit actual planner-order indexes to an indexed cost source."""
 
@@ -443,20 +455,40 @@ def _records(
     *,
     planning_window: int,
 ) -> Iterator[_Record]:
-    if not isinstance(costs, _CallableCosts) or costs.prefetch_window == 0:
+    if (
+        not isinstance(costs, _CallableCosts)
+        or costs.prefetch_window == 0
+        or not costs.prefetch_supported
+    ):
         yield from (_record(costs, index) for index in indexes)
         return
 
     # Keep the producer strictly ahead of the planner's pending window. The
     # indexes are already in the rank-local shuffled order, so this avoids
     # guessing from raw dataset indexes and prevents overlapping windows from
-    # multiplying background work.
+    # multiplying background work. Give a busy/declined candidate a bounded
+    # replacement opportunity while retaining every consumed index in order.
     source = iter(indexes)
     buffered: deque[int] = deque(
         islice(source, planning_window + costs.prefetch_window)
     )
+    max_buffered = planning_window + 2 * costs.prefetch_window
+
     if len(buffered) > planning_window:
-        costs.prefetch_indexes(islice(buffered, planning_window, None))
+        accepted = costs.prefetch_indexes(islice(buffered, planning_window, None))
+        replacements = 0
+        while (
+            accepted < costs.prefetch_window
+            and replacements < costs.prefetch_window
+            and len(buffered) < max_buffered
+        ):
+            try:
+                future = next(source)
+            except StopIteration:
+                break
+            buffered.append(future)
+            replacements += 1
+            accepted += int(costs.prefetch_indexes((future,)) > 0)
     while buffered:
         index = buffered.popleft()
         try:
@@ -466,7 +498,14 @@ def _records(
         else:
             buffered.append(future)
             if len(buffered) > planning_window:
-                costs.prefetch_indexes((future,))
+                accepted = costs.prefetch_indexes((future,))
+                while accepted == 0 and len(buffered) < max_buffered:
+                    try:
+                        replacement = next(source)
+                    except StopIteration:
+                        break
+                    buffered.append(replacement)
+                    accepted = costs.prefetch_indexes((replacement,))
         yield _record(costs, index)
 
 

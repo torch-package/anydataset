@@ -273,6 +273,66 @@ def test_manifest_cost_source_computes_once_and_planner_can_use_index(
     assert calls == [5, 7]
 
 
+def test_manifest_cost_source_try_skips_busy_sample_and_computes_next(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
+    claim = manifest._try_claim("sample-0", lease_seconds=5.0)
+    assert claim is not None
+    calls: list[int] = []
+
+    source = ManifestCostSource(
+        manifest,
+        lambda row: calls.append(row) or row * 2,
+        lambda index: f"sample-{index}",
+    )
+
+    def fail_wait(*_args: Any, **_kwargs: Any) -> None:
+        pytest.fail("try_compute_if_missing must not wait for an active claim")
+
+    monkeypatch.setattr(source, "_wait_for_claim", fail_wait)
+    assert source.try_compute_if_missing(0, 5) is None
+    assert calls == []
+    assert source.try_compute_if_missing(1, 7) == 14
+    assert calls == [7]
+    manifest._release_claim(claim)
+
+
+def test_manifest_cost_source_try_returns_cached_cost_without_computing(
+    tmp_path: Path,
+) -> None:
+    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
+    manifest.put("sample", 11)
+
+    def unexpected(_row: object) -> int:
+        raise AssertionError("cached cost must not be recomputed")
+
+    source = ManifestCostSource(manifest, unexpected, lambda _index: "sample")
+
+    assert source.try_compute_if_missing(0, object()) == 11
+
+
+def test_manifest_cost_source_try_returns_concurrent_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "costs"
+    manifest = CostManifest(path, CostContext("v1"), rank=0)
+    publisher = CostManifest(path, CostContext("v1"), rank=1)
+
+    def unexpected(_row: object) -> int:
+        raise AssertionError("concurrently published cost must not be recomputed")
+
+    source = ManifestCostSource(manifest, unexpected, lambda _index: "sample")
+
+    def publish_then_decline(_sample_id: str, *, lease_seconds: float) -> None:
+        del lease_seconds
+        publisher.put("sample", 13)
+
+    monkeypatch.setattr(manifest, "_try_claim", publish_then_decline)
+
+    assert source.try_compute_if_missing(0, object()) == 13
+
+
 def test_manifest_cost_source_single_flight_across_processes(tmp_path: Path) -> None:
     context = get_context("spawn")
     owner_started = context.Event()
@@ -358,6 +418,46 @@ def test_manifest_cost_source_releases_failed_claim(tmp_path: Path) -> None:
     assert succeeding.cost_for(0, object()) == 7
 
 
+def test_manifest_cost_source_try_releases_failed_claim(tmp_path: Path) -> None:
+    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
+
+    def fail(_row: object) -> int:
+        raise RuntimeError("cost failed")
+
+    source = ManifestCostSource(manifest, fail, lambda _index: "sample")
+
+    with pytest.raises(RuntimeError, match="cost failed"):
+        source.try_compute_if_missing(0, object())
+    assert not manifest._has_active_claim("sample")
+
+
+def test_manifest_cost_source_try_returns_none_after_losing_lease(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "costs"
+    owner = CostManifest(path, CostContext("v1"), rank=0)
+    replacement = CostManifest(path, CostContext("v1"), rank=1)
+    replacement_claims: list[Any] = []
+
+    def slow_cost(_row: object) -> int:
+        time.sleep(0.03)
+        claim = replacement._try_claim("sample", lease_seconds=1.0)
+        assert claim is not None
+        replacement_claims.append(claim)
+        return 3
+
+    source = ManifestCostSource(
+        owner,
+        slow_cost,
+        lambda _index: "sample",
+        claim_timeout=0.01,
+    )
+
+    assert source.try_compute_if_missing(0, object()) is None
+    assert owner.lookup("sample") is None
+    replacement._release_claim(replacement_claims[0])
+
+
 def test_manifest_prefetch_uses_actual_planner_indexes(tmp_path: Path) -> None:
     manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
     submitted: list[int] = []
@@ -386,6 +486,6 @@ def test_manifest_prefetch_skips_an_active_claim(tmp_path: Path) -> None:
     claim = manifest._try_claim("sample-8", lease_seconds=5.0)
     assert claim is not None
 
-    assert source.prefetch_indexes(iter([8, 3])) == 1
-    assert submitted == [3]
+    assert source.prefetch_indexes(iter([8, 3, 5])) == 2
+    assert submitted == [3, 5]
     manifest._release_claim(claim)

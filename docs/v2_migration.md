@@ -49,10 +49,14 @@ materialization.
 The following names are no longer emitted or exposed: `MissingSampleIdsError.missing_sample_ids`
 (use `sample_ids`), and the generic worker field `samples_per_second`
 (use the stage-specific `*_service_samples_per_second` or
-`wall_clock_samples_per_second` fields). The producer-facing
-`ManifestCostSource.compute_if_missing(index, row)` remains as an explicit
-boundary for background callers and delegates immediately to canonical
-`cost_for(index, row)`.
+`wall_clock_samples_per_second` fields).
+`ManifestCostSource.compute_if_missing(index, row)` remains the blocking
+compatibility boundary and has the same wait-for-owner behavior as
+`cost_for(index, row)`. Background producers that can move on to independent
+work should use `try_compute_if_missing(index, row)` instead. It returns `None`
+without polling when another process owns the sample or when the caller loses
+its lease before publication; an integer means the cost is durable or was
+published concurrently.
 
 Compatibility that protects an external or persisted contract stays at its
 boundary: scalar `sample_id(index)` implementations are expanded only by

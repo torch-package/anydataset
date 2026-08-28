@@ -2,8 +2,9 @@
 
 The manifest is deliberately independent from the planner. A planner can use
 ManifestCostSource as a normal cost source, while a training runtime may
-submit the same source's cost_for calls to a background producer. A
-synchronous miss remains correct when no producer is running.
+submit indexed misses to a background producer. Foreground ``cost_for`` calls
+wait for an in-flight owner; ``try_compute_if_missing`` lets a producer skip a
+busy sample. A synchronous miss remains correct when no producer is running.
 """
 
 from __future__ import annotations
@@ -16,7 +17,6 @@ import uuid
 from collections.abc import Callable, Iterable, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from itertools import islice
 from math import isfinite
 from pathlib import Path
 from typing import Any, Iterator, Protocol, runtime_checkable
@@ -586,6 +586,12 @@ class ManifestCostSource:
         self.wait_timeout = wait_timeout
         self.poll_interval = poll_interval
 
+    @property
+    def prefetch_enabled(self) -> bool:
+        """Whether this source has a producer callback for prefetching."""
+
+        return self._prefetch_submit is not None
+
     def cost_for(self, index: int, row: Any) -> int:
         resolved_index = _non_negative_int(index, "index")
         sample_id = _nonempty_string(self.sample_id(resolved_index), "sample_id")
@@ -593,27 +599,47 @@ class ManifestCostSource:
             None if self.wait_timeout is None else time.monotonic() + self.wait_timeout
         )
         while True:
-            cached = self.manifest.lookup(sample_id)
-            if cached is not None:
-                return cached
-            claim = self.manifest._try_claim(
-                sample_id,
-                lease_seconds=self.claim_timeout,
-            )
-            if claim is None:
-                self._wait_for_claim(sample_id, deadline=deadline)
-                continue
-            try:
-                cost = _positive_int(self.cost_fn(row), "cost")
-                published = self.manifest._publish_claim(claim, cost)
-            except BaseException:
-                self.manifest._release_claim(claim)
-                raise
+            published = self._try_compute(sample_id, row)
             if published is not None:
                 return published
-            # The lease expired or was taken over while cost_fn was running.
-            # Never return an uncommitted value from a stale owner.
+            # An active owner or a lost lease requires another foreground
+            # attempt; never return an uncommitted value from a stale owner.
             self._wait_for_claim(sample_id, deadline=deadline)
+
+    def _try_compute(self, sample_id: str, row: Any) -> int | None:
+        """Compute and publish one miss without waiting for another owner."""
+
+        cached = self.manifest.lookup(sample_id)
+        if cached is not None:
+            return cached
+        claim = self.manifest._try_claim(
+            sample_id,
+            lease_seconds=self.claim_timeout,
+        )
+        if claim is None:
+            # A concurrent publisher may have completed between the first
+            # lookup and the claim transition. Re-read once so that race is
+            # reported as a cache hit rather than as a busy sample.
+            return self.manifest.lookup(sample_id)
+        try:
+            cost = _positive_int(self.cost_fn(row), "cost")
+            return self.manifest._publish_claim(claim, cost)
+        except BaseException:
+            self.manifest._release_claim(claim)
+            raise
+
+    def try_compute_if_missing(self, index: int, row: Any) -> int | None:
+        """Try one indexed miss without waiting for an active owner.
+
+        A cached or durably published cost is returned as an integer. ``None``
+        means that another process currently owns the sample, or that this
+        caller lost its lease before it could publish; callers can then move
+        on to an independent sample.
+        """
+
+        resolved_index = _non_negative_int(index, "index")
+        sample_id = _nonempty_string(self.sample_id(resolved_index), "sample_id")
+        return self._try_compute(sample_id, row)
 
     def _wait_for_claim(
         self,
@@ -636,12 +662,14 @@ class ManifestCostSource:
             time.sleep(delay)
 
     def prefetch_indexes(self, indexes: Iterable[int]) -> int:
-        """Submit a bounded suffix in the planner's actual index order."""
+        """Submit up to ``prefetch_window`` available planner indexes."""
 
         if self._prefetch_submit is None or self.prefetch_window == 0:
             return 0
         accepted = 0
-        for index in islice(indexes, self.prefetch_window):
+        for index in indexes:
+            if accepted >= self.prefetch_window:
+                break
             resolved = _non_negative_int(index, "index")
             sample_id = _nonempty_string(self.sample_id(resolved), "sample_id")
             if (
@@ -653,11 +681,11 @@ class ManifestCostSource:
         return accepted
 
     def compute_if_missing(self, index: int, row: Any) -> int:
-        """Compute a producer miss through the canonical indexed operation.
+        """Compute a producer miss through the blocking indexed operation.
 
-        Background producers use this explicit boundary so their callback can
-        retain the (index, row) shape while all manifest lookup, validation,
-        and persistence remain in cost_for.
+        This compatibility entry point retains the historical wait-for-owner
+        behavior. Producers that can move on to another sample should call
+        :meth:`try_compute_if_missing` instead.
         """
 
         return self.cost_for(index, row)

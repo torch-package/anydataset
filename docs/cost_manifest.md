@@ -8,12 +8,12 @@ existing lazy LoadingPlan without changing batch-budget semantics.
 Ranks write independent costs.rank-N.jsonl shards under one manifest
 directory. A rank-local producer receives the planner's actual rank-local
 index order, and only a bounded suffix after the current planning window is
-submitted. The source still computes a miss synchronously and writes it before
-returning, so a full queue or a stopped producer cannot change the planned
-cost. This is important for shuffled datasets: prefetching index+1 from each
-lookup would create overlapping windows and overproduce metadata. Changing the
-context signature requires a new manifest namespace and is rejected when
-opening an existing directory.
+submitted. The blocking `cost_for()` path still computes a miss synchronously
+and writes it before returning, so a full queue or a stopped producer cannot
+change the planned cost. This is important for shuffled datasets: prefetching
+index+1 from each lookup would create overlapping windows and overproduce
+metadata. Changing the context signature requires a new manifest namespace and
+is rejected when opening an existing directory.
 
 Metadata creation/validation and `put()` take an OS-level `flock` on
 `.costs.lock`, so separate processes may safely use independent
@@ -32,14 +32,27 @@ manifest inside the worker (or pass only its path, context, and rank).
 short-lived ownership claim in `claims.jsonl` under the same `.costs.lock`, then
 runs `cost_fn` after releasing the lock and publishes the cost with the claim's
 random token. A foreground `cost_for()` waits for an active owner to publish
-the requested sample; it does not silently skip a planner index. A crashed or
-overdue owner can be replaced after `claim_timeout` seconds, and a late owner
-cannot publish over the replacement because its token is no longer current.
-`wait_timeout` bounds foreground waiting (`None` waits through the lease), and
-`poll_interval` controls the lock-free polling interval. Prefetch submission
-filters currently cached or actively claimed samples as a best-effort queue
-optimization; the worker still claims atomically when it calls
-`compute_if_missing(index, row)`.
+the requested sample; it does not silently skip a planner index. The blocking
+compatibility entry point `compute_if_missing(index, row)` keeps the same
+wait-for-owner behavior. Background workers that can move on to independent
+work should instead call `try_compute_if_missing(index, row)`: it returns
+`None` immediately when another process owns an active claim, so the worker can
+continue with the next sample. It also returns `None` if the worker loses its
+lease before durable publication; cached, newly published, and concurrently
+published costs are returned as integers. Cost-function, validation, and I/O
+failures still propagate after the worker releases any claim it owns.
+
+A crashed or overdue owner can be replaced after `claim_timeout` seconds, and a
+late owner cannot publish over the replacement because its token is no longer
+current. `wait_timeout` bounds foreground waiting (`None` waits through the
+lease), and `poll_interval` controls the lock-free polling interval. Prefetch
+submission filters currently cached or actively claimed samples as a
+best-effort queue optimization. It scans the supplied candidates until it fills
+`prefetch_window` accepted submissions or exhausts the iterator, allowing busy
+samples to be replaced by later independent work. The worker still claims each
+sample atomically when it calls `try_compute_if_missing(index, row)`. Claim,
+release, and publication transitions reuse `.costs.lock`; the nonblocking path
+does not require a second lock or hold the lock while computing a cost.
 
 When `rank` is omitted, the shard number is resolved once at construction: an
 initialized `torch.distributed` process group is preferred, then `RANK`, and

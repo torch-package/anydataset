@@ -3,6 +3,7 @@ from __future__ import annotations
 import inspect
 import random
 from collections.abc import Sequence
+from pathlib import Path
 from unittest import mock
 
 import anydataset
@@ -27,6 +28,7 @@ from anydataset.dataset.batching import (
     _plans,
 )
 from anydataset.dataset._ddp import plan_counts, synchronized_plans
+from anydataset.dataset.cost import CostContext, CostManifest, ManifestCostSource
 
 
 def _dataset(rows, *, parse_fn=lambda row: row):
@@ -288,6 +290,62 @@ def test_indexed_cost_prefetch_follows_planner_order_and_stays_bounded() -> None
 
     assert [record.index for record in records] == [4, 1, 3, 0, 2]
     assert source.prefetched == [3, 0, 2]
+
+
+def test_indexed_cost_prefetch_replaces_busy_candidates_without_reordering() -> None:
+    class Source:
+        prefetch_window = 2
+
+        def __init__(self) -> None:
+            self.prefetched: list[int] = []
+
+        def cost_for(self, index: int, row: int) -> int:
+            del index
+            return row
+
+        def prefetch_indexes(self, indexes) -> int:
+            accepted = 0
+            for index in indexes:
+                self.prefetched.append(index)
+                if index not in {3, 5}:
+                    accepted += 1
+                if accepted == self.prefetch_window:
+                    break
+            return accepted
+
+    source = Source()
+    costs = _CallableCosts(_dataset([1, 2, 3, 4, 5, 6, 7]), source)
+    indexes = [4, 1, 3, 0, 2, 5, 6]
+
+    records = list(_records(costs, indexes, planning_window=2))
+
+    assert [record.index for record in records] == indexes
+    assert source.prefetched == [3, 0, 2, 5, 6]
+
+
+def test_manifest_without_prefetch_callback_stays_lazy(tmp_path: Path) -> None:
+    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
+    source = ManifestCostSource(
+        manifest,
+        lambda row: row + 1,
+        lambda index: f"sample-{index}",
+        prefetch_window=2,
+    )
+    costs = _CallableCosts(_dataset([10, 20, 30, 40]), source)
+    consumed: list[int] = []
+
+    def indexes():
+        for index in range(4):
+            consumed.append(index)
+            yield index
+
+    records = _records(costs, indexes(), planning_window=2)
+
+    first = next(records)
+
+    assert first.index == 0
+    assert first.cost == 11
+    assert consumed == [0]
 
 
 def test_each_loader_cycle_refreshes_growing_dataset_and_callable_costs() -> None:
