@@ -13,6 +13,7 @@ from anydataset._runtime.parallel import (
     DeviceWorker,
     GlobalIndexSampler,
     MapStyleSampleIndexDataset,
+    RuntimeSampleIndexDataset,
     SelectedIndexSampler,
     SourceIndexSampler,
     cuda_worker_visibility,
@@ -29,7 +30,8 @@ from anydataset._runtime.parallel import (
 )
 from anydataset._runtime.sharding import runtime_rank
 from anydataset._runtime.resume import missing_indexes
-from anydataset.dataset import CostBatching
+from anydataset.dataset import CostBatching, IterableAnyDataset
+from anydataset import Source, Spec
 from anydataset.dataset._shuffle import planned_shuffle_length
 
 
@@ -63,6 +65,22 @@ class ParallelRuntimeTest(unittest.TestCase):
         rows = ((1, "one"), (3, "three"))
 
         self.assertEqual(list(iter_shard(_ShardedDataset(rows), 2, 1)), list(rows))
+
+    def test_runtime_sample_index_dataset_rejects_legacy_iterable_shard(self):
+        dataset = _LegacyIterableDataset(
+            spec=Spec(source=Source.HF, path="/tmp/missing"),
+        )
+        dataset._dataset = [{"value": index} for index in range(4)]
+        with mock.patch.dict(
+            os.environ,
+            {"ANYDATASET_SHARD_COUNT": "2", "ANYDATASET_SHARD_INDEX": "1"},
+            clear=False,
+        ):
+            with self.assertRaisesRegex(
+                RuntimeError,
+                "requires a source-native.*contract",
+            ):
+                list(RuntimeSampleIndexDataset(lambda: dataset))
 
     def test_iter_shard_rejects_malformed_global_indexes(self):
         cases = (
@@ -778,6 +796,13 @@ class _AheadSourceShuffledDataset(_SourceShuffledDataset):
     ) -> Iterator[Sequence[int]]:
         del shuffle, seed, epoch, num_replicas, rank
         yield (0, 1, 2, 3, 4, 5)
+
+
+class _LegacyIterableDataset(IterableAnyDataset):
+    def iter_shard(self, num_shards: int, shard_id: int):
+        del num_shards, shard_id
+        for index, row in enumerate(self.dataset):
+            yield index, self.parse_fn(row)
 
 
 @dataclass(frozen=True)

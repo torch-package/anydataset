@@ -767,6 +767,29 @@ class CanonicalDatasetTest(unittest.TestCase):
 
         self.assertEqual(rows.iterations, 0)
 
+    def test_iterable_strict_shard_rejects_before_source_prepare(self):
+        dataset = IterableAnyDataset(
+            spec=Spec(source=Source.HF, path="/tmp/missing"),
+            parse_fn=lambda row: row["value"],
+        )
+        dataset._source = _PlainSource()
+
+        with self.assertRaisesRegex(
+            RuntimeError,
+            "requires a source-native shard",
+        ):
+            list(dataset.iter_shard(2, 1, allow_scan_fallback=False))
+
+        self.assertIsNone(dataset._dataset)
+
+    def test_iterable_runtime_shard_keeps_legacy_single_shard_override(self):
+        dataset = _LegacyIterableDataset(
+            spec=Spec(source=Source.HF, path="/tmp/missing"),
+        )
+        dataset._dataset = [{"value": 7}]
+
+        self.assertEqual(list(dataset), [{"value": 7}])
+
     def test_iterable_dataset_uses_source_native_shard(self):
         dataset = IterableAnyDataset(
             spec=Spec(source=Source.HF, path="/tmp/missing"),
@@ -1393,6 +1416,13 @@ class CanonicalDatasetTest(unittest.TestCase):
 class _PlainSource:
     def prepare(self, spec, cache_path):
         raise AssertionError("prepared dataset was injected")
+
+
+class _LegacyIterableDataset(IterableAnyDataset):
+    def iter_shard(self, num_shards: int, shard_id: int):
+        del num_shards, shard_id
+        for index, row in enumerate(self.dataset):
+            yield index, self.parse_fn(row)
 
 
 class _ShardableRows:

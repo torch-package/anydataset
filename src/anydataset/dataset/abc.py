@@ -251,13 +251,39 @@ class IterableAnyDataset(_Base, IterableDataset):
         # A modulo fallback makes every worker consume the complete stream.
         # Keep it available to explicit ``iter_shard`` callers for compatibility,
         # but fail fast for the runtime path where it would multiply I/O and
-        # delay the first batch on higher shard indexes.
-        for _index, sample in self.iter_shard(
-            shard.count,
-            shard.index,
-            allow_scan_fallback=shard.count == 1,
-        ):
+        # delay the first batch on higher shard indexes.  The single-shard path
+        # intentionally calls the public method without the newer keyword so
+        # older subclasses overriding ``iter_shard(num_shards, shard_id)`` keep
+        # working.
+        if shard.count > 1:
+            from .source.protocol import ShardingSource
+
+            source = self.source
+            if not isinstance(source, ShardingSource):
+                raise RuntimeError(self._runtime_shard_error(shard))
+            native = self._iter_native_source_shard(
+                self.dataset,
+                num_shards=shard.count,
+                shard_id=shard.index,
+                sample_count=None,
+            )
+            if native is None:
+                raise RuntimeError(self._runtime_shard_error(shard))
+            for _index, sample in native:
+                yield sample
+            return
+
+        for _index, sample in self.iter_shard(shard.count, shard.index):
             yield sample
+
+    @staticmethod
+    def _runtime_shard_error(shard: Shard) -> str:
+        return (
+            "IterableAnyDataset requires a source-native shard for runtime "
+            f"sharding ({shard.count=}, {shard.index=}); modulo scan fallback "
+            "is available only through explicit iter_shard(..., "
+            "allow_scan_fallback=True)."
+        )
 
     def iter_shard(
         self,
@@ -269,6 +295,19 @@ class IterableAnyDataset(_Base, IterableDataset):
         validate_shard(num_shards, shard_id)
         if not isinstance(allow_scan_fallback, bool):
             raise TypeError("allow_scan_fallback must be a bool.")
+        if not allow_scan_fallback:
+            from .source.protocol import ShardingSource
+
+            # Check the source contract before evaluating ``self.dataset``.
+            # Source preparation may itself build a complete cache, which is
+            # precisely the blocking work strict runtime sharding must avoid
+            # when no native shard can ever be provided.
+            if not isinstance(self.source, ShardingSource):
+                raise RuntimeError(
+                    self._runtime_shard_error(
+                        Shard(count=num_shards, index=shard_id)
+                    )
+                )
         native = self._iter_native_source_shard(
             self.dataset,
             num_shards=num_shards,
@@ -281,10 +320,9 @@ class IterableAnyDataset(_Base, IterableDataset):
 
         if not allow_scan_fallback:
             raise RuntimeError(
-                "IterableAnyDataset requires a source-native shard for runtime "
-                f"sharding ({num_shards=}, {shard_id=}); modulo scan fallback "
-                "is available only through explicit iter_shard(..., "
-                "allow_scan_fallback=True)."
+                self._runtime_shard_error(
+                    Shard(count=num_shards, index=shard_id)
+                )
             )
 
         for index, row in enumerate(self.iter_rows()):

@@ -13,6 +13,7 @@ import os
 import pickle
 import socket
 import threading
+import inspect
 from bisect import bisect_left
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -82,7 +83,16 @@ class RuntimeSampleIndexDataset(IterableDataset):
     def __iter__(self) -> Iterator[tuple[int, Any]]:
         dataset = self.dataset_factory()
         shard = runtime_shard()
-        yield from iter_shard(dataset, shard.flat_count, shard.flat_index)
+        # Iterable datasets must opt into a source-native shard before worker
+        # iteration.  Otherwise every worker would consume the stream from its
+        # beginning just to discard modulo-mismatched rows.
+        strict = shard.flat_count > 1 and isinstance(dataset, IterableDataset)
+        yield from iter_shard(
+            dataset,
+            shard.flat_count,
+            shard.flat_index,
+            allow_scan_fallback=False if strict else None,
+        )
 
 
 class MapStyleSampleIndexDataset(Dataset):
@@ -593,8 +603,14 @@ def iter_shard(
     dataset: Any,
     num_shards: int,
     shard_id: int,
+    *,
+    allow_scan_fallback: bool | None = None,
 ) -> Iterator[tuple[int, Any]]:
     validate_shard(num_shards, shard_id)
+    if allow_scan_fallback is not None and not isinstance(
+        allow_scan_fallback, bool
+    ):
+        raise TypeError("allow_scan_fallback must be a bool or None.")
     iter_shard = getattr(dataset, "iter_shard", None)
     if callable(iter_shard):
         sample_count = len(dataset) if can_select_indexes(dataset) else None
@@ -602,8 +618,14 @@ def iter_shard(
             Callable[[int, int], Any],
             iter_shard,
         )
+        if allow_scan_fallback is False:
+            rows = _strict_iter_shard(method, num_shards, shard_id)
+        else:
+            # The default path deliberately avoids passing the optional
+            # keyword so legacy dataset implementations remain callable.
+            rows = method(num_shards, shard_id)
         yield from validated_shard_rows(
-            method(num_shards, shard_id),
+            rows,
             num_shards=num_shards,
             shard_id=shard_id,
             sample_count=sample_count,
@@ -616,6 +638,38 @@ def iter_shard(
         return
 
     raise TypeError("dataset must provide iter_shard() or be map-style.")
+
+
+def _strict_iter_shard(
+    method: Callable[[int, int], Any],
+    num_shards: int,
+    shard_id: int,
+) -> Any:
+    """Invoke a runtime shard method without permitting a scan fallback."""
+
+    try:
+        parameters = inspect.signature(method).parameters.values()
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError(
+            "runtime iterable sharding requires an inspectable "
+            "iter_shard(..., allow_scan_fallback=False) method."
+        ) from exc
+    accepts_keyword = any(
+        parameter.name == "allow_scan_fallback"
+        or parameter.kind is inspect.Parameter.VAR_KEYWORD
+        for parameter in parameters
+    )
+    if not accepts_keyword:
+        raise RuntimeError(
+            "runtime iterable sharding requires a source-native "
+            "iter_shard(..., allow_scan_fallback=False) contract; refusing "
+            "a legacy method that may scan the complete stream."
+        )
+    return method(
+        num_shards,
+        shard_id,
+        allow_scan_fallback=False,
+    )
 
 
 def can_select_indexes(dataset: object) -> bool:
