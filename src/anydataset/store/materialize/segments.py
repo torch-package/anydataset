@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import operator
+import shutil
 import time
 import warnings
 from bisect import bisect_right
@@ -18,7 +19,7 @@ from collections.abc import Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
-from threading import Lock, RLock
+from threading import Condition, Lock, RLock, Thread, current_thread
 from types import TracebackType
 from typing import Any, cast
 
@@ -36,6 +37,7 @@ from ...dataset._shuffle import (
 from ...dataset._ddp import broadcast_rank_length
 from ..._io.permissions import (
     active_permissions,
+    exact_permissions_active,
     make_directory,
     use_permissions,
     validate_permissions,
@@ -55,6 +57,7 @@ from .._lifecycle import ResourceStack
 from ..jsonio import read_json, write_json
 from ..manifest.schema import normalize_provenance
 from ..._runtime.resume import CompactIndexes, index_batch_id
+from ..._runtime.logging import write_warning
 from ..part._fragments import fragment_paths, read_fragment_indexes
 from ..part.commit import commit_store_fragments
 from ..paths import dataset_ready_path
@@ -65,18 +68,6 @@ CATALOG_FILENAME = "catalog.json"
 SEGMENTS_DIRNAME = "segments"
 PRODUCER_LOCK_FILENAME = ".producer.lock"
 _MAX_OPEN_SEGMENT_STORES = 8
-
-
-@contextmanager
-def _use_explicit_permissions(
-    permissions: WritePermissions | None,
-) -> Iterator[None]:
-    selected = validate_permissions(permissions)
-    if selected is None:
-        yield
-        return
-    with use_permissions(selected):
-        yield
 
 
 @contextmanager
@@ -892,6 +883,13 @@ class SegmentPublisher:
         self.max_shard_bytes = max_shard_bytes
         self.cache_permissions = validate_permissions(cache_permissions)
         self.permissions = validate_permissions(permissions)
+        # Context variables do not cross thread boundaries.  Keep the
+        # effective policy captured at construction so a lazy publisher
+        # observes the same inherited/explicit permissions as the caller.
+        self._background_permissions = (
+            self.permissions if self.permissions is not None else active_permissions()
+        )
+        self._background_exact = exact_permissions_active()
         catalog = load_catalog(
             self.root,
             dataset_id=dataset_id,
@@ -933,6 +931,12 @@ class SegmentPublisher:
             self._completed_new = set(completed)
             self._dense_stop = 0
         self._advance_dense_stop()
+        # The catalog is the authoritative durable prefix.  Staging fragments
+        # may have been garbage-collected by a previous publisher (or may be
+        # missing after a crash between catalog publication and GC), so a
+        # resumed publisher must not require those old fragments to exist.
+        self._dense_stop = max(self._dense_stop, self.catalog.sample_count)
+        self._advance_dense_stop()
         # Fragment directories are immutable once published.  Keep their
         # compact indexes in memory so each online segment commit can pass a
         # selected path set instead of rediscovering and validating every
@@ -944,37 +948,65 @@ class SegmentPublisher:
         # overlap filter; retaining every sample index here would duplicate
         # millions of Python integers for large materializations.
         self._fragment_ranges: dict[Path, tuple[int, int, int]] = {}
+        self._fragment_inventory_stale = False
+        self._condition = Condition(RLock())
+        self._thread: Thread | None = None
+        self._stop_requested = False
+        self._seal_requested = False
+        self._sealing = False
+        self._closing = False
+        self._closed = False
+        self._error: BaseException | None = None
         self._refresh_fragment_inventory()
-        if self.catalog.sample_count > self._dense_stop:
-            raise ValueError(
-                "Materialization catalog contains samples missing from staging."
-            )
+        # Reconcile leftovers from an interrupted prior GC before accepting
+        # new producer work.  This is idempotent and only removes fragments
+        # wholly below the catalog watermark.
+        self._gc_committed_fragments(self.catalog.sample_count)
 
     @property
     def sample_count(self) -> int:
-        return self.catalog.sample_count
+        with self._condition:
+            return self.catalog.sample_count
 
     def record(self, indexes: Sequence[int]) -> None:
-        if isinstance(indexes, CompactIndexes):
-            # A packed value comes from a fresh full fragment scan and is the
-            # authoritative completion snapshot. Replace the older snapshot
-            # and transient callback set instead of retaining duplicate O(N)
-            # state for the rest of the run.
-            dense_stop = _compact_dense_prefix(indexes)
-            if dense_stop < self.catalog.sample_count:
-                raise ValueError(
-                    "Materialization catalog contains samples missing from staging."
+        """Register durable completion and wake the lazy publisher thread."""
+
+        with self._condition:
+            self._raise_if_failed_locked()
+            self._ensure_open_locked()
+            if self._sealing:
+                raise RuntimeError("Cannot record completion while sealing.")
+            if self.catalog.sealed and indexes:
+                extends_catalog = (
+                    indexes[-1] >= self.catalog.sample_count
+                    if isinstance(indexes, CompactIndexes)
+                    else any(index >= self.catalog.sample_count for index in indexes)
                 )
-            self._completed_compact = [indexes]
-            self._completed_new.clear()
-            self._dense_stop = dense_stop
-        else:
-            self._completed_new.update(
-                index for index in indexes if index >= self._dense_stop
-            )
-        self._register_fragment(indexes)
-        self._advance_dense_stop()
-        self.publish()
+                if extends_catalog:
+                    raise ValueError(
+                        "Cannot append to a sealed materialization catalog."
+                    )
+            if isinstance(indexes, CompactIndexes):
+                # A packed value comes from a fresh full fragment scan and is
+                # the authoritative completion snapshot. Replace the older
+                # snapshot and transient callback set instead of retaining
+                # duplicate O(N) state for the rest of the run.
+                dense_stop = max(
+                    _compact_dense_prefix(indexes),
+                    self.catalog.sample_count,
+                )
+                self._completed_compact = [indexes]
+                self._completed_new.clear()
+                self._dense_stop = dense_stop
+            else:
+                self._completed_new.update(
+                    index for index in indexes if index >= self._dense_stop
+                )
+            self._register_fragment(indexes)
+            self._advance_dense_stop()
+            if self._dense_stop > self.catalog.sample_count:
+                self._ensure_thread_locked()
+                self._condition.notify_all()
 
     def _advance_dense_stop(self) -> None:
         while self._contains_completed(self._dense_stop):
@@ -987,18 +1019,172 @@ class SegmentPublisher:
         )
 
     def publish(self) -> None:
-        """Publish every newly durable sample in the dense staging prefix."""
+        """Wait until the dense watermark observed at entry is committed."""
 
-        with _use_explicit_permissions(self.permissions):
-            start = self.catalog.sample_count
-            stop = self._dense_stop
-            if stop <= start:
+        with self._condition:
+            self._raise_if_failed_locked()
+            self._ensure_open_locked()
+            target = self._dense_stop
+            if target <= self.catalog.sample_count:
                 return
             if self.catalog.sealed:
                 raise ValueError("Cannot append to a sealed materialization catalog.")
-            started = time.perf_counter()
-            try:
-                revision = len(self.catalog.entries)
+            if self._thread is None:
+                # Constructor-provided completion belongs to resume setup. Commit it
+                # inline so a later fork never inherits an idle publisher thread.
+                try:
+                    catalog = self.catalog
+                    start = catalog.sample_count
+                    fragment_paths = self._fragment_paths_for_range(start, target)
+                    self.catalog = self._commit_segment(
+                        catalog,
+                        start,
+                        target,
+                        fragment_paths=fragment_paths,
+                    )
+                except BaseException as error:
+                    self._remember_error_locked(error)
+                    raise
+                self._condition.notify_all()
+                return
+            self._ensure_thread_locked()
+            self._condition.notify_all()
+            while self.catalog.sample_count < target:
+                self._condition.wait()
+                self._raise_if_failed_locked()
+                if (
+                    self.catalog.sample_count < target
+                    and self._thread is not None
+                    and not self._thread.is_alive()
+                ):
+                    raise RuntimeError("Segment publisher stopped before publishing.")
+
+    def close(self) -> None:
+        """Drain pending commits, stop the publisher thread, and close it."""
+
+        with self._condition:
+            if self._closed:
+                self._raise_if_failed_locked()
+                return
+            if not self._closing:
+                if (
+                    self._error is None
+                    and self._dense_stop > self.catalog.sample_count
+                    and not self.catalog.sealed
+                ):
+                    self._ensure_thread_locked()
+                self._closing = True
+                self._stop_requested = True
+                self._condition.notify_all()
+            thread = self._thread
+        if thread is not None and thread is not current_thread():
+            thread.join()
+        with self._condition:
+            self._closed = True
+            self._closing = False
+            self._condition.notify_all()
+            self._raise_if_failed_locked()
+
+    @contextmanager
+    def _use_background_permissions(self) -> Iterator[None]:
+        selected = self._background_permissions
+        if selected is None:
+            yield
+            return
+        with use_permissions(selected, exact=self._background_exact):
+            yield
+
+    def _ensure_thread_locked(self) -> None:
+        if self._thread is not None:
+            if self._thread.is_alive():
+                return
+            self._raise_if_failed_locked()
+            raise RuntimeError("Segment publisher stopped unexpectedly.")
+        if self._closed:
+            raise RuntimeError("Segment publisher is closed.")
+        thread = Thread(
+            target=self._run,
+            name=f"anydataset-segment-publisher-{self.dataset_id}",
+            daemon=True,
+        )
+        thread.start()
+        self._thread = thread
+
+    def _run(self) -> None:
+        try:
+            while True:
+                with self._condition:
+                    while True:
+                        catalog = self.catalog
+                        start = catalog.sample_count
+                        stop = self._dense_stop
+                        if stop > start:
+                            break
+                        if self._seal_requested:
+                            if stop != start:
+                                raise ValueError(
+                                    "Cannot seal an incomplete materialization catalog."
+                                )
+                            break
+                        if self._stop_requested:
+                            return
+                        self._condition.wait()
+                    sealing = self._seal_requested and stop == start
+                    if sealing:
+                        # Keep the request, catalog snapshot, and durable write
+                        # under one lock.  If a caller is interrupted while
+                        # waiting in ``seal()``, its cancellation cannot race a
+                        # stale snapshot past a subsequent ``record()``.
+                        sealed_catalog = SegmentCatalog(
+                            dataset_id=catalog.dataset_id,
+                            split=catalog.split,
+                            provenance=catalog.provenance,
+                            entries=catalog.entries,
+                            sealed=True,
+                        )
+                        with self._use_background_permissions():
+                            write_catalog(
+                                self.root,
+                                sealed_catalog,
+                                permissions=self.permissions,
+                            )
+                        self.catalog = sealed_catalog
+                        self._stop_requested = True
+                        self._condition.notify_all()
+                        return
+
+                fragment_paths = self._fragment_paths_for_range(start, stop)
+                committed = self._commit_segment(
+                    catalog,
+                    start,
+                    stop,
+                    fragment_paths=fragment_paths,
+                )
+                with self._condition:
+                    if self.catalog.sample_count != start:
+                        raise RuntimeError(
+                            "Segment publisher catalog changed during commit."
+                        )
+                    self.catalog = committed
+                    self._condition.notify_all()
+        except BaseException as error:
+            with self._condition:
+                self._remember_error_locked(error)
+                self._stop_requested = True
+                self._condition.notify_all()
+
+    def _commit_segment(
+        self,
+        catalog: SegmentCatalog,
+        start: int,
+        stop: int,
+        *,
+        fragment_paths: Sequence[Path],
+    ) -> SegmentCatalog:
+        started = time.perf_counter()
+        try:
+            with self._use_background_permissions():
+                revision = len(catalog.entries)
                 relative = f"{SEGMENTS_DIRNAME}/{revision:08d}-{start:012d}-{stop:012d}"
                 target = self.root / relative
                 count = stop - start
@@ -1023,30 +1209,104 @@ class SegmentPublisher:
                         max_shard_samples=self.max_shard_samples,
                         max_shard_bytes=self.max_shard_bytes,
                         provenance=self.provenance,
-                        fragment_paths=self._fragment_paths_for_range(start, stop),
+                        fragment_paths=fragment_paths,
                     )
                 entry = SegmentEntry(revision, start, count, relative)
-                self.catalog = SegmentCatalog(
-                    dataset_id=self.catalog.dataset_id,
-                    split=self.catalog.split,
-                    provenance=self.catalog.provenance,
-                    entries=self.catalog.entries + (entry,),
+                committed = SegmentCatalog(
+                    dataset_id=catalog.dataset_id,
+                    split=catalog.split,
+                    provenance=catalog.provenance,
+                    entries=catalog.entries + (entry,),
                     sealed=False,
                 )
                 write_catalog(
                     self.root,
-                    self.catalog,
+                    committed,
                     permissions=self.permissions,
                 )
-            finally:
+                # Publish the catalog first.  If the process dies during GC,
+                # the next publisher construction retries against the durable
+                # watermark and readers never depend on staging fragments.
+                self._gc_committed_fragments(committed.sample_count)
+                return committed
+        finally:
+            with self._condition:
                 self.commit_seconds += time.perf_counter() - started
+
+    def _raise_if_failed_locked(self) -> None:
+        if self._error is not None:
+            raise self._error
+
+    def _remember_error_locked(self, error: BaseException) -> None:
+        if self._error is None:
+            self._error = error
+
+    def _ensure_open_locked(self) -> None:
+        if self._closing or self._closed:
+            raise RuntimeError("Segment publisher is closed.")
+
+    def _gc_committed_fragments(self, committed_stop: int) -> None:
+        """Remove staging fragments fully covered by the catalog prefix."""
+
+        if committed_stop <= 0:
+            return
+        with self._condition:
+            candidates = tuple(
+                (path, maximum)
+                for path, (_minimum, maximum, _count) in self._fragment_ranges.items()
+                if maximum < committed_stop
+            )
+        for path, _maximum in candidates:
+            try:
+                # The deterministic directory bound is only a fast candidate
+                # filter.  Validate the authoritative metadata before deleting
+                # so a fragment crossing the segment boundary is retained.
+                indexes = read_fragment_indexes(
+                    path,
+                    dataset_id=self.dataset_id,
+                    split=self.split,
+                )
+                if max(indexes) >= committed_stop:
+                    continue
+                shutil.rmtree(path)
+            except FileNotFoundError:
+                pass
+            except (OSError, ValueError) as error:
+                # Catalog publication already succeeded.  Leaving a fragment
+                # behind is safe; a later producer will retry this idempotent
+                # cleanup rather than turning a durable commit into a failed
+                # materialization.
+                write_warning(
+                    "materializer",
+                    f"could not GC committed staging fragment {path}: {error!r}",
+                    event="materializer_fragment_gc_failed",
+                    fields={"fragment": path, "catalog_stop": committed_stop},
+                )
+                continue
+            with self._condition:
+                self._fragment_ranges.pop(path, None)
 
     def _refresh_fragment_inventory(self) -> None:
         """Reconcile compact fragment metadata once (or after a miss)."""
 
+        with self._condition:
+            self._fragment_inventory_stale = False
+        try:
+            inventory = self._scan_fragment_inventory()
+        except BaseException:
+            with self._condition:
+                self._fragment_inventory_stale = True
+            raise
+        with self._condition:
+            # A deterministic fragment may have been registered while the
+            # directory scan was in progress. Fragment directories are
+            # immutable, so merging preserves both observations.
+            inventory.update(self._fragment_ranges)
+            self._fragment_ranges = inventory
+
+    def _scan_fragment_inventory(self) -> dict[Path, tuple[int, int, int]]:
         if not self.fragments_dir.is_dir():
-            self._fragment_ranges = {}
-            return
+            return {}
         inventory: dict[Path, tuple[int, int, int]] = {}
         for path in fragment_paths(self.fragments_dir):
             # Materializer fragments use a deterministic id whose first two
@@ -1063,7 +1323,7 @@ class SegmentPublisher:
                 split=self.split,
             )
             inventory[path] = (min(indexes), max(indexes), len(indexes))
-        self._fragment_ranges = inventory
+        return inventory
 
     def _register_fragment(self, indexes: Sequence[int]) -> None:
         """Register a newly durable materializer fragment without a scan."""
@@ -1076,13 +1336,14 @@ class SegmentPublisher:
         # candidate for that notification. Large ordinary tuples are still
         # valid fragment completions and must be registered.
         if isinstance(indexes, CompactIndexes):
+            self._fragment_inventory_stale = True
             return
         normalized = tuple(indexes)
         candidate = self.fragments_dir / index_batch_id(normalized)
         if not candidate.is_dir() or not (candidate / "fragment.json").is_file():
-            # Direct users may choose arbitrary fragment ids.  Reconcile once
-            # when a callback cannot be mapped to the deterministic id.
-            self._refresh_fragment_inventory()
+            # Direct users may choose arbitrary fragment ids. Let the
+            # publisher thread reconcile them so this callback remains cheap.
+            self._fragment_inventory_stale = True
             return
         self._fragment_ranges[candidate] = (
             min(normalized),
@@ -1091,42 +1352,68 @@ class SegmentPublisher:
         )
 
     def _fragment_paths_for_range(self, start: int, stop: int) -> tuple[Path, ...]:
-        selected = tuple(
-            path
-            for path, (minimum, maximum, _count) in self._fragment_ranges.items()
-            if minimum < stop and maximum >= start
-        )
+        with self._condition:
+            stale = self._fragment_inventory_stale
+        if stale:
+            self._refresh_fragment_inventory()
+        selected = self._select_fragment_paths(start, stop)
         if not selected:
             # A fragment may have been created by an external writer between
             # callbacks.  Reconcile only on this exceptional miss, then keep
             # using the in-memory inventory for subsequent publishes.
             self._refresh_fragment_inventory()
-            selected = tuple(
-                path
-                for path, (minimum, maximum, _count) in self._fragment_ranges.items()
-                if minimum < stop and maximum >= start
-            )
+            selected = self._select_fragment_paths(start, stop)
         return tuple(sorted(selected, key=lambda path: path.name))
 
+    def _select_fragment_paths(self, start: int, stop: int) -> tuple[Path, ...]:
+        with self._condition:
+            inventory = tuple(self._fragment_ranges.items())
+        return tuple(
+            path
+            for path, (minimum, maximum, _count) in inventory
+            if minimum < stop and maximum >= start
+        )
+
     def seal(self) -> None:
-        with _use_explicit_permissions(self.permissions):
-            if self.catalog.sealed:
-                return
-            self.publish()
-            if self.catalog.sample_count != self._dense_stop:
-                raise ValueError("Cannot seal an incomplete materialization catalog.")
-            self.catalog = SegmentCatalog(
-                dataset_id=self.catalog.dataset_id,
-                split=self.catalog.split,
-                provenance=self.catalog.provenance,
-                entries=self.catalog.entries,
-                sealed=True,
-            )
-            write_catalog(
-                self.root,
-                self.catalog,
-                permissions=self.permissions,
-            )
+        """Drain the current dense prefix and seal it in the publisher thread."""
+
+        with self._condition:
+            self._raise_if_failed_locked()
+            self._ensure_open_locked()
+            if self._sealing:
+                raise RuntimeError("Segment publisher seal is already in progress.")
+            if not self.catalog.sealed:
+                self._sealing = True
+                self._seal_requested = True
+                try:
+                    self._ensure_thread_locked()
+                    self._condition.notify_all()
+                    while not self.catalog.sealed:
+                        self._condition.wait()
+                        self._raise_if_failed_locked()
+                        if (
+                            not self.catalog.sealed
+                            and self._thread is not None
+                            and not self._thread.is_alive()
+                        ):
+                            raise RuntimeError(
+                                "Segment publisher stopped before sealing."
+                            )
+                finally:
+                    if not self.catalog.sealed:
+                        # An interrupted seal must not leave a request behind
+                        # for a later publisher iteration.  The worker's
+                        # sealing write is lock-protected above, so clearing
+                        # this flag here is enough to make cancellation
+                        # deterministic.
+                        self._seal_requested = False
+                        self._condition.notify_all()
+                    self._sealing = False
+            thread = self._thread
+        if thread is not None and thread is not current_thread():
+            thread.join()
+        with self._condition:
+            self._raise_if_failed_locked()
 
 
 def _compact_dense_prefix(indexes: CompactIndexes) -> int:

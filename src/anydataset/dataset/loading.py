@@ -13,7 +13,12 @@ from math import isfinite
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 from ._map_style import _BatchDataset
-from .batching import CostAggregation, CostBatching, OldestPendingPolicy
+from .batching import (
+    CostAggregation,
+    CostBatching,
+    LengthBucketOrder,
+    OldestPendingPolicy,
+)
 from .cost import CostSource
 
 if TYPE_CHECKING:
@@ -57,6 +62,7 @@ class LoadingPlan:
     distributed_plan_sync: DistributedPlanSync = "epoch"
     locality_window: int | None = None
     max_batch_samples: int | None = None
+    length_bucket: LengthBucketOrder | None = None
     drop_distributed_tail: bool = True
     plan_observer: PlanObserver | None = None
     loader_kwargs: Mapping[str, Any] = field(default_factory=dict)
@@ -123,6 +129,7 @@ class LoadingPlan:
         planning_window: int | None = None,
         locality_window: int | None = None,
         max_batch_samples: int | None = None,
+        length_bucket: LengthBucketOrder | None = None,
         max_padding_ratio: float | None = None,
         cost_aggregation: CostAggregation | None = None,
         oldest_pending_policy: OldestPendingPolicy | None = None,
@@ -141,6 +148,10 @@ class LoadingPlan:
             raise ValueError("batch_size and max_batch_memory are mutually exclusive.")
         if batch_size is not None and self.cost_source is not None:
             raise ValueError("batch_size is only valid for unit-cost loading plans.")
+        if length_bucket is not None and not isinstance(
+            length_bucket, LengthBucketOrder
+        ):
+            raise TypeError("length_bucket must be a LengthBucketOrder or None.")
         memory = self.max_batch_memory
         if batch_size is not None:
             memory = _positive_int("batch_size", batch_size)
@@ -182,6 +193,9 @@ class LoadingPlan:
                 self.max_batch_samples
                 if max_batch_samples is None
                 else _positive_int("max_batch_samples", max_batch_samples)
+            ),
+            length_bucket=(
+                self.length_bucket if length_bucket is None else length_bucket
             ),
             distributed_plan_window=(
                 self.distributed_plan_window
@@ -242,6 +256,7 @@ class LoadingPlan:
             distributed_plan_sync=self.distributed_plan_sync,
             locality_window=self.locality_window,
             max_batch_samples=self.max_batch_samples,
+            length_bucket=self.length_bucket,
             max_padding_ratio=self.cost_batching.max_padding_ratio,
             oldest_pending_policy=self.cost_batching.oldest_pending_policy,
             drop_distributed_tail=self.drop_distributed_tail,
@@ -268,7 +283,11 @@ class LoadingPlan:
             "cost_scan": (
                 "full_dataset_before_first_batch"
                 if self.materialize_callable_costs
-                else "lazy_planning_window"
+                else (
+                    "bounded_length_bucket_pool"
+                    if self.length_bucket is not None
+                    else "lazy_planning_window"
+                )
             ),
             "cost_batching": self.cost_batching.fields(),
             "shuffle": self.shuffle,
@@ -284,6 +303,9 @@ class LoadingPlan:
             ),
             "locality_window": self.locality_window,
             "max_batch_samples": self.max_batch_samples,
+            "length_bucket": (
+                None if self.length_bucket is None else self.length_bucket.fields()
+            ),
             "drop_distributed_tail": self.drop_distributed_tail,
             "plan_observer": _describe(self.plan_observer),
             "loader_kwargs": {
@@ -308,10 +330,17 @@ class LoadingPlan:
         ]
         if self.locality_window is not None:
             notes.append(f"locality_window={self.locality_window}")
+        if self.length_bucket is not None:
+            notes.append(
+                "bounded length bucket ordering"
+                + (" with async prefetch" if self.length_bucket.async_prefetch else "")
+            )
         if self.materialize_callable_costs:
             notes.append(
                 "callable costs materialized once per loader (O(N) first-batch scan)"
             )
+        elif self.length_bucket is not None:
+            notes.append("callable costs stay lazy within bounded length bucket pools")
         else:
             notes.append("callable costs stay lazy within the planning window")
         if self.distributed_plan_sync == "epoch":

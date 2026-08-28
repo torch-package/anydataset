@@ -234,14 +234,28 @@ source-owned shuffle plan must opt in with `shuffle=True` and a fixed `seed`.
 Provider output first enters private resumable fragments. `fragment_samples`
 controls the maximum in-memory checkpoint batch before one immutable fragment
 is written. Every durable fragment is reported to the producer immediately.
-The producer computes the longest dense prefix covered by all reported
-fragments, writes that newly readable range as one immutable segment, and
-atomically advances the catalog watermark. Out-of-order durable rows beyond a
-gap remain private until the gap is filled. One call computes at most
-`max_new_samples` missing rows, and every catalog publication becomes visible
-to growing readers immediately. Catalog writes are atomic, so consumers see
-either the previous catalog or the next complete catalog entry, never a partial
-entry.
+The completion callback only advances the dense watermark and wakes one lazy
+background publisher; it does not wait for segment repacking, checksums, or the
+catalog write. That publisher serializes commits and coalesces newer watermarks
+while the provider continues computing. It writes each newly readable range as
+one immutable segment and atomically advances the catalog watermark.
+Out-of-order durable rows beyond a gap remain private until the gap is filled.
+One call computes at most `max_new_samples` missing rows, and every catalog
+publication becomes visible to growing readers immediately. Catalog writes are
+atomic, so consumers see either the previous catalog or the next complete
+catalog entry, never a partial entry.
+Once the catalog advances, fragments whose complete index range lies below its
+watermark are garbage-collected from staging. The catalog watermark remains the
+authoritative resume prefix, so a crash during cleanup is safe: the next
+producer retries cleanup and does not recompute or require already published
+samples. A fragment crossing the watermark is retained until its suffix is
+published.
+
+Before `produce()` returns, it drains the watermark observed at the end of the
+run and joins the publisher. The returned status therefore describes durable
+catalog state, and no publisher thread outlives the producer lease. The same
+join happens on provider or worker failure, without replacing that primary
+error with a secondary close error.
 
 With multiple devices, workers report each durable fragment to the parent
 producer that owns the lease and catalog. The configured `fragment_samples` is
@@ -301,8 +315,11 @@ the online consumer lifecycle. Online callers should use only `open()` or
 - Every committed segment is an immutable delta, while the logical dataset is the
   concatenation from index zero through the latest segment.
 - Provider failure cannot expose an uncommitted fragment.
-- Every durable fragment completion publishes the newly available dense prefix;
-  repeated calls continue from the committed watermark.
+- Every durable fragment completion schedules the newly available dense prefix
+  without blocking provider work; repeated calls continue from the committed
+  watermark.
+- Published staging fragments below the catalog watermark are reclaimed; a
+  fragment crossing that watermark remains until its full range is committed.
 - Producer reruns reuse durable fragments and support append-only input growth.
 - A second producer and every identity mismatch fail explicitly.
 - Fixed and live readers share the same optional index-map path; fixed metadata

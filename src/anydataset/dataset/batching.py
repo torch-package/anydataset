@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import operator
+import random
 import warnings
 from bisect import bisect_left
 from collections import OrderedDict, deque
 from collections.abc import Callable, Iterable, Iterator, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
-from math import isfinite
 from itertools import islice
+from math import isfinite
+from threading import RLock
 from typing import (
     Any,
     Literal,
@@ -76,6 +79,42 @@ class CostBatching:
         }
 
 
+@dataclass(frozen=True)
+class LengthBucketOrder:
+    """Bounded sortish ordering for variable-length samples.
+
+    Each rank-local index stream is split into ``pool_size`` samples, sorted by
+    their indexed cost in descending order, and then handed to the normal
+    budget planner.  This is deliberately bounded: it never scans the complete
+    dataset just to order the first batch.  ``async_prefetch`` computes a small
+    number of future pools on a background thread while the current pool is
+    being packed.
+    """
+
+    pool_size: int = 2048
+    shuffle_ties: bool = True
+    async_prefetch: bool = False
+    prefetch_pools: int = 1
+
+    def __post_init__(self) -> None:
+        _positive_int("length_bucket.pool_size", self.pool_size)
+        if not isinstance(self.shuffle_ties, bool):
+            raise TypeError("length_bucket.shuffle_ties must be a bool.")
+        if not isinstance(self.async_prefetch, bool):
+            raise TypeError("length_bucket.async_prefetch must be a bool.")
+        _positive_int("length_bucket.prefetch_pools", self.prefetch_pools)
+
+    def fields(self) -> dict[str, object]:
+        """Return JSON-compatible ordering configuration fields."""
+
+        return {
+            "pool_size": self.pool_size,
+            "shuffle_ties": self.shuffle_ties,
+            "async_prefetch": self.async_prefetch,
+            "prefetch_pools": self.prefetch_pools,
+        }
+
+
 class _CallableCosts(Sequence[int]):
     def __init__(
         self, dataset: _BatchDataset, cost_fn: _CostFn | _IndexedCostSource
@@ -85,6 +124,7 @@ class _CallableCosts(Sequence[int]):
         self._sample_count = len(dataset)
         self._cache: OrderedDict[int, int] = OrderedDict()
         self._materialized: tuple[int, ...] | None = None
+        self._lock = RLock()
 
     def __len__(self) -> int:
         return self._sample_count
@@ -126,53 +166,58 @@ class _CallableCosts(Sequence[int]):
     def __getitem__(self, index: slice) -> Sequence[int]: ...
 
     def __getitem__(self, index: int | slice) -> int | Sequence[int]:
-        if isinstance(index, slice):
-            return tuple(self[offset] for offset in range(*index.indices(len(self))))
-        resolved = operator.index(index)
-        if resolved < 0:
-            resolved += len(self)
-        if resolved < 0 or resolved >= len(self):
-            raise IndexError("cost index out of range.")
-        if self._materialized is not None:
-            return self._materialized[resolved]
-        cached = self._cache.get(resolved)
-        if cached is None:
-            row = self.dataset.cost_row(resolved)
-            if isinstance(self.cost_fn, _IndexedCostSource):
-                cached = operator.index(self.cost_fn.cost_for(resolved, row))
+        with self._lock:
+            if isinstance(index, slice):
+                return tuple(
+                    self[offset] for offset in range(*index.indices(len(self)))
+                )
+            resolved = operator.index(index)
+            if resolved < 0:
+                resolved += len(self)
+            if resolved < 0 or resolved >= len(self):
+                raise IndexError("cost index out of range.")
+            if self._materialized is not None:
+                return self._materialized[resolved]
+            cached = self._cache.get(resolved)
+            if cached is None:
+                row = self.dataset.cost_row(resolved)
+                if isinstance(self.cost_fn, _IndexedCostSource):
+                    cached = operator.index(self.cost_fn.cost_for(resolved, row))
+                else:
+                    cached = operator.index(self.cost_fn(row))
+                self._cache[resolved] = cached
+                if len(self._cache) > _MAX_CALLABLE_COST_CACHE:
+                    self._cache.popitem(last=False)
             else:
-                cached = operator.index(self.cost_fn(row))
-            self._cache[resolved] = cached
-            if len(self._cache) > _MAX_CALLABLE_COST_CACHE:
-                self._cache.popitem(last=False)
-        else:
-            self._cache.move_to_end(resolved)
-        return cached
+                self._cache.move_to_end(resolved)
+            return cached
 
     def materialize(self) -> tuple[int, ...]:
-        if self._materialized is not None:
-            return self._materialized
-        materialized = tuple(self._compute(index) for index in range(len(self)))
-        self._cache.clear()
-        self._materialized = materialized
-        return materialized
+        with self._lock:
+            if self._materialized is not None:
+                return self._materialized
+            materialized = tuple(self._compute(index) for index in range(len(self)))
+            self._cache.clear()
+            self._materialized = materialized
+            return materialized
 
     def advance(self, sample_count: int) -> None:
         """Expose an appended suffix without recomputing stable prefix costs."""
 
-        current = _non_negative_int("sample_count", sample_count)
-        if current < self._sample_count:
-            raise ValueError(
-                "callable costs cannot shrink with an append-only dataset."
-            )
-        if current == self._sample_count:
-            return
-        if self._materialized is not None:
-            suffix = tuple(
-                self._compute(index) for index in range(self._sample_count, current)
-            )
-            self._materialized += suffix
-        self._sample_count = current
+        with self._lock:
+            current = _non_negative_int("sample_count", sample_count)
+            if current < self._sample_count:
+                raise ValueError(
+                    "callable costs cannot shrink with an append-only dataset."
+                )
+            if current == self._sample_count:
+                return
+            if self._materialized is not None:
+                suffix = tuple(
+                    self._compute(index) for index in range(self._sample_count, current)
+                )
+                self._materialized += suffix
+            self._sample_count = current
 
     def _compute(self, index: int) -> int:
         row = self.dataset.cost_row(index)
@@ -250,6 +295,7 @@ class _BatchSampler(Sampler[list[int]]):
         distributed_plan_sync: _DistributedPlanSync = "epoch",
         locality_window: int | None = None,
         max_batch_samples: int | None = None,
+        length_bucket: LengthBucketOrder | None = None,
         max_padding_ratio: float = 0.2,
         oldest_pending_policy: OldestPendingPolicy = "singleton",
         drop_distributed_tail: bool = True,
@@ -288,6 +334,13 @@ class _BatchSampler(Sampler[list[int]]):
             if max_batch_samples is None
             else _positive_int("max_batch_samples", max_batch_samples)
         )
+        if length_bucket is not None and not isinstance(
+            length_bucket, LengthBucketOrder
+        ):
+            raise TypeError("length_bucket must be a LengthBucketOrder or None.")
+        if length_bucket is not None and self.costs is None:
+            raise ValueError("length_bucket requires explicit costs.")
+        self.length_bucket = length_bucket
         self.max_padding_ratio = _non_negative_float(
             "max_padding_ratio", max_padding_ratio
         )
@@ -367,11 +420,20 @@ class _BatchSampler(Sampler[list[int]]):
                 indexes,
                 self.locality_window,
             ):
-                records = _records(
-                    costs,
-                    local_indexes,
-                    planning_window=self.planning_window,
-                )
+                if self.length_bucket is None:
+                    records = _records(
+                        costs,
+                        local_indexes,
+                        planning_window=self.planning_window,
+                    )
+                else:
+                    records = _length_bucket_records(
+                        costs,
+                        local_indexes,
+                        order=self.length_bucket,
+                        seed=self.seed,
+                        epoch=self.epoch,
+                    )
                 yield from _plans(
                     records,
                     max_batch_memory=self.max_batch_memory,
@@ -509,6 +571,87 @@ def _records(
         yield _record(costs, index)
 
 
+def _length_bucket_records(
+    costs: _Costs,
+    indexes: Iterable[int],
+    *,
+    order: LengthBucketOrder,
+    seed: int,
+    epoch: int,
+) -> Iterator[_Record]:
+    source = iter(indexes)
+    if not order.async_prefetch:
+        pool_number = 0
+        while pool := tuple(islice(source, order.pool_size)):
+            yield from _sort_length_bucket(
+                costs,
+                pool,
+                shuffle_ties=order.shuffle_ties,
+                seed=seed,
+                epoch=epoch,
+                pool_number=pool_number,
+            )
+            pool_number += 1
+        return
+
+    executor = ThreadPoolExecutor(
+        max_workers=1,
+        thread_name_prefix="anydataset-length-bucket",
+    )
+    pending: deque[Future[tuple[_Record, ...]]] = deque()
+    pool_number = 0
+
+    def submit_next() -> bool:
+        nonlocal pool_number
+        pool = tuple(islice(source, order.pool_size))
+        if not pool:
+            return False
+        pending.append(
+            executor.submit(
+                _sort_length_bucket,
+                costs,
+                pool,
+                shuffle_ties=order.shuffle_ties,
+                seed=seed,
+                epoch=epoch,
+                pool_number=pool_number,
+            )
+        )
+        pool_number += 1
+        return True
+
+    try:
+        for _ in range(order.prefetch_pools + 1):
+            if not submit_next():
+                break
+        while pending:
+            future = pending.popleft()
+            yield from future.result()
+            submit_next()
+    finally:
+        for future in pending:
+            future.cancel()
+        executor.shutdown(wait=False, cancel_futures=True)
+
+
+def _sort_length_bucket(
+    costs: _Costs,
+    indexes: Sequence[int],
+    *,
+    shuffle_ties: bool,
+    seed: int,
+    epoch: int,
+    pool_number: int,
+) -> tuple[_Record, ...]:
+    # Sorting needs every cost in the pool, so source-owned prefetch can begin
+    # at the pool head instead of staying ahead of a planner window.
+    records = list(_records(costs, indexes, planning_window=0))
+    if shuffle_ties:
+        random.Random(f"{seed}:{epoch}:{pool_number}:{indexes[0]}").shuffle(records)
+    records.sort(key=lambda record: record.cost, reverse=True)
+    return tuple(records)
+
+
 class _DataLoader(AuditedDataLoader):
     """Materialize batches planned from index-level sample costs."""
 
@@ -529,6 +672,7 @@ class _DataLoader(AuditedDataLoader):
         distributed_plan_sync: _DistributedPlanSync = "epoch",
         locality_window: int | None = None,
         max_batch_samples: int | None = None,
+        length_bucket: LengthBucketOrder | None = None,
         max_padding_ratio: float = 0.2,
         oldest_pending_policy: OldestPendingPolicy = "singleton",
         drop_distributed_tail: bool = True,
@@ -561,6 +705,7 @@ class _DataLoader(AuditedDataLoader):
             distributed_plan_sync=distributed_plan_sync,
             locality_window=locality_window,
             max_batch_samples=max_batch_samples,
+            length_bucket=length_bucket,
             max_padding_ratio=max_padding_ratio,
             oldest_pending_policy=oldest_pending_policy,
             drop_distributed_tail=drop_distributed_tail,

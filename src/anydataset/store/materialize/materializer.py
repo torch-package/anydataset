@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import os
+import sys
 import time
+from array import array
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from itertools import islice
@@ -48,6 +50,7 @@ from ..._runtime.progress import (
     write_progress_message,
 )
 from ..._runtime.resume import (
+    CompactIndexes,
     dataset_sample_count,
     indexes_complete,
     log_resume_summary,
@@ -174,6 +177,32 @@ _COMMIT_PROGRESS_STAGES = (
     "publish-payloads",
 )
 DEFAULT_FRAGMENT_SAMPLES = 1024
+
+
+def _include_catalog_prefix(
+    completed: CompactIndexes,
+    *,
+    committed: int,
+    expected: int,
+) -> CompactIndexes:
+    """Treat the catalog's durable prefix as completed resume coverage."""
+
+    if committed < 0 or committed > expected:
+        raise ValueError(
+            "Materialization catalog sample count exceeds the current source "
+            "sample count."
+        )
+    if committed == 0 or len(completed) == expected:
+        return completed
+    if (
+        len(completed) >= committed
+        and completed[0] == 0
+        and completed[committed - 1] == committed - 1
+    ):
+        return completed
+    indexes = array("q", range(committed))
+    indexes.extend(index for index in completed if index >= committed)
+    return CompactIndexes(expected, indexes)
 
 
 def _parallel_fragment_samples(fragment_samples: int, worker_count: int) -> int:
@@ -766,6 +795,7 @@ class ViewMaterializer:
         worker_fields: Mapping[str, object] | None = None
         dataset: Any | None = None
         provider: MaterializerProvider | None = None
+        publisher: SegmentPublisher | None = None
         try:
             if len(devices) > 1:
                 validate_process_value(
@@ -799,12 +829,6 @@ class ViewMaterializer:
                 allow_input_growth=True,
                 allow_output_contents=True,
             )
-            completed = compact_completed_fragment_indexes(
-                fragments_dir,
-                dataset_id=self._dataset_id,
-                split=self.split,
-                expected=expected,
-            )
             schema = self.schema
             if schema is None:
                 raise RuntimeError("segment producer schema was not resolved.")
@@ -820,11 +844,27 @@ class ViewMaterializer:
                 schema=schema,
                 max_shard_samples=self.max_shard_samples,
                 max_shard_bytes=self.max_shard_bytes,
-                completed=completed,
+                # The catalog watermark is durable even when its old staging
+                # fragments have already been reclaimed.  Start with an empty
+                # snapshot so the constructor can GC that prefix before the
+                # remaining staging fragments are compacted below.
+                completed=(),
                 cache_permissions=self.cache_permissions,
                 permissions=self.permissions,
             )
             committed_before = publisher.sample_count
+            completed = compact_completed_fragment_indexes(
+                fragments_dir,
+                dataset_id=self._dataset_id,
+                split=self.split,
+                expected=expected,
+            )
+            completed = _include_catalog_prefix(
+                completed,
+                committed=publisher.sample_count,
+                expected=expected,
+            )
+            publisher.record(completed)
             publisher.publish()
             if publisher.sample_count > committed_before:
                 if indexes_complete(completed, expected) and _input_is_sealed(dataset):
@@ -995,9 +1035,16 @@ class ViewMaterializer:
                 split=self.split,
                 expected=expected,
             )
+            completed = _include_catalog_prefix(
+                completed,
+                committed=publisher.sample_count,
+                expected=expected,
+            )
             publisher.record(completed)
             if indexes_complete(completed, expected) and _input_is_sealed(dataset):
                 publisher.seal()
+            else:
+                publisher.publish()
             status = MaterializationStatus(
                 output_dir=Path(self.output_dir).expanduser(),
                 expected_samples=expected,
@@ -1017,8 +1064,16 @@ class ViewMaterializer:
             )
             return status
         finally:
-            _close_resources_quietly(provider)
-            _close_resources_quietly(dataset)
+            active_error = sys.exception() is not None
+            try:
+                if publisher is not None:
+                    publisher.close()
+            except BaseException:
+                if not active_error:
+                    raise
+            finally:
+                _close_resources_quietly(provider)
+                _close_resources_quietly(dataset)
 
     def write(
         self,

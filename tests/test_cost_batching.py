@@ -16,6 +16,7 @@ from anydataset import AnyDataset, Source, Spec
 from anydataset.dataset import (
     AppendOnlyMapStyleABC,
     CostBatching,
+    LengthBucketOrder,
     LoadingPlan,
     MapStyleABC,
 )
@@ -43,9 +44,11 @@ def _dataset(rows, *, parse_fn=lambda row: row):
 def test_loading_plan_is_public() -> None:
     assert anydataset.dataset.LoadingPlan is LoadingPlan
     assert anydataset.dataset.CostBatching is CostBatching
+    assert anydataset.dataset.LengthBucketOrder is LengthBucketOrder
     parameters = inspect.signature(LoadingPlan.batching).parameters
     assert parameters["locality_window"].default is None
     assert parameters["max_batch_samples"].default is None
+    assert parameters["length_bucket"].default is None
 
 
 def test_loading_builds_sequential_dataloader() -> None:
@@ -908,6 +911,176 @@ def test_bucket_planner_selects_sorted_length_window() -> None:
     )
 
     assert next(iter(loader)) == [100, 100]
+
+
+def test_length_bucket_reorders_a_bounded_pool_before_planning() -> None:
+    costs = [1, 100, 1, 100, 1, 100, 1, 100]
+    baseline = (
+        _dataset(list(range(len(costs))))
+        .loading("cost_aware")
+        .costs(costs, max_batch_memory=200)
+        .batching(
+            cost_aggregation="padded_max",
+            planning_window=4,
+            max_batch_samples=2,
+            max_padding_ratio=0.0,
+        )
+        .build()
+    )
+    loader = (
+        _dataset(list(range(len(costs))))
+        .loading("cost_aware")
+        .costs(costs, max_batch_memory=200)
+        .batching(
+            cost_aggregation="padded_max",
+            planning_window=4,
+            max_batch_samples=2,
+            max_padding_ratio=0.0,
+            length_bucket=LengthBucketOrder(
+                pool_size=8,
+                shuffle_ties=False,
+            ),
+        )
+        .build()
+    )
+
+    batches = list(loader.batch_sampler)
+
+    assert next(iter(baseline.batch_sampler)) == [0]
+    assert batches == [[1, 3], [5, 7], [0, 2], [4, 6]]
+    assert all(len({costs[index] for index in batch}) == 1 for batch in batches)
+
+
+def test_length_bucket_sync_reads_only_the_first_pool_for_first_batch() -> None:
+    dataset = _CostRowDataset(list(range(1, 101)))
+    loader = (
+        dataset.loading("cost_aware")
+        .costs(lambda row: row["cost"], max_batch_memory=100)
+        .batching(
+            planning_window=1,
+            max_batch_samples=1,
+            length_bucket=LengthBucketOrder(
+                pool_size=4,
+                shuffle_ties=False,
+            ),
+        )
+        .build()
+    )
+
+    iterator = iter(loader.batch_sampler)
+    assert next(iterator) == [3]
+    assert dataset.cost_rows == [0, 1, 2, 3]
+    iterator.close()
+
+
+def test_length_bucket_async_prefetch_stays_bounded() -> None:
+    dataset = _CostRowDataset(list(range(1, 101)))
+    plan = (
+        dataset.loading("cost_aware")
+        .costs(lambda row: row["cost"], max_batch_memory=100)
+        .batching(
+            planning_window=1,
+            max_batch_samples=1,
+            length_bucket=LengthBucketOrder(
+                pool_size=4,
+                shuffle_ties=False,
+                async_prefetch=True,
+                prefetch_pools=1,
+            ),
+        )
+    )
+    iterator = iter(plan.build().batch_sampler)
+
+    assert next(iterator) == [3]
+    assert 4 <= len(dataset.cost_rows) <= 8
+    assert set(dataset.cost_rows) <= set(range(8))
+    iterator.close()
+    assert plan.effective_config()["cost_scan"] == "bounded_length_bucket_pool"
+    assert plan.effective_config()["length_bucket"] == {
+        "pool_size": 4,
+        "shuffle_ties": False,
+        "async_prefetch": True,
+        "prefetch_pools": 1,
+    }
+    assert any("async prefetch" in note for note in plan.explain())
+
+
+def test_length_bucket_async_matches_synchronous_order() -> None:
+    costs = [1, 9, 2, 8, 3, 7, 4, 6, 5, 10, 5, 10]
+
+    def batches(*, async_prefetch: bool) -> list[list[int]]:
+        return list(
+            _dataset(list(range(len(costs))))
+            .loading("cost_aware")
+            .costs(costs, max_batch_memory=20)
+            .batching(
+                planning_window=3,
+                max_batch_samples=2,
+                length_bucket=LengthBucketOrder(
+                    pool_size=4,
+                    shuffle_ties=False,
+                    async_prefetch=async_prefetch,
+                ),
+            )
+            .build()
+            .batch_sampler
+        )
+
+    assert batches(async_prefetch=True) == batches(async_prefetch=False)
+
+
+def test_length_bucket_preserves_dataset_index_group_boundaries() -> None:
+    loader = (
+        _GroupedDataset()
+        .loading("cost_aware")
+        .costs([1, 100, 1, 100], max_batch_memory=150)
+        .batching(
+            cost_aggregation="padded_max",
+            planning_window=4,
+            max_batch_samples=2,
+            max_padding_ratio=0.0,
+            length_bucket=LengthBucketOrder(
+                pool_size=4,
+                shuffle_ties=False,
+            ),
+        )
+        .build()
+    )
+
+    assert list(loader.batch_sampler) == [[1], [0], [3], [2]]
+
+
+def test_length_bucket_requires_explicit_costs() -> None:
+    with pytest.raises(ValueError, match="length_bucket requires explicit costs"):
+        (
+            _dataset([1])
+            .loading()
+            .batching(
+                batch_size=1,
+                length_bucket=LengthBucketOrder(),
+            )
+            .build()
+        )
+
+
+def test_length_bucket_validates_and_serializes_fields() -> None:
+    order = LengthBucketOrder(
+        pool_size=32,
+        shuffle_ties=False,
+        async_prefetch=True,
+        prefetch_pools=2,
+    )
+
+    assert order.fields() == {
+        "pool_size": 32,
+        "shuffle_ties": False,
+        "async_prefetch": True,
+        "prefetch_pools": 2,
+    }
+    with pytest.raises(ValueError, match="length_bucket.pool_size"):
+        LengthBucketOrder(pool_size=0)
+    with pytest.raises(TypeError, match="length_bucket.async_prefetch"):
+        LengthBucketOrder(async_prefetch=1)  # type: ignore[arg-type]
 
 
 def test_distributed_planning_syncs_once_before_first_yield() -> None:

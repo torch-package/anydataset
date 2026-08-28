@@ -7,7 +7,7 @@ from .abc import (
     LiveMapStyleABC,
     MapStyleABC,
 )
-from .batching import CostBatching
+from .batching import CostBatching, LengthBucketOrder
 from .cost import (
     CostContext,
     CostManifest,
@@ -86,6 +86,7 @@ __all__ = [
     "IndexSelection",
     "IncrementalSelection",
     "IndexIdentity",
+    "LengthBucketOrder",
     "LoadingPlan",
     "AuditFields",
     "AuditSink",

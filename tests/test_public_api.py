@@ -240,6 +240,7 @@ def test_dataset_public_api_boundary() -> None:
             "IndexSelection",
             "IncrementalSelection",
             "IndexIdentity",
+            "LengthBucketOrder",
             "LoadingPlan",
             "AuditFields",
             "AuditSink",

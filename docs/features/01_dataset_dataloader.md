@@ -290,15 +290,52 @@ dataloader = plan.build()
 - `locality_window`：可选地把 dataset-owned index group 切成更小的 source-order
   window，再在每个窗口内复用同一个 planner，限制 cost 重排造成的跨文件随机读取；它
   不预读 payload，也不改变 rank sample ownership 或 batch 内部顺序。
+- `length_bucket`：可选的 `anydataset.dataset.LengthBucketOrder`。它先把每个 rank-local、
+  source-local（以及配置后 locality-local）的 index stream 切成至多 `pool_size` 个样本的
+  pool，读取这些样本的 cost 并按 cost 降序排列，再交给原有 budget planner。它改变样本顺序，
+  但不改变 `cost_aggregation`、padding、collate 或任何 sample/source 契约；pool 是有界排序
+  窗口而不是 batch 硬边界，planner 仍可在相邻 pool 交界处按原规则 packing。
 - `materialize_callable_costs=True`：callable cost 默认惰性；该选项让第一个 iterator
   一次性顺序扫描全局 index `0..N-1`，保存整数 cost sequence，并在后续 iterator/epoch
   复用。训练 payload 顺序仍遵循 sampler/shuffle plan，只有 metadata cost lookup 是顺序
   的。它只适合 cost row 很轻、数据集会复用多个 epoch 且调用方能接受首批延迟的场景；一次性
   物化或超大数据集应保持默认惰性模式。代价是 `O(N)` cost 存储和更高的首个 batch 延迟。
 
+长度分桶适合原顺序中长短样本交错、`padded_max` 无法把 padding 压进 budget 而频繁产生
+singleton 的场景：
+
+```python
+from anydataset.dataset import LengthBucketOrder
+
+loader = (
+    dataset.loading("cost_aware")
+    .costs(lambda row: row["frames"], max_batch_memory=64_000)
+    .batching(
+        cost_aggregation="padded_max",
+        length_bucket=LengthBucketOrder(
+            pool_size=2_048,
+            async_prefetch=True,
+            prefetch_pools=1,
+        ),
+    )
+    .build()
+)
+```
+
+分桶不会为了首批排序扫描整个 epoch。同步模式只读取当前 pool；异步模式使用单个后台线程，
+最多排队当前 pool 加 `prefetch_pools` 个未来 pool，并在 planner 消费当前 pool 时计算后续
+cost。首个 pool 的长度是排序首批所必需的，因此首批仍需等待该 pool；
+`materialize_callable_costs=True` 仍会显式触发全量扫描。`shuffle_ties=True` 只在相同 cost
+之间用 `seed` 和 `epoch` 做确定性打散。
+
+默认的 DDP `distributed_plan_sync="epoch"` 会在首个 batch 前消费完整 rank-local plan，
+因此即使启用 bounded bucket，也会因同步协议读取该 rank 的全部 cost。需要 DDP 首批规划保持
+有界时，应同时选择 `distributed_plan_sync="window"`，并接受训练过程中存在后续 collective。
+
 需要跨 dataset loader 和 materializer 复用 planner 参数时，使用公开的不可变
 `anydataset.dataset.CostBatching`；它只包含 `cost_aggregation`、`planning_window`、
 `max_padding_ratio` 和 `oldest_pending_policy`，不开放 sampler、collate 或 tail-drop 所有权。
+`LengthBucketOrder` 是独立的 ordering 配置，不属于 budget planner 参数。
 
 ### DDP 分布式规划
 

@@ -25,6 +25,7 @@ from anydataset.provider_service import ProviderServer, RemoteProviderFactory
 from anydataset.runtime import Runtime
 from anydataset.store import DatasetWriter, MaterializationStatus
 from anydataset.permissions import WritePermissions
+from anydataset.store.materialize import materializer as materializer_module
 from anydataset.store.materialize.materializer import ViewMaterializer
 from anydataset.store.materialize import segments as segment_module
 from anydataset.store.materialize.segments import (
@@ -291,6 +292,28 @@ def _materialized_sample(index: int) -> Sample:
                 meta={},
             )
         },
+    )
+
+
+def _write_materialized_fragment(
+    fragments: Path,
+    name: str,
+    indexes: tuple[int, ...],
+    *,
+    provenance: dict[str, str],
+) -> None:
+    DatasetFragmentWriter(
+        fragments / name,
+        dataset_id="train",
+        split="train",
+        fragment_id=name,
+        max_shard_samples=10,
+        max_shard_bytes=None,
+        provenance=provenance,
+    ).write(
+        tuple(
+            (index, f"source-{index}", _materialized_sample(index)) for index in indexes
+        )
     )
 
 
@@ -652,6 +675,7 @@ def test_segment_catalog_uses_explicit_permissions_under_umask(
                 permissions=permissions,
             )
             publisher.seal()
+            publisher.close()
     finally:
         os.umask(previous_umask)
 
@@ -693,6 +717,7 @@ def test_segment_catalog_inherits_active_permissions_when_unset(
             )
             publisher.record((0,))
             publisher.seal()
+            publisher.close()
     finally:
         os.umask(previous_umask)
 
@@ -743,15 +768,297 @@ def test_each_durable_fragment_publishes_its_dense_prefix(tmp_path: Path) -> Non
     live = materializer.open_live(dataset_factory=_fail_factory, poll_interval=0.005)
     try:
         publisher.record((0, 2))
+        publisher.publish()
         assert len(live) == 1
         assert _codes(live[0]) == 10
+        # The fragment crosses the first segment boundary, so GC must retain
+        # it until its suffix index is committed as well.
+        assert (fragments / "even").is_dir()
 
         write_fragment("odd", (1, 3))
         publisher.record((1, 3))
+        publisher.publish()
         assert len(live) == 4
         assert [_codes(live[index]) for index in range(4)] == [10, 11, 12, 13]
+        assert not (fragments / "even").exists()
+        assert not (fragments / "odd").exists()
     finally:
         live.close()
+        publisher.close()
+
+
+def test_segment_gc_retries_leftovers_after_interrupted_cleanup(
+    tmp_path: Path,
+) -> None:
+    output = tmp_path / "output"
+    fragments = tmp_path / "staging" / "fragments"
+    fragments.mkdir(parents=True)
+    provenance = {"input_id": "source-v1"}
+    _write_materialized_fragment(
+        fragments,
+        "first",
+        (0,),
+        provenance=provenance,
+    )
+
+    original_rmtree = segment_module.shutil.rmtree
+    calls = 0
+
+    def fail_once(path: Path) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise OSError("simulated interrupted cleanup")
+        original_rmtree(path)
+
+    publisher = SegmentPublisher(
+        output,
+        fragments,
+        dataset_id="train",
+        split="train",
+        provenance=provenance,
+        schema=_SCHEMA,
+        max_shard_samples=10,
+        max_shard_bytes=None,
+        completed=(),
+    )
+    with mock.patch.object(segment_module.shutil, "rmtree", fail_once):
+        publisher.record((0,))
+        publisher.publish()
+    publisher.close()
+    assert (fragments / "first").is_dir()
+
+    # A fresh publisher treats the catalog watermark as durable and retries
+    # the leftover GC even though the old fragment is no longer needed.
+    restarted = SegmentPublisher(
+        output,
+        fragments,
+        dataset_id="train",
+        split="train",
+        provenance=provenance,
+        schema=_SCHEMA,
+        max_shard_samples=10,
+        max_shard_bytes=None,
+        completed=(),
+    )
+    try:
+        assert restarted.sample_count == 1
+        assert not (fragments / "first").exists()
+    finally:
+        restarted.close()
+
+
+def test_segment_publisher_records_without_waiting_and_coalesces_watermark(
+    tmp_path: Path,
+) -> None:
+    output = tmp_path / "output"
+    fragments = tmp_path / "staging" / "fragments"
+    fragments.mkdir(parents=True)
+    provenance = {"input_id": "source-v1"}
+    for name, indexes in (
+        ("first", (0,)),
+        ("second", (1,)),
+        ("third", (2,)),
+    ):
+        _write_materialized_fragment(
+            fragments,
+            name,
+            indexes,
+            provenance=provenance,
+        )
+    publisher = SegmentPublisher(
+        output,
+        fragments,
+        dataset_id="train",
+        split="train",
+        provenance=provenance,
+        schema=_SCHEMA,
+        max_shard_samples=10,
+        max_shard_bytes=None,
+        completed=(),
+    )
+
+    original_commit = segment_module.commit_store_fragments
+    first_started = threading.Event()
+    release_first = threading.Event()
+    record_returned = threading.Event()
+    publish_returned = threading.Event()
+    record_errors: list[BaseException] = []
+    publish_errors: list[BaseException] = []
+    calls: list[tuple[int, int]] = []
+    active = 0
+    max_active = 0
+
+    def gated_commit(*args: Any, **kwargs: Any) -> Path:
+        nonlocal active, max_active
+        calls.append((kwargs["sample_start"], kwargs["expected_sample_count"]))
+        active += 1
+        max_active = max(max_active, active)
+        try:
+            if len(calls) == 1:
+                first_started.set()
+                if not release_first.wait(timeout=5):
+                    raise TimeoutError("test commit release timed out")
+            return original_commit(*args, **kwargs)
+        finally:
+            active -= 1
+
+    def record_first() -> None:
+        try:
+            publisher.record((0,))
+        except BaseException as error:
+            record_errors.append(error)
+        finally:
+            record_returned.set()
+
+    def wait_for_publish() -> None:
+        try:
+            publisher.publish()
+        except BaseException as error:
+            publish_errors.append(error)
+        finally:
+            publish_returned.set()
+
+    record_thread = threading.Thread(target=record_first)
+    publish_thread: threading.Thread | None = None
+    with mock.patch.object(segment_module, "commit_store_fragments", gated_commit):
+        record_thread.start()
+        try:
+            assert first_started.wait(timeout=5)
+            assert record_returned.wait(timeout=1)
+            assert record_errors == []
+
+            publisher.record((1,))
+            publisher.record((2,))
+            publish_thread = threading.Thread(target=wait_for_publish)
+            publish_thread.start()
+            assert not publish_returned.wait(timeout=0.05)
+
+            release_first.set()
+            assert publish_returned.wait(timeout=5)
+        finally:
+            release_first.set()
+            record_thread.join(timeout=5)
+            if publish_thread is not None:
+                publish_thread.join(timeout=5)
+            publisher.close()
+
+    assert not record_thread.is_alive()
+    assert publish_thread is not None and not publish_thread.is_alive()
+    assert publish_errors == []
+    assert calls == [(0, 1), (1, 2)]
+    assert max_active == 1
+    assert publisher.sample_count == 3
+
+
+def test_segment_publisher_commit_failure_is_sticky(tmp_path: Path) -> None:
+    output = tmp_path / "output"
+    fragments = tmp_path / "staging" / "fragments"
+    fragments.mkdir(parents=True)
+    provenance = {"input_id": "source-v1"}
+    _write_materialized_fragment(
+        fragments,
+        "first",
+        (0,),
+        provenance=provenance,
+    )
+    publisher = SegmentPublisher(
+        output,
+        fragments,
+        dataset_id="train",
+        split="train",
+        provenance=provenance,
+        schema=_SCHEMA,
+        max_shard_samples=10,
+        max_shard_bytes=None,
+        completed=(),
+    )
+    failure = RuntimeError("commit failed")
+
+    with mock.patch.object(
+        segment_module,
+        "commit_store_fragments",
+        side_effect=failure,
+    ):
+        publisher.record((0,))
+        for action in (
+            publisher.publish,
+            lambda: publisher.record((1,)),
+            publisher.publish,
+            publisher.seal,
+            publisher.close,
+        ):
+            with pytest.raises(RuntimeError) as raised:
+                action()
+            assert raised.value is failure
+
+    assert publisher._thread is not None
+    assert not publisher._thread.is_alive()
+
+
+def test_segment_publisher_close_drains_and_joins(tmp_path: Path) -> None:
+    output = tmp_path / "output"
+    fragments = tmp_path / "staging" / "fragments"
+    fragments.mkdir(parents=True)
+    provenance = {"input_id": "source-v1"}
+    _write_materialized_fragment(
+        fragments,
+        "first",
+        (0,),
+        provenance=provenance,
+    )
+    publisher = SegmentPublisher(
+        output,
+        fragments,
+        dataset_id="train",
+        split="train",
+        provenance=provenance,
+        schema=_SCHEMA,
+        max_shard_samples=10,
+        max_shard_bytes=None,
+        completed=(),
+    )
+
+    original_commit = segment_module.commit_store_fragments
+    commit_started = threading.Event()
+    release_commit = threading.Event()
+    close_returned = threading.Event()
+    close_errors: list[BaseException] = []
+
+    def gated_commit(*args: Any, **kwargs: Any) -> Path:
+        commit_started.set()
+        if not release_commit.wait(timeout=5):
+            raise TimeoutError("test commit release timed out")
+        return original_commit(*args, **kwargs)
+
+    def close() -> None:
+        try:
+            publisher.close()
+        except BaseException as error:
+            close_errors.append(error)
+        finally:
+            close_returned.set()
+
+    close_thread = threading.Thread(target=close)
+    with mock.patch.object(segment_module, "commit_store_fragments", gated_commit):
+        publisher.record((0,))
+        assert commit_started.wait(timeout=5)
+        close_thread.start()
+        try:
+            assert not close_returned.wait(timeout=0.05)
+            release_commit.set()
+            assert close_returned.wait(timeout=5)
+        finally:
+            release_commit.set()
+            close_thread.join(timeout=5)
+
+    assert not close_thread.is_alive()
+    assert close_errors == []
+    assert publisher.sample_count == 1
+    assert publisher._thread is not None
+    assert not publisher._thread.is_alive()
+    with pytest.raises(RuntimeError, match="closed"):
+        publisher.record((1,))
 
 
 def test_segment_publisher_passes_only_overlapping_fragments(
@@ -802,8 +1109,16 @@ def test_segment_publisher_passes_only_overlapping_fragments(
         calls.append(tuple(Path(path) for path in selected))
         return original_commit(*args, **kwargs)
 
-    with mock.patch.object(segment_module, "commit_store_fragments", capture_commit):
-        publisher.record((0, 1, 2, 3))
+    try:
+        with mock.patch.object(
+            segment_module,
+            "commit_store_fragments",
+            capture_commit,
+        ):
+            publisher.record((0, 1, 2, 3))
+            publisher.publish()
+    finally:
+        publisher.close()
 
     assert calls == [(fragments / "first", fragments / "middle")]
     assert publisher.sample_count == 4
@@ -844,20 +1159,39 @@ def test_segment_publisher_replaces_completion_state_with_compact_snapshot(
         max_shard_bytes=None,
         completed=(),
     )
-    publisher.record((2, 3))
-    assert publisher._completed_new == {2, 3}
+    try:
+        publisher.record((2, 3))
+        assert publisher._completed_new == {2, 3}
 
-    snapshot = CompactIndexes(4, array("q", range(4)))
-    publisher.record(snapshot)
+        snapshot = CompactIndexes(4, array("q", range(4)))
+        publisher.record(snapshot)
+        publisher.publish()
 
-    assert publisher.sample_count == 4
-    assert publisher._completed_new == set()
-    assert publisher._completed_compact == [snapshot]
+        assert publisher.sample_count == 4
+        assert publisher._completed_new == set()
+        assert publisher._completed_compact == [snapshot]
+    finally:
+        publisher.close()
 
 
-def test_provider_failure_keeps_committed_prefix_readable(tmp_path: Path) -> None:
+def test_provider_failure_keeps_committed_prefix_readable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     state = _SourceState(3)
     materializer = _materializer(tmp_path / "output", tmp_path / "staging")
+    publishers: list[SegmentPublisher] = []
+
+    class TrackingSegmentPublisher(SegmentPublisher):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            publishers.append(self)
+
+    monkeypatch.setattr(
+        materializer_module,
+        "SegmentPublisher",
+        TrackingSegmentPublisher,
+    )
 
     with pytest.raises(RuntimeError, match="provider failed"):
         materializer.produce(
@@ -866,6 +1200,9 @@ def test_provider_failure_keeps_committed_prefix_readable(tmp_path: Path) -> Non
             max_new_samples=2,
         )
 
+    assert len(publishers) == 1
+    publisher_thread = publishers[0]._thread
+    assert publisher_thread is None or not publisher_thread.is_alive()
     dataset = materializer.open(dataset_factory=_fail_factory)
     try:
         assert len(dataset) == 1
@@ -906,6 +1243,37 @@ def test_resume_continues_after_the_committed_watermark(
     assert unused.factories == 0
 
 
+def test_segment_gc_removes_committed_fragments_and_resume_uses_catalog(
+    tmp_path: Path,
+) -> None:
+    state = _SourceState(3, sealed=False)
+    source = _SourceFactory(state)
+    staging = tmp_path / "staging"
+    materializer = _materializer(tmp_path / "output", staging)
+
+    first_provider = _ProviderState()
+    first = materializer.produce(
+        dataset_factory=source,
+        provider_factory=_ProviderFactory(first_provider),
+        max_new_samples=1,
+    )
+    assert first.completed_samples == 1
+    assert first_provider.samples == [0]
+    assert not tuple(path for path in staging.iterdir() if path.name.startswith("batch-"))
+
+    second_provider = _ProviderState()
+    second = materializer.produce(
+        dataset_factory=source,
+        provider_factory=_ProviderFactory(second_provider),
+        max_new_samples=1,
+    )
+    assert second.completed_samples == 2
+    # The deleted [0, 1) fragment is represented by the catalog watermark,
+    # so the resumed producer computes only the next sample.
+    assert second_provider.samples == [1]
+    assert not tuple(path for path in staging.iterdir() if path.name.startswith("batch-"))
+
+
 def test_reopen_observes_commits_before_producer_returns(tmp_path: Path) -> None:
     materializer = _materializer(tmp_path / "output", tmp_path / "staging")
     state = _BlockingProviderState(threading.Event(), threading.Event())
@@ -924,11 +1292,19 @@ def test_reopen_observes_commits_before_producer_returns(tmp_path: Path) -> None
             errors.append(error)
 
     thread = threading.Thread(target=produce)
+    committed: MapStyleABC | None = None
     thread.start()
-    assert state.second_started.wait(timeout=5)
-
-    committed = materializer.open(dataset_factory=_fail_factory)
     try:
+        assert state.second_started.wait(timeout=5)
+        deadline = time.monotonic() + 5
+        while materializer.status().completed_samples < 1:
+            if errors or not thread.is_alive():
+                pytest.fail(f"producer stopped before publishing: {errors!r}")
+            if time.monotonic() >= deadline:
+                pytest.fail("publisher did not commit while the provider was blocked")
+            time.sleep(0.005)
+
+        committed = materializer.open(dataset_factory=_fail_factory)
         assert len(initial) == 0
         assert len(committed) == 1
         assert _codes(committed[0]) == 10
@@ -936,7 +1312,8 @@ def test_reopen_observes_commits_before_producer_returns(tmp_path: Path) -> None
         state.release.set()
         thread.join(timeout=5)
         initial.close()
-        committed.close()
+        if committed is not None:
+            committed.close()
 
     assert not thread.is_alive()
     assert errors == []
