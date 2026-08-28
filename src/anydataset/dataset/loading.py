@@ -58,7 +58,9 @@ class LoadingPlan:
     seed: int = 0
     epoch: int = 0
     distributed_plan_window: int = 32
-    distributed_plan_sync: DistributedPlanSync = "epoch"
+    # Keep first-batch planning bounded.  Full-epoch synchronization remains
+    # available as an explicit opt-in for callers that need one collective.
+    distributed_plan_sync: DistributedPlanSync = "window"
     locality_window: int | None = None
     max_batch_samples: int | None = None
     length_bucket: LengthBucketOrder | None = None

@@ -248,15 +248,27 @@ class IterableAnyDataset(_Base, IterableDataset):
         yield from self.dataset
 
     def iter_runtime_shard(self, shard: Shard) -> Iterator[Sample]:
-        for _index, sample in self.iter_shard(shard.count, shard.index):
+        # A modulo fallback makes every worker consume the complete stream.
+        # Keep it available to explicit ``iter_shard`` callers for compatibility,
+        # but fail fast for the runtime path where it would multiply I/O and
+        # delay the first batch on higher shard indexes.
+        for _index, sample in self.iter_shard(
+            shard.count,
+            shard.index,
+            allow_scan_fallback=shard.count == 1,
+        ):
             yield sample
 
     def iter_shard(
         self,
         num_shards: int,
         shard_id: int,
+        *,
+        allow_scan_fallback: bool = True,
     ) -> Iterator[tuple[int, Sample]]:
         validate_shard(num_shards, shard_id)
+        if not isinstance(allow_scan_fallback, bool):
+            raise TypeError("allow_scan_fallback must be a bool.")
         native = self._iter_native_source_shard(
             self.dataset,
             num_shards=num_shards,
@@ -266,6 +278,14 @@ class IterableAnyDataset(_Base, IterableDataset):
         if native is not None:
             yield from native
             return
+
+        if not allow_scan_fallback:
+            raise RuntimeError(
+                "IterableAnyDataset requires a source-native shard for runtime "
+                f"sharding ({num_shards=}, {shard_id=}); modulo scan fallback "
+                "is available only through explicit iter_shard(..., "
+                "allow_scan_fallback=True)."
+            )
 
         for index, row in enumerate(self.iter_rows()):
             if index % num_shards == shard_id:

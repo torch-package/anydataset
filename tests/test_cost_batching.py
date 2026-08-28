@@ -1600,6 +1600,49 @@ def test_distributed_plan_sync_is_loader_configurable() -> None:
     assert loader.batch_sampler.distributed_plan_sync == "window"
 
 
+def test_distributed_plan_sync_defaults_to_bounded_window() -> None:
+    plan = _dataset([1]).loading().batching(batch_size=1)
+
+    assert plan.distributed_plan_sync == "window"
+    assert plan.effective_config()["distributed_plan_sync"] == "window"
+    assert plan.build().batch_sampler.distributed_plan_sync == "window"
+
+
+def test_batch_sampler_default_sync_does_not_consume_full_plan() -> None:
+    consumed: list[int] = []
+
+    def plans():
+        for index in range(100):
+            consumed.append(index)
+            yield _Plan(records=(_Record(index=index, cost=1),), cost=1)
+
+    from anydataset.dataset.batching import _BatchSampler
+
+    sampler = _BatchSampler(
+        _dataset([0] * 100),
+        costs=None,
+        max_batch_memory=1,
+        sampler=None,
+        shuffle=False,
+        seed=0,
+        epoch=0,
+        distributed_plan_window=4,
+    )
+
+    with (
+        mock.patch.object(sampler, "_iter_plans", return_value=iter(plans())),
+        mock.patch("anydataset.dataset._ddp.dist.is_available", return_value=True),
+        mock.patch("anydataset.dataset._ddp.dist.is_initialized", return_value=True),
+        mock.patch("anydataset.dataset._ddp.dist.get_world_size", return_value=2),
+        mock.patch("anydataset.dataset._ddp.plan_counts", return_value=(4, 4)) as collective,
+    ):
+        first = next(iter(sampler))
+
+    assert first == [0]
+    assert consumed == [0, 1, 2, 3]
+    collective.assert_called_once_with(4, 2)
+
+
 def test_slow_epoch_planning_warns_about_full_rank_scan() -> None:
     with (
         mock.patch("anydataset.dataset._ddp.dist.is_available", return_value=True),

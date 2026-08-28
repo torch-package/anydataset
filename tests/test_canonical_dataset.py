@@ -17,7 +17,7 @@ from anydataset import (
     Spec,
     resolve_spec,
 )
-from anydataset._runtime.sharding import runtime_shard
+from anydataset._runtime.sharding import Shard, runtime_shard
 from anydataset.dataset import MapStyleABC
 from anydataset.dataset.collate import FieldGroup, FieldRef, collate_fn
 from anydataset.permissions import WritePermissions
@@ -749,6 +749,23 @@ class CanonicalDatasetTest(unittest.TestCase):
         )
 
         self.assertEqual(list(dataset.iter_shard(2, 1)), [(1, 1), (3, 3)])
+
+    def test_iterable_runtime_shard_rejects_scan_fallback(self):
+        dataset = IterableAnyDataset(
+            spec=Spec(source=Source.HF, path="/tmp/missing"),
+            parse_fn=lambda row: row["value"],
+        )
+        dataset._source = _PlainSource()
+        rows = _RawShardedRows([{"value": index} for index in range(4)])
+        dataset._dataset = rows
+
+        with self.assertRaisesRegex(
+            RuntimeError,
+            "requires a source-native shard.*modulo scan fallback",
+        ):
+            list(dataset.iter_runtime_shard(Shard(count=2, index=1)))
+
+        self.assertEqual(rows.iterations, 0)
 
     def test_iterable_dataset_uses_source_native_shard(self):
         dataset = IterableAnyDataset(

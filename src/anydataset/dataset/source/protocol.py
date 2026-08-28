@@ -38,9 +38,12 @@ class ShardingSource(DatasetSource, Protocol):
     Sharding is opted in on the source, not by calling a prepared object's
     ``.shard()`` (for example Hugging Face ``Dataset.shard``). Prepared rows
     may expose such a method for other APIs; iterable datasets ignore it and
-    only use ``iter_shard`` here or a scan-time index modulo fallback. The
-    yielded index is always the dense global row index. For map-style prepared
-    data, the source must cover the complete selected shard.
+    only use ``iter_shard`` here. Explicit ``IterableAnyDataset.iter_shard``
+    calls retain a scan-time modulo fallback for compatibility, while the
+    runtime multi-worker path requires this native contract to avoid having
+    every worker consume the complete stream. The yielded index is always the
+    dense global row index. For map-style prepared data, the source must cover
+    the complete selected shard.
     """
 
     def iter_shard(

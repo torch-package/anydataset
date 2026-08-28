@@ -334,9 +334,10 @@ loader = (
 `materialize_callable_costs=True` 仍会显式触发全量扫描。`shuffle_ties=True` 只在相同 cost
 之间用 `seed` 和 `epoch` 做确定性打散。
 
-普通 `cost_aware` 的 DDP 默认仍是 `distributed_plan_sync="epoch"`，会在首个 batch 前消费完整
-rank-local plan；需要首批规划保持有界时，应选择 `distributed_plan_sync="window"`，并接受训练
-过程中存在后续 collective。`locality_aware` 已默认选择该 bounded 模式。
+普通 `cost_aware` 的 DDP 默认使用 `distributed_plan_sync="window"`，首个 batch 前只消费有限
+rank-local plan；需要一次性完成整轮规划时，可显式选择 `distributed_plan_sync="epoch"`，并承担
+首批延迟。window 模式会在训练过程中进入后续 collective；`locality_aware` 同样使用该 bounded
+默认。
 
 需要跨 dataset loader 和 materializer 复用 planner 参数时，使用公开的不可变
 `anydataset.dataset.CostBatching`；它只包含 `cost_aggregation`、`planning_window`、
@@ -352,16 +353,16 @@ tail-drop 所有权。
 切分，所以单 payload shard 的 store 也能喂给每个 rank，同时 planned batch 保持
 shard-local。
 
-`distributed_plan_sync="epoch"` 是默认：每个 iterator 在首个 batch 前完成 rank-local
-plans，恰好同步一次 plan count，并只裁剪 rank-local 最终尾部，让所有 rank 步数一致。
-首个 batch yield 后 anydataset 不再进入 collective。该模式要求 sampler 有限，并在内存中
-持有当前 iterator 的 plans。规划异常以失败 sentinel 参加这次同步，失败 rank 随后重抛
-本地异常，其他 rank 显式报告远端规划失败。这里也会读取完整 rank-local cost；如果首批
-规划超过 1 秒，会提示调用方评估 `distributed_plan_sync="window"`。
+`distributed_plan_sync="window"` 是默认：每个 iterator 只在首个窗口准备有限的 rank-local
+plans 后产生首批，并在后续窗口继续同步 plan count；每个窗口最多保留
+`distributed_plan_window` 个 plans，尾窗口按 `drop_distributed_tail` 裁剪，让所有 rank 步数一致。
+需要单次 collective 且愿意等待完整规划的调用方可显式使用 `"epoch"`；该模式在首个 batch 前完成
+rank-local plans，并把当前 iterator 的 plans 保存在内存中。两种模式都通过失败 sentinel 报告
+规划异常，失败 rank 随后重抛本地异常，其他 rank 显式报告远端规划失败。
 
-`distributed_plan_sync="window"` 保留有界 legacy 模式，`distributed_plan_window` 只对该
-模式生效：限制每次 window 同步的 rank-local batch plans 数，降低 cost lookup 或 packing
-昂贵时的首个 batch 延迟，但可能在训练中插入后续 collective，仅用于兼容和诊断。
+`distributed_plan_window` 限制每次 window 同步的 rank-local batch plans 数，降低 cost lookup
+或 packing 昂贵时的首个 batch 延迟，但会在训练中插入后续 collective。显式选择
+`distributed_plan_sync="epoch"` 可恢复 legacy 的单次同步行为。
 
 对 `padded_max`，保留的 plans 会在同步后按 padded cost 稳定排序，让相同 cost 分位在
 跨 rank 的同一 step 执行而不移动 batch 到其他 rank——epoch 模式在首个 batch 前一次性

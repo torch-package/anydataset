@@ -301,7 +301,9 @@ class _BatchSampler(Sampler[list[int]]):
         materialize_callable_costs: bool = False,
         planning_window: int = 256,
         distributed_plan_window: int = 32,
-        distributed_plan_sync: _DistributedPlanSync = "epoch",
+        # Windowed synchronization bounds first-batch latency by default;
+        # callers can explicitly request the legacy full-epoch mode.
+        distributed_plan_sync: _DistributedPlanSync = "window",
         locality_window: int | None = None,
         max_batch_samples: int | None = None,
         length_bucket: LengthBucketOrder | None = None,
@@ -669,7 +671,8 @@ class _DataLoader(AuditedDataLoader):
         epoch: int = 0,
         planning_window: int = 256,
         distributed_plan_window: int = 32,
-        distributed_plan_sync: _DistributedPlanSync = "epoch",
+        # Match _BatchSampler's bounded default for direct internal callers.
+        distributed_plan_sync: _DistributedPlanSync = "window",
         locality_window: int | None = None,
         max_batch_samples: int | None = None,
         length_bucket: LengthBucketOrder | None = None,
