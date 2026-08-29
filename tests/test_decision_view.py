@@ -114,6 +114,23 @@ class _PhysicalRows(AnyDataset):
         return None
 
 
+class _CountingAnyDataset(AnyDataset):
+    """Physical dataset that records accidental source preparation."""
+
+    def __init__(self, values: Sequence[int]) -> None:
+        super().__init__(Spec(Source.HF, "example/unprepared", split="train"))
+        self.values = tuple(values)
+        self.prepare_calls = 0
+
+    def prepare(self) -> _Rows:
+        self.prepare_calls += 1
+        self._dataset = _Rows("unprepared", self.values)
+        return self._dataset
+
+    def universe_id(self) -> None:
+        return None
+
+
 def _projection_view(
     values: Sequence[int],
     observations: list[str],
@@ -1289,6 +1306,43 @@ def test_rule_apply_rejects_large_implicit_scan(
             write_workers=0,
         )
     assert calls == 1
+
+
+@pytest.mark.parametrize("operation", ("status", "open", "iter_metrics", "apply"))
+def test_default_filter_readers_reject_unprepared_anydataset(
+    operation: str,
+) -> None:
+    dataset = _CountingAnyDataset((0, 1))
+    rule = FilterRule("unprepared-reader", _rule_factory)
+    view = rule.bind(
+        dataset_factory=lambda: dataset,
+        metrics=operation == "iter_metrics",
+    )
+
+    with pytest.raises(RuntimeError, match=r"prepare\(\) first"):
+        if operation == "status":
+            view.status()
+        elif operation == "open":
+            view.open()
+        elif operation == "iter_metrics":
+            list(view.iter_metrics())
+        else:
+            rule.apply(dataset_factory=lambda: dataset, device="cpu")
+
+    assert dataset.prepare_calls == 0
+
+
+def test_open_live_does_not_prepare_unprepared_anydataset() -> None:
+    dataset = _CountingAnyDataset((0, 1))
+    view = FilterRule("unprepared-live", _rule_factory).bind(
+        dataset_factory=lambda: dataset,
+    )
+
+    live = view.open_live()
+    try:
+        assert dataset.prepare_calls == 0
+    finally:
+        live.close()
 
 
 def test_open_live_grows_with_publications(

@@ -25,7 +25,7 @@ from ._segment import GrowingSegmentPartitioned, SegmentPartitioned
 from ._identity import IndexIdentity, SampleIdentity, resolve_sample_ids
 from ._selection import selected_index_groups
 from ._shuffle import active_shuffle_prefix, planned_shuffle_length, shuffle_prefix
-from .abc import DatasetGrowth, LiveMapStyleABC, MapStyleABC
+from .abc import AnyDataset, DatasetGrowth, LiveMapStyleABC, MapStyleABC
 
 
 _MAX_LINEAGE_REBASE_SCAN = 4096
@@ -1087,9 +1087,14 @@ class _LiveSelectionView(LiveMapStyleABC):
         self._closed = False
         self._pid = os.getpid()
         self._lock = Lock()
-        # Opening a live reader should publish only a bounded prefix.  Exact
-        # cardinality remains available through the explicit blocking APIs.
-        self._refresh(limit=1024)
+        # Opening a live reader should publish only a bounded prefix.  Avoid
+        # probing an unprepared AnyDataset here because ``len`` would prepare
+        # its complete physical source before the caller can choose a worker.
+        if not (
+            isinstance(self._universe.dataset, AnyDataset)
+            and self._universe.dataset._dataset is None
+        ):
+            self._refresh(limit=1024)
 
     def __getstate__(self) -> dict[str, Any]:
         self._reset_after_fork()

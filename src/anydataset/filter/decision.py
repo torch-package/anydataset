@@ -11,7 +11,7 @@ from typing import cast
 from .._runtime.producer import start_producer
 from .._runtime.devices import Devices
 from .._io.permissions import use_permissions, validate_permissions
-from ..dataset.abc import LiveMapStyleABC, MapStyleABC
+from ..dataset.abc import AnyDataset, LiveMapStyleABC, MapStyleABC
 from ..dataset.universe import DatasetUniverse
 from ..dataset.view import (
     Selection,
@@ -299,6 +299,11 @@ class DecisionView:
 
         source, universe = _source(self.dataset_factory())
         try:
+            _reject_unprepared_anydataset(
+                universe,
+                "DecisionView.status",
+                allow_scan=allow_scan,
+            )
             segments = _segments(
                 universe,
                 input_id=self.input_id,
@@ -593,6 +598,11 @@ class DecisionView:
     def _iter_metrics(self, *, allow_scan: bool) -> Iterator[DecisionRecord]:
         source, dataset = _source(self.dataset_factory())
         try:
+            _reject_unprepared_anydataset(
+                dataset,
+                "DecisionView.iter_metrics",
+                allow_scan=allow_scan,
+            )
             segments = _segments(
                 dataset,
                 input_id=self.input_id,
@@ -720,12 +730,17 @@ class DecisionView:
                 "DecisionView.open() requires a fixed source selection; use "
                 "open_live() with a live source."
             )
-        segments = _segments(
-            universe,
-            input_id=self.input_id,
-            max_new_samples=self.max_new_samples,
-        )
         try:
+            _reject_unprepared_anydataset(
+                universe,
+                "DecisionView.open",
+                allow_scan=allow_scan,
+            )
+            segments = _segments(
+                universe,
+                input_id=self.input_id,
+                max_new_samples=self.max_new_samples,
+            )
             catalog = _load_decision_catalog(
                 universe,
                 self.rule,
@@ -1011,6 +1026,26 @@ def _close(dataset: object) -> None:
     close = getattr(dataset, "close", None)
     if callable(close):
         close()
+
+
+def _reject_unprepared_anydataset(
+    dataset: object,
+    operation: str,
+    *,
+    allow_scan: bool,
+) -> None:
+    """Fail before a foreground reader can implicitly prepare its source."""
+
+    if (
+        not allow_scan
+        and isinstance(dataset, AnyDataset)
+        and dataset._dataset is None
+    ):
+        raise RuntimeError(
+            f"{operation}() requires a prepared AnyDataset by default; call "
+            "prepare() first, pass allow_scan=True where supported, or use "
+            "open_live() for background production."
+        )
 
 
 __all__ = ["DecisionStatus", "DecisionView"]

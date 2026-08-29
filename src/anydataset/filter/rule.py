@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING
 from .._runtime.devices import Devices
 from .._io.permissions import validate_permissions
 from ..dataset.abc import AnyDataset, MapStyleABC
-from ..dataset.view import SelectionView
+from ..dataset.view import SelectionView, live_selection
 from ..permissions import WritePermissions
 from ..runtime import Runtime
 from ._rule import normalized_labels, selection_id
@@ -172,14 +172,11 @@ class FilterRule:
         if not allow_scan:
             candidate = dataset_factory()
             try:
-                source_name = None
-                if isinstance(candidate, AnyDataset) and candidate._dataset is None:
-                    source_value = candidate.spec.source
-                    source_name = getattr(source_value, "value", source_value)
-                if source_name in {"tsv", "sharded_csv"}:
+                unprepared = _unprepared_anydataset(candidate)
+                if unprepared is not None:
                     raise RuntimeError(
-                        "FilterRule.apply() cannot probe an unprepared tabular "
-                        "AnyDataset without risking a full source preparation; "
+                        "FilterRule.apply() cannot probe an unprepared AnyDataset "
+                        "without risking a full source preparation; "
                         "call prepare() first, pass allow_scan=True, or use "
                         "bind(...).start() for background production."
                     )
@@ -253,6 +250,21 @@ class FilterRule:
             permissions=validate_permissions(permissions),
             source=source,
         )
+
+
+def _unprepared_anydataset(value: object) -> AnyDataset | None:
+    """Find a direct AnyDataset whose source preparation has not run."""
+
+    if isinstance(value, AnyDataset):
+        return value if value._dataset is None else None
+    if isinstance(value, SelectionView):
+        return _unprepared_anydataset(value.universe.dataset)
+    selected = live_selection(value)
+    if selected is None:
+        return None
+    universe = getattr(selected, "universe", None)
+    dataset = getattr(universe, "dataset", None)
+    return _unprepared_anydataset(dataset)
 
 
 def validate_string(name: str, value: str) -> None:

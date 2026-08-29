@@ -84,6 +84,7 @@ def _edge_factory():
 
 
 def _filtered(dataset: AnyDataset):
+    dataset.prepare()
     return FilterRule("planning-selection", _selection_factory).apply(
         dataset_factory=lambda: dataset,
         device="cpu",

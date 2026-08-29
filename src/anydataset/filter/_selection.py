@@ -13,7 +13,7 @@ from threading import Lock
 from typing import TypeGuard, cast
 
 from ..dataset._segment import DatasetSegment
-from ..dataset.abc import MapStyleABC
+from ..dataset.abc import AnyDataset, MapStyleABC
 from ..dataset.universe import DatasetUniverse
 from ..dataset.view import Selection, rebase_selection
 from ._catalog import (
@@ -1649,7 +1649,14 @@ class _LiveDecisionSelection:
         self._closed = False
         self._pid = os.getpid()
         self._lock = Lock()
-        self._refresh()
+        # Keep opening a live decision reader non-blocking.  ``_refresh`` asks
+        # for source length and would therefore prepare an unprepared physical
+        # AnyDataset before the caller can hand production to a worker.
+        if not (
+            isinstance(self._decision_input, AnyDataset)
+            and self._decision_input._dataset is None
+        ):
+            self._refresh()
 
     def __getstate__(self) -> dict[str, object]:
         self._reset_after_fork()
