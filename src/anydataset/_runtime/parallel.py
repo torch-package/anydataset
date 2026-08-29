@@ -62,6 +62,7 @@ _CUDA_VISIBLE_DEVICES = "CUDA_VISIBLE_DEVICES"
 _CUDA_WORKER_VISIBILITY_LOCK = RLock()
 
 _DEFAULT_LOADER_PREFETCH_FACTOR = 2
+_MAX_SOURCE_GROUP_INTERSECTION_SAMPLES = 4096
 
 
 @dataclass(frozen=True)
@@ -547,34 +548,44 @@ def _selected_source_groups(
     # expanding a lazy ComplementIndexes into Python integer objects.
     seen_selected = bytearray((len(selected) + 7) // 8)
     for group in groups:
-        selected_group: list[int] = []
-        for index in group:
-            if isinstance(index, bool) or not isinstance(index, int):
-                raise ValueError("source shuffle indexes must be integers.")
-            if index < 0 or index >= sample_count:
-                raise ValueError(
-                    f"source shuffle index is outside sample_count: {index}."
-                )
-            position = _selected_index_position(selected, index)
-            if position is None:
+        # A custom source may expose one dataset-sized locality group without
+        # routing it through ``shuffle_index_groups``.  Intersect that group in
+        # bounded chunks so requesting the first selected batch cannot scan the
+        # complete group.  Advancing ``selected_position`` per chunk preserves
+        # the same flattened rank ownership as processing the group at once.
+        source = iter(group)
+        while chunk := tuple(
+            islice(source, _MAX_SOURCE_GROUP_INTERSECTION_SAMPLES)
+        ):
+            selected_group: list[int] = []
+            for index in chunk:
+                if isinstance(index, bool) or not isinstance(index, int):
+                    raise ValueError("source shuffle indexes must be integers.")
+                if index < 0 or index >= sample_count:
+                    raise ValueError(
+                        f"source shuffle index is outside sample_count: {index}."
+                    )
+                position = _selected_index_position(selected, index)
+                if position is None:
+                    continue
+                offset, bit = divmod(position, 8)
+                mask = 1 << bit
+                if seen_selected[offset] & mask:
+                    raise ValueError(
+                        "source shuffle returned a duplicate selected index: "
+                        f"{index}."
+                    )
+                seen_selected[offset] |= mask
+                matched += 1
+                if matched > len(selected):
+                    raise ValueError("source shuffle returned excess selected indexes.")
+                selected_group.append(index)
+            if not selected_group:
                 continue
-            offset, bit = divmod(position, 8)
-            mask = 1 << bit
-            if seen_selected[offset] & mask:
-                raise ValueError(
-                    f"source shuffle returned a duplicate selected index: {index}."
-                )
-            seen_selected[offset] |= mask
-            matched += 1
-            if matched > len(selected):
-                raise ValueError("source shuffle returned excess selected indexes.")
-            selected_group.append(index)
-        if not selected_group:
-            continue
-        offset = (shard_id - selected_position) % num_shards
-        selected_position += len(selected_group)
-        if offset < len(selected_group):
-            yield tuple(selected_group[offset::num_shards])
+            offset = (shard_id - selected_position) % num_shards
+            selected_position += len(selected_group)
+            if offset < len(selected_group):
+                yield tuple(selected_group[offset::num_shards])
     if matched != len(selected):
         raise RuntimeError(
             "source shuffle did not cover every selected materialization index."

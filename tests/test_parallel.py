@@ -229,6 +229,43 @@ class ParallelRuntimeTest(unittest.TestCase):
         self.assertEqual(list(sampler), [3, 2])
         self.assertEqual(dataset.shuffle_calls, [(True, 7, 0, 1, 0)])
 
+    def test_source_index_sampler_bounds_large_custom_group_intersection(self):
+        count = 1_000_000
+        reads = 0
+
+        class CountingGroup(Sequence[int]):
+            def __len__(self) -> int:
+                return count
+
+            def __getitem__(self, index: int | slice) -> int | Sequence[int]:
+                nonlocal reads
+                if isinstance(index, slice):
+                    start, stop, step = index.indices(len(self))
+                    return tuple(self[position] for position in range(start, stop, step))
+                if index < 0:
+                    index += len(self)
+                if index < 0 or index >= len(self):
+                    raise IndexError(index)
+                reads += 1
+                return index
+
+        class Dataset(_TrackedDataset):
+            def _shuffle(self, **_options) -> Iterator[Sequence[int]]:
+                yield CountingGroup()
+
+        sampler = SourceIndexSampler(
+            Dataset(count),
+            range(count),
+            sample_count=count,
+            num_shards=1,
+            shard_id=0,
+        )
+
+        first = next(sampler.index_groups())
+
+        self.assertEqual(first, tuple(range(4096)))
+        self.assertEqual(reads, 4096)
+
     def test_source_index_sampler_requires_complete_selected_coverage(self):
         dataset = _IncompleteSourceShuffledDataset(6)
 
