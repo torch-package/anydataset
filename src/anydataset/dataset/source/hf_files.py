@@ -90,9 +90,12 @@ class _HuggingFaceFilesDataset:
     @property
     def files(self) -> tuple[str, ...]:
         if self._files is None:
-            self.prepare()
-        if self._files is None:
-            raise RuntimeError("Hugging Face file manifest was not prepared.")
+            # Listing a Hub tree is a complete, paginated operation.  Keep
+            # map-style reads side-effect free so a cold reader cannot block
+            # on an implicit repository-wide scan.
+            raise RuntimeError(
+                "Hugging Face files dataset reads require prepare() first."
+            )
         return self._files
 
     def prepare(self) -> None:

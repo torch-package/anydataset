@@ -14,6 +14,82 @@ from anydataset.presets.fsd50k import FSD50K
 
 
 class FSD50KPresetTest(unittest.TestCase):
+    def test_cold_file_dataset_reads_fail_before_hub_listing(self):
+        from anydataset.dataset.source import hf_files as module
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dataset = module._HuggingFaceFilesDataset(
+                repo_id="org/audio",
+                revision="main",
+                repo_type="dataset",
+                path_prefix="clips/dev",
+                suffixes=(".wav",),
+                cache_path=Path(tmpdir) / "anydataset",
+            )
+            with mock.patch.object(module, "_list_files") as list_files:
+                with self.assertRaisesRegex(RuntimeError, r"prepare\(\) first"):
+                    _ = dataset.files
+                with self.assertRaisesRegex(RuntimeError, r"prepare\(\) first"):
+                    _ = len(dataset)
+                with self.assertRaisesRegex(RuntimeError, r"prepare\(\) first"):
+                    _ = dataset[0]
+                with self.assertRaisesRegex(RuntimeError, r"prepare\(\) first"):
+                    list(dataset.iter_shard(1, 0))
+
+            list_files.assert_not_called()
+
+    def test_prepared_file_dataset_reads_remain_available(self):
+        from anydataset.dataset.source import hf_files as module
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dataset = module._HuggingFaceFilesDataset(
+                repo_id="org/audio",
+                revision="main",
+                repo_type="dataset",
+                path_prefix="clips/dev",
+                suffixes=(".wav",),
+                cache_path=Path(tmpdir) / "anydataset",
+            )
+            with mock.patch.object(
+                module,
+                "_list_files",
+                return_value=["clips/dev/example.wav"],
+            ) as list_files:
+                dataset.prepare()
+
+            self.assertEqual(dataset.files, ("clips/dev/example.wav",))
+            self.assertEqual(len(dataset), 1)
+            with mock.patch.object(
+                module,
+                "_download_file",
+                return_value="/tmp/example.wav",
+            ) as download:
+                self.assertEqual(dataset[0]["path"], "clips/dev/example.wav")
+                self.assertEqual(
+                    list(dataset.iter_shard(1, 0)),
+                    [
+                        (
+                            0,
+                            {
+                                "repo_id": "org/audio",
+                                "revision": "main",
+                                "repo_type": "dataset",
+                                "path": "clips/dev/example.wav",
+                                "local_path": "/tmp/example.wav",
+                            },
+                        )
+                    ],
+                )
+
+            self.assertEqual(download.call_count, 2)
+
+            list_files.assert_called_once_with(
+                "org/audio",
+                "clips/dev",
+                "main",
+                "dataset",
+            )
+
     def test_download_uses_hf_home_for_hub_files(self):
         from anydataset.dataset.source.hf_files import (
             _HuggingFaceFilesDataset,
