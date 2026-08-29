@@ -305,6 +305,20 @@ class _ScanningSelection(_CountingSelection):
         raise IndexError("selection index out of range")
 
 
+class _ResolvedIndicesScanningSelection(_ScanningSelection):
+    """Selection whose optional resolved index accessor would scan eagerly."""
+
+    @property
+    def resolved_indices(self) -> tuple[int, ...]:
+        # The property intentionally mirrors a third-party duck-typed
+        # implementation that materializes its answer from every row.
+        return tuple(
+            index
+            for index in range(len(self.universe))
+            if self.contains(index)
+        )
+
+
 class _UnsealedMappedSelection(_CountingSelection):
     """Finite ID-mapped selection with permanently absent target rows."""
 
@@ -546,6 +560,68 @@ def test_large_intersection_rejects_implicit_full_scans() -> None:
     assert first.contains_calls == 0
     assert second.length_calls == 0
     assert second.contains_calls == 0
+
+
+def test_large_resolved_queries_reject_unindexed_fallback_scans() -> None:
+    count = 4097
+    universe = DatasetUniverse(
+        _Dataset(
+            tuple(range(count)),
+            tuple(f"sample-{index}" for index in range(count)),
+        )
+    )
+    selection = _ScanningSelection(
+        universe,
+        tuple(index % 2 == 0 for index in range(count)),
+    )
+    view = SelectionView(universe, (selection,))
+
+    with pytest.raises(RuntimeError, match="allow_scan=True"):
+        view.resolved_length()
+    with pytest.raises(RuntimeError, match="allow_scan=True"):
+        _ = view.resolved_indices
+
+    assert selection.contains_calls == 0
+
+
+def test_large_resolved_index_property_is_not_probed_implicitly() -> None:
+    count = 4097
+    universe = DatasetUniverse(
+        _Dataset(
+            tuple(range(count)),
+            tuple(f"sample-{index}" for index in range(count)),
+        )
+    )
+    selection = _ResolvedIndicesScanningSelection(
+        universe,
+        tuple(index % 2 == 0 for index in range(count)),
+    )
+    view = SelectionView(universe, (selection,))
+
+    with pytest.raises(RuntimeError, match="allow_scan=True"):
+        _ = view.resolved_indices
+
+    assert selection.contains_calls == 0
+
+
+def test_large_static_resolved_queries_do_not_materialize_a_full_index() -> None:
+    count = 4097
+    universe = DatasetUniverse(
+        _Dataset(
+            tuple(range(count)),
+            tuple(f"sample-{index}" for index in range(count)),
+        )
+    )
+    selection = DecisionSet(
+        universe,
+        tuple(True for _ in range(count)),
+    ).select(True)
+    view = SelectionView(universe, (selection,))
+
+    with pytest.raises(RuntimeError, match="allow_scan=True"):
+        view.resolved_length()
+    with pytest.raises(RuntimeError, match="allow_scan=True"):
+        _ = view.resolved_indices
 
 
 def test_selection_view_allow_scan_enables_large_exact_operations() -> None:

@@ -957,28 +957,35 @@ class SelectionView(MapStyleABC):
     def resolved_indices(self) -> tuple[int, ...]:
         """Return currently resolved indexes without waiting for live inputs."""
 
-        self._require_ready()
+        scan_allowed = self._scan_allowed()
+        self._require_ready(allow_scan=scan_allowed)
         if not self.selections:
-            return tuple(range(len(self.universe)))
+            sample_count = len(self.universe)
+            self._require_scan(
+                "SelectionView.resolved_indices",
+                sample_count=sample_count,
+                allow_scan=scan_allowed,
+            )
+            return tuple(range(sample_count))
         if len(self.selections) == 1:
             selection = self.selections[0]
-            indexed = getattr(selection, "resolved_indices", None)
-            if indexed is not None:
-                if callable(indexed):
-                    indexed = indexed()
-                return tuple(cast(Iterable[int], indexed))
-            state = getattr(selection, "_index_state", None)
-            if isinstance(state, _SelectionIndexState):
-                _fill_cached_selection(selection, state, None, blocking=False)
-                return tuple(state.indices)
-            return _resolved_selection_indices(selection)
+            return _resolved_selection_indices(
+                selection,
+                allow_scan=scan_allowed,
+                sample_count=len(self.universe),
+            )
         resolved_intersection = _resolved_indexed_selection_intersection(
             self.selections,
-            allow_scan=self._scan_allowed(),
+            allow_scan=scan_allowed,
             sample_count=len(self.universe),
         )
         if resolved_intersection is not None:
             return resolved_intersection
+        self._require_scan(
+            "SelectionView.resolved_indices",
+            sample_count=len(self.universe),
+            allow_scan=scan_allowed,
+        )
         self._fill_index(None, blocking=False)
         return tuple(self._index_state.indices)
 
@@ -1042,7 +1049,11 @@ class SelectionView(MapStyleABC):
         if not self.selections:
             return len(self.universe)
         if len(self.selections) == 1:
-            return _resolved_selection_length(self.selections[0])
+            return _resolved_selection_length(
+                self.selections[0],
+                allow_scan=self._scan_allowed(),
+                sample_count=len(self.universe),
+            )
         resolved_intersection = _resolved_indexed_selection_intersection(
             self.selections,
             allow_scan=self._scan_allowed(),
@@ -1050,6 +1061,10 @@ class SelectionView(MapStyleABC):
         )
         if resolved_intersection is not None:
             return len(resolved_intersection)
+        self._require_scan(
+            "SelectionView.resolved_length",
+            sample_count=len(self.universe),
+        )
         self._fill_index(None, blocking=False)
         return len(self._index_state.indices)
 
@@ -2411,15 +2426,68 @@ def _validated_resolved_length(value: object, universe: DatasetUniverse) -> int:
     return value
 
 
-def _resolved_selection_length(selection: Selection) -> int:
+def _require_resolved_scan(
+    operation: str,
+    *,
+    sample_count: int,
+    allow_scan: bool,
+) -> None:
+    """Reject an unbounded fallback used by a non-blocking query."""
+
+    if type(allow_scan) is not bool:
+        raise TypeError("allow_scan must be a boolean.")
+    if allow_scan or sample_count <= _MAX_SELECTION_SCAN:
+        return
+    raise RuntimeError(
+        f"{operation} would synchronously scan {sample_count} samples; "
+        "pass allow_scan=True for an explicit full scan."
+    )
+
+
+def _resolved_selection_length(
+    selection: Selection,
+    *,
+    allow_scan: bool = False,
+    sample_count: int | None = None,
+) -> int:
+    if type(allow_scan) is not bool:
+        raise TypeError("allow_scan must be a boolean.")
+    if sample_count is None:
+        sample_count = len(selection.universe)
     method = getattr(selection, "resolved_length", None)
     if callable(method):
         return _validated_resolved_length(method(), selection.universe)
-    state = getattr(selection, "_index_state", None)
+    state = _selection_storage(selection, "_index_state")
     if isinstance(state, _SelectionIndexState):
+        # A cached prefix is already available without touching unresolved
+        # rows.  Do not extend it across a large universe on a foreground
+        # ``resolved_length`` request; callers can opt into that explicit
+        # scan through the owning SelectionView.
+        state.ensure_current_process()
+        with state.lock:
+            complete_waited = state.complete_waited
+            cached_length = len(state.indices)
+        if (
+            not complete_waited
+            and not allow_scan
+            and sample_count is not None
+            and sample_count > _MAX_SELECTION_SCAN
+        ):
+            if not _sealed(selection, "selection"):
+                return cached_length
+            _require_resolved_scan(
+                "SelectionView.resolved_length",
+                sample_count=sample_count,
+                allow_scan=allow_scan,
+            )
         return _cached_selected_length(selection, state, wait=False)
+    _require_resolved_scan(
+        "SelectionView.resolved_length",
+        sample_count=sample_count,
+        allow_scan=allow_scan,
+    )
     count = 0
-    for universe_index in range(len(selection.universe)):
+    for universe_index in range(sample_count):
         state_value = selection.contains(universe_index)
         if state_value is None:
             break
@@ -2428,7 +2496,63 @@ def _resolved_selection_length(selection: Selection) -> int:
     return count
 
 
-def _resolved_selection_indices(selection: Selection) -> tuple[int, ...]:
+def _resolved_selection_indices(
+    selection: Selection,
+    *,
+    allow_scan: bool = False,
+    sample_count: int | None = None,
+) -> tuple[int, ...]:
+    if type(allow_scan) is not bool:
+        raise TypeError("allow_scan must be a boolean.")
+    if sample_count is None:
+        sample_count = len(selection.universe)
+    stored = _selection_storage(selection, "_indices")
+    if isinstance(stored, tuple) and all(type(index) is int for index in stored):
+        return stored
+    state = _selection_storage(selection, "_index_state")
+    if isinstance(state, _SelectionIndexState):
+        state.ensure_current_process()
+        with state.lock:
+            complete_waited = state.complete_waited
+            cached_indexes = tuple(state.indices)
+        if (
+            not complete_waited
+            and not allow_scan
+            and sample_count is not None
+            and sample_count > _MAX_SELECTION_SCAN
+        ):
+            if not _sealed(selection, "selection"):
+                return cached_indexes
+            _require_resolved_scan(
+                "SelectionView.resolved_indices",
+                sample_count=sample_count,
+                allow_scan=allow_scan,
+            )
+    # ``resolved_indices`` is a duck-typed extension.  It is impossible to
+    # tell whether an arbitrary implementation computes that property from a
+    # persisted index or scans its whole universe, so keep the large default
+    # path fail-fast.  The two built-in append-only implementations explicitly
+    # guarantee a bounded prefix and remain eligible for this lookup.
+    if (
+        not allow_scan
+        and sample_count > _MAX_SELECTION_SCAN
+        and not isinstance(selection, (_LiveSelectionView, _AppendOnlyProjectedSelection))
+    ):
+        resolved_length = getattr(selection, "resolved_length", None)
+        if callable(resolved_length):
+            count = _validated_resolved_length(
+                resolved_length(),
+                selection.universe,
+            )
+            if count <= _MAX_SELECTION_SCAN:
+                return tuple(
+                    selection.selected_index(position) for position in range(count)
+                )
+        raise RuntimeError(
+            "SelectionView.resolved_indices would synchronously scan "
+            f"{sample_count} samples; pass allow_scan=True for an explicit full scan."
+        )
+
     indexes = getattr(selection, "resolved_indices", None)
     if indexes is not None:
         if callable(indexes):
@@ -2438,12 +2562,17 @@ def _resolved_selection_indices(selection: Selection) -> tuple[int, ...]:
     if callable(resolved_length):
         count = _validated_resolved_length(resolved_length(), selection.universe)
         return tuple(selection.selected_index(position) for position in range(count))
-    state = getattr(selection, "_index_state", None)
+    state = _selection_storage(selection, "_index_state")
     if isinstance(state, _SelectionIndexState):
         _fill_cached_selection(selection, state, None, blocking=False)
         return tuple(state.indices)
+    _require_resolved_scan(
+        "SelectionView.resolved_indices",
+        sample_count=sample_count,
+        allow_scan=allow_scan,
+    )
     output: list[int] = []
-    for universe_index in range(len(selection.universe)):
+    for universe_index in range(sample_count):
         state_value = selection.contains(universe_index)
         if state_value is None:
             break
