@@ -29,6 +29,7 @@ from anydataset._runtime.parallel import (
     set_isolated_worker_environment,
     set_single_worker_environment,
     validate_process_parent,
+    worker_configs,
 )
 from anydataset._runtime.sharding import runtime_rank
 from anydataset._runtime.resume import missing_indexes
@@ -573,6 +574,23 @@ class ParallelRuntimeTest(unittest.TestCase):
                 self.assertEqual(os.environ["ANYDATASET_TEST_DEVICE"], "cpu")
             finally:
                 restore_environment(previous)
+
+    def test_worker_configs_honors_environment_port_without_binding(self):
+        with mock.patch.dict(
+            os.environ,
+            {"MASTER_ADDR": "localhost", "MASTER_PORT": "45678"},
+            clear=True,
+        ):
+            with mock.patch(
+                "anydataset._runtime.parallel.free_port",
+                side_effect=AssertionError("free_port must not be called"),
+            ):
+                workers = worker_configs(("cpu:0", "cpu:1"))
+
+        self.assertEqual(
+            tuple((worker.master_addr, worker.master_port) for worker in workers),
+            (("localhost", "45678"), ("localhost", "45678")),
+        )
 
     def test_isolated_worker_hides_dataset_shards_from_model_runtime(self):
         with mock.patch.dict(os.environ, {}, clear=True):

@@ -1013,7 +1013,10 @@ def worker_configs(
     master_port: str | None = None,
 ) -> tuple[DeviceWorker, ...]:
     addr = master_addr or os.environ.get("MASTER_ADDR", "127.0.0.1")
-    port = master_port or os.environ.get("MASTER_PORT", free_port())
+    # ``dict.get`` evaluates its default eagerly.  Resolve the environment
+    # override first so a caller-provided port never performs an unnecessary
+    # socket bind (or fails in a socket-restricted runtime).
+    port = master_port or os.environ.get("MASTER_PORT") or free_port()
     return tuple(
         DeviceWorker(
             device=device,
