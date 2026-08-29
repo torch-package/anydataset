@@ -263,6 +263,7 @@ def test_dataset_public_api_boundary() -> None:
             "MapStyleABC",
             "ManifestCostSource",
             "MissingSampleIdsError",
+            "SampleIdLookupUnavailableError",
             "NamespacedConcatDataset",
             "OrderedIndexView",
             "SampleIdentity",
