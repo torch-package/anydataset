@@ -1787,6 +1787,7 @@ class _LiveDecisionSelection:
                 self._decision_input,
                 input_id=self._input_id,
                 max_new_samples=self._max_new_samples,
+                allow_scan=self._allow_scan,
             )
             _validate_segment_prefix(self._segments, segments)
             self._segments = segments

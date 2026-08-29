@@ -18,6 +18,7 @@ from ..cache import anydataset_home
 from ..dataset._segment import DatasetSegment, GrowingSegmentPartitioned
 from ..dataset._segment import dataset_segments as owned_dataset_segments
 from ..dataset.abc import MapStyleABC
+from ..dataset._guards import require_prepared
 from ..dataset._identity import resolve_sample_ids
 from ..dataset.universe import SampleIdentity
 from ..store.jsonio import read_json, write_json
@@ -224,11 +225,27 @@ def _segments(
     *,
     input_id: str | None,
     max_new_samples: int,
+    allow_scan: bool = False,
+    allow_prepare: bool = False,
 ) -> tuple[DatasetSegment, ...]:
+    if type(allow_scan) is not bool:
+        raise TypeError("decision segment allow_scan must be a boolean.")
+    if type(allow_prepare) is not bool:
+        raise TypeError("decision segment allow_prepare must be a boolean.")
+    # Resolve the identity only after this side-effect-free check.  The
+    # fallback identity uses ``len(dataset)`` and would otherwise prepare an
+    # AnyDataset before the caller's bounded-reader policy can reject it.
+    require_prepared(
+        dataset,
+        "decision segments",
+        allow_scan=allow_scan,
+        allow_prepare=allow_prepare,
+    )
     identity = _dataset_segment_id(dataset, input_id=input_id)
     source = owned_dataset_segments(
         dataset,
         fallback_segment_id=identity,
+        allow_scan=allow_scan,
     )
     output: list[DatasetSegment] = []
     for segment in source:

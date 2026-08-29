@@ -11,7 +11,7 @@ from typing import cast
 from .._runtime.producer import start_producer
 from .._runtime.devices import Devices
 from .._io.permissions import use_permissions, validate_permissions
-from ..dataset.abc import AnyDataset, LiveMapStyleABC, MapStyleABC
+from ..dataset.abc import LiveMapStyleABC, MapStyleABC
 from ..dataset.universe import DatasetUniverse
 from ..dataset.view import (
     Selection,
@@ -308,6 +308,7 @@ class DecisionView:
                 universe,
                 input_id=self.input_id,
                 max_new_samples=self.max_new_samples,
+                allow_scan=allow_scan,
             )
             catalog = self._load_catalog(universe)
             if catalog is None:
@@ -447,6 +448,12 @@ class DecisionView:
                 universe,
                 input_id=self.input_id,
                 max_new_samples=self.max_new_samples,
+                allow_scan=allow_scan,
+                # Production is an explicit/background operation and owns
+                # source preparation. Keep this separate from ``allow_scan``:
+                # preparing a source must not silently authorize unbounded
+                # historical lineage validation.
+                allow_prepare=True,
             )
             catalog = self._load_catalog(universe)
             if catalog is None:
@@ -607,6 +614,7 @@ class DecisionView:
                 dataset,
                 input_id=self.input_id,
                 max_new_samples=self.max_new_samples,
+                allow_scan=allow_scan,
             )
             catalog = _load_decision_catalog(
                 dataset,
@@ -740,6 +748,7 @@ class DecisionView:
                 universe,
                 input_id=self.input_id,
                 max_new_samples=self.max_new_samples,
+                allow_scan=allow_scan,
             )
             catalog = _load_decision_catalog(
                 universe,
@@ -803,8 +812,12 @@ class DecisionView:
                 covered_samples=covered_samples,
             )
             if isinstance(source, SelectionView):
-                return source.select(selection)
-            return SelectionView(selection.universe, (selection,))
+                return source.select(selection, allow_scan=allow_scan)
+            return SelectionView(
+                selection.universe,
+                (selection,),
+                allow_scan=allow_scan,
+            )
         except BaseException:
             _close(source)
             raise
@@ -1046,30 +1059,9 @@ def _reject_unprepared_anydataset(
 ) -> None:
     """Fail before a foreground reader can implicitly prepare its source."""
 
-    if allow_scan:
-        return
-    current = dataset
-    seen: set[int] = set()
-    while id(current) not in seen:
-        seen.add(id(current))
-        if isinstance(current, AnyDataset):
-            if current._dataset is None:
-                raise RuntimeError(
-                    f"{operation}() requires a prepared AnyDataset by default; call "
-                    "prepare() first, pass allow_scan=True where supported, or use "
-                    "open_live() for background production."
-                )
-            return
-        if isinstance(current, DatasetUniverse):
-            current = current.dataset
-            continue
-        if isinstance(current, SelectionView):
-            current = current.universe.dataset
-            continue
-        if isinstance(current, _LiveSelectionView):
-            current = current.universe.dataset
-            continue
-        return
+    from ..dataset._guards import require_prepared
+
+    require_prepared(dataset, operation, allow_scan=allow_scan)
 
 
 __all__ = ["DecisionStatus", "DecisionView"]

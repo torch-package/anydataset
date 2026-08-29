@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING
 from .._runtime.devices import Devices
 from .._io.permissions import validate_permissions
 from ..dataset.abc import AnyDataset, MapStyleABC
-from ..dataset.view import SelectionView, live_selection
+from ..dataset.view import SelectionView
 from ..permissions import WritePermissions
 from ..runtime import Runtime
 from ._rule import normalized_labels, selection_id
@@ -255,23 +255,9 @@ class FilterRule:
 def _unprepared_anydataset(value: object) -> AnyDataset | None:
     """Find a direct AnyDataset whose source preparation has not run."""
 
-    if isinstance(value, AnyDataset):
-        return value if value._dataset is None else None
-    from ..dataset.index_view import OrderedIndexView
-    from ..dataset.universe import DatasetUniverse
+    from ..dataset._guards import unprepared_anydataset
 
-    if isinstance(value, DatasetUniverse):
-        return _unprepared_anydataset(value.dataset)
-    if isinstance(value, OrderedIndexView):
-        return _unprepared_anydataset(value.dataset)
-    if isinstance(value, SelectionView):
-        return _unprepared_anydataset(value.universe.dataset)
-    selected = live_selection(value)
-    if selected is None:
-        return None
-    universe = getattr(selected, "universe", None)
-    dataset = getattr(universe, "dataset", None)
-    return _unprepared_anydataset(dataset)
+    return unprepared_anydataset(value)
 
 
 def validate_string(name: str, value: str) -> None:
