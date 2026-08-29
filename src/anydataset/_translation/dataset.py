@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from typing import Any, cast
 
 from ..dataset import DatasetUniverse, SelectionView
+from ..dataset._guards import require_prepared
 from ..dataset._identity import resolve_sample_ids
 from ..dataset.abc import DatasetGrowth, MapStyleABC
 from ..dataset.universe import SampleIdentity
@@ -22,17 +23,21 @@ WorkMetric = Callable[[Any], int | float]
 class DatasetAdapter(MapStyleABC):
     """Own one mapped dataset while preserving loading and lineage contracts."""
 
-    def __init__(self, dataset: MapStyleABC) -> None:
+    def __init__(self, dataset: MapStyleABC, *, allow_scan: bool = False) -> None:
         if not isinstance(dataset, MapStyleABC):
             raise TypeError("dataset must be a map-style dataset.")
         if not isinstance(dataset, SampleIdentity):
             raise TypeError("dataset must provide stable sample_id().")
+        if type(allow_scan) is not bool:
+            raise TypeError("allow_scan must be a boolean.")
         self._dataset = dataset
+        self._allow_scan = allow_scan
         self._closed = False
 
     @property
     def dataset(self) -> MapStyleABC:
         self._ensure_open()
+        self._require_ready()
         return self._dataset
 
     def __len__(self) -> int:
@@ -134,6 +139,15 @@ class DatasetAdapter(MapStyleABC):
         if self._closed:
             raise RuntimeError("dataset is closed.")
 
+    def _require_ready(self) -> None:
+        require_prepared(
+            self._dataset,
+            "DatasetAdapter",
+            # Older pickles do not carry this field; default to the safe
+            # fail-fast behavior when restoring them.
+            allow_scan=getattr(self, "_allow_scan", False),
+        )
+
 
 class TranslationRequestDataset(DatasetAdapter):
     def __init__(
@@ -144,8 +158,9 @@ class TranslationRequestDataset(DatasetAdapter):
         target_role: Role,
         target_language: Lang,
         input_id: str,
+        allow_scan: bool = False,
     ) -> None:
-        super().__init__(dataset)
+        super().__init__(dataset, allow_scan=allow_scan)
         self.source_role = source_role
         self.target_role = target_role
         self.target_language = target_language
@@ -172,8 +187,14 @@ class TranslationRequestDataset(DatasetAdapter):
 
 
 class QualifiedDataset(DatasetAdapter):
-    def __init__(self, dataset: MapStyleABC, *, branch_id: str) -> None:
-        super().__init__(dataset)
+    def __init__(
+        self,
+        dataset: MapStyleABC,
+        *,
+        branch_id: str,
+        allow_scan: bool = False,
+    ) -> None:
+        super().__init__(dataset, allow_scan=allow_scan)
         self.branch_id = branch_id
 
     def __getitem__(self, index: int) -> Sample:

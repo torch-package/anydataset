@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from typing import Any, cast
 
 from ..dataset.abc import DatasetGrowth, MapStyleABC
+from ..dataset._guards import require_prepared
 from ..types.item import AudioItem, AudioMeta, Modality, Role, Sample
 from ._rule import label
 from .types import FilterDecision, FilterOutput, FilterPredicate
@@ -140,6 +141,7 @@ class RejectReplaceDataset(MapStyleABC):
         "_buffer",
         "_buffer_size",
         "_dataset",
+        "_allow_scan",
         "_max_probe",
         "_max_reject_ratio",
         "_min_buffer",
@@ -170,6 +172,7 @@ class RejectReplaceDataset(MapStyleABC):
         stats_window: int = _DEFAULT_STATS_WINDOW,
         warn_cooldown_s: float = _DEFAULT_WARN_COOLDOWN_S,
         seed: int | None = None,
+        allow_scan: bool = False,
     ) -> None:
         if not isinstance(dataset, MapStyleABC):
             raise TypeError("dataset must be a MapStyleABC.")
@@ -211,8 +214,11 @@ class RejectReplaceDataset(MapStyleABC):
             raise ValueError("warn_cooldown_s must be >= 0.")
         if seed is not None and type(seed) is not int:
             raise TypeError("seed must be an integer or None.")
+        if type(allow_scan) is not bool:
+            raise TypeError("allow_scan must be a boolean.")
 
         self._dataset = dataset
+        self._allow_scan = allow_scan
         self._predicate = predicate
         self._name = name
         self._buffer_size = buffer_size
@@ -231,6 +237,7 @@ class RejectReplaceDataset(MapStyleABC):
 
     @property
     def dataset(self) -> MapStyleABC:
+        self._require_ready()
         return self._dataset
 
     @property
@@ -261,22 +268,27 @@ class RejectReplaceDataset(MapStyleABC):
         return rejects / len(self._stats)
 
     def __len__(self) -> int:
+        self._require_ready()
         return len(self._dataset)
 
     def cost_row(self, index: int) -> Any:
+        self._require_ready()
         method = getattr(self._dataset, "cost_row", None)
         if callable(method):
             return method(index)
         return self._dataset[index]
 
     def refresh(self) -> DatasetGrowth | None:
+        self._require_ready()
         return self._dataset.refresh()
 
     def _planning_length(self) -> int:
+        self._require_ready()
         return self._dataset._planning_length()
 
     @property
     def sealed(self) -> bool:
+        self._require_ready()
         value = getattr(self._dataset, "sealed", True)
         if type(value) is not bool:
             raise TypeError(
@@ -285,6 +297,7 @@ class RejectReplaceDataset(MapStyleABC):
         return value
 
     def wait_until(self, count: int, *, timeout: float | None = None) -> None:
+        self._require_ready()
         method = getattr(self._dataset, "wait_until", None)
         if not callable(method):
             raise TypeError("online filter dataset does not provide wait_until().")
@@ -294,6 +307,7 @@ class RejectReplaceDataset(MapStyleABC):
             method(count, timeout=timeout)
 
     def __getitem__(self, index: int) -> Sample:
+        self._require_ready()
         if type(index) is not int:
             raise TypeError("index must be an integer.")
         length = len(self._dataset)
@@ -333,6 +347,7 @@ class RejectReplaceDataset(MapStyleABC):
         )
 
     def global_index(self, index: int) -> int:
+        self._require_ready()
         if type(index) is not int:
             raise TypeError("index must be an integer.")
         length = len(self._dataset)
@@ -353,12 +368,21 @@ class RejectReplaceDataset(MapStyleABC):
         num_replicas: int,
         rank: int,
     ) -> Iterator[Sequence[int]]:
+        self._require_ready()
         yield from self._dataset._shuffle(
             shuffle=shuffle,
             seed=seed,
             epoch=epoch,
             num_replicas=num_replicas,
             rank=rank,
+        )
+
+    def _require_ready(self) -> None:
+        require_prepared(
+            self._dataset,
+            "RejectReplaceDataset",
+            # Missing state in legacy slot pickles defaults to fail-fast.
+            allow_scan=getattr(self, "_allow_scan", False),
         )
 
     def _accepted(self, sample: Sample) -> bool:
