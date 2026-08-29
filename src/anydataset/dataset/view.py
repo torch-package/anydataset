@@ -28,6 +28,9 @@ from ._shuffle import active_shuffle_prefix, planned_shuffle_length, shuffle_pre
 from .abc import DatasetGrowth, LiveMapStyleABC, MapStyleABC
 
 
+_MAX_LINEAGE_REBASE_SCAN = 4096
+
+
 class DatasetUniverse(MapStyleABC):
     """A complete, stable map-style sample space."""
 
@@ -120,10 +123,15 @@ class DatasetUniverse(MapStyleABC):
         ):
             method = getattr(self.dataset, name, None)
             if callable(method):
-                return {
-                    sample_id: cast(int | None, method(sample_id))
-                    for sample_id in sample_ids
-                }
+                positions: dict[str, int] = {}
+                for sample_id in sample_ids:
+                    try:
+                        value = method(sample_id)
+                    except KeyError:
+                        continue
+                    if value is not None:
+                        positions[sample_id] = cast(int, value)
+                return positions
         for name in (
             "sample_id_index",
             "sample_id_to_index",
@@ -360,14 +368,35 @@ class DecisionSet:
     def select(self, *labels: Hashable) -> StaticSelection:
         return StaticSelection(self, frozenset(labels))
 
-    def rebase(self, universe: DatasetUniverse) -> DecisionSet:
+    def rebase(
+        self,
+        universe: DatasetUniverse,
+        *,
+        allow_scan: bool = False,
+    ) -> DecisionSet:
         if universe is self.universe:
             return self
-        target_positions = _sample_positions(universe)
+        target_positions = _sample_positions(universe, allow_scan=allow_scan)
+        if not allow_scan and len(self.universe) > _MAX_LINEAGE_REBASE_SCAN:
+            source_positions = _indexed_sample_positions(self.universe)
+            if source_positions is None:
+                raise RuntimeError(
+                    "rebasing a large decision set requires a sample-id index; "
+                    "pass allow_scan=True for an explicit full scan."
+                )
         rebased: list[Hashable | None] = [None] * len(universe)
         seen: set[int] = set()
-        for source_index, decision in enumerate(self.decisions):
-            sample_id = self.universe.sample_id(source_index)
+        source_positions = _indexed_sample_positions(self.universe)
+        source_ids = (
+            tuple(sorted(source_positions.items(), key=lambda item: item[1]))
+            if source_positions is not None
+            else tuple(
+                (self.universe.sample_id(source_index), source_index)
+                for source_index in range(len(self.decisions))
+            )
+        )
+        for sample_id, source_index in source_ids:
+            decision = self.decisions[source_index]
             try:
                 target_index = target_positions[sample_id]
             except KeyError as exc:
@@ -421,8 +450,16 @@ class StaticSelection:
     def __len__(self) -> int:
         return _cached_selected_length(self, self._index_state)
 
-    def rebase(self, universe: DatasetUniverse) -> StaticSelection:
-        return StaticSelection(self.decision_set.rebase(universe), self.labels)
+    def rebase(
+        self,
+        universe: DatasetUniverse,
+        *,
+        allow_scan: bool = False,
+    ) -> StaticSelection:
+        return StaticSelection(
+            self.decision_set.rebase(universe, allow_scan=allow_scan),
+            self.labels,
+        )
 
 
 @dataclass(frozen=True)
@@ -457,8 +494,13 @@ class _LineageSelection:
     def __len__(self) -> int:
         return _cached_selected_length(self, self._index_state)
 
-    def rebase(self, universe: DatasetUniverse) -> Selection:
-        return rebase_selection(self, universe)
+    def rebase(
+        self,
+        universe: DatasetUniverse,
+        *,
+        allow_scan: bool = False,
+    ) -> Selection:
+        return rebase_selection(self, universe, allow_scan=allow_scan)
 
     @property
     def sealed(self) -> bool:
@@ -531,8 +573,13 @@ class _PrefixProjectionSelection:
     def __len__(self) -> int:
         return _cached_selected_length(self, self._index_state)
 
-    def rebase(self, universe: DatasetUniverse) -> Selection:
-        return rebase_selection(self, universe)
+    def rebase(
+        self,
+        universe: DatasetUniverse,
+        *,
+        allow_scan: bool = False,
+    ) -> Selection:
+        return rebase_selection(self, universe, allow_scan=allow_scan)
 
     def wait_decision(self, universe_index: int) -> bool:
         position = _position(universe_index, len(self.universe))
@@ -564,8 +611,15 @@ class _BorrowedSelection:
     def __len__(self) -> int:
         return len(self.selection)
 
-    def rebase(self, universe: DatasetUniverse) -> Selection:
-        return _BorrowedSelection(self.selection.rebase(universe))
+    def rebase(
+        self,
+        universe: DatasetUniverse,
+        *,
+        allow_scan: bool = False,
+    ) -> Selection:
+        return _BorrowedSelection(
+            rebase_selection(self.selection, universe, allow_scan=allow_scan)
+        )
 
     @property
     def sealed(self) -> bool:
@@ -706,7 +760,7 @@ class SelectionView(MapStyleABC):
             if indexed is not None:
                 if callable(indexed):
                     indexed = indexed()
-                return tuple(indexed)
+                return tuple(cast(Iterable[int], indexed))
             return tuple(
                 selection.selected_index(position) for position in range(len(selection))
             )
@@ -729,7 +783,7 @@ class SelectionView(MapStyleABC):
             if indexed is not None:
                 if callable(indexed):
                     indexed = indexed()
-                return tuple(indexed)
+                return tuple(cast(Iterable[int], indexed))
             state = getattr(selection, "_index_state", None)
             if isinstance(state, _SelectionIndexState):
                 _fill_cached_selection(selection, state, None, blocking=False)
@@ -886,23 +940,45 @@ class SelectionView(MapStyleABC):
             self.wait_complete()
             state.complete_waited = True
 
-    def rebase(self, universe: DatasetUniverse) -> SelectionView:
+    def rebase(
+        self,
+        universe: DatasetUniverse,
+        *,
+        allow_scan: bool = False,
+    ) -> SelectionView:
+        if not isinstance(universe, DatasetUniverse):
+            raise TypeError("universe must be a DatasetUniverse.")
+        if type(allow_scan) is not bool:
+            raise TypeError("allow_scan must be a boolean.")
         return SelectionView(
             universe,
             tuple(
-                _BorrowedSelection(selection.rebase(universe))
+                _BorrowedSelection(
+                    rebase_selection(selection, universe, allow_scan=allow_scan)
+                )
                 for selection in self.selections
             ),
             (self,),
         )
 
-    def project(self, universe: DatasetUniverse) -> SelectionView:
+    def project(
+        self,
+        universe: DatasetUniverse,
+        *,
+        allow_scan: bool = False,
+    ) -> SelectionView:
         """Project this selection onto a lineage-preserving target subset."""
 
+        if not isinstance(universe, DatasetUniverse):
+            raise TypeError("universe must be a DatasetUniverse.")
+        if type(allow_scan) is not bool:
+            raise TypeError("allow_scan must be a boolean.")
         return SelectionView(
             universe,
             tuple(
-                _BorrowedSelection(project_selection(selection, universe))
+                _BorrowedSelection(
+                    project_selection(selection, universe, allow_scan=allow_scan)
+                )
                 for selection in self.selections
             ),
             (self,),
@@ -1005,7 +1081,7 @@ class _LiveSelectionView(LiveMapStyleABC):
         self._resources = tuple(resources)
         self._timeout = timeout
         self._poll_interval = poll_interval
-        self._covered = 0
+        self._covered: int = 0
         self._indices: list[int] = []
         self._sealed = False
         self._closed = False
@@ -1144,11 +1220,14 @@ class _LiveSelectionView(LiveMapStyleABC):
             )
             direct = self._direct_selection()
             if not self.selections:
-                self._covered = refresh_stop
+                self._covered = sample_count
             elif direct is not None:
                 full_refresh = getattr(direct, "_resolved_length_full", None)
                 if limit is None and callable(full_refresh):
-                    self._covered = full_refresh()
+                    self._covered = _validated_resolved_length(
+                        full_refresh(),
+                        self.universe,
+                    )
                 else:
                     self._covered = min(direct.resolved_length(), refresh_stop)
             else:
@@ -1357,7 +1436,7 @@ class _LiveSelectionView(LiveMapStyleABC):
             if indexes is not None:
                 if callable(indexes):
                     indexes = indexes()
-                return tuple(indexes)
+                return tuple(cast(Iterable[int], indexes))
             return tuple(
                 direct.selected_index(position)
                 for position in range(self._visible_count())
@@ -1412,7 +1491,7 @@ class _LiveSelectionView(LiveMapStyleABC):
         """Return the current append-only selected prefix without waiting."""
 
         self._ensure_open()
-        self._refresh()
+        self._refresh(limit=1024)
         return self._visible_count()
 
     def _direct_selection(self) -> IncrementalSelection | None:
@@ -1879,7 +1958,7 @@ def _indexed_selection_intersection(
             indexes = getattr(selection, "indices")
             if callable(indexes):
                 indexes = indexes()
-            values = tuple(indexes)
+            values = tuple(cast(Iterable[int], indexes))
         except (AttributeError, TypeError, UnknownDecisionError):
             return None
         if any(type(index) is not int for index in values):
@@ -1905,7 +1984,7 @@ def _resolved_indexed_selection_intersection(
             return None
         if callable(indexes):
             indexes = indexes()
-        values = tuple(indexes)
+        values = tuple(cast(Iterable[int], indexes))
         if any(type(index) is not int for index in values):
             return None
         materialized.append(values)
@@ -1945,7 +2024,7 @@ def _resolved_selection_indices(selection: Selection) -> tuple[int, ...]:
     if indexes is not None:
         if callable(indexes):
             indexes = indexes()
-        return tuple(indexes)
+        return tuple(cast(Iterable[int], indexes))
     resolved_length = getattr(selection, "resolved_length", None)
     if callable(resolved_length):
         count = _validated_resolved_length(resolved_length(), selection.universe)
@@ -1980,9 +2059,55 @@ def _wait_complete(selection: Selection) -> None:
         wait()
 
 
-def _sample_positions(universe: DatasetUniverse) -> dict[str, int]:
+def _indexed_sample_positions(universe: DatasetUniverse) -> dict[str, int] | None:
+    """Return a complete explicit ID index without invoking scalar identity."""
+
+    for name in (
+        "sample_id_index",
+        "sample_id_to_index",
+        "_sample_id_index",
+        "_sample_id_to_index",
+    ):
+        value = getattr(universe.dataset, name, None)
+        if callable(value):
+            value = value()
+        if not isinstance(value, Mapping):
+            continue
+        positions: dict[str, int] = {}
+        for sample_id, index in value.items():
+            if not isinstance(sample_id, str) or not sample_id:
+                raise ValueError("sample-id index keys must be non-empty strings.")
+            if type(index) is not int or index < 0 or index >= len(universe):
+                raise ValueError("sample-id index positions must be valid integers.")
+            if sample_id in positions:
+                raise ValueError(f"duplicate sample_id {sample_id!r} in universe index.")
+            positions[sample_id] = index
+        if len(positions) != len(universe) or set(positions.values()) != set(
+            range(len(universe))
+        ):
+            raise ValueError("sample-id index must cover the complete universe.")
+        return positions
+    return None
+
+
+def _sample_positions(
+    universe: DatasetUniverse,
+    *,
+    allow_scan: bool = False,
+) -> dict[str, int]:
+    if type(allow_scan) is not bool:
+        raise TypeError("allow_scan must be a boolean.")
+    indexed = _indexed_sample_positions(universe)
+    if indexed is not None:
+        return indexed
+    sample_count = len(universe)
+    if not allow_scan and sample_count > _MAX_LINEAGE_REBASE_SCAN:
+        raise RuntimeError(
+            "sample-id lineage lookup would scan the complete universe; "
+            "provide a sample-id index or pass allow_scan=True."
+        )
     positions: dict[str, int] = {}
-    for index in range(len(universe)):
+    for index in range(sample_count):
         sample_id = universe.sample_id(index)
         if sample_id in positions:
             raise ValueError(f"duplicate sample_id {sample_id!r} in target universe.")
@@ -1990,17 +2115,75 @@ def _sample_positions(universe: DatasetUniverse) -> dict[str, int]:
     return positions
 
 
+def _lookup_sample_positions(
+    universe: DatasetUniverse,
+    sample_ids: Sequence[str],
+) -> dict[str, int] | None:
+    """Resolve a requested ID set through an explicit bounded lookup API."""
+
+    result = universe.lookup_sample_ids(sample_ids)
+    if result is None:
+        return None
+    if not isinstance(result, Mapping):
+        raise TypeError("sample-id lookup must return a mapping or None.")
+    positions: dict[str, int] = {}
+    requested = set(sample_ids)
+    for sample_id, index in result.items():
+        if sample_id not in requested:
+            raise ValueError("sample-id lookup returned an unexpected ID.")
+        if type(index) is not int or index < 0 or index >= len(universe):
+            raise ValueError("sample-id lookup returned an invalid position.")
+        previous = positions.get(sample_id)
+        if previous is not None and previous != index:
+            raise ValueError(f"sample-id lookup returned conflicting {sample_id!r}.")
+        positions[sample_id] = index
+    if len(set(positions.values())) != len(positions):
+        raise ValueError("sample-id lookup returned duplicate positions.")
+    return positions
+
+
+def _ordered_sample_ids(positions: Mapping[str, int]) -> tuple[str, ...]:
+    return tuple(
+        sample_id for sample_id, _index in sorted(positions.items(), key=lambda item: item[1])
+    )
+
+
 def rebase_selection(
     selection: Selection,
     universe: DatasetUniverse,
+    *,
+    allow_scan: bool = False,
 ) -> Selection:
+    if type(allow_scan) is not bool:
+        raise TypeError("allow_scan must be a boolean.")
     if universe is selection.universe:
         return selection
-    source_positions = _sample_positions(selection.universe)
+    if len(selection.universe) != len(universe):
+        raise ValueError("universes do not have one-to-one sample lineage.")
+    target_positions = _sample_positions(universe, allow_scan=allow_scan)
+    target_ids = _ordered_sample_ids(target_positions)
+    source_positions = _indexed_sample_positions(selection.universe)
+    if source_positions is None:
+        if allow_scan or len(selection.universe) <= _MAX_LINEAGE_REBASE_SCAN:
+            source_positions = _sample_positions(
+                selection.universe,
+                allow_scan=allow_scan,
+            )
+        else:
+            source_positions = _lookup_sample_positions(
+                selection.universe,
+                target_ids,
+            )
+            if source_positions is None:
+                raise RuntimeError(
+                    "rebasing a large selection requires a sample-id index; "
+                    "pass allow_scan=True for an explicit full scan."
+                )
+            if len(source_positions) != len(target_ids):
+                raise ValueError("universes do not have one-to-one sample lineage.")
     source_indices: list[int] = []
     seen: set[int] = set()
-    for target_index in range(len(universe)):
-        sample_id = universe.sample_id(target_index)
+    for target_index, sample_id in enumerate(target_ids):
         try:
             source_index = source_positions[sample_id]
         except KeyError as exc:
@@ -2019,16 +2202,37 @@ def rebase_selection(
 def project_selection(
     selection: Selection,
     universe: DatasetUniverse,
+    *,
+    allow_scan: bool = False,
 ) -> Selection:
     """Rebase onto a target subset while preserving exact sample lineage."""
 
+    if type(allow_scan) is not bool:
+        raise TypeError("allow_scan must be a boolean.")
     if universe is selection.universe:
         return selection
-    source_positions = _sample_positions(selection.universe)
+    target_positions = _sample_positions(universe, allow_scan=allow_scan)
+    target_ids = _ordered_sample_ids(target_positions)
+    source_positions = _indexed_sample_positions(selection.universe)
+    if source_positions is None:
+        if allow_scan or len(selection.universe) <= _MAX_LINEAGE_REBASE_SCAN:
+            source_positions = _sample_positions(
+                selection.universe,
+                allow_scan=allow_scan,
+            )
+        else:
+            source_positions = _lookup_sample_positions(
+                selection.universe,
+                target_ids,
+            )
+            if source_positions is None:
+                raise RuntimeError(
+                    "projecting a large selection requires a sample-id index; "
+                    "pass allow_scan=True for an explicit full scan."
+                )
     source_indices: list[int] = []
     seen: set[int] = set()
-    for target_index in range(len(universe)):
-        sample_id = universe.sample_id(target_index)
+    for target_index, sample_id in enumerate(target_ids):
         try:
             source_index = source_positions[sample_id]
         except KeyError as exc:

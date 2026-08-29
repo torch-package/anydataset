@@ -116,6 +116,26 @@ class _BatchCountingDataset(_CountingDataset):
         return tuple(self._sample_ids[index] for index in positions)
 
 
+class _IdentityCountingDataset(_Dataset):
+    def __init__(
+        self,
+        values: Sequence[int],
+        sample_ids: Sequence[str],
+        *,
+        indexed: bool = False,
+    ) -> None:
+        super().__init__(values, sample_ids)
+        self.sample_id_calls = 0
+        if indexed:
+            self.sample_id_index = {
+                sample_id: index for index, sample_id in enumerate(self._sample_ids)
+            }
+
+    def sample_id(self, index: int) -> str:
+        self.sample_id_calls += 1
+        return super().sample_id(index)
+
+
 class _ClosableDataset(_Dataset):
     def __init__(self, values: Sequence[int], sample_ids: Sequence[str]) -> None:
         super().__init__(values, sample_ids)
@@ -475,6 +495,67 @@ def test_one_to_one_rebase_uses_sample_lineage_not_dense_position() -> None:
     assert rebased.indices == (2, 3)
     assert [_value(sample) for sample in rebased] == [400, 200]
     assert rebased.global_index(0) == 52
+
+
+def test_large_rebase_rejects_unindexed_identity_scan() -> None:
+    count = 4097
+    ids = tuple(f"sample-{index}" for index in range(count))
+    source_dataset = _IdentityCountingDataset(tuple(range(count)), ids)
+    target_dataset = _IdentityCountingDataset(tuple(range(count)), ids[::-1])
+    source = DatasetUniverse(source_dataset)
+    target = DatasetUniverse(target_dataset)
+    selected = DecisionSet(source, tuple(True for _ in range(count))).select(True)
+
+    with pytest.raises(RuntimeError, match="allow_scan=True"):
+        SelectionView(source, (selected,)).rebase(target)
+
+    assert source_dataset.sample_id_calls == 0
+    assert target_dataset.sample_id_calls == 0
+
+
+def test_large_project_rejects_unindexed_source_without_identity_scan() -> None:
+    count = 4097
+    source_ids = tuple(f"sample-{index}" for index in range(count))
+    source_dataset = _IdentityCountingDataset(tuple(range(count)), source_ids)
+    target_dataset = _IdentityCountingDataset(
+        (0, count - 1),
+        (source_ids[0], source_ids[-1]),
+    )
+    source = DatasetUniverse(source_dataset)
+    target = DatasetUniverse(target_dataset)
+    selected = DecisionSet(source, tuple(True for _ in range(count))).select(True)
+
+    with pytest.raises(RuntimeError, match="allow_scan=True"):
+        SelectionView(source, (selected,)).project(target)
+
+    assert source_dataset.sample_id_calls == 0
+
+
+def test_large_rebase_uses_complete_identity_indexes() -> None:
+    count = 4097
+    ids = tuple(f"sample-{index}" for index in range(count))
+    source_dataset = _IdentityCountingDataset(
+        tuple(range(count)),
+        ids,
+        indexed=True,
+    )
+    target_dataset = _IdentityCountingDataset(
+        tuple(range(count)),
+        ids[::-1],
+        indexed=True,
+    )
+    source = DatasetUniverse(source_dataset)
+    target = DatasetUniverse(target_dataset)
+    selected = DecisionSet(source, tuple(index % 2 == 0 for index in range(count))).select(
+        True
+    )
+
+    rebased = SelectionView(source, (selected,)).rebase(target)
+
+    assert source_dataset.sample_id_calls == 0
+    assert target_dataset.sample_id_calls == 0
+    assert rebased.universe is target
+    assert rebased.universe_index(0) == 0
 
 
 def test_live_projection_rejects_sample_lineage_reordering() -> None:

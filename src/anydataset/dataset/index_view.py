@@ -259,6 +259,7 @@ def select_sample_ids(
     if not requested:
         return OrderedIndexView(dataset, ())
     positions: dict[str, int] = {}
+    scanned = 0
     lookup = _sample_id_lookup(dataset)
     if lookup is not None:
         lookup_result = lookup(requested)

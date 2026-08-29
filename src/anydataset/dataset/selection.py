@@ -5,7 +5,7 @@ from bisect import bisect_left
 from collections.abc import Sequence
 
 from .universe import DatasetUniverse
-from .view import Selection
+from .view import Selection, _sample_positions
 
 
 class IndexSelection:
@@ -53,19 +53,24 @@ class IndexSelection:
 
         return self._indices
 
-    def rebase(self, universe: DatasetUniverse) -> Selection:
+    def rebase(
+        self,
+        universe: DatasetUniverse,
+        *,
+        allow_scan: bool = False,
+    ) -> Selection:
         if not isinstance(universe, DatasetUniverse):
             raise TypeError("universe must be a DatasetUniverse.")
         if universe is self.universe:
             return self
 
-        target_positions = _sample_positions(universe)
+        target_positions = _sample_positions(universe, allow_scan=allow_scan)
         if len(self.universe) != len(universe):
             raise ValueError("universes do not have one-to-one sample lineage.")
+        source_positions = _sample_positions(self.universe, allow_scan=allow_scan)
         source_ids: set[str] = set()
         selected: list[int] = []
-        for source_index in range(len(self.universe)):
-            sample_id = self.universe.sample_id(source_index)
+        for sample_id, source_index in source_positions.items():
             if sample_id in source_ids:
                 raise ValueError(
                     f"duplicate sample_id {sample_id!r} in source universe."
@@ -99,16 +104,6 @@ def _indices(values: Sequence[int], length: int) -> tuple[int, ...]:
         output.append(value)
         previous = value
     return tuple(output)
-
-
-def _sample_positions(universe: DatasetUniverse) -> dict[str, int]:
-    positions: dict[str, int] = {}
-    for index in range(len(universe)):
-        sample_id = universe.sample_id(index)
-        if sample_id in positions:
-            raise ValueError(f"duplicate sample_id {sample_id!r} in target universe.")
-        positions[sample_id] = index
-    return positions
 
 
 def _position(index: int, length: int) -> int:
