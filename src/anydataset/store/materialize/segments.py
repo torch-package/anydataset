@@ -18,6 +18,7 @@ from collections import OrderedDict
 from collections.abc import Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from threading import Condition, Lock, RLock, Thread, current_thread
 from types import TracebackType
@@ -42,6 +43,7 @@ from ..._io.permissions import (
     use_permissions,
     validate_permissions,
 )
+from ..._io.files import StatFingerprint, stat_fingerprint
 from ...dataset.abc import MapStyleABC
 from ...dataset.universe import SampleIdentity
 from ...permissions import WritePermissions
@@ -69,6 +71,11 @@ CATALOG_FILENAME = "catalog.json"
 SEGMENTS_DIRNAME = "segments"
 PRODUCER_LOCK_FILENAME = ".producer.lock"
 _MAX_OPEN_SEGMENT_STORES = 8
+# Catalogs are append-only and replaced atomically.  Keep only a small number
+# of parsed snapshots so a live reader can refresh by ``stat`` without
+# repeatedly decoding every segment entry, while avoiding unbounded retention
+# when a process opens many materialization roots.
+_MAX_PARSED_CATALOGS = 8
 
 
 @contextmanager
@@ -1548,6 +1555,17 @@ def _open_segmented_dataset(
     )
 
 
+@lru_cache(maxsize=_MAX_PARSED_CATALOGS)
+def _parse_catalog(
+    path: str,
+    fingerprint: StatFingerprint,
+) -> SegmentCatalog:
+    """Decode one immutable catalog snapshot, keyed by its file fingerprint."""
+
+    del fingerprint  # The key is used for invalidation; the parser needs only path.
+    return _catalog_from_dict(read_json(path))
+
+
 def load_catalog(
     root: str | Path,
     *,
@@ -1562,7 +1580,8 @@ def load_catalog(
         if missing_ok:
             return None
         raise FileNotFoundError(path)
-    catalog = _catalog_from_dict(read_json(path))
+    fingerprint = stat_fingerprint(path.stat())
+    catalog = _parse_catalog(str(path), fingerprint)
     mismatches = materialized_identity_mismatches(
         expected_dataset_id=dataset_id,
         observed_dataset_id=catalog.dataset_id,
@@ -1576,7 +1595,16 @@ def load_catalog(
         raise ValueError(
             materialized_identity_error("Materialization catalog", mismatches)
         )
-    return catalog
+    # ``SegmentCatalog`` is frozen but its provenance mapping is intentionally
+    # a regular dictionary for compatibility.  Do not expose the cached object
+    # itself to callers that could mutate that mapping.
+    return SegmentCatalog(
+        catalog.dataset_id,
+        catalog.split,
+        dict(catalog.provenance),
+        catalog.entries,
+        catalog.sealed,
+    )
 
 
 def write_catalog(

@@ -137,6 +137,42 @@ def test_segmented_readers_do_not_eagerly_open_large_catalogs(
         live.close()
 
 
+def test_live_segment_refresh_caches_unchanged_catalog_parse(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    root = tmp_path / "output"
+    _write_catalog(root, 1200)
+    reads = 0
+    original_read_json = segment_module.read_json
+
+    def counted_read_json(path: Path) -> Any:
+        nonlocal reads
+        reads += 1
+        return original_read_json(path)
+
+    monkeypatch.setattr(segment_module, "read_json", counted_read_json)
+    live = open_live_segmented_dataset(
+        root,
+        dataset_id="train",
+        split="train",
+        provenance=_PROVENANCE,
+        schema=_SCHEMA,
+    )
+    try:
+        assert reads == 1
+        for _ in range(5):
+            assert len(live) == 1200
+            assert live.catalog_sealed is False
+        assert reads == 1
+
+        _write_catalog(root, 1201)
+        assert len(live) == 1201
+        assert reads == 2
+    finally:
+        live.close()
+
+
 def test_segment_store_pool_bounds_resources_and_reuses_committed_prefix(
     tmp_path: Path,
     monkeypatch,
