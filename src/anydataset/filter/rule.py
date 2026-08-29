@@ -257,6 +257,13 @@ def _unprepared_anydataset(value: object) -> AnyDataset | None:
 
     if isinstance(value, AnyDataset):
         return value if value._dataset is None else None
+    from ..dataset.index_view import OrderedIndexView
+    from ..dataset.universe import DatasetUniverse
+
+    if isinstance(value, DatasetUniverse):
+        return _unprepared_anydataset(value.dataset)
+    if isinstance(value, OrderedIndexView):
+        return _unprepared_anydataset(value.dataset)
     if isinstance(value, SelectionView):
         return _unprepared_anydataset(value.universe.dataset)
     selected = live_selection(value)

@@ -113,6 +113,9 @@ class _PhysicalRows(AnyDataset):
     def universe_id(self) -> None:
         return None
 
+    def sample_id(self, index: int) -> str:
+        return f"unprepared:{index}"
+
 
 class _CountingAnyDataset(AnyDataset):
     """Physical dataset that records accidental source preparation."""
@@ -1340,6 +1343,17 @@ def test_open_live_rejects_unprepared_anydataset() -> None:
 
     with pytest.raises(RuntimeError, match=r"prepare\(\) first"):
         view.open_live()
+
+    assert dataset.prepare_calls == 0
+
+
+def test_rule_apply_rejects_unprepared_dataset_universe() -> None:
+    dataset = _CountingAnyDataset((0, 1))
+    universe = DatasetUniverse(dataset)
+    rule = FilterRule("unprepared-universe", _rule_factory)
+
+    with pytest.raises(RuntimeError, match=r"prepare\(\) first"):
+        rule.apply(dataset_factory=lambda: universe, device="cpu")
 
     assert dataset.prepare_calls == 0
 
