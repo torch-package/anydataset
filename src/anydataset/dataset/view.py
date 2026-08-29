@@ -26,9 +26,15 @@ from ._identity import IndexIdentity, SampleIdentity, resolve_sample_ids
 from ._selection import selected_index_groups
 from ._shuffle import active_shuffle_prefix, planned_shuffle_length, shuffle_prefix
 from .abc import AnyDataset, DatasetGrowth, LiveMapStyleABC, MapStyleABC
+from ._guards import require_prepared
 
 
 _MAX_LINEAGE_REBASE_SCAN = 4096
+# Computing a fixed selection's exact cardinality or index list can require a
+# membership check for every row in the universe.  Keep that synchronous
+# foreground path bounded; callers that intentionally own the O(N) work can
+# opt in through ``SelectionView(..., allow_scan=True)``.
+_MAX_SELECTION_SCAN = 4096
 
 
 class DatasetUniverse(MapStyleABC):
@@ -192,14 +198,21 @@ class DatasetUniverse(MapStyleABC):
             raise TypeError("universe dataset sealed must be a boolean when provided.")
         return value
 
-    def select(self, selection: Selection) -> SelectionView:
+    def select(
+        self,
+        selection: Selection,
+        *,
+        allow_scan: bool = False,
+    ) -> SelectionView:
         """Create a selected view over this complete universe."""
 
         if not isinstance(selection, Selection):
             raise TypeError("selection must implement the Selection protocol.")
+        if type(allow_scan) is not bool:
+            raise TypeError("allow_scan must be a boolean.")
         if selection.universe is not self:
             raise ValueError("selection must belong to this universe.")
-        return SelectionView(self, (selection,))
+        return SelectionView(self, (selection,), allow_scan=allow_scan)
 
     def _shuffle(
         self,
@@ -660,6 +673,7 @@ class SelectionView(MapStyleABC):
     universe: DatasetUniverse
     selections: tuple[Selection, ...] = ()
     resources: tuple[Any, ...] = field(default=(), repr=False, compare=False)
+    allow_scan: bool = field(default=False, kw_only=True, repr=False, compare=False)
     _resource_state: _SelectionViewState = field(
         default_factory=_SelectionViewState,
         init=False,
@@ -680,6 +694,8 @@ class SelectionView(MapStyleABC):
             raise TypeError("selections must be a tuple.")
         if not isinstance(self.resources, tuple):
             raise TypeError("resources must be a tuple.")
+        if type(self.allow_scan) is not bool:
+            raise TypeError("allow_scan must be a boolean.")
         for selection in self.selections:
             if not isinstance(selection, Selection):
                 raise TypeError("selections must implement the Selection protocol.")
@@ -687,6 +703,7 @@ class SelectionView(MapStyleABC):
                 raise ValueError("every selection must belong to the view universe.")
 
     def contains(self, universe_index: int) -> bool | None:
+        self._require_ready()
         position = _position(universe_index, len(self.universe))
         unknown = False
         for selection in self.selections:
@@ -701,6 +718,7 @@ class SelectionView(MapStyleABC):
     def sealed(self) -> bool:
         """Whether neither the universe nor any selection can append decisions."""
 
+        self._require_ready()
         return _sealed(self.universe.dataset, "selection universe") and all(
             _sealed(selection, "selection") for selection in self.selections
         )
@@ -708,6 +726,7 @@ class SelectionView(MapStyleABC):
     def wait_decision(self, universe_index: int) -> bool:
         """Wait only for unresolved decisions needed by one universe row."""
 
+        self._require_ready()
         position = _position(universe_index, len(self.universe))
         for selection in self.selections:
             selected = selection.contains(position)
@@ -725,12 +744,14 @@ class SelectionView(MapStyleABC):
     def wait_complete(self) -> None:
         """Wait for every live selection while leaving static unknowns unchanged."""
 
+        self._require_ready()
         for selection in self.selections:
             wait = getattr(selection, "wait_complete", None)
             if callable(wait):
                 wait()
 
     def selected_index(self, position: int) -> int:
+        self._require_ready()
         if not self.selections:
             return _position(position, len(self.universe))
         if len(self.selections) == 1:
@@ -752,21 +773,53 @@ class SelectionView(MapStyleABC):
 
     @property
     def indices(self) -> tuple[int, ...]:
+        return self._indices_for()
+
+    def _indices_for(self, *, allow_scan: bool | None = None) -> tuple[int, ...]:
+        """Return exact selected indexes, guarding an implicit full scan."""
+
+        scan_allowed = self._scan_allowed(allow_scan)
+        self._require_ready(allow_scan=scan_allowed)
         if not self.selections:
-            return tuple(range(len(self.universe)))
+            sample_count = len(self.universe)
+            self._require_scan(
+                "SelectionView.indices",
+                sample_count=sample_count,
+                allow_scan=scan_allowed,
+            )
+            return tuple(range(sample_count))
         if len(self.selections) == 1:
             selection = self.selections[0]
-            indexed = getattr(selection, "indices", None)
-            if indexed is not None:
-                if callable(indexed):
-                    indexed = indexed()
-                return tuple(cast(Iterable[int], indexed))
-            return tuple(
-                selection.selected_index(position) for position in range(len(selection))
+            sample_count = len(self.universe)
+            indexed = _materialized_selection_indices(
+                selection,
+                allow_scan=scan_allowed,
+                sample_count=sample_count,
             )
-        indexed_intersection = _indexed_selection_intersection(self.selections)
+            if indexed is not None:
+                return indexed
+            self._require_scan(
+                "SelectionView.indices",
+                sample_count=sample_count,
+                allow_scan=scan_allowed,
+            )
+            # Once a complete scan is explicitly authorized, collect the
+            # membership in one universe pass.  Calling ``selected_index`` for
+            # every logical position can otherwise turn a linear scan into a
+            # quadratic one for forward-only selections.
+            return _selected_indices(selection)
+        indexed_intersection = _indexed_selection_intersection(
+            self.selections,
+            allow_scan=scan_allowed,
+            sample_count=len(self.universe),
+        )
         if indexed_intersection is not None:
             return indexed_intersection
+        self._require_scan(
+            "SelectionView.indices",
+            sample_count=len(self.universe),
+            allow_scan=scan_allowed,
+        )
         self._wait_complete_index()
         self._fill_index(None)
         return tuple(self._index_state.indices)
@@ -775,6 +828,7 @@ class SelectionView(MapStyleABC):
     def resolved_indices(self) -> tuple[int, ...]:
         """Return currently resolved indexes without waiting for live inputs."""
 
+        self._require_ready()
         if not self.selections:
             return tuple(range(len(self.universe)))
         if len(self.selections) == 1:
@@ -790,7 +844,9 @@ class SelectionView(MapStyleABC):
                 return tuple(state.indices)
             return _resolved_selection_indices(selection)
         resolved_intersection = _resolved_indexed_selection_intersection(
-            self.selections
+            self.selections,
+            allow_scan=self._scan_allowed(),
+            sample_count=len(self.universe),
         )
         if resolved_intersection is not None:
             return resolved_intersection
@@ -798,14 +854,31 @@ class SelectionView(MapStyleABC):
         return tuple(self._index_state.indices)
 
     def __len__(self) -> int:
+        self._require_ready()
         if not self.selections:
             return len(self.universe)
         if len(self.selections) == 1:
             selection = self.selections[0]
             if isinstance(selection, IncrementalSelection):
                 return _resolved_selection_length(selection)
+            sample_count = len(self.universe)
+            indexed = _materialized_selection_indices(
+                selection,
+                allow_scan=self._scan_allowed(),
+                sample_count=sample_count,
+            )
+            if indexed is not None:
+                return len(indexed)
+            self._require_scan(
+                "SelectionView.__len__",
+                sample_count=sample_count,
+            )
             return len(selection)
-        indexed_intersection = _indexed_selection_intersection(self.selections)
+        indexed_intersection = _indexed_selection_intersection(
+            self.selections,
+            allow_scan=self._scan_allowed(),
+            sample_count=len(self.universe),
+        )
         if indexed_intersection is not None:
             return len(indexed_intersection)
         if all(
@@ -813,12 +886,22 @@ class SelectionView(MapStyleABC):
             for selection in self.selections
         ):
             resolved_intersection = _resolved_indexed_selection_intersection(
-                self.selections
+                self.selections,
+                allow_scan=self._scan_allowed(),
+                sample_count=len(self.universe),
             )
             if resolved_intersection is not None:
                 return len(resolved_intersection)
+            self._require_scan(
+                "SelectionView.__len__",
+                sample_count=len(self.universe),
+            )
             self._fill_index(None, blocking=False)
             return len(self._index_state.indices)
+        self._require_scan(
+            "SelectionView.__len__",
+            sample_count=len(self.universe),
+        )
         self._wait_complete_index()
         self._fill_index(None)
         return len(self._index_state.indices)
@@ -826,12 +909,15 @@ class SelectionView(MapStyleABC):
     def resolved_length(self) -> int:
         """Return cardinality available without waiting for unresolved decisions."""
 
+        self._require_ready()
         if not self.selections:
             return len(self.universe)
         if len(self.selections) == 1:
             return _resolved_selection_length(self.selections[0])
         resolved_intersection = _resolved_indexed_selection_intersection(
-            self.selections
+            self.selections,
+            allow_scan=self._scan_allowed(),
+            sample_count=len(self.universe),
         )
         if resolved_intersection is not None:
             return len(resolved_intersection)
@@ -853,6 +939,7 @@ class SelectionView(MapStyleABC):
         return self.universe.sample_ids(universe_indexes)
 
     def universe_id(self) -> str | None:
+        self._require_ready()
         return self.universe.universe_id()
 
     def global_index(self, index: int) -> int:
@@ -869,7 +956,9 @@ class SelectionView(MapStyleABC):
         epoch: int,
         num_replicas: int,
         rank: int,
+        allow_scan: bool | None = None,
     ) -> Iterator[Sequence[int]]:
+        self._require_ready(allow_scan=allow_scan)
         prefix = active_shuffle_prefix()
         if not self.selections:
             yield from self.universe._shuffle(
@@ -880,10 +969,12 @@ class SelectionView(MapStyleABC):
                 rank=rank,
             )
             return
-        indices = self.indices
+        indices = self._indices_for(allow_scan=allow_scan)
         source_prefix: int | None = None
         if prefix is not None:
-            logical_count = planned_shuffle_length(len(self))
+            # ``indices`` is already exact, so avoid a second cardinality
+            # query which could take a separate full-scan path.
+            logical_count = planned_shuffle_length(len(indices))
             indices = indices[:logical_count]
             source_prefix = 0 if not indices else max(indices) + 1
         context = nullcontext() if prefix is None else shuffle_prefix(source_prefix)
@@ -898,15 +989,57 @@ class SelectionView(MapStyleABC):
                 rank=rank,
             )
 
-    def select(self, selection: Selection) -> SelectionView:
+    def select(
+        self,
+        selection: Selection,
+        *,
+        allow_scan: bool | None = None,
+    ) -> SelectionView:
         if not isinstance(selection, Selection):
             raise TypeError("selection must implement the Selection protocol.")
         if selection.universe is not self.universe:
             raise ValueError("selection must belong to the view universe.")
+        scan_allowed = self._scan_allowed(allow_scan)
         return SelectionView(
             self.universe,
             self.selections + (selection,),
             self.resources,
+            allow_scan=scan_allowed,
+        )
+
+    def _require_ready(self, *, allow_scan: bool | None = None) -> None:
+        """Ensure read operations do not implicitly prepare a physical source."""
+
+        require_prepared(
+            self,
+            "SelectionView",
+            allow_scan=self._scan_allowed(allow_scan),
+        )
+
+    def _scan_allowed(self, allow_scan: bool | None = None) -> bool:
+        if allow_scan is None:
+            value = getattr(self, "allow_scan", False)
+            if type(value) is not bool:
+                raise TypeError("allow_scan must be a boolean.")
+            return value
+        if type(allow_scan) is not bool:
+            raise TypeError("allow_scan must be a boolean.")
+        return allow_scan
+
+    def _require_scan(
+        self,
+        operation: str,
+        *,
+        sample_count: int,
+        allow_scan: bool | None = None,
+    ) -> None:
+        if self._scan_allowed(allow_scan):
+            return
+        if sample_count <= _MAX_SELECTION_SCAN:
+            return
+        raise RuntimeError(
+            f"{operation} would synchronously scan {sample_count} samples; "
+            "pass allow_scan=True for an explicit full scan."
         )
 
     def _fill_index(
@@ -950,15 +1083,19 @@ class SelectionView(MapStyleABC):
             raise TypeError("universe must be a DatasetUniverse.")
         if type(allow_scan) is not bool:
             raise TypeError("allow_scan must be a boolean.")
+        scan_allowed = allow_scan or self._scan_allowed()
+        self._require_ready(allow_scan=scan_allowed)
+        require_prepared(universe, "SelectionView.rebase", allow_scan=scan_allowed)
         return SelectionView(
             universe,
             tuple(
                 _BorrowedSelection(
-                    rebase_selection(selection, universe, allow_scan=allow_scan)
+                    rebase_selection(selection, universe, allow_scan=scan_allowed)
                 )
                 for selection in self.selections
             ),
             (self,),
+            allow_scan=scan_allowed,
         )
 
     def project(
@@ -973,15 +1110,19 @@ class SelectionView(MapStyleABC):
             raise TypeError("universe must be a DatasetUniverse.")
         if type(allow_scan) is not bool:
             raise TypeError("allow_scan must be a boolean.")
+        scan_allowed = allow_scan or self._scan_allowed()
+        self._require_ready(allow_scan=scan_allowed)
+        require_prepared(universe, "SelectionView.project", allow_scan=scan_allowed)
         return SelectionView(
             universe,
             tuple(
                 _BorrowedSelection(
-                    project_selection(selection, universe, allow_scan=allow_scan)
+                    project_selection(selection, universe, allow_scan=scan_allowed)
                 )
                 for selection in self.selections
             ),
             (self,),
+            allow_scan=scan_allowed,
         )
 
     def project_prefix(
@@ -996,6 +1137,8 @@ class SelectionView(MapStyleABC):
             raise TypeError("universe must be a DatasetUniverse.")
         if type(validate) is not bool:
             raise TypeError("validate must be a boolean.")
+        self._require_ready()
+        require_prepared(universe, "SelectionView.project_prefix", allow_scan=self._scan_allowed())
         return SelectionView(
             universe,
             tuple(
@@ -1005,6 +1148,7 @@ class SelectionView(MapStyleABC):
                 for selection in self.selections
             ),
             (self,),
+            allow_scan=self._scan_allowed(),
         )
 
     def close(self) -> None:
@@ -1950,8 +2094,91 @@ def _selected_length(selection: Selection) -> int:
     return count
 
 
+def _materialized_selection_indices(
+    selection: Selection,
+    *,
+    allow_scan: bool,
+    sample_count: int | None = None,
+) -> tuple[int, ...] | None:
+    """Read indexes only when the selection exposes an already-built index.
+
+    ``indices`` is a legacy duck-typed attribute and may itself perform a
+    complete membership scan (``StaticSelection`` is one example).  The
+    explicit ``resolved_indices`` contract and a completed shared index state
+    are safe on arbitrarily large universes.  For other implementations defer
+    to ``indices`` only for a small universe or an explicit scan opt-in.
+    """
+
+    state = _selection_storage(selection, "_index_state")
+    if isinstance(state, _SelectionIndexState):
+        state.ensure_current_process()
+        with state.lock:
+            if state.complete_waited:
+                return tuple(state.indices)
+
+    # A concrete index selection stores its validated tuple directly.  Reading
+    # that private storage avoids invoking a potentially scanning ``indices``
+    # property on a large universe.  The same fast path is useful for simple
+    # third-party selections that keep an immutable index tuple.
+    stored = _selection_storage(selection, "_indices")
+    if isinstance(stored, tuple) and all(type(index) is int for index in stored):
+        return stored
+
+    if sample_count is None:
+        try:
+            sample_count = len(selection.universe)
+        except (AttributeError, TypeError):
+            sample_count = None
+    if (
+        not allow_scan
+        and sample_count is not None
+        and sample_count > _MAX_SELECTION_SCAN
+    ):
+        # Do not touch either legacy ``indices`` or ``resolved_indices`` on an
+        # unbounded foreground path: either may be implemented as a full scan.
+        return None
+
+    resolved = getattr(selection, "resolved_indices", None)
+    if resolved is not None and not isinstance(
+        selection,
+        (_LiveSelectionView, _AppendOnlyProjectedSelection),
+    ):
+        # A live selection's resolved prefix is not an exact index list.  Keep
+        # its blocking ``indices`` implementation for the exact foreground
+        # API; fixed index selections can safely expose their materialized
+        # ``resolved_indices`` directly.
+        if callable(resolved):
+            resolved = resolved()
+        values = tuple(cast(Iterable[int], resolved))
+        if all(type(index) is int for index in values):
+            return values
+
+    try:
+        indexed = getattr(selection, "indices")
+        if callable(indexed):
+            indexed = indexed()
+        values = tuple(cast(Iterable[int], indexed))
+    except (AttributeError, TypeError, UnknownDecisionError):
+        return None
+    if any(type(index) is not int for index in values):
+        return None
+    return values
+
+
+def _selection_storage(selection: Selection, name: str) -> object | None:
+    """Read private selection storage without invoking forwarding hooks."""
+
+    try:
+        return object.__getattribute__(selection, name)
+    except AttributeError:
+        return None
+
+
 def _indexed_selection_intersection(
     selections: Sequence[Selection],
+    *,
+    allow_scan: bool = False,
+    sample_count: int | None = None,
 ) -> tuple[int, ...] | None:
     """Intersect selections from materialized sorted indexes when available."""
 
@@ -1959,14 +2186,12 @@ def _indexed_selection_intersection(
         return ()
     materialized: list[tuple[int, ...]] = []
     for selection in selections:
-        try:
-            indexes = getattr(selection, "indices")
-            if callable(indexes):
-                indexes = indexes()
-            values = tuple(cast(Iterable[int], indexes))
-        except (AttributeError, TypeError, UnknownDecisionError):
-            return None
-        if any(type(index) is not int for index in values):
+        values = _materialized_selection_indices(
+            selection,
+            allow_scan=allow_scan,
+            sample_count=sample_count,
+        )
+        if values is None:
             return None
         materialized.append(values)
     common = set(materialized[0])
@@ -1977,6 +2202,9 @@ def _indexed_selection_intersection(
 
 def _resolved_indexed_selection_intersection(
     selections: Sequence[Selection],
+    *,
+    allow_scan: bool = False,
+    sample_count: int | None = None,
 ) -> tuple[int, ...] | None:
     """Intersect non-blocking resolved indexes when every input exposes them."""
 
@@ -1984,6 +2212,19 @@ def _resolved_indexed_selection_intersection(
         return ()
     materialized: list[tuple[int, ...]] = []
     for selection in selections:
+        stored = _selection_storage(selection, "_indices")
+        if isinstance(stored, tuple) and all(type(index) is int for index in stored):
+            materialized.append(stored)
+            continue
+        if (
+            not allow_scan
+            and sample_count is not None
+            and sample_count > _MAX_SELECTION_SCAN
+            and not isinstance(selection, (_LiveSelectionView, _AppendOnlyProjectedSelection))
+        ):
+            # ``resolved_indices`` is optional and may itself materialize the
+            # complete universe.  Defer to the caller's bounded fallback.
+            return None
         indexes = getattr(selection, "resolved_indices", None)
         if indexes is None:
             return None

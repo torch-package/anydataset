@@ -17,6 +17,7 @@ from anydataset.dataset.view import (
     SelectionView,
     UnknownDecisionError,
 )
+from anydataset.dataset.selection import IndexSelection
 from anydataset.types import AudioItem, AudioView, Modality, Role, Sample
 
 
@@ -279,6 +280,31 @@ class _IndexedCountingSelection(_CountingSelection):
         return len(self)
 
 
+class _ScanningSelection(_CountingSelection):
+    """Selection whose exact cardinality/index lookup scans its universe."""
+
+    def __init__(
+        self,
+        universe: DatasetUniverse,
+        decisions: Sequence[bool],
+    ) -> None:
+        super().__init__(universe, decisions)
+        self.length_calls = 0
+
+    def __len__(self) -> int:
+        self.length_calls += 1
+        return sum(self.contains(index) for index in range(len(self.universe)))
+
+    def selected_index(self, position: int) -> int:
+        logical = position if position >= 0 else len(self) + position
+        for index in range(len(self.universe)):
+            if self.contains(index):
+                if logical == 0:
+                    return index
+                logical -= 1
+        raise IndexError("selection index out of range")
+
+
 def _value(sample: Sample) -> int:
     return sample[Role.DEFAULT, Modality.AUDIO].views[AudioView.WAVEFORM]
 
@@ -439,6 +465,108 @@ def test_selection_view_intersects_ordered_static_selections() -> None:
     second = _shuffled(view, 1)
     assert set(first).isdisjoint(second)
     assert set(first) | set(second) == {0, 1}
+
+
+def test_large_selection_view_rejects_implicit_full_scans() -> None:
+    count = 4097
+    universe = DatasetUniverse(
+        _Dataset(
+            tuple(range(count)),
+            tuple(f"sample-{index}" for index in range(count)),
+        )
+    )
+    selection = _ScanningSelection(
+        universe,
+        tuple(index % 2 == 0 for index in range(count)),
+    )
+    view = SelectionView(universe, (selection,))
+
+    with pytest.raises(RuntimeError, match="allow_scan=True"):
+        len(view)
+    with pytest.raises(RuntimeError, match="allow_scan=True"):
+        _ = view.indices
+    with pytest.raises(RuntimeError, match="allow_scan=True"):
+        next(
+            view._shuffle(
+                shuffle=True,
+                seed=0,
+                epoch=0,
+                num_replicas=1,
+                rank=0,
+            )
+        )
+
+    # The guard must fire before asking a potentially scanning selection for
+    # either its length or one of its selected indexes.
+    assert selection.length_calls == 0
+    assert selection.contains_calls == 0
+
+
+def test_large_intersection_rejects_implicit_full_scans() -> None:
+    count = 4097
+    universe = DatasetUniverse(
+        _Dataset(
+            tuple(range(count)),
+            tuple(f"sample-{index}" for index in range(count)),
+        )
+    )
+    first = _ScanningSelection(universe, tuple(True for _ in range(count)))
+    second = _ScanningSelection(universe, tuple(True for _ in range(count)))
+    view = SelectionView(universe, (first, second))
+
+    with pytest.raises(RuntimeError, match="allow_scan=True"):
+        len(view)
+    with pytest.raises(RuntimeError, match="allow_scan=True"):
+        _ = view.indices
+
+    assert first.length_calls == 0
+    assert first.contains_calls == 0
+    assert second.length_calls == 0
+    assert second.contains_calls == 0
+
+
+def test_selection_view_allow_scan_enables_large_exact_operations() -> None:
+    count = 4097
+    universe = DatasetUniverse(
+        _Dataset(
+            tuple(range(count)),
+            tuple(f"sample-{index}" for index in range(count)),
+        )
+    )
+    selection = _ScanningSelection(
+        universe,
+        tuple(index % 2 == 0 for index in range(count)),
+    )
+    view = SelectionView(universe, (selection,), allow_scan=True)
+
+    assert len(view) == (count + 1) // 2
+    assert view.indices == tuple(range(0, count, 2))
+    groups = tuple(
+        tuple(group)
+        for group in view._shuffle(
+            shuffle=False,
+            seed=0,
+            epoch=0,
+            num_replicas=1,
+            rank=0,
+        )
+    )
+    assert groups[0] == (0,)
+
+
+def test_large_index_selection_view_uses_materialized_indexes_without_scan() -> None:
+    count = 100_000
+    universe = DatasetUniverse(
+        _Dataset(
+            tuple(range(count)),
+            tuple(f"sample-{index}" for index in range(count)),
+        )
+    )
+    selection = IndexSelection(universe, (1, count - 1))
+    view = SelectionView(universe, (selection,))
+
+    assert len(view) == 2
+    assert view.indices == (1, count - 1)
 
 
 def test_unknown_decision_is_not_rejection() -> None:
