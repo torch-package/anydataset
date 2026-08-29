@@ -120,11 +120,11 @@ def test_patch_item_metadata_applies_explicit_permissions(
         stat.S_IMODE((store / ".metadata-patch.lock").stat().st_mode)
         == permissions.file
     )
-    _assert_tree_modes(
-        tmp_path / "anydataset-home" / "cache",
-        cache_permissions,
-        umask=0o027,
-    )
+    # Metadata patching opens a lightweight reader to obtain the row count.
+    # The default reader deliberately skips the persistent sample-index
+    # validation pass, so passing cache permissions must not reintroduce a
+    # full-manifest scan or create a validation cache as a side effect.
+    assert not (tmp_path / "anydataset-home" / "cache").exists()
 
 
 def test_patch_item_metadata_rejects_invalid_permissions_before_io(
