@@ -56,6 +56,11 @@ class PayloadGroup:
 
 PayloadGroups = tuple[tuple[PayloadGroup, ...], ...]
 
+# Sequential readers need payload-local groups for batching, but must not wait
+# for the persisted sidecar (which is a whole-dataset JSON document).  Bound
+# each emitted group so a single oversized shard cannot delay the first batch.
+_SEQUENTIAL_GROUP_SAMPLE_CHUNK = 4096
+
 
 class PayloadGroupCache:
     def __init__(self) -> None:
@@ -321,6 +326,110 @@ def prefix_payload_groups(
     if not _covers_dense_indexes(result, sample_count):
         raise ValueError("payload groups do not cover the requested sample prefix.")
     return result
+
+
+def iter_sequential_payload_groups(
+    root: Path,
+    samples: SampleManifestSequence,
+    views: StoreViews,
+    sample_count: int,
+    *,
+    max_group_samples: int = _SEQUENTIAL_GROUP_SAMPLE_CHUNK,
+) -> Iterator[range]:
+    """Yield payload-local groups without loading the payload sidecar.
+
+    The manifests are consumed in lockstep and only the requested dense
+    prefix is inspected.  This keeps the first group bounded even when a
+    producer used one very large payload shard.  Groups are split only within
+    one payload key, so batching retains the usual shard-locality guarantee.
+    """
+
+    if isinstance(sample_count, bool) or not isinstance(sample_count, int):
+        raise TypeError("sample_count must be an integer.")
+    if sample_count < 0:
+        raise ValueError("sample_count must be non-negative.")
+    if (
+        isinstance(max_group_samples, bool)
+        or not isinstance(max_group_samples, int)
+        or max_group_samples <= 0
+    ):
+        raise ValueError("max_group_samples must be a positive integer.")
+    if sample_count == 0:
+        return
+
+    selected = tuple(views)
+    if not selected:
+        raise ValueError("StoreDataset shuffle requires at least one store view.")
+
+    # Keep view iterators lazy.  Initializing each iterator reads at most one
+    # bounded Parquet batch; no sidecar or complete manifest is materialized.
+    cache = getattr(views, "_manifest_cache", None)
+    iterators: dict[ViewRef, Iterator[ViewManifestEntry]] = {
+        view: iter(read_view_manifest(root, view, cache=cache)) for view in selected
+    }
+    current: dict[ViewRef, ViewManifestEntry | None] = {
+        view: next(iterator, None) for view, iterator in iterators.items()
+    }
+    pending_advance: set[ViewRef] = set()
+
+    previous_key: PayloadKey | None = None
+    group_start = 0
+    group_count = 0
+    sample_iterator = iter(samples)
+    for expected_index in range(sample_count):
+        # Defer one-item lookahead until the next requested sample.  This
+        # keeps ``next(groups)`` from reading past a bounded first group.
+        for view in pending_advance:
+            current[view] = next(iterators[view], None)
+        pending_advance.clear()
+        sample = next(sample_iterator, None)
+        if sample is None:
+            raise ValueError(
+                "Sample manifest ended before the requested sample prefix."
+            )
+        if sample.sample_index != expected_index:
+            raise ValueError("Sample manifest indexes must be dense and increasing.")
+        refs = frozenset(ref for ref, _meta in sample.items)
+        key: list[tuple[ViewRef, str]] = []
+        for view in selected:
+            entry = current[view]
+            if view[:2] not in refs:
+                if entry is not None and entry.sample_index <= expected_index:
+                    raise ValueError(
+                        f"Store view {view_path(view)} has unexpected sample_index "
+                        f"{entry.sample_index}."
+                    )
+                continue
+            if entry is None or entry.sample_index != expected_index:
+                raise ValueError(
+                    f"Store view {view_path(view)} is missing sample_index "
+                    f"{expected_index}."
+                )
+            validate_entry_ref((entry.role, entry.modality, entry.view), view)
+            key.append((view, entry.shard))
+            pending_advance.add(view)
+        if not key:
+            raise ValueError(
+                f"Store sample_index {expected_index} has no payload shard."
+            )
+        payload_key = tuple(key)
+
+        if (
+            previous_key is not None
+            and payload_key != previous_key
+            or group_count >= max_group_samples
+        ):
+            yield range(group_start, expected_index)
+            group_start = expected_index
+            group_count = 0
+        if previous_key is None or payload_key != previous_key:
+            group_start = expected_index
+            group_count = 0
+        previous_key = payload_key
+        group_count += 1
+
+    if group_count:
+        yield range(group_start, group_start + group_count)
 
 
 def ordered_payload_groups(groups: PayloadGroups) -> Iterator[range]:

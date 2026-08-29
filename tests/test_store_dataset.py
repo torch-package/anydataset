@@ -1640,6 +1640,75 @@ class StoreSourceTest(unittest.TestCase):
 
         self.assertLessEqual(calls, 4_097)
 
+    def test_store_sequential_plan_skips_payload_group_sidecar(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            output = Path(tmpdir) / "dataset"
+            DatasetWriter(output, dataset_id="toy-audio").write(
+                [_audio_sample(waveform=torch.tensor([[1.0]]))]
+            )
+            dataset = read_store_dataset(output)
+
+            with mock.patch.object(
+                store_reader,
+                "payload_groups",
+                side_effect=AssertionError("sequential plan read payload groups"),
+            ):
+                groups = list(
+                    dataset._shuffle(
+                        shuffle=False,
+                        seed=0,
+                        epoch=0,
+                        num_replicas=1,
+                        rank=0,
+                    )
+                )
+
+            self.assertEqual([list(group) for group in groups], [[0]])
+            dataset.close()
+
+    def test_store_sequential_plan_bounds_one_large_payload_shard(self):
+        view = (Role.DEFAULT, Modality.AUDIO, AudioView.WAVEFORM)
+        sample_count = 20_000
+        reads = 0
+
+        class _Samples:
+            def __iter__(self):
+                for index in range(sample_count):
+                    yield SampleManifestEntry(
+                        sample_id=str(index),
+                        sample_index=index,
+                        items=(((Role.DEFAULT, Modality.AUDIO), {}),),
+                    )
+
+        def _view_entries(*_args, **_kwargs):
+            nonlocal reads
+            for index in range(sample_count):
+                reads += 1
+                yield payload_groups_module.ViewManifestEntry(
+                    role=Role.DEFAULT,
+                    modality=Modality.AUDIO,
+                    view=AudioView.WAVEFORM,
+                    sample_index=index,
+                    shard="one-shard",
+                    key=str(index),
+                )
+
+        with mock.patch.object(
+            payload_groups_module,
+            "read_view_manifest",
+            side_effect=_view_entries,
+        ):
+            groups = payload_groups_module.iter_sequential_payload_groups(
+                Path("unused"),
+                _Samples(),
+                (view,),
+                sample_count,
+            )
+            first = next(groups)
+
+        self.assertEqual(len(first), 4096)
+        self.assertLessEqual(reads, 4097)
+
     def test_store_shuffle_prefix_reuses_full_manifest_and_payload_cache(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             output = Path(tmpdir) / "dataset"

@@ -45,7 +45,7 @@ from .manifest.io import (
 )
 from .payload.groups import (
     PayloadGroupCache,
-    ordered_payload_groups,
+    iter_sequential_payload_groups,
     payload_groups,
     prefix_payload_groups,
 )
@@ -285,25 +285,33 @@ class StoreDataset(MapStyleABC):
         with self._reader_lock_for_current_process():
             self._ensure_open()
             sample_count = planned_shuffle_length(len(self.samples))
-            groups = payload_groups(
-                self.root,
-                self.samples,
-                self.views,
-                self._payload_group_cache,
-            )
-            if sample_count != len(self.samples):
-                groups = prefix_payload_groups(groups, sample_count)
-            # Keep the payload-group plan lazy.  Expanding every arithmetic
-            # progression (or every ordered range) into a tuple here makes a
-            # first shuffled batch wait for an O(N) Python allocation even
-            # though the persisted sidecar already provides a streaming
-            # locality plan.  ``groups`` is immutable and retained by the
-            # generator after the reader lock is released.
-            indexes: Iterator[Sequence[int]] = (
-                (group.indexes() for bucket in groups for group in bucket)
-                if shuffle
-                else ordered_payload_groups(groups)
-            )
+            if not shuffle:
+                # Derive shard-local groups incrementally from the manifests.
+                # Reading the persisted sidecar here would parse a whole JSON
+                # document before the first batch; returning one giant range
+                # would make batching cross payload shards.
+                indexes = iter_sequential_payload_groups(
+                    self.root,
+                    self.samples,
+                    self.views,
+                    sample_count,
+                )
+            else:
+                groups = payload_groups(
+                    self.root,
+                    self.samples,
+                    self.views,
+                    self._payload_group_cache,
+                )
+                if sample_count != len(self.samples):
+                    groups = prefix_payload_groups(groups, sample_count)
+                # Keep the payload-group plan lazy. Expanding every arithmetic
+                # progression into a tuple here makes a first shuffled batch
+                # wait for an O(N) Python allocation even though the persisted
+                # sidecar already provides a streaming locality plan.
+                indexes = (
+                    group.indexes() for bucket in groups for group in bucket
+                )
         yield from shuffle_index_groups(
             indexes,
             shuffle=shuffle,
