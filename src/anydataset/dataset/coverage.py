@@ -13,10 +13,89 @@ from dataclasses import dataclass
 from threading import Condition
 from typing import Any, Literal
 
+from .._runtime.resume import CompactIndexes
 from .._validation import non_negative_int
 
 _MISSING = object()
 _AttemptStatus = Literal["running", "completed", "failed"]
+
+
+class _CompletedIndexes:
+    """Membership/count view over durable completion indexes.
+
+    Resume readers commonly provide :class:`CompactIndexes`, which already
+    stores sorted indexes in a packed array.  Expanding that sequence into a
+    Python ``set`` duplicates every index before the first claim can be made.
+    Keep the packed sequence as the immutable base and retain only indexes
+    completed during this coordinator's lifetime in a small side set.  Generic
+    iterables retain the historical set-backed behavior and validation.
+    """
+
+    __slots__ = ("_compact", "_count", "_values")
+
+    def __init__(self, expected: int, completed: Iterable[int]) -> None:
+        self._compact: CompactIndexes | None = None
+        self._values: set[int]
+        if isinstance(completed, CompactIndexes):
+            # CompactIndexes is produced by the resume compaction helpers and
+            # carries its own sorted, integer representation.  Validate the
+            # cheap shape/boundary facts here without rebuilding a Python set.
+            # The expected count is part of the packed index contract; accepting
+            # a sequence for another universe could otherwise mark coverage
+            # complete based on an unrelated snapshot.
+            if completed.expected != expected:
+                raise ValueError(
+                    "Completed indexes expected sample count does not match."
+                )
+            count = len(completed)
+            if count > expected:
+                raise ValueError(
+                    "Completed indexes contain more entries than the expected "
+                    "sample count."
+                )
+            if count:
+                first = completed[0]
+                last = completed[count - 1]
+                self._validate_index(first, expected)
+                self._validate_index(last, expected)
+                if first > last:
+                    raise ValueError(
+                        "Completed indexes must be sorted in ascending order."
+                    )
+            self._compact = completed
+            self._values = set()
+            self._count = count
+            return
+
+        values = set(completed)
+        for index in values:
+            self._validate_index(index, expected)
+        self._values = values
+        self._count = len(values)
+
+    def __contains__(self, index: object) -> bool:
+        if index in self._values:
+            return True
+        compact = self._compact
+        return compact is not None and index in compact
+
+    def __len__(self) -> int:
+        return self._count
+
+    def add(self, index: int) -> None:
+        if index in self:
+            return
+        self._values.add(index)
+        self._count += 1
+
+    @staticmethod
+    def _validate_index(index: object, expected: int) -> None:
+        if not isinstance(index, int) or isinstance(index, bool):
+            raise TypeError("coverage index must be an integer.")
+        if index < 0 or index >= expected:
+            raise IndexError(
+                f"coverage index {index} is outside [0, {expected})."
+            )
 
 
 class CoverageAbortedError(RuntimeError):
@@ -109,10 +188,7 @@ class CoverageCoordinator:
         completed: Iterable[int] = (),
     ) -> None:
         self.expected = non_negative_int("expected", expected)
-        completed_indexes = set(completed)
-        for index in completed_indexes:
-            self._validate_index(index)
-        self._completed = completed_indexes
+        self._completed = _CompletedIndexes(self.expected, completed)
         self._condition = Condition()
         self._inflight: dict[int, _Attempt] = {}
         self._available: dict[int, _Attempt] = {}
@@ -337,10 +413,7 @@ class CoverageCoordinator:
             raise self._error
 
     def _validate_index(self, index: int) -> None:
-        if not isinstance(index, int) or isinstance(index, bool):
-            raise TypeError("coverage index must be an integer.")
-        if index < 0 or index >= self.expected:
-            raise IndexError(f"coverage index {index} is outside [0, {self.expected}).")
+        _CompletedIndexes._validate_index(index, self.expected)
 
     @staticmethod
     def _validate_require_value(require_value: bool) -> None:

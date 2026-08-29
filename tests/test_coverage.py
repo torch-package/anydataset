@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from array import array
 import threading
 import unittest
 
@@ -7,9 +8,53 @@ from anydataset.dataset.coverage import (
     CoverageAbortedError,
     CoverageCoordinator,
 )
+from anydataset._runtime.resume import CompactIndexes
 
 
 class CoverageCoordinatorTest(unittest.TestCase):
+    def test_compact_completed_indexes_remain_packed(self):
+        expected = 100_000
+        packed = CompactIndexes(expected, array("q", range(expected)))
+
+        coordinator = CoverageCoordinator(expected, completed=packed)
+
+        self.assertTrue(coordinator.complete)
+        self.assertEqual(coordinator.completed_count, expected)
+        self.assertIs(coordinator._completed._compact, packed)
+        self.assertEqual(coordinator._completed._values, set())
+        self.assertFalse(coordinator.claim(expected - 1).owner)
+
+    def test_compact_completion_keeps_only_new_delta_in_set(self):
+        packed = CompactIndexes(3, array("q", (0, 2)))
+        coordinator = CoverageCoordinator(3, completed=packed)
+
+        lease = coordinator.claim(1)
+        self.assertTrue(lease.owner)
+        lease.complete(None)
+
+        self.assertTrue(coordinator.complete)
+        self.assertEqual(coordinator._completed._values, {1})
+        self.assertIs(coordinator._completed._compact, packed)
+
+    def test_compact_completion_validates_universe_shape_without_expanding(self):
+        with self.assertRaisesRegex(ValueError, "expected sample count"):
+            CoverageCoordinator(
+                3,
+                completed=CompactIndexes(4, array("q", (0, 1))),
+            )
+
+        with self.assertRaisesRegex(ValueError, "more entries"):
+            CoverageCoordinator(
+                2,
+                completed=CompactIndexes(2, array("q", (0, 1, 2))),
+            )
+
+        with self.assertRaisesRegex(ValueError, "sorted"):
+            CoverageCoordinator(
+                3,
+                completed=CompactIndexes(3, array("q", (2, 1))),
+            )
+
     def test_initial_completion_and_validation(self):
         coordinator = CoverageCoordinator(3, completed=(0, 2))
 
