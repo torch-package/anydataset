@@ -7,6 +7,7 @@ import pytest
 from torch.utils.data import Dataset
 
 from anydataset.dataset import (
+    AnyDataset,
     DatasetUniverse,
     MapStyleABC,
     MissingSampleIdsError,
@@ -14,7 +15,7 @@ from anydataset.dataset import (
     select_sample_ids,
 )
 from anydataset.dataset.index_view import SampleIdLookupUnavailableError
-from anydataset.types import AudioItem, AudioView, Modality, Role, Sample
+from anydataset.types import AudioItem, AudioView, Modality, Role, Sample, Source, Spec
 
 
 class _Dataset(MapStyleABC):
@@ -43,6 +44,7 @@ class _Dataset(MapStyleABC):
     def universe_id(self) -> str:
         return "ordered-index-test-v1"
 
+
     def _shuffle(
         self,
         *,
@@ -57,6 +59,20 @@ class _Dataset(MapStyleABC):
             raise AssertionError("view must request the complete base ordering")
         groups = ((2, 3), (0, 1), (4,)) if shuffle else ((0, 1), (2, 3), (4,))
         yield from groups
+
+
+class _UnpreparedIdentityDataset(AnyDataset):
+    def __init__(self) -> None:
+        super().__init__(Spec(Source.HF, "example/unprepared", split="train"))
+        self.prepare_calls = 0
+
+    def prepare(self) -> list[object]:
+        self.prepare_calls += 1
+        self._dataset = [object()] * 3
+        return self._dataset
+
+    def sample_id(self, index: int) -> str:
+        return f"sample-{index}"
 
 
 class _LiveDataset(MapStyleABC):
@@ -317,6 +333,24 @@ def test_select_sample_ids_requires_explicit_opt_in_for_full_fallback_scan() -> 
     )
 
     assert selected.indices == (99_999,)
+
+
+def test_select_sample_ids_rejects_unprepared_physical_dataset() -> None:
+    source = _UnpreparedIdentityDataset()
+
+    with pytest.raises(RuntimeError, match=r"prepare\(\) first"):
+        select_sample_ids(source, ("sample-1",))
+
+    assert source.prepare_calls == 0
+
+
+def test_empty_sample_id_selection_does_not_prepare_physical_dataset() -> None:
+    source = _UnpreparedIdentityDataset()
+
+    selected = select_sample_ids(source, ())
+
+    assert selected.indices == ()
+    assert source.prepare_calls == 0
 
 
 def test_select_sample_ids_rejects_duplicate_requests_before_scanning() -> None:

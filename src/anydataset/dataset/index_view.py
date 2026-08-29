@@ -12,7 +12,7 @@ from ..types.item import Sample
 from ._identity import SampleIdentity, resolve_sample_ids
 from ._selection import selected_index_groups
 from ._shuffle import active_shuffle_prefix, planned_shuffle_length, shuffle_prefix
-from .abc import MapStyleABC
+from .abc import AnyDataset, MapStyleABC
 
 
 # A forward ``sample_id`` implementation cannot answer an arbitrary ID query
@@ -47,8 +47,15 @@ class OrderedIndexView(MapStyleABC):
     def __init__(self, dataset: Dataset[Sample], indices: Sequence[int]) -> None:
         if not isinstance(dataset, Dataset) or not isinstance(dataset, Sized):
             raise TypeError("dataset must be a map-style torch Dataset.")
+        if isinstance(indices, (str, bytes, bytearray)) or not isinstance(
+            indices,
+            Sequence,
+        ):
+            raise TypeError("indices must be a sequence of integers.")
         self._dataset = dataset
-        self._indices = _indices(indices, len(dataset))
+        # An empty projection is valid for every sized dataset. Avoid probing
+        # ``len(dataset)`` so an unprepared physical source stays lazy.
+        self._indices = () if not indices else _indices(indices, len(dataset))
         self._closed = False
 
     @property
@@ -258,6 +265,14 @@ def select_sample_ids(
     )
     if not requested:
         return OrderedIndexView(dataset, ())
+    if not allow_scan:
+        unprepared = _unprepared_anydataset(dataset)
+        if unprepared is not None:
+            raise RuntimeError(
+                "select_sample_ids() requires a prepared AnyDataset by default; "
+                "call prepare() first or pass allow_scan=True for an explicit "
+                "source preparation."
+            )
     positions: dict[str, int] = {}
     scanned = 0
     lookup = _sample_id_lookup(dataset)
@@ -330,6 +345,31 @@ def _validate_sample_id_dataset(dataset: object) -> None:
         raise TypeError("dataset must be a sized map-style torch Dataset.")
     if not isinstance(dataset, SampleIdentity):
         raise TypeError("dataset must provide sample_id().")
+
+
+def _unprepared_anydataset(value: object) -> AnyDataset | None:
+    """Find an unprepared physical dataset without touching its ``dataset`` property."""
+
+    from .universe import DatasetUniverse
+    from .view import SelectionView, _LiveSelectionView
+
+    current = value
+    seen: set[int] = set()
+    while id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, AnyDataset):
+            return current if current._dataset is None else None
+        if isinstance(current, DatasetUniverse):
+            current = current.dataset
+            continue
+        if isinstance(current, SelectionView):
+            current = current.universe.dataset
+            continue
+        if isinstance(current, _LiveSelectionView):
+            current = current.universe.dataset
+            continue
+        return None
+    return None
 
 
 def _requested_sample_ids(sample_ids: Sequence[str]) -> tuple[str, ...]:
