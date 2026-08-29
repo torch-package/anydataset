@@ -305,6 +305,20 @@ class _ScanningSelection(_CountingSelection):
         raise IndexError("selection index out of range")
 
 
+class _UnsealedMappedSelection(_CountingSelection):
+    """Finite ID-mapped selection with permanently absent target rows."""
+
+    @property
+    def sealed(self) -> bool:
+        return False
+
+    def wait_decision(self, universe_index: int) -> bool:
+        return self.contains(universe_index)
+
+    def wait_complete(self) -> None:
+        raise AssertionError("fixed mapped selections must not wait globally")
+
+
 def _value(sample: Sample) -> int:
     return sample[Role.DEFAULT, Modality.AUDIO].views[AudioView.WAVEFORM]
 
@@ -465,6 +479,15 @@ def test_selection_view_intersects_ordered_static_selections() -> None:
     second = _shuffled(view, 1)
     assert set(first).isdisjoint(second)
     assert set(first) | set(second) == {0, 1}
+
+
+def test_multi_selection_does_not_wait_forever_for_absent_mapped_ids() -> None:
+    universe = DatasetUniverse(_Dataset((10, 20, 30), ("a", "b", "c")))
+    mapped = _UnsealedMappedSelection(universe, (True, False, True))
+    other = IndexSelection(universe, (0, 2))
+    view = SelectionView(universe, (mapped, other))
+
+    assert view.indices == (0, 2)
 
 
 def test_large_selection_view_rejects_implicit_full_scans() -> None:

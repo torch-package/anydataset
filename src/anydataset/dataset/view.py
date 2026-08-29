@@ -1079,7 +1079,21 @@ class SelectionView(MapStyleABC):
         with state.lock:
             if state.complete_waited:
                 return
-            self.wait_complete()
+            # A fixed ID-mapped selection can have target rows that are
+            # permanently absent from the published source.  Such a selection
+            # intentionally remains ``sealed=False`` so it can distinguish
+            # unresolved future rows from absent IDs, but waiting for its
+            # global completion would never return.  Let the bounded index
+            # fill resolve each row through ``wait_decision`` instead.  Inputs
+            # without a per-row waiter retain the historical bulk wait path.
+            for selection in self.selections:
+                wait_decision = getattr(selection, "wait_decision", None)
+                sealed = getattr(selection, "sealed", None)
+                if sealed is False and callable(wait_decision):
+                    continue
+                wait_complete = getattr(selection, "wait_complete", None)
+                if callable(wait_complete):
+                    wait_complete()
             state.complete_waited = True
 
     def rebase(
