@@ -3,6 +3,7 @@ from __future__ import annotations
 import pytest
 
 from anydataset.dataset import AnyDataset, DatasetUniverse, IndexSelection, SelectionView
+from anydataset.dataset.view import DecisionSet, project_selection, rebase_selection
 from anydataset.types import Modality, Role, Source, Spec, TextItem, TextView
 
 
@@ -57,3 +58,68 @@ def test_prepared_selection_view_keeps_default_reads_available() -> None:
 
     assert len(view) == 1
     assert view.indices == (1,)
+
+
+def test_decision_set_guards_cold_constructor_and_propagates_allow_scan() -> None:
+    source = _UnpreparedDataset(count=3)
+    universe = DatasetUniverse(source)
+
+    with pytest.raises(RuntimeError, match=r"prepare\(\) first"):
+        DecisionSet(universe, (True, False, True))
+    assert source.prepare_calls == 0
+
+    selected = DecisionSet(
+        universe,
+        (True, False, True),
+        allow_scan=True,
+    ).select(True)
+    assert source.prepare_calls == 1
+    assert selected.allow_scan is True
+    assert selected.contains(0) is True
+    assert selected.indices == (0, 2)
+
+
+def test_decision_set_reads_and_lineage_helpers_fail_before_cold_prepare() -> None:
+    source = _UnpreparedDataset(count=2)
+    source.prepare()
+    universe = DatasetUniverse(source)
+    decisions = DecisionSet(universe, (True, False))
+
+    # Simulate a worker-reopened/cold source after the immutable decision set
+    # was constructed.  Reads must not silently re-prepare it.
+    source._dataset = None
+    with pytest.raises(RuntimeError, match=r"prepare\(\) first"):
+        decisions.decision(0)
+    assert source.prepare_calls == 1
+    with pytest.raises(RuntimeError, match=r"prepare\(\) first"):
+        decisions.select(True).contains(0)
+    with pytest.raises(RuntimeError, match=r"prepare\(\) first"):
+        len(decisions.select(True))
+
+    assert decisions.decision(0, allow_scan=True) is True
+    assert source.prepare_calls == 2
+
+    target_source = _UnpreparedDataset(count=2)
+    target = DatasetUniverse(target_source)
+    selection = IndexSelection(universe, ())
+    with pytest.raises(RuntimeError, match=r"prepare\(\) first"):
+        rebase_selection(selection, target)
+    assert source.prepare_calls == 2
+    assert target_source.prepare_calls == 0
+    with pytest.raises(RuntimeError, match=r"prepare\(\) first"):
+        project_selection(selection, target)
+    assert target_source.prepare_calls == 0
+
+    # Both lineage helpers retain the historical eager path only when the
+    # caller explicitly authorizes source preparation.
+    source_for_rebase = _UnpreparedDataset(count=2)
+    target_for_rebase = _UnpreparedDataset(count=2)
+    source_universe = DatasetUniverse(source_for_rebase)
+    target_universe = DatasetUniverse(target_for_rebase)
+    empty = IndexSelection(source_universe, ())
+    rebased = rebase_selection(empty, target_universe, allow_scan=True)
+    projected = project_selection(empty, target_universe, allow_scan=True)
+    assert len(rebased) == 0
+    assert len(projected) == 0
+    assert source_for_rebase.prepare_calls == 1
+    assert target_for_rebase.prepare_calls == 1

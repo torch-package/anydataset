@@ -357,19 +357,55 @@ class DecisionSet:
 
     universe: DatasetUniverse
     decisions: tuple[Hashable | None, ...]
+    # Length/identity validation on a cold physical source can synchronously
+    # prepare the complete dataset.  Keep that historical eager behavior
+    # available only through an explicit opt-in; the default path fails fast
+    # before touching ``DatasetUniverse.__len__``.
+    allow_scan: bool = field(default=False, kw_only=True, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if not isinstance(self.universe, DatasetUniverse):
             raise TypeError("universe must be a DatasetUniverse.")
         if not isinstance(self.decisions, tuple):
             raise TypeError("decisions must be a tuple.")
-        if len(self.decisions) != len(self.universe):
+        if type(self.allow_scan) is not bool:
+            raise TypeError("allow_scan must be a boolean.")
+        # ``require_prepared`` traverses private wrapper storage and therefore
+        # cannot trigger source preparation unless ``allow_scan`` explicitly
+        # authorizes it.  This check must precede every universe length read.
+        require_prepared(
+            self.universe,
+            "DecisionSet",
+            allow_scan=self.allow_scan,
+        )
+        universe_length = len(self.universe)
+        if len(self.decisions) != universe_length:
             raise ValueError("decisions must contain one entry per universe sample.")
         for index, decision in enumerate(self.decisions):
             if decision is not None and not isinstance(decision, Hashable):
                 raise TypeError(f"decisions[{index}] must be hashable or None.")
 
-    def decision(self, universe_index: int) -> Hashable | None:
+    def _scan_allowed(self, allow_scan: bool | None = None) -> bool:
+        if allow_scan is None:
+            value = getattr(self, "allow_scan", False)
+        else:
+            value = allow_scan
+        if type(value) is not bool:
+            raise TypeError("allow_scan must be a boolean.")
+        return value
+
+    def decision(
+        self,
+        universe_index: int,
+        *,
+        allow_scan: bool | None = None,
+    ) -> Hashable | None:
+        scan_allowed = self._scan_allowed(allow_scan)
+        require_prepared(
+            self.universe,
+            "DecisionSet.decision",
+            allow_scan=scan_allowed,
+        )
         return self.decisions[_position(universe_index, len(self.universe))]
 
     @property
@@ -378,8 +414,13 @@ class DecisionSet:
             index for index, decision in enumerate(self.decisions) if decision is None
         )
 
-    def select(self, *labels: Hashable) -> StaticSelection:
-        return StaticSelection(self, frozenset(labels))
+    def select(
+        self,
+        *labels: Hashable,
+        allow_scan: bool | None = None,
+    ) -> StaticSelection:
+        scan_allowed = self._scan_allowed(allow_scan)
+        return StaticSelection(self, frozenset(labels), allow_scan=scan_allowed)
 
     def rebase(
         self,
@@ -387,11 +428,31 @@ class DecisionSet:
         *,
         allow_scan: bool = False,
     ) -> DecisionSet:
+        if type(allow_scan) is not bool:
+            raise TypeError("allow_scan must be a boolean.")
         if universe is self.universe:
             return self
-        target_positions = _sample_positions(universe, allow_scan=allow_scan)
-        if not allow_scan and len(self.universe) > _MAX_LINEAGE_REBASE_SCAN:
-            source_positions = _indexed_sample_positions(self.universe)
+        scan_allowed = allow_scan or self._scan_allowed()
+        # Guard both sides before the first length/index probe.  In
+        # particular, ``_sample_positions`` must not inspect
+        # ``universe.dataset`` while the source is still cold.
+        require_prepared(
+            self.universe,
+            "DecisionSet.rebase",
+            allow_scan=scan_allowed,
+        )
+        require_prepared(
+            universe,
+            "DecisionSet.rebase",
+            allow_scan=scan_allowed,
+        )
+        target_positions = _sample_positions(universe, allow_scan=scan_allowed)
+        source_length = len(self.universe)
+        if not scan_allowed and source_length > _MAX_LINEAGE_REBASE_SCAN:
+            source_positions = _indexed_sample_positions(
+                self.universe,
+                allow_scan=scan_allowed,
+            )
             if source_positions is None:
                 raise RuntimeError(
                     "rebasing a large decision set requires a sample-id index; "
@@ -399,7 +460,10 @@ class DecisionSet:
                 )
         rebased: list[Hashable | None] = [None] * len(universe)
         seen: set[int] = set()
-        source_positions = _indexed_sample_positions(self.universe)
+        source_positions = _indexed_sample_positions(
+            self.universe,
+            allow_scan=scan_allowed,
+        )
         source_ids = (
             tuple(sorted(source_positions.items(), key=lambda item: item[1]))
             if source_positions is not None
@@ -420,7 +484,11 @@ class DecisionSet:
             seen.add(target_index)
         if len(seen) != len(universe):
             raise ValueError("universes do not have one-to-one sample lineage.")
-        return DecisionSet(universe, tuple(rebased))
+        return DecisionSet(
+            universe,
+            tuple(rebased),
+            allow_scan=scan_allowed,
+        )
 
 
 @dataclass(frozen=True)
@@ -429,6 +497,7 @@ class StaticSelection:
 
     decision_set: DecisionSet
     labels: frozenset[Hashable]
+    allow_scan: bool = field(default=False, kw_only=True, repr=False, compare=False)
     _index_state: _SelectionIndexState = field(
         default_factory=_SelectionIndexState,
         init=False,
@@ -441,26 +510,73 @@ class StaticSelection:
             raise TypeError("decision_set must be a DecisionSet.")
         if not isinstance(self.labels, frozenset):
             raise TypeError("labels must be a frozenset.")
+        if type(self.allow_scan) is not bool:
+            raise TypeError("allow_scan must be a boolean.")
+        # Selection instances are often created directly (rather than via
+        # ``DecisionSet.select``).  ``_scan_allowed`` below ORs the local and
+        # decision-set permissions so that explicit preparation intent is
+        # preserved without mutating this frozen dataclass.
+
+    def _scan_allowed(self, allow_scan: bool | None = None) -> bool:
+        if allow_scan is None:
+            local = getattr(self, "allow_scan", False)
+            if type(local) is not bool:
+                raise TypeError("allow_scan must be a boolean.")
+            value = local or self.decision_set._scan_allowed()
+        else:
+            value = allow_scan
+        if type(value) is not bool:
+            raise TypeError("allow_scan must be a boolean.")
+        return value
 
     @property
     def universe(self) -> DatasetUniverse:
         return self.decision_set.universe
 
-    def contains(self, universe_index: int) -> bool | None:
-        decision = self.decision_set.decision(universe_index)
+    def contains(
+        self,
+        universe_index: int,
+        *,
+        allow_scan: bool | None = None,
+    ) -> bool | None:
+        decision = self.decision_set.decision(
+            universe_index,
+            allow_scan=self._scan_allowed(allow_scan),
+        )
         if decision is None:
             return None
         return decision in self.labels
 
-    def selected_index(self, position: int) -> int:
+    def selected_index(
+        self,
+        position: int,
+        *,
+        allow_scan: bool | None = None,
+    ) -> int:
+        scan_allowed = self._scan_allowed(allow_scan)
+        require_prepared(
+            self,
+            "StaticSelection.selected_index",
+            allow_scan=scan_allowed,
+        )
         return _cached_selected_index(self, self._index_state, position)
 
     @property
     def indices(self) -> tuple[int, ...]:
+        require_prepared(
+            self,
+            "StaticSelection.indices",
+            allow_scan=self._scan_allowed(),
+        )
         _cached_selected_length(self, self._index_state)
         return tuple(self._index_state.indices)
 
     def __len__(self) -> int:
+        require_prepared(
+            self,
+            "StaticSelection.__len__",
+            allow_scan=self._scan_allowed(),
+        )
         return _cached_selected_length(self, self._index_state)
 
     def rebase(
@@ -469,9 +585,13 @@ class StaticSelection:
         *,
         allow_scan: bool = False,
     ) -> StaticSelection:
+        if type(allow_scan) is not bool:
+            raise TypeError("allow_scan must be a boolean.")
+        scan_allowed = allow_scan or self._scan_allowed()
         return StaticSelection(
-            self.decision_set.rebase(universe, allow_scan=allow_scan),
+            self.decision_set.rebase(universe, allow_scan=scan_allowed),
             self.labels,
+            allow_scan=scan_allowed,
         )
 
 
@@ -2104,24 +2224,25 @@ def _selected_indices(selection: Selection) -> tuple[int, ...]:
     when an unresolved decision is actually observed.
     """
 
-    def collect() -> tuple[tuple[int, ...], bool]:
+    def collect() -> tuple[tuple[int, ...], int | None]:
         output: list[int] = []
-        unresolved = False
+        unresolved: int | None = None
         for universe_index in range(len(selection.universe)):
             state = selection.contains(universe_index)
             if state is None:
-                unresolved = True
+                if unresolved is None:
+                    unresolved = universe_index
                 continue
             if state:
                 output.append(universe_index)
         return tuple(output), unresolved
 
     output, unresolved = collect()
-    if unresolved:
+    if unresolved is not None:
         _wait_complete(selection)
         output, unresolved = collect()
-        if unresolved:
-            raise UnknownDecisionError("selection contains unresolved decisions")
+        if unresolved is not None:
+            raise UnknownDecisionError(unresolved)
     return output
 
 
@@ -2347,8 +2468,24 @@ def _wait_complete(selection: Selection) -> None:
         wait()
 
 
-def _indexed_sample_positions(universe: DatasetUniverse) -> dict[str, int] | None:
-    """Return a complete explicit ID index without invoking scalar identity."""
+def _indexed_sample_positions(
+    universe: DatasetUniverse,
+    *,
+    allow_scan: bool = False,
+) -> dict[str, int] | None:
+    """Return a complete explicit ID index without invoking scalar identity.
+
+    Accessing ``universe.dataset`` is potentially a source preparation point
+    for :class:`AnyDataset`.  Guard it before probing any of the optional
+    index attributes so callers never accidentally pay an O(N) cold-start
+    cost on a foreground lineage operation.
+    """
+
+    require_prepared(
+        universe,
+        "_indexed_sample_positions",
+        allow_scan=allow_scan,
+    )
 
     for name in (
         "sample_id_index",
@@ -2385,7 +2522,10 @@ def _sample_positions(
 ) -> dict[str, int]:
     if type(allow_scan) is not bool:
         raise TypeError("allow_scan must be a boolean.")
-    indexed = _indexed_sample_positions(universe)
+    # This guard must precede ``_indexed_sample_positions``: that helper
+    # intentionally reads optional metadata through ``universe.dataset``.
+    require_prepared(universe, "_sample_positions", allow_scan=allow_scan)
+    indexed = _indexed_sample_positions(universe, allow_scan=allow_scan)
     if indexed is not None:
         return indexed
     sample_count = len(universe)
@@ -2406,9 +2546,16 @@ def _sample_positions(
 def _lookup_sample_positions(
     universe: DatasetUniverse,
     sample_ids: Sequence[str],
+    *,
+    allow_scan: bool = False,
 ) -> dict[str, int] | None:
     """Resolve a requested ID set through an explicit bounded lookup API."""
 
+    require_prepared(
+        universe,
+        "_lookup_sample_positions",
+        allow_scan=allow_scan,
+    )
     result = universe.lookup_sample_ids(sample_ids)
     if result is None:
         return None
@@ -2446,11 +2593,27 @@ def rebase_selection(
         raise TypeError("allow_scan must be a boolean.")
     if universe is selection.universe:
         return selection
+    # Validate both physical universes before the first length or ID-index
+    # access below.  Without this, a cold ``AnyDataset`` can be prepared while
+    # merely checking lineage cardinality, bypassing the bounded scan guard.
+    require_prepared(
+        selection.universe,
+        "rebase_selection",
+        allow_scan=allow_scan,
+    )
+    require_prepared(
+        universe,
+        "rebase_selection",
+        allow_scan=allow_scan,
+    )
     if len(selection.universe) != len(universe):
         raise ValueError("universes do not have one-to-one sample lineage.")
     target_positions = _sample_positions(universe, allow_scan=allow_scan)
     target_ids = _ordered_sample_ids(target_positions)
-    source_positions = _indexed_sample_positions(selection.universe)
+    source_positions = _indexed_sample_positions(
+        selection.universe,
+        allow_scan=allow_scan,
+    )
     if source_positions is None:
         if allow_scan or len(selection.universe) <= _MAX_LINEAGE_REBASE_SCAN:
             source_positions = _sample_positions(
@@ -2461,6 +2624,7 @@ def rebase_selection(
             source_positions = _lookup_sample_positions(
                 selection.universe,
                 target_ids,
+                allow_scan=allow_scan,
             )
             if source_positions is None:
                 raise RuntimeError(
@@ -2499,9 +2663,24 @@ def project_selection(
         raise TypeError("allow_scan must be a boolean.")
     if universe is selection.universe:
         return selection
+    # As in ``rebase_selection``, make preparation an explicit operation before
+    # probing lengths or optional sample-ID indexes.
+    require_prepared(
+        selection.universe,
+        "project_selection",
+        allow_scan=allow_scan,
+    )
+    require_prepared(
+        universe,
+        "project_selection",
+        allow_scan=allow_scan,
+    )
     target_positions = _sample_positions(universe, allow_scan=allow_scan)
     target_ids = _ordered_sample_ids(target_positions)
-    source_positions = _indexed_sample_positions(selection.universe)
+    source_positions = _indexed_sample_positions(
+        selection.universe,
+        allow_scan=allow_scan,
+    )
     if source_positions is None:
         if allow_scan or len(selection.universe) <= _MAX_LINEAGE_REBASE_SCAN:
             source_positions = _sample_positions(
@@ -2512,6 +2691,7 @@ def project_selection(
             source_positions = _lookup_sample_positions(
                 selection.universe,
                 target_ids,
+                allow_scan=allow_scan,
             )
             if source_positions is None:
                 raise RuntimeError(
