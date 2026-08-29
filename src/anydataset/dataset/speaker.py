@@ -7,6 +7,7 @@ from typing import Any, Literal, Protocol, cast
 
 from ..types import Modality, Role, Sample, TextItem, TextMeta, TextView
 from .abc import DatasetGrowth, MapStyleABC
+from ._guards import require_prepared
 
 SpeakerMode = Literal["aligned", "cycle", "random"]
 TextRef = tuple[Role, Modality]
@@ -55,8 +56,14 @@ class SpeakerIdDataset(MapStyleABC):
         self,
         dataset: _MapDataset,
         assignments: Mapping[TextRef, SpeakerAssignment],
+        *,
+        allow_scan: bool = False,
     ) -> None:
+        if type(allow_scan) is not bool:
+            raise TypeError("allow_scan must be a boolean.")
+        require_prepared(dataset, "SpeakerIdDataset", allow_scan=allow_scan)
         self._dataset: _MapDataset = dataset
+        self._allow_scan = allow_scan
         self._assignments: dict[TextRef, SpeakerAssignment] = _assignments(
             assignments,
             dataset_length=len(dataset),
@@ -73,14 +80,17 @@ class SpeakerIdDataset(MapStyleABC):
 
     def __len__(self) -> int:
         self._ensure_open()
+        self._require_ready()
         return len(self.dataset)
 
     def __getitem__(self, index: int) -> Sample:
         self._ensure_open()
+        self._require_ready()
         return self._assign(index, self.dataset[index])
 
     def __getitems__(self, indexes: Sequence[int]) -> list[Sample]:
         self._ensure_open()
+        self._require_ready()
         positions = tuple(indexes)
         getitems = getattr(self.dataset, "__getitems__", None)
         if callable(getitems):
@@ -98,18 +108,21 @@ class SpeakerIdDataset(MapStyleABC):
         ]
 
     def cost_row(self, index: int) -> Any:
+        self._require_ready()
         method = getattr(self.dataset, "cost_row", None)
         if callable(method):
             return method(index)
         return self.dataset[index]
 
     def refresh(self) -> DatasetGrowth | None:
+        self._require_ready()
         method = getattr(self.dataset, "refresh", None)
         if not callable(method):
             return None
         return cast(DatasetGrowth | None, method())
 
     def _planning_length(self) -> int:
+        self._require_ready()
         method = getattr(self.dataset, "_planning_length", None)
         if callable(method):
             value = method()
@@ -133,6 +146,7 @@ class SpeakerIdDataset(MapStyleABC):
         num_replicas: int,
         rank: int,
     ) -> Iterator[Sequence[int]]:
+        self._require_ready()
         method = getattr(self.dataset, "_shuffle", None)
         if callable(method):
             shuffle_method = cast(
@@ -156,6 +170,7 @@ class SpeakerIdDataset(MapStyleABC):
         )
 
     def wait_until(self, count: int, *, timeout: float | None = None) -> None:
+        self._require_ready()
         method = getattr(self.dataset, "wait_until", None)
         if not callable(method):
             raise TypeError("speaker input does not provide wait_until().")
@@ -167,6 +182,7 @@ class SpeakerIdDataset(MapStyleABC):
     @property
     def sealed(self) -> bool:
         self._ensure_open()
+        self._require_ready()
         value = getattr(self.dataset, "sealed", True)
         if type(value) is not bool:
             raise TypeError("speaker input sealed must be a boolean when provided.")
@@ -182,6 +198,7 @@ class SpeakerIdDataset(MapStyleABC):
 
     def __enter__(self) -> SpeakerIdDataset:
         self._ensure_open()
+        self._require_ready()
         enter = getattr(self.dataset, "__enter__", None)
         if callable(enter):
             enter()
@@ -218,6 +235,13 @@ class SpeakerIdDataset(MapStyleABC):
         if self._closed:
             raise RuntimeError("SpeakerIdDataset is closed.")
 
+    def _require_ready(self) -> None:
+        require_prepared(
+            self._dataset,
+            "SpeakerIdDataset",
+            allow_scan=getattr(self, "_allow_scan", False),
+        )
+
 
 class SpeakerCartesianDataset:
     """Expand one text reference over every configured speaker id."""
@@ -227,8 +251,14 @@ class SpeakerCartesianDataset:
         dataset: _MapDataset,
         speaker_ids: Sequence[str],
         text_ref: TextRef = (Role.DEFAULT, Modality.TEXT),
+        *,
+        allow_scan: bool = False,
     ) -> None:
+        if type(allow_scan) is not bool:
+            raise TypeError("allow_scan must be a boolean.")
+        require_prepared(dataset, "SpeakerCartesianDataset", allow_scan=allow_scan)
         self._dataset: _MapDataset = dataset
+        self._allow_scan = allow_scan
         self._speaker_ids: tuple[str, ...] = _speaker_ids(speaker_ids)
         self._text_ref: TextRef = _text_ref(text_ref)
 
@@ -245,9 +275,11 @@ class SpeakerCartesianDataset:
         return self._text_ref
 
     def __len__(self) -> int:
+        self._require_ready()
         return len(self.dataset) * len(self.speaker_ids)
 
     def __getitem__(self, index: int) -> Sample:
+        self._require_ready()
         source_index, speaker_index = speaker_cartesian_indexes(
             index,
             len(self.speaker_ids),
@@ -271,6 +303,13 @@ class SpeakerCartesianDataset:
             },
         )
         return sample
+
+    def _require_ready(self) -> None:
+        require_prepared(
+            self._dataset,
+            "SpeakerCartesianDataset",
+            allow_scan=getattr(self, "_allow_scan", False),
+        )
 
 
 def speaker_for_index(

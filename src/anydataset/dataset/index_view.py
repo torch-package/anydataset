@@ -13,6 +13,7 @@ from ._identity import SampleIdentity, resolve_sample_ids
 from ._selection import selected_index_groups
 from ._shuffle import active_shuffle_prefix, planned_shuffle_length, shuffle_prefix
 from .abc import AnyDataset, MapStyleABC
+from ._guards import require_prepared, unprepared_anydataset
 
 
 # A forward ``sample_id`` implementation cannot answer an arbitrary ID query
@@ -42,9 +43,15 @@ _SAMPLE_ID_LOOKUP_ATTRIBUTES = (
 class OrderedIndexView(MapStyleABC):
     """Read unique dataset positions in an explicit caller-defined order."""
 
-    __slots__ = ("_closed", "_dataset", "_indices")
+    __slots__ = ("_allow_scan", "_closed", "_dataset", "_indices")
 
-    def __init__(self, dataset: Dataset[Sample], indices: Sequence[int]) -> None:
+    def __init__(
+        self,
+        dataset: Dataset[Sample],
+        indices: Sequence[int],
+        *,
+        allow_scan: bool = False,
+    ) -> None:
         if not isinstance(dataset, Dataset) or not isinstance(dataset, Sized):
             raise TypeError("dataset must be a map-style torch Dataset.")
         if isinstance(indices, (str, bytes, bytearray)) or not isinstance(
@@ -52,9 +59,18 @@ class OrderedIndexView(MapStyleABC):
             Sequence,
         ):
             raise TypeError("indices must be a sequence of integers.")
+        if type(allow_scan) is not bool:
+            raise TypeError("allow_scan must be a boolean.")
         self._dataset = dataset
+        self._allow_scan = allow_scan
         # An empty projection is valid for every sized dataset. Avoid probing
         # ``len(dataset)`` so an unprepared physical source stays lazy.
+        if indices:
+            require_prepared(
+                dataset,
+                "OrderedIndexView",
+                allow_scan=allow_scan,
+            )
         self._indices = () if not indices else _indices(indices, len(dataset))
         self._closed = False
 
@@ -72,9 +88,26 @@ class OrderedIndexView(MapStyleABC):
         return len(self._indices)
 
     def __getitem__(self, index: int) -> Sample:
+        self._require_ready()
         return self.dataset[self._indices[index]]
 
+    def __getitems__(self, indexes: Sequence[int]) -> list[Sample]:
+        self._require_ready()
+        positions = tuple(self._indices[index] for index in indexes)
+        getitems = getattr(self.dataset, "__getitems__", None)
+        if callable(getitems):
+            values = getitems(positions)
+            if not isinstance(values, Sequence):
+                raise TypeError("dataset batch read must return a sequence.")
+            samples = list(cast(Sequence[Sample], values))
+        else:
+            samples = [self.dataset[position] for position in positions]
+        if len(samples) != len(positions):
+            raise ValueError("dataset batch read returned the wrong sample count.")
+        return samples
+
     def cost_row(self, index: int) -> Any:
+        self._require_ready()
         position = self._indices[index]
         method = getattr(self.dataset, "cost_row", None)
         if not callable(method):
@@ -82,6 +115,7 @@ class OrderedIndexView(MapStyleABC):
         return cast(Callable[[int], Any], method)(position)
 
     def global_index(self, index: int) -> int:
+        self._require_ready()
         position = self._indices[index]
         method = getattr(self.dataset, "global_index", None)
         if not callable(method):
@@ -89,6 +123,7 @@ class OrderedIndexView(MapStyleABC):
         return cast(Callable[[int], int], method)(position)
 
     def sample_id(self, index: int) -> str:
+        self._require_ready()
         position = self._indices[index]
         method = getattr(self.dataset, "sample_id", None)
         if not callable(method):
@@ -99,6 +134,7 @@ class OrderedIndexView(MapStyleABC):
         return value
 
     def sample_ids(self, indexes: Sequence[int]) -> tuple[str, ...]:
+        self._require_ready()
         positions = tuple(self._indices[index] for index in indexes)
         if not isinstance(self.dataset, SampleIdentity):
             raise TypeError("OrderedIndexView dataset does not provide sample_id().")
@@ -107,6 +143,7 @@ class OrderedIndexView(MapStyleABC):
     def lookup_sample_ids(self, sample_ids: Sequence[str]) -> Mapping[str, int] | None:
         """Project an underlying bounded ID index into view positions."""
 
+        self._require_ready()
         lookup = _sample_id_lookup(self.dataset)
         if lookup is None:
             return None
@@ -125,6 +162,7 @@ class OrderedIndexView(MapStyleABC):
         }
 
     def universe_id(self) -> str | None:
+        self._require_ready()
         method = getattr(self.dataset, "universe_id", None)
         if not callable(method):
             return None
@@ -143,6 +181,7 @@ class OrderedIndexView(MapStyleABC):
 
     def __enter__(self) -> OrderedIndexView:
         self._ensure_open()
+        self._require_ready()
         enter = getattr(self._dataset, "__enter__", None)
         if callable(enter):
             enter()
@@ -155,6 +194,38 @@ class OrderedIndexView(MapStyleABC):
         if self._closed:
             raise RuntimeError("OrderedIndexView is closed.")
 
+    def _require_ready(self) -> None:
+        require_prepared(
+            self._dataset,
+            "OrderedIndexView",
+            # Pickles written before ``allow_scan`` was added do not carry the
+            # slot.  Missing state is deliberately conservative.
+            allow_scan=getattr(self, "_allow_scan", False),
+        )
+
+    def __setstate__(self, state: object) -> None:
+        """Restore slot state while migrating pickles without ``_allow_scan``."""
+
+        if isinstance(state, tuple) and len(state) == 2:
+            namespace, values = state
+            if namespace is not None or not isinstance(values, dict):
+                raise TypeError("Invalid OrderedIndexView pickle state.")
+        elif isinstance(state, dict):
+            values = state
+        else:
+            raise TypeError("Invalid OrderedIndexView pickle state.")
+        required = {"_closed", "_dataset", "_indices"}
+        if not required.issubset(values):
+            raise TypeError("Invalid OrderedIndexView pickle state.")
+        self._closed = values["_closed"]
+        self._dataset = values["_dataset"]
+        self._indices = values["_indices"]
+        self._allow_scan = values.get("_allow_scan", False)
+        if type(self._closed) is not bool or type(self._allow_scan) is not bool:
+            raise TypeError("Invalid OrderedIndexView pickle lifecycle state.")
+        if not isinstance(self._indices, tuple):
+            raise TypeError("Invalid OrderedIndexView pickle indices state.")
+
     def _shuffle(
         self,
         *,
@@ -164,6 +235,7 @@ class OrderedIndexView(MapStyleABC):
         num_replicas: int,
         rank: int,
     ) -> Iterator[Sequence[int]]:
+        self._require_ready()
         prefix = active_shuffle_prefix()
         indices = self._indices
         source_prefix: int | None = None
@@ -264,7 +336,7 @@ def select_sample_ids(
         poll_interval,
     )
     if not requested:
-        return OrderedIndexView(dataset, ())
+        return OrderedIndexView(dataset, (), allow_scan=allow_scan)
     if not allow_scan:
         unprepared = _unprepared_anydataset(dataset)
         if unprepared is not None:
@@ -337,6 +409,7 @@ def select_sample_ids(
     return OrderedIndexView(
         dataset,
         tuple(positions[sample_id] for sample_id in requested),
+        allow_scan=allow_scan,
     )
 
 
@@ -350,26 +423,7 @@ def _validate_sample_id_dataset(dataset: object) -> None:
 def _unprepared_anydataset(value: object) -> AnyDataset | None:
     """Find an unprepared physical dataset without touching its ``dataset`` property."""
 
-    from .universe import DatasetUniverse
-    from .view import SelectionView, _LiveSelectionView
-
-    current = value
-    seen: set[int] = set()
-    while id(current) not in seen:
-        seen.add(id(current))
-        if isinstance(current, AnyDataset):
-            return current if current._dataset is None else None
-        if isinstance(current, DatasetUniverse):
-            current = current.dataset
-            continue
-        if isinstance(current, SelectionView):
-            current = current.universe.dataset
-            continue
-        if isinstance(current, _LiveSelectionView):
-            current = current.universe.dataset
-            continue
-        return None
-    return None
+    return unprepared_anydataset(value)
 
 
 def _requested_sample_ids(sample_ids: Sequence[str]) -> tuple[str, ...]:

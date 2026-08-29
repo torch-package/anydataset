@@ -20,6 +20,7 @@ from ..types import AudioItem, AudioMeta, AudioView, Modality, Role, Sample
 from ._identity import SampleIdentity, resolve_sample_ids
 from ._segment import DatasetSegment, GrowingSegmentPartitioned, SegmentPartitioned
 from .abc import DatasetGrowth, MapStyleABC
+from ._guards import require_prepared
 from .morphology import AudioLoader, load_audio_file, prepare_audio
 
 
@@ -29,6 +30,8 @@ class NamespacedConcatDataset(MapStyleABC):
     def __init__(
         self,
         branches: Sequence[tuple[str, MapStyleABC]],
+        *,
+        allow_scan: bool = False,
     ) -> None:
         if isinstance(branches, (str, bytes, bytearray)) or not isinstance(
             branches, Sequence
@@ -38,6 +41,8 @@ class NamespacedConcatDataset(MapStyleABC):
             )
         if not branches:
             raise ValueError("branches must contain at least one dataset.")
+        if type(allow_scan) is not bool:
+            raise TypeError("allow_scan must be a boolean.")
 
         values: list[tuple[str, MapStyleABC]] = []
         stops: list[int] = []
@@ -65,6 +70,11 @@ class NamespacedConcatDataset(MapStyleABC):
                 raise TypeError(
                     f"branches[{position}] dataset must provide sample_id()."
                 )
+            require_prepared(
+                dataset,
+                "NamespacedConcatDataset",
+                allow_scan=allow_scan,
+            )
             sample_count += len(dataset)
             values.append((namespace, dataset))
             stops.append(sample_count)
@@ -73,6 +83,7 @@ class NamespacedConcatDataset(MapStyleABC):
         self._branches = tuple(values)
         self._stops = tuple(stops)
         self._sample_count = sample_count
+        self._allow_scan = allow_scan
         self._closed = False
 
     @property
@@ -82,14 +93,17 @@ class NamespacedConcatDataset(MapStyleABC):
 
     def __len__(self) -> int:
         self._ensure_open()
+        self._require_ready()
         return self._sample_count
 
     def __getitem__(self, index: int) -> Sample:
+        self._require_ready()
         _namespace, dataset, local_index = self._locate(index)
         return dataset[local_index]
 
     def __getitems__(self, indexes: Sequence[int]) -> list[Sample]:
         self._ensure_open()
+        self._require_ready()
         positions = tuple(_position(index, self._sample_count) for index in indexes)
         requests: dict[int, list[tuple[int, int]]] = {}
         for output_index, index in enumerate(positions):
@@ -120,6 +134,7 @@ class NamespacedConcatDataset(MapStyleABC):
         return cast(list[Sample], output)
 
     def sample_id(self, index: int) -> str:
+        self._require_ready()
         namespace, dataset, local_index = self._locate(index)
         value = cast(SampleIdentity, dataset).sample_id(local_index)
         if not isinstance(value, str) or not value:
@@ -127,6 +142,7 @@ class NamespacedConcatDataset(MapStyleABC):
         return f"{namespace}:{value}"
 
     def sample_ids(self, indexes: Sequence[int]) -> tuple[str, ...]:
+        self._require_ready()
         positions = tuple(_position(index, self._sample_count) for index in indexes)
         requests: dict[int, list[tuple[int, int]]] = {}
         for output_index, index in enumerate(positions):
@@ -147,15 +163,18 @@ class NamespacedConcatDataset(MapStyleABC):
         return cast(tuple[str, ...], tuple(output))
 
     def global_index(self, index: int) -> int:
+        self._require_ready()
         return _position(index, len(self))
 
     def cost_row(self, index: int) -> Any:
+        self._require_ready()
         _namespace, dataset, local_index = self._locate(index)
         return dataset.cost_row(local_index)
 
     @property
     def sealed(self) -> bool:
         self._ensure_open()
+        self._require_ready()
         for _namespace, dataset in self._branches:
             value = getattr(dataset, "sealed", True)
             if type(value) is not bool:
@@ -183,6 +202,7 @@ class NamespacedConcatDataset(MapStyleABC):
 
     def __enter__(self) -> NamespacedConcatDataset:
         self._ensure_open()
+        self._require_ready()
         return self
 
     def __exit__(
@@ -204,6 +224,13 @@ class NamespacedConcatDataset(MapStyleABC):
     def _ensure_open(self) -> None:
         if self._closed:
             raise RuntimeError("NamespacedConcatDataset is closed.")
+
+    def _require_ready(self) -> None:
+        require_prepared(
+            self,
+            "NamespacedConcatDataset",
+            allow_scan=getattr(self, "_allow_scan", False),
+        )
 
 
 class AudioWaveformView(MapStyleABC):
@@ -233,6 +260,7 @@ class AudioWaveformView(MapStyleABC):
         channels: int | None = None,
         trim_to_duration: bool = False,
         audio_loader: AudioLoader = load_audio_file,
+        allow_scan: bool = False,
     ) -> None:
         if not isinstance(dataset, MapStyleABC):
             raise TypeError("dataset must be a MapStyleABC.")
@@ -255,6 +283,8 @@ class AudioWaveformView(MapStyleABC):
             raise TypeError("trim_to_duration must be a boolean.")
         if not callable(audio_loader):
             raise TypeError("audio_loader must be callable.")
+        if type(allow_scan) is not bool:
+            raise TypeError("allow_scan must be a boolean.")
 
         self._dataset = dataset
         self._roles = values
@@ -262,6 +292,7 @@ class AudioWaveformView(MapStyleABC):
         self._channels = channels
         self._trim_to_duration = trim_to_duration
         self._audio_loader = audio_loader
+        self._allow_scan = allow_scan
         self._closed = False
 
     def __getnewargs_ex__(
@@ -276,6 +307,7 @@ class AudioWaveformView(MapStyleABC):
                 "channels": self._channels,
                 "trim_to_duration": self._trim_to_duration,
                 "audio_loader": self._audio_loader,
+                "allow_scan": getattr(self, "_allow_scan", False),
             },
         )
 
@@ -285,13 +317,16 @@ class AudioWaveformView(MapStyleABC):
         return self._dataset
 
     def __len__(self) -> int:
+        self._require_ready()
         return len(self.dataset)
 
     def __getitem__(self, index: int) -> Sample:
+        self._require_ready()
         position = _position(index, len(self))
         return self._transform(self.dataset[position])
 
     def __getitems__(self, indexes: Sequence[int]) -> list[Sample]:
+        self._require_ready()
         positions = tuple(_position(index, len(self)) for index in indexes)
         getitems = getattr(self.dataset, "__getitems__", None)
         if callable(getitems):
@@ -306,6 +341,7 @@ class AudioWaveformView(MapStyleABC):
         return [self._transform(sample) for sample in samples]
 
     def sample_id(self, index: int) -> str:
+        self._require_ready()
         position = _position(index, len(self))
         value = cast(SampleIdentity, self.dataset).sample_id(position)
         if not isinstance(value, str) or not value:
@@ -313,10 +349,12 @@ class AudioWaveformView(MapStyleABC):
         return value
 
     def sample_ids(self, indexes: Sequence[int]) -> tuple[str, ...]:
+        self._require_ready()
         positions = tuple(_position(index, len(self)) for index in indexes)
         return resolve_sample_ids(cast(SampleIdentity, self.dataset), positions)
 
     def global_index(self, index: int) -> int:
+        self._require_ready()
         position = _position(index, len(self))
         method = getattr(self.dataset, "global_index", None)
         if not callable(method):
@@ -327,6 +365,7 @@ class AudioWaveformView(MapStyleABC):
         return value
 
     def universe_id(self) -> str | None:
+        self._require_ready()
         method = getattr(self.dataset, "universe_id", None)
         if not callable(method):
             return None
@@ -336,14 +375,17 @@ class AudioWaveformView(MapStyleABC):
         return value
 
     def cost_row(self, index: int) -> Any:
+        self._require_ready()
         return self.dataset.cost_row(_position(index, len(self)))
 
     def refresh(self) -> DatasetGrowth | None:
         self._ensure_open()
+        self._require_ready()
         return self._dataset.refresh()
 
     def _planning_length(self) -> int:
         self._ensure_open()
+        self._require_ready()
         return self._dataset._planning_length()
 
     def _shuffle(
@@ -355,6 +397,7 @@ class AudioWaveformView(MapStyleABC):
         num_replicas: int,
         rank: int,
     ) -> Iterator[Sequence[int]]:
+        self._require_ready()
         yield from self.dataset._shuffle(
             shuffle=shuffle,
             seed=seed,
@@ -365,12 +408,14 @@ class AudioWaveformView(MapStyleABC):
 
     @property
     def sealed(self) -> bool:
+        self._require_ready()
         value = getattr(self.dataset, "sealed", True)
         if type(value) is not bool:
             raise TypeError("dataset sealed must be a boolean.")
         return value
 
     def wait_until(self, count: int, *, timeout: float | None = None) -> None:
+        self._require_ready()
         method = getattr(self.dataset, "wait_until", None)
         if not callable(method):
             raise TypeError("dataset does not provide wait_until().")
@@ -386,6 +431,7 @@ class AudioWaveformView(MapStyleABC):
 
     def __enter__(self) -> AudioWaveformView:
         self._ensure_open()
+        self._require_ready()
         return self
 
     def __exit__(
@@ -434,12 +480,20 @@ class AudioWaveformView(MapStyleABC):
         if self._closed:
             raise RuntimeError("AudioWaveformView is closed.")
 
+    def _require_ready(self) -> None:
+        require_prepared(
+            self._dataset,
+            "AudioWaveformView",
+            allow_scan=getattr(self, "_allow_scan", False),
+        )
+
 
 class _SegmentedAudioWaveformView(AudioWaveformView):
     """Preserve immutable source segments through waveform decoding."""
 
     @property
     def segments(self) -> tuple[DatasetSegment, ...]:
+        self._require_ready()
         source = cast(SegmentPartitioned, self.dataset)
         return tuple(
             DatasetSegment(
@@ -452,6 +506,7 @@ class _SegmentedAudioWaveformView(AudioWaveformView):
         )
 
     def segment_catalog_id(self) -> str | None:
+        self._require_ready()
         identity = getattr(self.dataset, "segment_catalog_id", None)
         if not callable(identity):
             return None
@@ -468,6 +523,7 @@ class _GrowingAudioWaveformView(_SegmentedAudioWaveformView):
 
     @property
     def follows_segment_growth(self) -> bool:
+        self._require_ready()
         source = cast(GrowingSegmentPartitioned, self.dataset)
         value = source.follows_segment_growth
         if type(value) is not bool:
@@ -494,14 +550,17 @@ class _AudioWaveformSegment(MapStyleABC):
 
     def __len__(self) -> int:
         self._view._ensure_open()
+        self._view._require_ready()
         return len(self._dataset)
 
     def __getitem__(self, index: int) -> Sample:
         self._view._ensure_open()
+        self._view._require_ready()
         return self._view._transform(self._dataset[_position(index, len(self))])
 
     def __getitems__(self, indexes: Sequence[int]) -> list[Sample]:
         self._view._ensure_open()
+        self._view._require_ready()
         positions = tuple(_position(index, len(self)) for index in indexes)
         getitems = getattr(self._dataset, "__getitems__", None)
         if callable(getitems):
@@ -519,6 +578,7 @@ class _AudioWaveformSegment(MapStyleABC):
 
     def sample_id(self, index: int) -> str:
         self._view._ensure_open()
+        self._view._require_ready()
         value = cast(SampleIdentity, self._dataset).sample_id(
             _position(index, len(self))
         )
@@ -528,15 +588,18 @@ class _AudioWaveformSegment(MapStyleABC):
 
     def sample_ids(self, indexes: Sequence[int]) -> tuple[str, ...]:
         self._view._ensure_open()
+        self._view._require_ready()
         positions = tuple(_position(index, len(self)) for index in indexes)
         return resolve_sample_ids(cast(SampleIdentity, self._dataset), positions)
 
     def global_index(self, index: int) -> int:
         self._view._ensure_open()
+        self._view._require_ready()
         return _position(index, len(self))
 
     def cost_row(self, index: int) -> Any:
         self._view._ensure_open()
+        self._view._require_ready()
         return self._dataset.cost_row(_position(index, len(self)))
 
 

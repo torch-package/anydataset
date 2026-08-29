@@ -6,7 +6,7 @@ import operator
 from bisect import bisect_right
 from collections.abc import Iterator, Sequence
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import TracebackType
 from typing import Any, Protocol, cast, overload, runtime_checkable
 
@@ -19,6 +19,7 @@ from ._shuffle import (
     shuffle_prefix,
 )
 from .abc import MapStyleABC
+from ._guards import require_prepared
 
 
 @dataclass(frozen=True)
@@ -29,6 +30,10 @@ class DatasetSegment:
     start: int
     sample_count: int
     dataset: MapStyleABC
+    # Segment construction validates the wrapped length.  Keep the historical
+    # eager path available only through an explicit opt-in when the wrapped
+    # dataset is an unprepared AnyDataset.
+    allow_scan: bool = field(default=False, kw_only=True, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         if not isinstance(self.segment_id, str) or not self.segment_id:
@@ -47,6 +52,9 @@ class DatasetSegment:
             raise TypeError("segment dataset must be a MapStyleABC.")
         if not isinstance(self.dataset, SampleIdentity):
             raise TypeError("segment dataset must provide sample_id().")
+        if type(self.allow_scan) is not bool:
+            raise TypeError("allow_scan must be a boolean.")
+        require_prepared(self.dataset, "DatasetSegment", allow_scan=self.allow_scan)
         if len(self.dataset) != self.sample_count:
             raise ValueError("segment dataset length does not match sample_count.")
 
@@ -221,11 +229,13 @@ def dataset_segments(
     dataset: MapStyleABC,
     *,
     fallback_segment_id: str,
+    allow_scan: bool = False,
 ) -> tuple[DatasetSegment, ...]:
     """Return dataset-owned segments or adapt one map dataset as one segment."""
 
     if not isinstance(fallback_segment_id, str) or not fallback_segment_id:
         raise ValueError("fallback_segment_id must be a non-empty string.")
+    require_prepared(dataset, "dataset_segments", allow_scan=allow_scan)
     if isinstance(dataset, SegmentPartitioned):
         if isinstance(dataset, GrowingSegmentPartitioned):
             follows_growth = dataset.follows_segment_growth
@@ -245,7 +255,15 @@ def dataset_segments(
         return segments
     if len(dataset) == 0:
         return ()
-    return (DatasetSegment(fallback_segment_id, 0, len(dataset), dataset),)
+    return (
+        DatasetSegment(
+            fallback_segment_id,
+            0,
+            len(dataset),
+            dataset,
+            allow_scan=allow_scan,
+        ),
+    )
 
 
 def shuffle_segment_groups(

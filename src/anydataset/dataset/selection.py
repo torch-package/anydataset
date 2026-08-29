@@ -6,22 +6,40 @@ from collections.abc import Sequence
 
 from .universe import DatasetUniverse
 from .view import Selection, _sample_positions
+from ._guards import require_prepared
 
 
 class IndexSelection:
     """Fixed index membership bound to one complete dataset universe."""
 
-    __slots__ = ("_indices", "_universe")
+    __slots__ = ("_allow_scan", "_indices", "_universe")
 
     def __init__(
         self,
         universe: DatasetUniverse,
         indices: Sequence[int],
+        *,
+        allow_scan: bool = False,
     ) -> None:
         if not isinstance(universe, DatasetUniverse):
             raise TypeError("universe must be a DatasetUniverse.")
+        if type(allow_scan) is not bool:
+            raise TypeError("allow_scan must be a boolean.")
         self._universe = universe
-        self._indices = _indices(indices, len(universe))
+        self._allow_scan = allow_scan
+        # An empty membership set needs no universe length; keep it usable as
+        # a lazy projection over an unprepared physical source.
+        if isinstance(indices, (str, bytes, bytearray)) or not isinstance(
+            indices,
+            Sequence,
+        ):
+            # Delegate validation and preserve the public TypeError contract.
+            self._indices = _indices(indices, 0)
+        elif len(indices) > 0:
+            require_prepared(universe, "IndexSelection", allow_scan=allow_scan)
+            self._indices = _indices(indices, len(universe))
+        else:
+            self._indices = ()
 
     @property
     def universe(self) -> DatasetUniverse:
@@ -32,6 +50,11 @@ class IndexSelection:
         return self._indices
 
     def contains(self, universe_index: int) -> bool:
+        require_prepared(
+            self._universe,
+            "IndexSelection",
+            allow_scan=getattr(self, "_allow_scan", False),
+        )
         position = _position(universe_index, len(self.universe))
         offset = bisect_left(self.indices, position)
         return offset < len(self.indices) and self.indices[offset] == position
@@ -53,6 +76,28 @@ class IndexSelection:
 
         return self._indices
 
+    def __setstate__(self, state: object) -> None:
+        """Restore slot state while migrating pickles without ``_allow_scan``."""
+
+        if isinstance(state, tuple) and len(state) == 2:
+            namespace, values = state
+            if namespace is not None or not isinstance(values, dict):
+                raise TypeError("Invalid IndexSelection pickle state.")
+        elif isinstance(state, dict):
+            values = state
+        else:
+            raise TypeError("Invalid IndexSelection pickle state.")
+        required = {"_indices", "_universe"}
+        if not required.issubset(values):
+            raise TypeError("Invalid IndexSelection pickle state.")
+        self._indices = values["_indices"]
+        self._universe = values["_universe"]
+        self._allow_scan = values.get("_allow_scan", False)
+        if not isinstance(self._indices, tuple) or type(self._allow_scan) is not bool:
+            raise TypeError("Invalid IndexSelection pickle state.")
+        if not isinstance(self._universe, DatasetUniverse):
+            raise TypeError("Invalid IndexSelection pickle universe state.")
+
     def rebase(
         self,
         universe: DatasetUniverse,
@@ -61,8 +106,16 @@ class IndexSelection:
     ) -> Selection:
         if not isinstance(universe, DatasetUniverse):
             raise TypeError("universe must be a DatasetUniverse.")
+        if type(allow_scan) is not bool:
+            raise TypeError("allow_scan must be a boolean.")
         if universe is self.universe:
             return self
+        # Identity-preserving rebases are a true no-op.  In particular, an
+        # empty selection can be reused on an unprepared universe without
+        # probing its physical source.  Only a cross-universe mapping needs
+        # source lengths/IDs and therefore the preparation guard.
+        require_prepared(self._universe, "IndexSelection.rebase", allow_scan=allow_scan)
+        require_prepared(universe, "IndexSelection.rebase", allow_scan=allow_scan)
 
         target_positions = _sample_positions(universe, allow_scan=allow_scan)
         if len(self.universe) != len(universe):
@@ -86,7 +139,11 @@ class IndexSelection:
                 selected.append(target_index)
         if len(source_ids) != len(target_positions):
             raise ValueError("universes do not have one-to-one sample lineage.")
-        return IndexSelection(universe, tuple(sorted(selected)))
+        return IndexSelection(
+            universe,
+            tuple(sorted(selected)),
+            allow_scan=allow_scan,
+        )
 
 
 def _indices(values: Sequence[int], length: int) -> tuple[int, ...]:

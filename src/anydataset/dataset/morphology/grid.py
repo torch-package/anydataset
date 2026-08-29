@@ -8,6 +8,7 @@ import torch
 from torch import Tensor
 
 from ...types import AudioItem, AudioMeta, AudioView, Modality, Role, Sample
+from .._guards import require_prepared
 from .types import SpeechGridBatch
 
 
@@ -26,8 +27,14 @@ class SpeechGridView:
         speaker_ids: Sequence[str],
         texts: Sequence[str],
         audio_ref: tuple[Role, Modality] = (Role.DEFAULT, Modality.AUDIO),
+        *,
+        allow_scan: bool = False,
     ) -> None:
+        if type(allow_scan) is not bool:
+            raise TypeError("allow_scan must be a boolean.")
+        require_prepared(cells, "SpeechGridView", allow_scan=allow_scan)
         self._cells = cells
+        self._allow_scan = allow_scan
         self._speaker_ids = _labels(speaker_ids, name="speaker_ids", unique=True)
         self._texts = _labels(texts, name="texts", unique=False)
         self._audio_ref = _audio_ref(audio_ref)
@@ -122,6 +129,11 @@ class SpeechGridView:
         text_indices: tuple[int, ...],
         speaker_indices: tuple[int, ...],
     ) -> SpeechGridBatch:
+        require_prepared(
+            self._cells,
+            "SpeechGridView",
+            allow_scan=getattr(self, "_allow_scan", False),
+        )
         flat_indices = tuple(
             text_index * len(self.speaker_ids) + speaker_index
             for text_index in text_indices

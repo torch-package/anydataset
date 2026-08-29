@@ -189,6 +189,13 @@ class _Base(_DatasetOperations, ABC):
     def __getstate__(self) -> dict[str, Any]:
         state = dict(self.__dict__)
         state["_cache_manager"] = None
+        # Physical datasets are reopened in the process that unpickles this
+        # object (for example a ``spawn`` DataLoader worker).  Remember whether
+        # the source had already been prepared so wrapper guards can distinguish
+        # an intentional worker reopen from a foreground wrapper built around a
+        # never-prepared source.  The actual cached dataset remains omitted from
+        # the pickle as before.
+        state["_prepared_before_pickle"] = self._dataset is not None
         state["_dataset"] = None
         state["_source"] = self.source
         return state
@@ -198,6 +205,12 @@ class _Base(_DatasetOperations, ABC):
         self.cache_permissions = validate_permissions(state.get("cache_permissions"))
         self._cache_manager = None
         self._dataset = None
+        prepared_before_pickle = state.get("_prepared_before_pickle", False)
+        if type(prepared_before_pickle) is not bool:
+            raise TypeError("_prepared_before_pickle must be a boolean when provided.")
+        # Legacy pickles do not carry this marker and therefore retain the
+        # conservative fail-fast behavior for an unprepared source.
+        self._prepared_before_pickle = prepared_before_pickle
 
     def transform_sample(self, sample: Sample) -> Sample:
         if self.transforms is None:
