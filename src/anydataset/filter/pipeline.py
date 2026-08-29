@@ -133,12 +133,14 @@ class FilterPipeline:
         dataset_factory: Callable[[], Any],
         input_id: str | None = None,
         max_new_samples: int = 100_000,
+        allow_scan: bool = False,
     ) -> MapStyleABC:
+        _validate_allow_scan(allow_scan)
         return self.bind(
             dataset_factory,
             input_id=input_id,
             max_new_samples=max_new_samples,
-        ).open()
+        ).open(allow_scan=allow_scan)
 
     def open_live(
         self,
@@ -148,14 +150,20 @@ class FilterPipeline:
         max_new_samples: int = 100_000,
         timeout: float | None = None,
         poll_interval: float = 0.1,
+        allow_scan: bool = False,
     ) -> MapStyleABC:
         """Open a growing source and decision intersection."""
 
+        _validate_allow_scan(allow_scan)
         return self.bind(
             dataset_factory,
             input_id=input_id,
             max_new_samples=max_new_samples,
-        ).open_live(timeout=timeout, poll_interval=poll_interval)
+        ).open_live(
+            timeout=timeout,
+            poll_interval=poll_interval,
+            allow_scan=allow_scan,
+        )
 
 
 @dataclass(frozen=True)
@@ -188,20 +196,26 @@ class BoundFilterPipeline:
             )
         return self.pipeline.selection_id(input_id=self.input_id)
 
-    def open(self) -> MapStyleABC:
+    def open(self, *, allow_scan: bool = False) -> MapStyleABC:
+        _validate_allow_scan(allow_scan)
         dataset = self.dataset_factory()
         if not isinstance(dataset, MapStyleABC):
             raise TypeError("filter pipeline requires a map-style dataset.")
         try:
             for stage in self.pipeline.stages:
-                dataset = stage.rule.bind(
+                decisions = stage.rule.bind(
                     dataset_factory=_OpenedDatasetFactory(dataset),
                     labels=stage.labels,
                     input_id=self.input_id,
                     metrics=stage.metrics,
                     max_new_samples=self.max_new_samples,
                     source=self.source,
-                ).open()
+                )
+                dataset = (
+                    decisions.open(allow_scan=True)
+                    if allow_scan
+                    else decisions.open()
+                )
             return dataset
         except BaseException:
             _close(dataset)
@@ -212,25 +226,35 @@ class BoundFilterPipeline:
         *,
         timeout: float | None = None,
         poll_interval: float = 0.1,
+        allow_scan: bool = False,
     ) -> MapStyleABC:
         """Open every stage over one growing map-style dataset."""
 
+        _validate_allow_scan(allow_scan)
         dataset = self.dataset_factory()
         if not isinstance(dataset, MapStyleABC):
             raise TypeError("filter pipeline requires a map-style dataset.")
         try:
             for stage in self.pipeline.stages:
-                dataset = stage.rule.bind(
+                decisions = stage.rule.bind(
                     dataset_factory=_OpenedDatasetFactory(dataset),
                     labels=stage.labels,
                     input_id=self.input_id,
                     metrics=stage.metrics,
                     max_new_samples=self.max_new_samples,
                     source=self.source,
-                ).open_live(
-                    timeout=timeout,
-                    poll_interval=poll_interval,
                 )
+                if allow_scan:
+                    dataset = decisions.open_live(
+                        timeout=timeout,
+                        poll_interval=poll_interval,
+                        allow_scan=True,
+                    )
+                else:
+                    dataset = decisions.open_live(
+                        timeout=timeout,
+                        poll_interval=poll_interval,
+                    )
             return dataset
         except BaseException:
             _close(dataset)
@@ -243,6 +267,7 @@ class BoundFilterPipeline:
         follow: bool,
         timeout: float | None = None,
         poll_interval: float = 0.1,
+        allow_scan: bool = False,
     ) -> MapStyleABC:
         """Map every committed stage onto one aligned fixed/live universe."""
 
@@ -250,11 +275,13 @@ class BoundFilterPipeline:
             raise TypeError("filter pipeline target must be a DatasetUniverse.")
         if type(follow) is not bool:
             raise TypeError("filter pipeline follow must be a boolean.")
+        _validate_allow_scan(allow_scan)
         selections = self._selections(
             universe,
             follow=follow,
             timeout=timeout,
             poll_interval=poll_interval,
+            allow_scan=allow_scan,
         )
         return _mapped_view(
             universe,
@@ -262,6 +289,7 @@ class BoundFilterPipeline:
             follow=follow,
             timeout=timeout,
             poll_interval=poll_interval,
+            allow_scan=allow_scan,
         )
 
     def _selections(
@@ -271,7 +299,9 @@ class BoundFilterPipeline:
         follow: bool,
         timeout: float | None,
         poll_interval: float,
+        allow_scan: bool = False,
     ) -> tuple[Selection, ...]:
+        _validate_allow_scan(allow_scan)
         selections: list[Selection] = []
         try:
             for stage in self.pipeline.stages:
@@ -289,6 +319,7 @@ class BoundFilterPipeline:
                         follow=follow,
                         timeout=timeout,
                         poll_interval=poll_interval,
+                        allow_scan=allow_scan,
                     )
                 )
             return tuple(selections)
@@ -318,14 +349,19 @@ class BoundSelection:
     def __call__(self) -> MapStyleABC:
         return self.open()
 
-    def open(self) -> MapStyleABC:
+    def open(self, *, allow_scan: bool = False) -> MapStyleABC:
+        _validate_allow_scan(allow_scan)
         dataset = self.dataset_factory()
         if not isinstance(dataset, MapStyleABC):
             raise TypeError("bound selection requires a map-style target dataset.")
         universe: DatasetUniverse | None = None
         try:
             universe = DatasetUniverse(dataset)
-            result = self.map_selection(universe, follow=False)
+            result = self.map_selection(
+                universe,
+                follow=False,
+                allow_scan=allow_scan,
+            )
             universe = None
             return result
         except BaseException:
@@ -339,6 +375,7 @@ class BoundSelection:
         follow: bool,
         timeout: float | None = None,
         poll_interval: float = 0.1,
+        allow_scan: bool = False,
     ) -> MapStyleABC:
         """Map every pipeline onto one fixed or growing target universe."""
 
@@ -346,6 +383,7 @@ class BoundSelection:
             raise TypeError("bound selection target must be a DatasetUniverse.")
         if type(follow) is not bool:
             raise TypeError("bound selection follow must be a boolean.")
+        _validate_allow_scan(allow_scan)
         selections: list[Selection] = []
         try:
             for pipeline in self.pipelines:
@@ -355,6 +393,7 @@ class BoundSelection:
                         follow=follow,
                         timeout=timeout,
                         poll_interval=poll_interval,
+                        allow_scan=allow_scan,
                     )
                 )
             return _mapped_view(
@@ -363,6 +402,7 @@ class BoundSelection:
                 follow=follow,
                 timeout=timeout,
                 poll_interval=poll_interval,
+                allow_scan=allow_scan,
             )
         except BaseException:
             for selection in reversed(selections):
@@ -391,7 +431,9 @@ def _mapped_view(
     follow: bool,
     timeout: float | None,
     poll_interval: float,
+    allow_scan: bool = False,
 ) -> MapStyleABC:
+    _validate_allow_scan(allow_scan)
     if follow:
         return _LiveSelectionView(
             universe,
@@ -400,7 +442,7 @@ def _mapped_view(
             timeout=timeout,
             poll_interval=poll_interval,
         )
-    return SelectionView(universe, selections)
+    return SelectionView(universe, selections, allow_scan=allow_scan)
 
 
 def _validate_input_id(value: str | None) -> None:
@@ -425,6 +467,11 @@ def _validate_max_new_samples(value: int) -> None:
         raise TypeError("bound filter pipeline max_new_samples must be an integer.")
     if value <= 0:
         raise ValueError("bound filter pipeline max_new_samples must be positive.")
+
+
+def _validate_allow_scan(value: bool) -> None:
+    if type(value) is not bool:
+        raise TypeError("allow_scan must be a boolean.")
 
 
 __all__ = ["BoundFilterPipeline", "BoundSelection", "FilterPipeline", "FilterStage"]

@@ -886,7 +886,7 @@ class DecisionView:
                 timeout=timeout,
                 poll_interval=poll_interval,
             )
-        return SelectionView(universe, (selection,))
+        return SelectionView(universe, (selection,), allow_scan=allow_scan)
 
     def open_live(
         self,
