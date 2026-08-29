@@ -75,12 +75,12 @@ _MAX_OPEN_SEGMENT_STORES = 8
 def _use_catalog_permissions(
     permissions: WritePermissions | None,
 ) -> Iterator[None]:
-    """Apply an explicit catalog policy, including an inherited one."""
+    """Apply the catalog creation policy, including an inherited one."""
 
     selected = validate_permissions(permissions)
     if selected is None:
         selected = active_permissions()
-    with use_permissions(selected, exact=selected is not None):
+    with use_permissions(selected):
         yield
 
 

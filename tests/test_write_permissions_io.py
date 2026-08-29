@@ -27,24 +27,37 @@ from anydataset.types import AudioItem, AudioView, Modality, Role
 
 
 class WritePermissionsIOTest(unittest.TestCase):
-    def test_catalog_explicit_permissions_bypass_umask(self) -> None:
+    def test_materialized_catalog_explicit_permissions_follow_umask(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir) / "materialized"
-            translation = Path(tmpdir) / "translation"
-            permissions = WritePermissions(file=0o640, directory=0o750)
-            previous_umask = os.umask(0o777)
+            permissions = WritePermissions(file=0o664, directory=0o775)
+            umask = 0o027
+            previous_umask = os.umask(umask)
             try:
                 write_catalog(
                     root,
                     SegmentCatalog("toy", None, {}),
                     permissions=permissions,
                 )
+            finally:
+                os.umask(previous_umask)
+
+            self.assertEqual(_mode(root), permissions.directory & ~umask)
+            self.assertEqual(
+                _mode(root / "catalog.json"),
+                permissions.file & ~umask,
+            )
+
+    def test_translation_catalog_explicit_permissions_bypass_umask(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            translation = Path(tmpdir) / "translation"
+            permissions = WritePermissions(file=0o640, directory=0o750)
+            previous_umask = os.umask(0o777)
+            try:
                 CatalogStore(translation, "toy", permissions).add_source("source")
             finally:
                 os.umask(previous_umask)
 
-            self.assertEqual(_mode(root), permissions.directory)
-            self.assertEqual(_mode(root / "catalog.json"), permissions.file)
             self.assertEqual(_mode(translation), permissions.directory)
             self.assertEqual(_mode(translation / ".sources.lock"), permissions.file)
             self.assertEqual(_mode(translation / "sources.json"), permissions.file)

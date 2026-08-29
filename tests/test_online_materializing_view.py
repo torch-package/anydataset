@@ -651,7 +651,7 @@ def test_multi_device_producer_publishes_dense_segment_prefixes(
         dataset.close()
 
 
-def test_segment_catalog_uses_explicit_permissions_under_umask(
+def test_segment_catalog_explicit_permissions_follow_umask(
     tmp_path: Path,
 ) -> None:
     root = tmp_path / "output"
@@ -679,8 +679,11 @@ def test_segment_catalog_uses_explicit_permissions_under_umask(
     finally:
         os.umask(previous_umask)
 
-    assert stat.S_IMODE(root.stat().st_mode) == permissions.directory
-    assert stat.S_IMODE((root / CATALOG_FILENAME).stat().st_mode) == permissions.file
+    assert stat.S_IMODE(root.stat().st_mode) == permissions.directory & ~umask
+    assert (
+        stat.S_IMODE((root / CATALOG_FILENAME).stat().st_mode)
+        == permissions.file & ~umask
+    )
     assert json.loads((root / CATALOG_FILENAME).read_text())["sealed"] is True
 
 
@@ -723,9 +726,7 @@ def test_segment_catalog_inherits_active_permissions_when_unset(
 
     for path in (root, *root.rglob("*")):
         requested = permissions.directory if path.is_dir() else permissions.file
-        expected = (
-            requested if path in {root, root / CATALOG_FILENAME} else requested & ~umask
-        )
+        expected = requested & ~umask
         assert stat.S_IMODE(path.stat().st_mode) == expected, path
     assert json.loads((root / CATALOG_FILENAME).read_text())["sealed"] is True
 

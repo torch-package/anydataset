@@ -75,9 +75,8 @@ restored = dataset[0]
   `dataset_factory`，让每个进程构造自己的 dataset。
 - 显式 `WritePermissions(file=..., directory=...)` 是创建最终 store 及可恢复 staging、
   fragment、catalog 和 lock 时传给 syscall 的 requested mode；在线 catalog 的初始化、
-  原子更新和 seal 对显式值执行 exact mode，不依赖调用方当前的权限上下文，也不被进程
-  `umask` 清除。普通 fragment/store 文件仍受 `umask`、default ACL 和文件系统语义约束；
-  `permissions=None` 使用各操作的默认 requested
+  原子更新和 seal 与普通 fragment/store 文件一样，受 `umask`、default ACL 和文件系统语义
+  约束；`permissions=None` 使用各操作的默认 requested
   mode。最低 owner `rw`（文件 `0o600`）和 owner `rwx`（目录 `0o700`）只校验 requested
   值；过严的 `umask` 仍可能使后续 reopen 显式失败。流程不 chmod 既有 source、parent
   directory 或其他既有路径。进程私有临时 part 使用内部权限，commit 时以公开 requested
