@@ -14,10 +14,24 @@ from anydataset import (
     resolve_spec,
 )
 from anydataset.dataset.source.registry import source_exists
+from anydataset.dataset.source.tsv import _TsvDataset
 from anydataset.permissions import WritePermissions
 
 
 class TsvSourceTest(unittest.TestCase):
+    def test_cold_private_reader_requires_prepare(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dataset = _TsvDataset(Path(tmpdir) / "train.tsv")
+
+            with self.assertRaisesRegex(RuntimeError, r"prepare\(\) first"):
+                len(dataset)
+            with self.assertRaisesRegex(RuntimeError, r"prepare\(\) first"):
+                dataset[0]
+            with self.assertRaisesRegex(RuntimeError, r"prepare\(\) first"):
+                list(dataset.iter_index_groups())
+            with self.assertRaisesRegex(RuntimeError, r"prepare\(\) first"):
+                list(dataset.iter_shard(1, 0))
+
     def test_registered_as_builtin_source(self):
         self.assertTrue(source_exists("tsv"))
 

@@ -119,14 +119,14 @@ class _ShardedCsvDataset:
             yield row
 
     def __len__(self) -> int:
-        return len(self._parts_reader())
+        return len(self._prepared_reader())
 
     def iter_index_groups(self) -> Iterator[range]:
-        yield from self._parts_reader().iter_index_groups()
+        yield from self._prepared_reader().iter_index_groups()
 
     def __getitem__(self, index: int) -> CsvRow:
         try:
-            return self._parts_reader()[index]
+            return self._prepared_reader()[index]
         except IndexError as exc:
             raise IndexError("Sharded CSV dataset index out of range.") from exc
 
@@ -138,6 +138,7 @@ class _ShardedCsvDataset:
         global sample-index modulo) instead of this method.
         """
         validate_shard(num_shards, index)
+        self._prepared_reader()
 
         for shard in self._shards():
             if shard.index % num_shards == index:
@@ -153,6 +154,7 @@ class _ShardedCsvDataset:
         num_shards: int,
         shard_id: int,
     ) -> Iterator[tuple[int, CsvRow]]:
+        self._prepared_reader()
         # Prefer ``_read_parquet_group`` so callers can observe/wrap row-group IO.
         yield from iter_part_shard(
             self._files(),
@@ -208,6 +210,12 @@ class _ShardedCsvDataset:
     def _files(self) -> tuple[_CsvFile, ...]:
         return self._parts_reader().parts
 
+    def _prepared_reader(self) -> ParquetPartsReader:
+        reader = self._reader
+        if reader is None:
+            raise RuntimeError("Sharded CSV dataset reads require prepare() first.")
+        return reader
+
     def _csv_paths(self) -> tuple[Path, ...]:
         paths = []
         for shard in self._shards():
@@ -252,7 +260,7 @@ class _ShardedCsvDataset:
         row_group: int,
         offsets: range,
     ) -> tuple[dict[str, str], ...]:
-        return self._parts_reader().read_group_offsets(path, row_group, offsets)
+        return self._prepared_reader().read_group_offsets(path, row_group, offsets)
 
     def _csv_options(self) -> dict[str, Any]:
         return {}

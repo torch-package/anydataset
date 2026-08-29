@@ -111,13 +111,13 @@ class _TsvDataset:
             yield row
 
     def __len__(self) -> int:
-        return len(self._parts_reader())
+        return len(self._prepared_reader())
 
     def iter_index_groups(self) -> Iterator[range]:
-        yield from self._parts_reader().iter_index_groups()
+        yield from self._prepared_reader().iter_index_groups()
 
     def __getitem__(self, index: int) -> TsvRow:
-        reader = self._parts_reader()
+        reader = self._prepared_reader()
         length = len(reader)
         if index < 0:
             index += length
@@ -135,8 +135,8 @@ class _TsvDataset:
         num_shards: int,
         shard_id: int,
     ) -> Iterator[tuple[int, TsvRow]]:
+        reader = self._prepared_reader()
         sources = self._sources()
-        reader = self._parts_reader()
         for index, row in reader.iter_shard(num_shards, shard_id):
             yield index, self._enrich(row, sources[reader.part_index(index)][0])
 
@@ -148,7 +148,14 @@ class _TsvDataset:
         return {**row, self.root_field: str(language_root)}
 
     def _part_root(self, index: int) -> Path:
-        return self._sources()[self._parts_reader().part_index(index)][0]
+        reader = self._prepared_reader()
+        return self._sources()[reader.part_index(index)][0]
+
+    def _prepared_reader(self) -> ParquetPartsReader:
+        reader = self._reader
+        if reader is None:
+            raise RuntimeError("TSV dataset reads require prepare() first.")
+        return reader
 
     def _sources(self) -> tuple[tuple[Path, Path], ...]:
         if self._sources_cache is not None:

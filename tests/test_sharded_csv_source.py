@@ -31,6 +31,19 @@ from anydataset.dataset.source.sharded_csv import (
 
 
 class ShardedCsvSourceTest(unittest.TestCase):
+    def test_cold_private_reader_requires_prepare(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dataset = _ShardedCsvDataset(Path(tmpdir))
+
+            with self.assertRaisesRegex(RuntimeError, r"prepare\(\) first"):
+                len(dataset)
+            with self.assertRaisesRegex(RuntimeError, r"prepare\(\) first"):
+                dataset[0]
+            with self.assertRaisesRegex(RuntimeError, r"prepare\(\) first"):
+                list(dataset.iter_index_groups())
+            with self.assertRaisesRegex(RuntimeError, r"prepare\(\) first"):
+                list(dataset.iter_shard(1, 0))
+
     def test_restores_pickle_state_without_prepare_workers(self):
         dataset = _ShardedCsvDataset(Path("unused"))
         state = dataset.__getstate__()
