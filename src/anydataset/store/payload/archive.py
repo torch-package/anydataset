@@ -23,6 +23,11 @@ from ..paths import view_shard_index_path, view_shard_path
 
 _DEFAULT_MAX_OPEN_SHARDS = 8
 PAYLOAD_INDEX_VERSION = 1
+# Missing or invalid offset sidecars must not turn the first payload read into
+# an unbounded scan of a potentially dataset-sized tar shard.  Small legacy
+# shards remain readable; larger shards require the explicit maintenance
+# operation that rebuilds their sidecar.
+_MAX_UNINDEXED_PAYLOAD_MEMBERS = 4096
 
 
 @dataclass(frozen=True)
@@ -279,8 +284,9 @@ def write_payload_index(
     """Write a seekable payload offset index for a completed tar shard.
 
     The index is deliberately treated as disposable metadata.  Its fingerprint
-    is checked by readers and a missing or malformed index falls back to the
-    regular tar member scan, so older stores remain fully readable.
+    is checked by readers and a missing or malformed index falls back to a
+    bounded tar member scan, so small older stores remain readable without
+    allowing a large legacy shard to block a normal payload read.
     """
 
     path = view_shard_path(root, view, shard)
@@ -413,7 +419,13 @@ def _validate_payload_key(key: str) -> None:
 
 def _payload_members(archive: tarfile.TarFile) -> dict[str, tarfile.TarInfo]:
     members: dict[str, tarfile.TarInfo] = {}
-    for member in archive.getmembers():
+    for count, member in enumerate(archive, start=1):
+        if count > _MAX_UNINDEXED_PAYLOAD_MEMBERS:
+            raise ValueError(
+                "View shard has no usable payload offset index and exceeds "
+                f"the {_MAX_UNINDEXED_PAYLOAD_MEMBERS}-member fallback limit; "
+                "run rebuild_store_payload_indexes() before reading it."
+            )
         if not member.isfile():
             continue
         if member.name in members:

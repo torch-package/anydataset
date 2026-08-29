@@ -11,6 +11,7 @@ from unittest import mock
 
 import torch
 
+import anydataset.store.payload.archive as archive_module
 from anydataset.store.reader import read_store_dataset
 from anydataset.store.manifest.schema import ViewManifestEntry
 from anydataset.store.paths import view_shard_index_path, view_shard_path
@@ -273,6 +274,28 @@ class PayloadCacheTest(unittest.TestCase):
 
             with self.assertRaisesRegex(ValueError, "duplicate payload key"):
                 PayloadCache().read(root, view, entry)
+
+    def test_payload_lookup_bounds_missing_sidecar_fallback(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            view = (Role.DEFAULT, Modality.AUDIO, AudioView.WAVEFORM)
+            shard = "000000.tar"
+            path = view_shard_path(root, view, shard)
+            path.parent.mkdir(parents=True)
+            member_count = archive_module._MAX_UNINDEXED_PAYLOAD_MEMBERS + 1
+            with tarfile.open(path, "w") as archive:
+                for index in range(member_count):
+                    add_payload(archive, Payload(f"{index:08d}.pt", b"payload"))
+            entry = ViewManifestEntry(*view, 0, shard, "00000000.pt")
+
+            for cache in (None, PayloadCache()):
+                with self.subTest(cache=cache is not None):
+                    try:
+                        with self.assertRaisesRegex(ValueError, "fallback limit"):
+                            read_payload_bytes(root, view, entry, cache=cache)
+                    finally:
+                        if cache is not None:
+                            cache.close()
 
     def test_payload_lookup_ignores_non_file_member_with_same_name(self):
         with tempfile.TemporaryDirectory() as tmpdir:

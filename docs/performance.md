@@ -125,9 +125,11 @@
   大型 Python tuple。
 - `PayloadCache` 对已打开的 tar shard 做进程内 LRU 缓存，并优先读取每个 shard 的
   `*.tar.index.json` offset sidecar；sidecar 通过 tar fingerprint 和 header 校验后建立
-  `payload key -> TarInfo` 映射，缺失、损坏或旧 store 自动回退 `getmembers()`。archive
-  被淘汰或进程退出后随句柄释放；同一路径的 shard fingerprint 变化时再次访问会关闭旧句柄，
-  避免 store 重建后复用旧 payload。
+  `payload key -> TarInfo` 映射。缺失、损坏或旧 store 的 sidecar 只允许有界 tar member
+  回退扫描；超过 4096 个 member 会快速失败，并要求显式运行
+  `rebuild_store_payload_indexes()` 维护 sidecar，避免首次 payload 读取阻塞在整个 shard
+  扫描上。小型 legacy shard 仍保持可读。archive 被淘汰或进程退出后随句柄释放；同一路径的
+  shard fingerprint 变化时再次访问会关闭旧句柄，避免 store 重建后复用旧 payload。
 - manifest reader 使用按 path、fingerprint 和 pid 隔离的 `ParquetFile` LRU；fork 后不继承
   父进程句柄。`StoreDataset.close()` 和 context manager 会显式释放 manifest、payload archive
   与 file lease，析构函数只作为兜底。
