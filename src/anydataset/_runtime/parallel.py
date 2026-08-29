@@ -784,9 +784,15 @@ def map_style_sample_index_loader(
         dataset=dataset,
         sample_count=sample_count,
     )
-    resolved_count = resolve_setup_sample_count(indexed.dataset, sample_count)
-    _wait_for_setup_sample_count(indexed.dataset, resolved_count)
-    changed = sample_count != resolved_count
+    # An explicit count is enough for the deterministic, non-shuffled sampler.
+    # Keep the source cold until the first sample is actually requested.
+    if dataset is None and sample_count is not None and not shuffle:
+        resolved_count = sample_count
+        changed = False
+    else:
+        resolved_count = resolve_setup_sample_count(indexed.dataset, sample_count)
+        _wait_for_setup_sample_count(indexed.dataset, resolved_count)
+        changed = sample_count != resolved_count
     indexed.sample_count = resolved_count
     if sample_indexes is None:
         indexes: Sequence[int] = range(resolved_count)

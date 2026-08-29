@@ -398,6 +398,23 @@ class ParallelRuntimeTest(unittest.TestCase):
 
         self.assertEqual(rows, [(1, 1), (3, 3), (5, 5)])
 
+    def test_map_style_loader_defers_explicit_count_source_open(self):
+        factory = mock.Mock(return_value=_TrackedDataset(3))
+
+        loader = map_style_sample_index_loader(
+            factory,
+            sample_count=3,
+            shuffle=False,
+            batch_size=2,
+            num_workers=0,
+        )
+
+        factory.assert_not_called()
+        rows = [row for batch in loader for row in batch]
+
+        self.assertEqual(rows, [(0, 0), (1, 1), (2, 2)])
+        factory.assert_called_once_with()
+
     def test_map_style_loader_reads_selected_indexes_only(self):
         dataset = _TrackedDataset(6)
 
@@ -481,14 +498,17 @@ class ParallelRuntimeTest(unittest.TestCase):
         self.assertEqual(rows, [(0, 0), (1, 1), (2, 2), (3, 3)])
         self.assertEqual(dataset.wait_calls, [4])
 
-    def test_map_style_loader_rejects_fixed_source_shorter_than_sample_count(self):
+    def test_map_style_loader_rejects_fixed_source_shorter_than_sample_count_on_read(
+        self,
+    ):
         with self.assertRaisesRegex(ValueError, "shorter than the setup sample_count"):
-            map_style_sample_index_loader(
+            loader = map_style_sample_index_loader(
                 _DatasetFactory(6),
                 sample_count=7,
                 batch_size=2,
                 num_workers=0,
             )
+            list(loader)
 
     def test_map_style_loader_rejects_sealed_wrapper_source_shorter_than_sample_count(
         self,
