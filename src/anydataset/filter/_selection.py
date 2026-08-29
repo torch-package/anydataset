@@ -39,6 +39,11 @@ from .types import _Index, _Rule
 
 _MAX_CACHED_DECISION_SEGMENTS = 8
 
+# A source-free join cannot discover an arbitrary target/sample-id mapping
+# without reading both universes. Keep the default reader path bounded;
+# callers that explicitly need complete validation can opt into a full scan.
+_MAX_DECISION_ALIGNMENT_SCAN = 4096
+
 _REFERENCED_SELECTION_STATE_FIELDS = frozenset(
     {
         "_universe",
@@ -55,16 +60,20 @@ _REFERENCED_SELECTION_STATE_FIELDS = frozenset(
         "_covered",
         "_mapping_mode",
         "_alignment_checked",
+        "_alignment_deferred",
         "_aligned_target_count",
         "_aligned_target_ids",
         "_aligned_source_ids",
         "_source_positions",
         "_target_ids",
         "_target_source_positions",
+        "_source_target_positions",
+        "_pending_target_positions",
         "_selected_targets",
         "_mapped_covered",
         "_mapped_target_count",
         "_fixed_target_count",
+        "_allow_scan",
         "_loaded",
         "_closed",
     }
@@ -309,6 +318,46 @@ def _migrate_referenced_selection_pickle_state(
 ) -> dict[str, object]:
     """Fill fields introduced after the first referenced-selection state."""
 
+    state.setdefault("_allow_scan", False)
+    state.setdefault("_alignment_deferred", False)
+    if "_source_target_positions" not in state:
+        mapping_mode = state.get("_mapping_mode")
+        if mapping_mode == "mapped":
+            target_source_positions = state.get("_target_source_positions")
+            if not isinstance(target_source_positions, list):
+                raise TypeError(
+                    "Referenced decision selection pickle mapped target positions "
+                    "are invalid."
+                )
+            inverse: dict[int, list[int]] = {}
+            for target_position, source_position in enumerate(target_source_positions):
+                if source_position is not None:
+                    inverse.setdefault(source_position, []).append(target_position)
+            state["_source_target_positions"] = inverse
+        else:
+            state["_source_target_positions"] = None
+    if "_pending_target_positions" not in state:
+        mapping_mode = state.get("_mapping_mode")
+        if mapping_mode == "mapped":
+            target_ids = state.get("_target_ids")
+            target_source_positions = state.get("_target_source_positions")
+            if not isinstance(target_ids, list) or not isinstance(
+                target_source_positions,
+                list,
+            ):
+                raise TypeError(
+                    "Referenced decision selection pickle mapped arrays are invalid."
+                )
+            pending: dict[str, list[int]] = {}
+            for target_position, source_position in enumerate(target_source_positions):
+                if source_position is None:
+                    pending.setdefault(target_ids[target_position], []).append(
+                        target_position
+                    )
+            state["_pending_target_positions"] = pending
+        else:
+            state["_pending_target_positions"] = None
+
     if "_fixed_target_count" in state:
         return state
     follow = state.get("_follow")
@@ -372,6 +421,12 @@ def _validate_referenced_selection_pickle_state(
         )
     if type(values["_metrics"]) is not bool:
         raise TypeError("Referenced decision selection pickle metrics must be boolean.")
+    if type(values["_allow_scan"]) is not bool:
+        raise TypeError("Referenced decision selection pickle allow_scan must be boolean.")
+    if type(values["_alignment_deferred"]) is not bool:
+        raise TypeError(
+            "Referenced decision selection pickle alignment cursor must be boolean."
+        )
     max_new_samples = values["_max_new_samples"]
     if type(max_new_samples) is not int or max_new_samples <= 0:
         raise ValueError(
@@ -509,8 +564,9 @@ def _validate_referenced_selection_pickle_state(
         raise TypeError(
             "Referenced decision selection pickle aligned ID sets are invalid."
         )
-    if (aligned_target_ids and len(aligned_target_ids) != aligned_target_count) or (
-        not aligned_target_ids and aligned_target_count > covered
+    if len(aligned_target_ids) > aligned_target_count or (
+        not values["_allow_scan"]
+        and len(aligned_target_ids) > _MAX_DECISION_ALIGNMENT_SCAN
     ):
         raise ValueError(
             "Referenced decision selection pickle aligned target IDs are inconsistent."
@@ -528,7 +584,9 @@ def _validate_referenced_selection_pickle_state(
     mapped_covered = values["_mapped_covered"]
     mapped_target_count = values["_mapped_target_count"]
     if mapping_mode == "aligned":
-        if len(aligned_source_ids) != covered:
+        if len(aligned_source_ids) > covered or (
+            values["_allow_scan"] and len(aligned_source_ids) != covered
+        ):
             raise ValueError(
                 "Aligned decision selection pickle lineage coverage is invalid."
             )
@@ -539,6 +597,8 @@ def _validate_referenced_selection_pickle_state(
                     "_source_positions",
                     "_target_ids",
                     "_target_source_positions",
+                    "_source_target_positions",
+                    "_pending_target_positions",
                 )
             )
             or selected_targets
@@ -552,10 +612,14 @@ def _validate_referenced_selection_pickle_state(
         source_positions = values["_source_positions"]
         target_ids = values["_target_ids"]
         target_source_positions = values["_target_source_positions"]
+        source_target_positions = values["_source_target_positions"]
+        pending_target_positions = values["_pending_target_positions"]
         if (
             not isinstance(source_positions, dict)
             or not isinstance(target_ids, list)
             or not isinstance(target_source_positions, list)
+            or not isinstance(source_target_positions, dict)
+            or not isinstance(pending_target_positions, dict)
             or type(mapped_covered) is not int
             or mapped_covered != covered
             or type(mapped_target_count) is not int
@@ -593,6 +657,40 @@ def _validate_referenced_selection_pickle_state(
         ):
             raise ValueError(
                 "Mapped decision selection pickle arrays are inconsistent."
+            )
+        if any(
+            type(source_position) is not int
+            or source_position < 0
+            or source_position >= covered
+            or not isinstance(target_positions, list)
+            or any(
+                type(target_position) is not int
+                or target_position < 0
+                or target_position >= mapped_target_count
+                for target_position in target_positions
+            )
+            for source_position, target_positions in source_target_positions.items()
+        ):
+            raise ValueError(
+                "Mapped decision selection pickle inverse positions are invalid."
+            )
+        expected_inverse: dict[int, list[int]] = {}
+        for target_position, source_position in enumerate(target_source_positions):
+            if source_position is not None:
+                expected_inverse.setdefault(source_position, []).append(target_position)
+        if source_target_positions != expected_inverse:
+            raise ValueError(
+                "Mapped decision selection pickle inverse positions are inconsistent."
+            )
+        expected_pending: dict[str, list[int]] = {}
+        for target_position, source_position in enumerate(target_source_positions):
+            if source_position is None:
+                expected_pending.setdefault(target_ids[target_position], []).append(
+                    target_position
+                )
+        if pending_target_positions != expected_pending:
+            raise ValueError(
+                "Mapped decision selection pickle pending positions are inconsistent."
             )
         if any(
             position < 0 or position >= mapped_target_count
@@ -666,6 +764,7 @@ class _ReferencedDecisionSelection:
         follow: bool,
         timeout: float | None,
         poll_interval: float,
+        allow_scan: bool = False,
     ) -> None:
         if not isinstance(universe, DatasetUniverse):
             raise TypeError("decision universe must be a DatasetUniverse.")
@@ -673,6 +772,8 @@ class _ReferencedDecisionSelection:
             raise TypeError("decision source identity must be a mapping.")
         if type(follow) is not bool:
             raise TypeError("decision follow must be a boolean.")
+        if type(allow_scan) is not bool:
+            raise TypeError("decision allow_scan must be a boolean.")
         self._universe = universe
         self._source = dict(source)
         self._rule = rule
@@ -682,6 +783,7 @@ class _ReferencedDecisionSelection:
         self._follow = follow
         self._timeout = timeout
         self._poll_interval = poll_interval
+        self._allow_scan = allow_scan
         self._entries: tuple[_DecisionCatalogEntry, ...] = ()
         # Referenced catalogs grow by appending complete entries, so let the
         # index derive coverage from its entry prefix as it is updated.
@@ -694,12 +796,15 @@ class _ReferencedDecisionSelection:
         # after an actual sparse/reordered target is observed.
         self._mapping_mode = "aligned"
         self._alignment_checked = 0
+        self._alignment_deferred = False
         self._aligned_target_count = 0
         self._aligned_target_ids: set[str] = set()
         self._aligned_source_ids: set[str] = set()
         self._source_positions: dict[str, int] | None = None
         self._target_ids: list[str] | None = None
         self._target_source_positions: list[int | None] | None = None
+        self._source_target_positions: dict[int, list[int]] | None = None
+        self._pending_target_positions: dict[str, list[int]] | None = None
         self._selected_targets: tuple[int, ...] = ()
         self._mapped_covered = -1
         self._mapped_target_count = -1
@@ -748,6 +853,12 @@ class _ReferencedDecisionSelection:
             raise TypeError("Invalid referenced decision selection pickle state.")
         missing = set(_REFERENCED_SELECTION_STATE_FIELDS) - set(values)
         missing.discard("_fixed_target_count")
+        # These fields were introduced for bounded mapping refreshes.  Older
+        # pickles remain valid and can reconstruct the inverse map lazily.
+        missing.discard("_allow_scan")
+        missing.discard("_alignment_deferred")
+        missing.discard("_source_target_positions")
+        missing.discard("_pending_target_positions")
         if missing:
             raise TypeError("Invalid referenced decision selection pickle state.")
         values = _migrate_referenced_selection_pickle_state(values)
@@ -801,13 +912,41 @@ class _ReferencedDecisionSelection:
                 self._rule,
                 metrics=self._metrics,
                 max_new_samples=self._max_new_samples,
+                max_samples=(
+                    None
+                    if self._allow_scan
+                    else _MAX_DECISION_ALIGNMENT_SCAN
+                ),
             )
             entries_changed = entries != self._entries
             lineages: dict[int, tuple[str, ...]] | None = None
             if catalog is not None and entries_changed:
                 new_entries = entries[len(self._entries) :]
                 if self._mapping_mode == "mapped":
+                    if not self._allow_scan:
+                        samples = 0
+                        for entry in new_entries:
+                            if entry.sample_count > _MAX_DECISION_ALIGNMENT_SCAN:
+                                raise RuntimeError(
+                                    "decision mapping refresh requires reading an "
+                                    "oversized lineage sidecar; pass "
+                                    "allow_scan=True."
+                                )
+                            if (
+                                samples
+                                and samples + entry.sample_count
+                                > _MAX_DECISION_ALIGNMENT_SCAN
+                            ):
+                                raise RuntimeError(
+                                    "decision mapping refresh would require an "
+                                    "unbounded sample_id scan; pass "
+                                    "allow_scan=True."
+                                )
+                            samples += entry.sample_count
                     assert self._source_positions is not None
+                    assert self._target_source_positions is not None
+                    assert self._pending_target_positions is not None
+                    assert self._source_target_positions is not None
                     for entry in new_entries:
                         for offset, sample_id in enumerate(
                             _read_decision_lineage(catalog, entry)
@@ -819,10 +958,26 @@ class _ReferencedDecisionSelection:
                                     f"duplicate decision sample_id {sample_id!r}."
                                 )
                             self._source_positions[sample_id] = position
+                            for target_position in self._pending_target_positions.pop(
+                                sample_id,
+                                (),
+                            ):
+                                self._target_source_positions[target_position] = position
+                                self._source_target_positions.setdefault(
+                                    position,
+                                    [],
+                                ).append(target_position)
                 else:
+                    target_count = len(self.universe)
                     lineages = self._load_aligned_source_lineages(
                         catalog,
                         new_entries,
+                        max_samples=(
+                            None
+                            if self._allow_scan
+                            or target_count <= _MAX_DECISION_ALIGNMENT_SCAN
+                            else _MAX_DECISION_ALIGNMENT_SCAN
+                        ),
                     )
             if entries_changed:
                 self._entries = entries
@@ -893,18 +1048,37 @@ class _ReferencedDecisionSelection:
         self,
         catalog: _DecisionCatalog,
         entries: Sequence[_DecisionCatalogEntry],
+        *,
+        max_samples: int | None = None,
     ) -> dict[int, tuple[str, ...]]:
-        """Validate the full published source lineage without position maps."""
+        """Validate a bounded published source-lineage prefix."""
 
         seen = set(self._aligned_source_ids)
         lineages: dict[int, tuple[str, ...]] = {}
+        loaded = 0
         for entry in entries:
+            if max_samples is not None and loaded >= max_samples:
+                break
+            if max_samples is not None and entry.sample_count > max_samples:
+                # The v1 sidecar stores one JSON array per segment. Reading a
+                # single oversized array would defeat the bounded refresh
+                # contract, so defer its integrity check to an explicit scan.
+                self._alignment_deferred = True
+                break
+            if (
+                max_samples is not None
+                and loaded
+                and loaded + entry.sample_count > max_samples
+            ):
+                self._alignment_deferred = True
+                break
             sample_ids = _read_decision_lineage(catalog, entry)
             for sample_id in sample_ids:
                 if sample_id in seen:
                     raise ValueError(f"duplicate decision sample_id {sample_id!r}.")
                 seen.add(sample_id)
             lineages[entry.revision] = sample_ids
+            loaded += len(sample_ids)
         self._aligned_source_ids = seen
         return lineages
 
@@ -935,14 +1109,45 @@ class _ReferencedDecisionSelection:
             or not target_sealed
             or target_count > self._covered
         ):
-            self._track_aligned_target_ids(target_count)
+            self._track_aligned_target_ids(
+                target_count,
+                max_count=(
+                    None
+                    if self._allow_scan
+                    or target_count <= _MAX_DECISION_ALIGNMENT_SCAN
+                    else _MAX_DECISION_ALIGNMENT_SCAN
+                ),
+            )
         stop = min(target_count, self._covered)
+        if not self._allow_scan and target_count > _MAX_DECISION_ALIGNMENT_SCAN:
+            stop = min(
+                stop,
+                self._alignment_checked + _MAX_DECISION_ALIGNMENT_SCAN,
+            )
         if stop <= self._alignment_checked:
             self._aligned_target_count = target_count
             return
         if catalog is None:
             raise ValueError("decision catalog coverage has no catalog lineage.")
         start = self._alignment_checked
+        if not self._allow_scan:
+            loaded = 0
+            for entry in self._entries:
+                if entry.stop <= start:
+                    continue
+                if entry.start >= stop:
+                    break
+                if entry.sample_count > _MAX_DECISION_ALIGNMENT_SCAN:
+                    # v1 lineage sidecars are whole JSON arrays. Do not read
+                    # an oversized array merely to validate a small prefix.
+                    self._alignment_deferred = True
+                    self._aligned_target_count = target_count
+                    return
+                if loaded and loaded + entry.sample_count > _MAX_DECISION_ALIGNMENT_SCAN:
+                    self._alignment_deferred = True
+                    self._aligned_target_count = target_count
+                    return
+                loaded += entry.sample_count
         source_ids = self._lineage_slice(catalog, start, stop, lineages=lineages)
         target_ids = self.universe.sample_ids(tuple(range(start, stop)))
         if len(source_ids) != len(target_ids):
@@ -959,17 +1164,27 @@ class _ReferencedDecisionSelection:
         if target_sealed and stop == target_count:
             self._aligned_target_ids.clear()
 
-    def _track_aligned_target_ids(self, target_count: int) -> None:
+    def _track_aligned_target_ids(
+        self,
+        target_count: int,
+        *,
+        max_count: int | None = None,
+    ) -> None:
         """Retain target IDs only while append validation needs them."""
 
         previous_count = self._aligned_target_count
-        if not self._aligned_target_ids and previous_count:
+        tracked_count = target_count
+        if max_count is not None:
+            tracked_count = min(target_count, previous_count + max_count)
+        if not self._aligned_target_ids and previous_count and (
+            max_count is None or previous_count <= max_count
+        ):
             previous_ids = self.universe.sample_ids(tuple(range(previous_count)))
             previous_id_set = set(previous_ids)
             if len(previous_id_set) != len(previous_ids):
                 raise ValueError("decision target sample_ids must be unique.")
             self._aligned_target_ids = previous_id_set
-        new_ids = self.universe.sample_ids(tuple(range(previous_count, target_count)))
+        new_ids = self.universe.sample_ids(tuple(range(previous_count, tracked_count)))
         new_id_set = set(new_ids)
         if len(new_id_set) != len(new_ids):
             raise ValueError("decision target sample_ids must be unique.")
@@ -1002,6 +1217,15 @@ class _ReferencedDecisionSelection:
         return tuple(values)
 
     def _switch_to_mapped(self, catalog: _DecisionCatalog) -> None:
+        target_count = len(self.universe)
+        if not self._allow_scan and (
+            self._covered > _MAX_DECISION_ALIGNMENT_SCAN
+            or target_count > _MAX_DECISION_ALIGNMENT_SCAN
+        ):
+            raise RuntimeError(
+                "decision mapping requires a full source/target sample_id scan; "
+                "pass allow_scan=True or provide an indexed source mapping."
+            )
         source_positions: dict[str, int] = {}
         for entry in self._entries:
             for offset, sample_id in enumerate(_read_decision_lineage(catalog, entry)):
@@ -1010,19 +1234,32 @@ class _ReferencedDecisionSelection:
                 if previous is not None and previous != position:
                     raise ValueError(f"duplicate decision sample_id {sample_id!r}.")
                 source_positions[sample_id] = position
-        target_count = len(self.universe)
         target_ids = list(self.universe.sample_ids(tuple(range(target_count))))
         if len(set(target_ids)) != len(target_ids):
             raise ValueError("decision target sample_ids must be unique.")
         target_source_positions = [
             source_positions.get(sample_id) for sample_id in target_ids
         ]
+        source_target_positions: dict[int, list[int]] = {}
+        for target_position, source_position in enumerate(target_source_positions):
+            if source_position is not None:
+                source_target_positions.setdefault(source_position, []).append(
+                    target_position
+                )
         self._mapping_mode = "mapped"
         self._aligned_target_ids.clear()
         self._aligned_source_ids.clear()
         self._source_positions = source_positions
         self._target_ids = target_ids
         self._target_source_positions = target_source_positions
+        self._source_target_positions = source_target_positions
+        pending_target_positions: dict[str, list[int]] = {}
+        for target_position, sample_id in enumerate(target_ids):
+            if target_source_positions[target_position] is None:
+                pending_target_positions.setdefault(sample_id, []).append(
+                    target_position
+                )
+        self._pending_target_positions = pending_target_positions
         self._selected_targets = tuple(
             position
             for position, source_position in enumerate(target_source_positions)
@@ -1037,16 +1274,29 @@ class _ReferencedDecisionSelection:
         source_positions = self._source_positions
         target_ids = self._target_ids
         target_source_positions = self._target_source_positions
+        source_target_positions = self._source_target_positions
+        pending_target_positions = self._pending_target_positions
         if (
             source_positions is None
             or target_ids is None
             or target_source_positions is None
+            or source_target_positions is None
+            or pending_target_positions is None
         ):
             raise RuntimeError("mapped decision selection state is incomplete.")
         target_count = len(self.universe)
         if target_count < len(target_ids):
             raise ValueError("decision target sample universe shrank between reads.")
         if target_count > len(target_ids):
+            if (
+                not self._allow_scan
+                and target_count - len(target_ids) > _MAX_DECISION_ALIGNMENT_SCAN
+            ):
+                raise RuntimeError(
+                    "decision target mapping would require an unbounded sample_id "
+                    "scan; pass allow_scan=True or provide an indexed source "
+                    "mapping."
+                )
             new_ids = self.universe.sample_ids(
                 tuple(range(len(target_ids), target_count))
             )
@@ -1054,25 +1304,53 @@ class _ReferencedDecisionSelection:
                 raise ValueError("decision target sample_ids must be unique.")
             if set(new_ids).intersection(target_ids):
                 raise ValueError("decision target sample_ids must be append-only.")
-            target_ids.extend(new_ids)
-            target_source_positions.extend(None for _ in new_ids)
+            for sample_id in new_ids:
+                target_position = len(target_ids)
+                target_ids.append(sample_id)
+                source_position = source_positions.get(sample_id)
+                target_source_positions.append(source_position)
+                if source_position is not None:
+                    source_target_positions.setdefault(source_position, []).append(
+                        target_position
+                    )
+                else:
+                    pending_target_positions.setdefault(sample_id, []).append(
+                        target_position
+                    )
 
         source_changed = self._mapped_covered != self._covered
         target_changed = self._mapped_target_count != target_count
         if not source_changed and not target_changed:
             return
-        start = 0 if source_changed else self._mapped_target_count
-        for position in range(start, target_count):
-            sample_id = target_ids[position]
-            if target_source_positions[position] is None:
-                target_source_positions[position] = source_positions.get(sample_id)
-        self._selected_targets = tuple(
-            position
-            for position, source_position in enumerate(target_source_positions)
-            if source_position is not None
-            and source_position < self._covered
-            and self._index.contains(source_position)
-        )
+        previous_target_count = max(self._mapped_target_count, 0)
+        selected = list(self._selected_targets)
+        selected_set = set(selected)
+        if source_changed:
+            previous_covered = max(self._mapped_covered, 0)
+            for source_position in range(previous_covered, self._covered):
+                for target_position in source_target_positions.get(
+                    source_position,
+                    (),
+                ):
+                    if (
+                        target_position not in selected_set
+                        and self._index.contains(source_position)
+                    ):
+                        selected.append(target_position)
+                        selected_set.add(target_position)
+        if target_changed:
+            for target_position in range(previous_target_count, target_count):
+                source_position = target_source_positions[target_position]
+                if source_position is not None and source_position < self._covered:
+                    if (
+                        target_position not in selected_set
+                        and self._index.contains(source_position)
+                    ):
+                        selected.append(target_position)
+                        selected_set.add(target_position)
+            self._selected_targets = tuple(sorted(selected))
+        elif source_changed:
+            self._selected_targets = tuple(sorted(selected))
         self._mapped_covered = self._covered
         self._mapped_target_count = target_count
 
@@ -1099,6 +1377,7 @@ class _ReferencedDecisionSelection:
         if self._follow:
             self._refresh()
         if self._mapping_mode == "aligned":
+            self._check_alignment_until(position + 1)
             if position >= min(self._covered, len(self.universe)):
                 return None if self._follow else False
             return self._index.contains(position)
@@ -1114,6 +1393,7 @@ class _ReferencedDecisionSelection:
             self._refresh()
         target_count = self._target_count()
         if self._mapping_mode == "aligned":
+            self._require_complete_alignment(target_count)
             return self._index.selected_index_before(position, target_count)
         return self._selected_targets[_position(position, len(self._selected_targets))]
 
@@ -1123,11 +1403,99 @@ class _ReferencedDecisionSelection:
             self._refresh()
         target_count = self._target_count()
         if self._mapping_mode == "aligned":
+            self._require_complete_alignment(target_count)
             return self._index.selected_count_before(target_count)
         return len(self._selected_targets)
 
     def resolved_length(self) -> int:
-        return len(self)
+        self._ensure_open()
+        if self._follow:
+            self._refresh()
+        target_count = self._target_count()
+        if self._mapping_mode == "aligned":
+            if (
+                not self._alignment_deferred
+                and (
+                    self._allow_scan
+                    or self._alignment_checked >= min(
+                        target_count,
+                        self._covered,
+                    )
+                )
+            ):
+                return self._index.selected_count_before(target_count)
+            if self._allow_scan:
+                return self._index.selected_count_before(target_count)
+            # ``resolved_length`` is explicitly non-blocking. Expose only the
+            # prefix whose target IDs have already been validated.
+            return self._index.selected_count_before(self._alignment_checked)
+        return len(self._selected_targets)
+
+    def _check_alignment_until(self, stop: int) -> None:
+        """Validate only the target prefix needed by one positional lookup."""
+
+        if self._mapping_mode != "aligned" or stop <= self._alignment_checked:
+            return
+        if self._alignment_deferred and not self._allow_scan:
+            raise RuntimeError(
+                "decision alignment is deferred because its lineage sidecar is "
+                "larger than the bounded prefix; pass allow_scan=True."
+            )
+        covered = min(stop, self._covered, len(self.universe))
+        if covered <= self._alignment_checked:
+            return
+        if not self._allow_scan and covered - self._alignment_checked > _MAX_DECISION_ALIGNMENT_SCAN:
+            raise RuntimeError(
+                "decision alignment lookup would require an unbounded sample_id "
+                "scan; pass allow_scan=True or use an indexed source mapping."
+            )
+        catalog = self._catalog
+        if catalog is None:
+            raise ValueError("decision catalog coverage has no catalog lineage.")
+        start = self._alignment_checked
+        loaded = 0
+        for entry in self._entries:
+            if entry.stop <= start:
+                continue
+            if entry.start >= covered:
+                break
+            if entry.sample_count > _MAX_DECISION_ALIGNMENT_SCAN or (
+                loaded and loaded + entry.sample_count > _MAX_DECISION_ALIGNMENT_SCAN
+            ):
+                raise RuntimeError(
+                    "decision alignment lookup would require reading an oversized "
+                    "lineage sidecar; pass allow_scan=True."
+                )
+            loaded += entry.sample_count
+        source_ids = self._lineage_slice(catalog, start, covered, lineages=None)
+        target_ids = self.universe.sample_ids(tuple(range(start, covered)))
+        if len(source_ids) != len(target_ids):
+            raise ValueError("decision lineage and target IDs have different lengths.")
+        for position, (source_id, target_id) in enumerate(
+            zip(source_ids, target_ids, strict=True),
+            start=start,
+        ):
+            if source_id != target_id:
+                self._switch_to_mapped(catalog)
+                return
+        self._alignment_checked = covered
+
+    def _require_complete_alignment(self, target_count: int) -> None:
+        if self._alignment_deferred and not self._allow_scan:
+            raise RuntimeError(
+                "decision selection cardinality requires reading an oversized "
+                "lineage sidecar; pass allow_scan=True."
+            )
+        if target_count <= self._covered:
+            self._check_alignment_until(target_count)
+        if (
+            self._mapping_mode == "aligned"
+            and self._alignment_checked < min(target_count, self._covered)
+        ):
+            raise RuntimeError(
+                "decision selection cardinality requires complete sample_id "
+                "alignment; pass allow_scan=True or use an indexed source mapping."
+            )
 
     def rebase(self, universe: DatasetUniverse) -> Selection:
         return rebase_selection(self, universe)
@@ -1136,18 +1504,33 @@ class _ReferencedDecisionSelection:
     def sealed(self) -> bool:
         self._ensure_open()
         if not self._follow:
-            return True
+            if self._mapping_mode == "aligned":
+                return (
+                    not self._alignment_deferred
+                    and self._alignment_checked
+                    >= min(self._target_count(), self._covered)
+                )
+            assert self._target_source_positions is not None
+            return len(self._target_source_positions) >= self._target_count() and all(
+                position is not None for position in self._target_source_positions
+            )
         self._refresh()
         source = self.universe.dataset
         source_sealed = getattr(source, "sealed", True)
         if type(source_sealed) is not bool:
             raise TypeError("decision target sealed must be a boolean.")
         if self._mapping_mode == "aligned":
-            return source_sealed and self._covered >= len(self.universe)
+            return (
+                source_sealed
+                and self._covered >= len(self.universe)
+                and not self._alignment_deferred
+                and self._alignment_checked >= min(self._covered, len(self.universe))
+            )
         assert self._target_source_positions is not None
         return (
             source_sealed
             and self._covered >= len(self.universe)
+            and len(self._target_source_positions) >= len(self.universe)
             and all(position is not None for position in self._target_source_positions)
         )
 
@@ -1214,6 +1597,7 @@ class _LiveDecisionSelection:
         source: Mapping[str, str | None] | None,
         timeout: float | None,
         poll_interval: float,
+        allow_scan: bool = False,
     ) -> None:
         if source is not None and not isinstance(source, Mapping):
             raise TypeError("decision catalog source must be a mapping or None.")
@@ -1227,10 +1611,15 @@ class _LiveDecisionSelection:
         self._source = None if source is None else dict(source)
         self._timeout = timeout
         self._poll_interval = poll_interval
+        if type(allow_scan) is not bool:
+            raise TypeError("decision allow_scan must be a boolean.")
+        self._allow_scan = allow_scan
         self._segments: tuple[DatasetSegment, ...] = ()
         self._entries: tuple[_DecisionCatalogEntry, ...] = ()
         self._index = _DecisionIndex((), labels)
         self._covered = 0
+        self._lineage_checked_entries = 0
+        self._lineage_deferred = False
         self._sealed = False
         self._closed = False
         self._pid = os.getpid()
@@ -1250,6 +1639,9 @@ class _LiveDecisionSelection:
             "source": self._source,
             "timeout": self._timeout,
             "poll_interval": self._poll_interval,
+            "allow_scan": self._allow_scan,
+            "lineage_checked_entries": self._lineage_checked_entries,
+            "lineage_deferred": self._lineage_deferred,
             "segments": self._segments,
             "entries": self._entries,
             "index": self._index,
@@ -1270,6 +1662,9 @@ class _LiveDecisionSelection:
             "source",
             "timeout",
             "poll_interval",
+            "allow_scan",
+            "lineage_checked_entries",
+            "lineage_deferred",
             "segments",
             "entries",
             "index",
@@ -1277,7 +1672,20 @@ class _LiveDecisionSelection:
             "sealed",
             "closed",
         }
-        if not isinstance(state, dict) or set(state) != expected:
+        if not isinstance(state, dict):
+            raise TypeError("Invalid live decision selection pickle state.")
+        # Pickles written before bounded lineage validation did not carry the
+        # cursor.  Treat those snapshots as unvalidated and advance lazily.
+        if (
+            "allow_scan" not in state
+            or "lineage_checked_entries" not in state
+            or "lineage_deferred" not in state
+        ):
+            state = dict(state)
+            state.setdefault("allow_scan", False)
+            state.setdefault("lineage_checked_entries", 0)
+            state.setdefault("lineage_deferred", False)
+        if set(state) != expected:
             raise TypeError("Invalid live decision selection pickle state.")
         index = state["index"]
         if not isinstance(index, _DecisionIndex):
@@ -1299,10 +1707,34 @@ class _LiveDecisionSelection:
         self._source = cast(dict[str, str | None] | None, source)
         self._timeout = cast(float | None, state["timeout"])
         self._poll_interval = cast(float, state["poll_interval"])
+        allow_scan = state["allow_scan"]
+        if type(allow_scan) is not bool:
+            raise TypeError("Live decision selection pickle allow_scan must be boolean.")
+        self._allow_scan = allow_scan
         self._segments = cast(tuple[DatasetSegment, ...], state["segments"])
-        self._entries = cast(tuple[_DecisionCatalogEntry, ...], state["entries"])
+        entries = state["entries"]
+        if not isinstance(entries, tuple):
+            raise TypeError("Live decision selection pickle entries must be a tuple.")
+        self._entries = cast(tuple[_DecisionCatalogEntry, ...], entries)
         self._index = index
         self._covered = cast(int, state["covered"])
+        lineage_checked_entries = state["lineage_checked_entries"]
+        if (
+            type(lineage_checked_entries) is not int
+            or lineage_checked_entries < 0
+            or lineage_checked_entries > len(entries)
+        ):
+            raise TypeError(
+                "Live decision selection pickle lineage cursor must be within "
+                "the catalog entry prefix."
+            )
+        self._lineage_checked_entries = lineage_checked_entries
+        lineage_deferred = state["lineage_deferred"]
+        if type(lineage_deferred) is not bool:
+            raise TypeError(
+                "Live decision selection pickle lineage deferred state must be boolean."
+            )
+        self._lineage_deferred = lineage_deferred
         self._sealed = cast(bool, state["sealed"])
         self._closed = cast(bool, state["closed"])
         self._pid = os.getpid()
@@ -1341,14 +1773,37 @@ class _LiveDecisionSelection:
                 self._segments,
                 rule=self._rule,
                 input_id=self._input_id,
+                max_samples=(
+                    None
+                    if self._allow_scan
+                    else _MAX_DECISION_ALIGNMENT_SCAN
+                ),
             )
             if catalog is not None:
-                previous_count = len(self._entries)
-                _validate_decision_lineage_prefix(
-                    catalog,
-                    entries[previous_count:],
-                    self._segments[previous_count:],
-                )
+                lineage_start = min(self._lineage_checked_entries, len(entries))
+                lineage_stop = len(entries)
+                if self._lineage_deferred and not self._allow_scan:
+                    lineage_stop = lineage_start
+                elif not self._allow_scan:
+                    samples = 0
+                    lineage_stop = lineage_start
+                    while lineage_stop < len(entries):
+                        entry = entries[lineage_stop]
+                        if entry.sample_count > _MAX_DECISION_ALIGNMENT_SCAN:
+                            self._lineage_deferred = True
+                            break
+                        if samples and samples + entry.sample_count > _MAX_DECISION_ALIGNMENT_SCAN:
+                            self._lineage_deferred = True
+                            break
+                        samples += entry.sample_count
+                        lineage_stop += 1
+                if lineage_start < lineage_stop:
+                    _validate_decision_lineage_prefix(
+                        catalog,
+                        entries[lineage_start:lineage_stop],
+                        self._segments[lineage_start:lineage_stop],
+                    )
+                    self._lineage_checked_entries = lineage_stop
             if entries[: len(self._entries)] != self._entries:
                 raise ValueError("Decision catalog prefix changed between reads.")
             self._entries = entries
