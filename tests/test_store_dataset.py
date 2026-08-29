@@ -5,6 +5,7 @@ import pickle
 import shutil
 import stat
 import tempfile
+import threading
 import unittest
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -239,6 +240,101 @@ class StoreSourceTest(unittest.TestCase):
         self.assertIsInstance(row, SampleManifestEntry)
         self.assertEqual(row.sample_index, 0)
         self.assertTrue(row.sample_id)
+
+    def test_store_dataset_supports_concurrent_getitem_and_cost_row(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            output = Path(tmpdir) / "dataset"
+            DatasetWriter(output, dataset_id="concurrent-reader").write(
+                [
+                    _audio_sample(waveform=torch.tensor([[float(index)]]))
+                    for index in range(8)
+                ]
+            )
+            dataset = read_store_dataset(output)
+            barrier = threading.Barrier(8)
+            results: list[tuple[int, int]] = []
+            results_lock = threading.Lock()
+
+            def read(index: int) -> None:
+                barrier.wait()
+                sample = dataset[index]
+                row = dataset.cost_row(index)
+                with results_lock:
+                    results.append(
+                        (
+                            int(
+                                sample[Role.DEFAULT, Modality.AUDIO]
+                                .views[AudioView.WAVEFORM][0]
+                                .item()
+                            ),
+                            row.sample_index,
+                        )
+                    )
+
+            threads = [
+                threading.Thread(target=read, args=(index,)) for index in range(8)
+            ]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+            dataset.close()
+
+        self.assertEqual(sorted(results), [(index, index) for index in range(8)])
+
+    def test_store_dataset_close_waits_for_active_read(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            output = Path(tmpdir) / "dataset"
+            DatasetWriter(output, dataset_id="close-reader").write(
+                [_audio_sample(waveform=torch.tensor([[1.0]]))]
+            )
+            dataset = read_store_dataset(output)
+            started = threading.Event()
+            release = threading.Event()
+            close_started = threading.Event()
+            original = store_reader._sample_for_entry
+
+            def blocked_sample(*args, **kwargs):
+                started.set()
+                self.assertTrue(release.wait(timeout=5))
+                return original(*args, **kwargs)
+
+            reader = threading.Thread(
+                target=lambda: dataset.__getitem__(0),
+            )
+
+            def close() -> None:
+                close_started.set()
+                dataset.close()
+
+            closer = threading.Thread(target=close)
+            with mock.patch.object(store_reader, "_sample_for_entry", blocked_sample):
+                reader.start()
+                self.assertTrue(started.wait(timeout=5))
+                closer.start()
+                self.assertTrue(close_started.wait(timeout=5))
+                self.assertTrue(closer.is_alive())
+                release.set()
+                reader.join(timeout=5)
+                closer.join(timeout=5)
+            self.assertFalse(reader.is_alive())
+            self.assertFalse(closer.is_alive())
+            self.assertTrue(dataset.closed)
+
+    def test_store_dataset_pickle_recreates_reader_lock(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            output = Path(tmpdir) / "dataset"
+            DatasetWriter(output, dataset_id="pickle-reader").write(
+                [_audio_sample(waveform=torch.tensor([[1.0]]))]
+            )
+            dataset = read_store_dataset(output)
+            restored = pickle.loads(pickle.dumps(dataset))
+            try:
+                self.assertIsNot(restored._reader_lock, dataset._reader_lock)
+                self.assertEqual(restored.cost_row(0).sample_index, 0)
+            finally:
+                dataset.close()
+                restored.close()
 
     def test_store_dataset_getitems_sorts_physical_reads_and_restores_order(self):
         with tempfile.TemporaryDirectory() as tmpdir:

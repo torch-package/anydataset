@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import sqlite3
 import tempfile
+import threading
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -89,6 +91,8 @@ _STORE_DATASET_LEGACY_OPTIONAL_FIELDS = frozenset(
         "_manifest_cache",
         "_resource_state",
         "_resources",
+        "_reader_lock",
+        "_reader_pid",
     }
 )
 _STORE_DATASET_LEGACY_REQUIRED_FIELDS = (
@@ -105,6 +109,25 @@ _PayloadGroupCache = PayloadGroupCache
 @dataclass
 class _DatasetResourceState:
     closed: bool = False
+
+
+class _ReaderLock:
+    """Per-reader lock that is recreated after pickle or process fork."""
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+
+    def __enter__(self) -> None:
+        self._lock.acquire()
+
+    def __exit__(self, *_args: object) -> None:
+        self._lock.release()
+
+    def __getstate__(self) -> dict[str, object]:
+        return {}
+
+    def __setstate__(self, _state: object) -> None:
+        self.__init__()
 
 
 @dataclass(frozen=True)
@@ -150,6 +173,16 @@ class StoreDataset(MapStyleABC):
         compare=False,
         repr=False,
     )
+    _reader_lock: _ReaderLock = field(
+        default_factory=_ReaderLock,
+        compare=False,
+        repr=False,
+    )
+    _reader_pid: int = field(
+        default_factory=os.getpid,
+        compare=False,
+        repr=False,
+    )
 
     @property
     def spec(self) -> Spec:
@@ -170,14 +203,16 @@ class StoreDataset(MapStyleABC):
         return tuple(self.views)
 
     def __len__(self) -> int:
-        self._ensure_open()
-        return len(self.samples)
+        with self._reader_lock_for_current_process():
+            self._ensure_open()
+            return len(self.samples)
 
     def __getitem__(self, index: int) -> item.Sample:
-        self._ensure_open()
-        normalized = _store_index(index, len(self))
-        sample = self.samples[normalized]
-        return _sample_for_entry(self, sample.sample_index, sample)
+        with self._reader_lock_for_current_process():
+            self._ensure_open()
+            normalized = _store_index(index, len(self))
+            sample = self.samples[normalized]
+            return _sample_for_entry(self, sample.sample_index, sample)
 
     def __getitems__(self, indexes: Sequence[int]) -> list[item.Sample]:
         """Read a batch in payload-local order and restore caller order.
@@ -188,49 +223,55 @@ class StoreDataset(MapStyleABC):
         once per batch and the requested order is preserved exactly.
         """
 
-        self._ensure_open()
-        normalized = tuple(_store_index(index, len(self)) for index in indexes)
-        if not normalized:
-            return []
-        ordered = sorted(set(normalized))
-        samples = {
-            index: _sample_for_entry(self, index, self.samples[index])
-            for index in ordered
-        }
-        return [samples[index] for index in normalized]
+        with self._reader_lock_for_current_process():
+            self._ensure_open()
+            normalized = tuple(_store_index(index, len(self)) for index in indexes)
+            if not normalized:
+                return []
+            ordered = sorted(set(normalized))
+            samples = {
+                index: _sample_for_entry(self, index, self.samples[index])
+                for index in ordered
+            }
+            return [samples[index] for index in normalized]
 
     def sample_id(self, index: int) -> str:
         """Return the stable lineage identity for one logical store row."""
 
-        self._ensure_open()
-        return self.samples[_store_index(index, len(self))].sample_id
+        with self._reader_lock_for_current_process():
+            self._ensure_open()
+            return self.samples[_store_index(index, len(self))].sample_id
 
     def sample_ids(self, indexes: Sequence[int]) -> tuple[str, ...]:
         """Return one ordered lineage batch while reading row groups in order."""
 
-        self._ensure_open()
-        length = len(self.samples)
-        normalized = tuple(_store_index(index, length) for index in indexes)
-        resolved = {
-            index: self.samples[index].sample_id for index in sorted(set(normalized))
-        }
-        return tuple(resolved[index] for index in normalized)
+        with self._reader_lock_for_current_process():
+            self._ensure_open()
+            length = len(self.samples)
+            normalized = tuple(_store_index(index, length) for index in indexes)
+            resolved = {
+                index: self.samples[index].sample_id
+                for index in sorted(set(normalized))
+            }
+            return tuple(resolved[index] for index in normalized)
 
     def universe_id(self) -> str | None:
         """Return a derived-universe identity shared with its online facade."""
 
-        self._ensure_open()
-        return materialized_universe_id(
-            self.manifest.dataset_id,
-            self.manifest.split,
-            self.manifest.provenance,
-            len(self.samples),
-            self.views,
-        )
+        with self._reader_lock_for_current_process():
+            self._ensure_open()
+            return materialized_universe_id(
+                self.manifest.dataset_id,
+                self.manifest.split,
+                self.manifest.provenance,
+                len(self.samples),
+                self.views,
+            )
 
     def cost_row(self, index: int) -> SampleManifestEntry:
-        self._ensure_open()
-        return self.samples[_store_index(index, len(self))]
+        with self._reader_lock_for_current_process():
+            self._ensure_open()
+            return self.samples[_store_index(index, len(self))]
 
     def _shuffle(
         self,
@@ -241,21 +282,22 @@ class StoreDataset(MapStyleABC):
         num_replicas: int,
         rank: int,
     ) -> Iterator[Sequence[int]]:
-        self._ensure_open()
-        sample_count = planned_shuffle_length(len(self.samples))
-        groups = payload_groups(
-            self.root,
-            self.samples,
-            self.views,
-            self._payload_group_cache,
-        )
-        if sample_count != len(self.samples):
-            groups = prefix_payload_groups(groups, sample_count)
-        indexes: Iterable[Sequence[int]] = (
-            (group.indexes() for bucket in groups for group in bucket)
-            if shuffle
-            else ordered_payload_groups(groups)
-        )
+        with self._reader_lock_for_current_process():
+            self._ensure_open()
+            sample_count = planned_shuffle_length(len(self.samples))
+            groups = payload_groups(
+                self.root,
+                self.samples,
+                self.views,
+                self._payload_group_cache,
+            )
+            if sample_count != len(self.samples):
+                groups = prefix_payload_groups(groups, sample_count)
+            indexes: tuple[Sequence[int], ...] = (
+                tuple(group.indexes() for bucket in groups for group in bucket)
+                if shuffle
+                else tuple(ordered_payload_groups(groups))
+            )
         yield from shuffle_index_groups(
             indexes,
             shuffle=shuffle,
@@ -267,31 +309,34 @@ class StoreDataset(MapStyleABC):
 
     @property
     def closed(self) -> bool:
-        return self._resource_state.closed
+        with self._reader_lock_for_current_process():
+            return self._resource_state.closed
 
     def close(self) -> None:
-        if self._resource_state.closed:
-            return
-        self._resource_state.closed = True
-        errors: list[Exception] = []
-        for resource in (
-            self._payloads,
-            self._manifest_cache,
-            self._file_lease,
-            self._resources,
-        ):
-            if resource is None:
-                continue
-            try:
-                resource.close()
-            except Exception as exc:
-                errors.append(exc)
-        if errors:
-            raise errors[0]
+        with self._reader_lock_for_current_process():
+            if self._resource_state.closed:
+                return
+            self._resource_state.closed = True
+            errors: list[Exception] = []
+            for resource in (
+                self._payloads,
+                self._manifest_cache,
+                self._file_lease,
+                self._resources,
+            ):
+                if resource is None:
+                    continue
+                try:
+                    resource.close()
+                except Exception as exc:
+                    errors.append(exc)
+            if errors:
+                raise errors[0]
 
     def __enter__(self) -> StoreDataset:
-        self._ensure_open()
-        return self
+        with self._reader_lock_for_current_process():
+            self._ensure_open()
+            return self
 
     def __exit__(
         self,
@@ -302,22 +347,23 @@ class StoreDataset(MapStyleABC):
         self.close()
 
     def __getstate__(self) -> dict[str, Any]:
-        return {
-            "pickle_schema_version": STORE_DATASET_PICKLE_VERSION,
-            "root": self.root,
-            "manifest": self.manifest,
-            "samples": self.samples,
-            "views": self.views,
-            "_file_lease": self._file_lease,
-            "_payloads": self._payloads,
-            "_unsafe_pickle_payloads": self._unsafe_pickle_payloads,
-            "_file_mode": self._file_mode,
-            "_payload_group_cache": self._payload_group_cache,
-            "_manifest_cache": self._manifest_cache,
-            "_resource_state": self._resource_state,
-            "_resources": self._resources,
-            "_cache_permissions": self._cache_permissions,
-        }
+        with self._reader_lock_for_current_process():
+            return {
+                "pickle_schema_version": STORE_DATASET_PICKLE_VERSION,
+                "root": self.root,
+                "manifest": self.manifest,
+                "samples": self.samples,
+                "views": self.views,
+                "_file_lease": self._file_lease,
+                "_payloads": self._payloads,
+                "_unsafe_pickle_payloads": self._unsafe_pickle_payloads,
+                "_file_mode": self._file_mode,
+                "_payload_group_cache": self._payload_group_cache,
+                "_manifest_cache": self._manifest_cache,
+                "_resource_state": self._resource_state,
+                "_resources": self._resources,
+                "_cache_permissions": self._cache_permissions,
+            }
 
     def __setstate__(self, state: object) -> None:
         version, values = _store_dataset_pickle_state(state)
@@ -337,6 +383,8 @@ class StoreDataset(MapStyleABC):
             )
         _validate_store_dataset_pickle_state(values)
         attributes = cast(dict[str, Any], self.__dict__)
+        attributes["_reader_lock"] = _ReaderLock()
+        attributes["_reader_pid"] = os.getpid()
         attributes.update(values)
         self.views.bind_manifest_cache(self._manifest_cache)
 
@@ -350,6 +398,14 @@ class StoreDataset(MapStyleABC):
         if self._resource_state.closed:
             raise RuntimeError("StoreDataset is closed.")
         self._resources.ensure_active()
+
+    def _reader_lock_for_current_process(self) -> _ReaderLock:
+        pid = os.getpid()
+        if self._reader_pid != pid:
+            attributes = cast(dict[str, Any], self.__dict__)
+            attributes["_reader_lock"] = _ReaderLock()
+            attributes["_reader_pid"] = pid
+        return self._reader_lock
 
 
 def _migrate_store_dataset_pickle_v0(
@@ -368,6 +424,8 @@ def _migrate_store_dataset_pickle_v0(
     values.setdefault("_resource_state", _DatasetResourceState())
     values.setdefault("_resources", ResourceStack())
     values.setdefault("_cache_permissions", None)
+    values.pop("_reader_lock", None)
+    values.pop("_reader_pid", None)
     return values
 
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import heapq
 import json
+import threading
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from math import gcd
@@ -56,16 +57,18 @@ class PayloadGroupCache:
     def __init__(self) -> None:
         self.fingerprint: PayloadLayoutFingerprint | None = None
         self.groups: PayloadGroups | None = None
+        self._lock = threading.RLock()
 
     def get(
         self,
         fingerprint: PayloadLayoutFingerprint,
         load: Callable[[], PayloadGroups],
     ) -> PayloadGroups:
-        if self.fingerprint != fingerprint or self.groups is None:
-            self.groups = load()
-            self.fingerprint = fingerprint
-        return self.groups
+        with self._lock:
+            if self.fingerprint != fingerprint or self.groups is None:
+                self.groups = load()
+                self.fingerprint = fingerprint
+            return self.groups
 
     def __getstate__(self) -> dict[str, object]:
         return {}

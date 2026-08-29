@@ -110,6 +110,14 @@ class ManifestParquetCache:
         finally:
             _ACTIVE_CACHE.reset(token)
 
+    @contextmanager
+    def hold(self) -> Iterator[None]:
+        """Keep cached Parquet handles alive during an actual read."""
+
+        self._reset_after_fork()
+        with self._lock:
+            yield
+
     def close(self) -> None:
         self._reset_after_fork()
         with self._lock:
@@ -238,24 +246,28 @@ def read_sample_manifest_index(
     *,
     cache: ManifestParquetCache | None = None,
 ) -> Iterator[tuple[int, str]]:
-    parquet = _validated_parquet(
-        samples_parquet_path(root),
-        _SAMPLE_SCHEMA,
-        kind="sample",
-        cache=cache,
-    )
-    for batch in parquet.iter_batches(
-        batch_size=4096,
-        columns=["sample_index", "sample_id"],
-    ):
-        indexes = batch.column(0)
-        sample_ids = batch.column(1)
-        for position in range(len(indexes)):
-            sample_index = indexes[position].as_py()
-            sample_id = sample_ids[position].as_py()
-            if sample_index is None or sample_id is None:
-                raise ValueError("Sample manifest index columns cannot contain nulls.")
-            yield int(sample_index), str(sample_id)
+    active_cache = _active_cache(cache)
+    with active_cache.hold():
+        parquet = _validated_parquet(
+            samples_parquet_path(root),
+            _SAMPLE_SCHEMA,
+            kind="sample",
+            cache=active_cache,
+        )
+        for batch in parquet.iter_batches(
+            batch_size=4096,
+            columns=["sample_index", "sample_id"],
+        ):
+            indexes = batch.column(0)
+            sample_ids = batch.column(1)
+            for position in range(len(indexes)):
+                sample_index = indexes[position].as_py()
+                sample_id = sample_ids[position].as_py()
+                if sample_index is None or sample_id is None:
+                    raise ValueError(
+                        "Sample manifest index columns cannot contain nulls."
+                    )
+                yield int(sample_index), str(sample_id)
 
 
 def write_samples_manifest(
@@ -482,14 +494,21 @@ def _read_view_manifest_indexes(
     cache: ManifestParquetCache | None = None,
 ) -> Iterator[int]:
     path = view_manifest_parquet_path(root, view)
-    parquet = _validated_parquet(path, _VIEW_SCHEMA, kind="view", cache=cache)
-    for batch in parquet.iter_batches(batch_size=4096, columns=["sample_index"]):
-        indexes = batch.column(0)
-        for position in range(len(indexes)):
-            sample_index = indexes[position].as_py()
-            if sample_index is None:
-                raise ValueError("View manifest sample_index cannot contain nulls.")
-            yield int(sample_index)
+    active_cache = _active_cache(cache)
+    with active_cache.hold():
+        parquet = _validated_parquet(
+            path,
+            _VIEW_SCHEMA,
+            kind="view",
+            cache=active_cache,
+        )
+        for batch in parquet.iter_batches(batch_size=4096, columns=["sample_index"]):
+            indexes = batch.column(0)
+            for position in range(len(indexes)):
+                sample_index = indexes[position].as_py()
+                if sample_index is None:
+                    raise ValueError("View manifest sample_index cannot contain nulls.")
+                yield int(sample_index)
 
 
 def _manifest_layout(
@@ -499,12 +518,14 @@ def _manifest_layout(
     kind: str,
     cache: ManifestParquetCache | None = None,
 ) -> tuple[int, tuple[int, ...]]:
-    parquet = _validated_parquet(path, fields, kind=kind, cache=cache)
-    metadata = parquet.metadata
-    return int(metadata.num_rows), tuple(
-        int(metadata.row_group(index).num_rows)
-        for index in range(metadata.num_row_groups)
-    )
+    active_cache = _active_cache(cache)
+    with active_cache.hold():
+        parquet = _validated_parquet(path, fields, kind=kind, cache=active_cache)
+        metadata = parquet.metadata
+        return int(metadata.num_rows), tuple(
+            int(metadata.row_group(index).num_rows)
+            for index in range(metadata.num_row_groups)
+        )
 
 
 def _validated_parquet(
@@ -536,22 +557,24 @@ def _read_manifest_rows(
     cache: ManifestParquetCache | None = None,
     fingerprint: _StatFingerprint | None = None,
 ) -> Iterator[dict[str, Any]]:
-    parquet = _validated_parquet(
-        path,
-        fields,
-        kind=kind,
-        cache=cache,
-        fingerprint=fingerprint,
-    )
-    if row_group is None:
-        rows = (
-            row
-            for batch in parquet.iter_batches(batch_size=4096)
-            for row in batch.to_pylist()
+    active_cache = _active_cache(cache)
+    with active_cache.hold():
+        parquet = _validated_parquet(
+            path,
+            fields,
+            kind=kind,
+            cache=active_cache,
+            fingerprint=fingerprint,
         )
-    else:
-        rows = iter(parquet.read_row_group(row_group).to_pylist())
-    yield from rows
+        if row_group is None:
+            rows = (
+                row
+                for batch in parquet.iter_batches(batch_size=4096)
+                for row in batch.to_pylist()
+            )
+        else:
+            rows = iter(parquet.read_row_group(row_group).to_pylist())
+        yield from rows
 
 
 _SAMPLE_SCHEMA = (
