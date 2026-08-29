@@ -1358,6 +1358,35 @@ def test_rule_apply_rejects_unprepared_dataset_universe() -> None:
     assert dataset.prepare_calls == 0
 
 
+def test_rule_apply_allows_worker_reopened_prepared_dataset(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("ANYDATASET_HOME", str(tmp_path / "home"))
+    dataset = _CountingAnyDataset((0, 1))
+    dataset.prepare()
+    reopened = pickle.loads(pickle.dumps(dataset))
+
+    assert reopened._dataset is None
+    assert reopened._prepared_before_pickle is True
+
+    selected = FilterRule("reopened-apply", _rule_factory).apply(
+        dataset_factory=lambda: reopened,
+        labels="accept",
+        device="cpu",
+        num_workers=0,
+        write_workers=0,
+    )
+    try:
+        assert [_value(sample) for sample in selected] == [0]
+    finally:
+        selected.close()
+    # The production path may ask the reopened wrapper for its dataset from
+    # several stages; the marker's contract is that those prepares are allowed,
+    # not that the source implementation memoizes every call.
+    assert reopened.prepare_calls >= 1
+
+
 def test_open_live_grows_with_publications(
     tmp_path: Path,
     monkeypatch,

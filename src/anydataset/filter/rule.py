@@ -5,7 +5,8 @@ from typing import TYPE_CHECKING
 
 from .._runtime.devices import Devices
 from .._io.permissions import validate_permissions
-from ..dataset.abc import AnyDataset, MapStyleABC
+from ..dataset._guards import require_prepared
+from ..dataset.abc import MapStyleABC
 from ..dataset.view import SelectionView
 from ..permissions import WritePermissions
 from ..runtime import Runtime
@@ -172,14 +173,10 @@ class FilterRule:
         if not allow_scan:
             candidate = dataset_factory()
             try:
-                unprepared = _unprepared_anydataset(candidate)
-                if unprepared is not None:
-                    raise RuntimeError(
-                        "FilterRule.apply() cannot probe an unprepared AnyDataset "
-                        "without risking a full source preparation; "
-                        "call prepare() first, pass allow_scan=True, or use "
-                        "bind(...).start() for background production."
-                    )
+                # Honor the worker-reopen marker carried by AnyDataset pickles:
+                # ``require_prepared`` permits that intentional reopen while
+                # still rejecting a genuinely cold foreground source.
+                require_prepared(candidate, "FilterRule.apply")
                 sample_count = len(candidate)
             finally:
                 # Factories may return a shared caller-owned dataset.  Do not
@@ -250,15 +247,6 @@ class FilterRule:
             permissions=validate_permissions(permissions),
             source=source,
         )
-
-
-def _unprepared_anydataset(value: object) -> AnyDataset | None:
-    """Find a direct AnyDataset whose source preparation has not run."""
-
-    from ..dataset._guards import unprepared_anydataset
-
-    return unprepared_anydataset(value)
-
 
 def validate_string(name: str, value: str) -> None:
     if not isinstance(value, str):
