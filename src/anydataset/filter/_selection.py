@@ -1333,12 +1333,15 @@ class _ReferencedDecisionSelection:
             )
             if len(set(new_ids)) != len(new_ids):
                 raise ValueError("decision target sample_ids must be unique.")
-            if set(new_ids).intersection(target_ids):
-                raise ValueError("decision target sample_ids must be append-only.")
             for sample_id in new_ids:
+                source_position = source_positions.get(sample_id)
+                if sample_id in pending_target_positions or (
+                    source_position is not None
+                    and source_position in source_target_positions
+                ):
+                    raise ValueError("decision target sample_ids must be append-only.")
                 target_position = len(target_ids)
                 target_ids.append(sample_id)
-                source_position = source_positions.get(sample_id)
                 target_source_positions.append(source_position)
                 if source_position is not None:
                     source_target_positions.setdefault(source_position, []).append(
@@ -1355,7 +1358,6 @@ class _ReferencedDecisionSelection:
             return
         previous_target_count = max(self._mapped_target_count, 0)
         selected = list(self._selected_targets)
-        selected_set = set(selected)
         if source_changed:
             previous_covered = max(self._mapped_covered, 0)
             for source_position in range(previous_covered, self._covered):
@@ -1363,22 +1365,14 @@ class _ReferencedDecisionSelection:
                     source_position,
                     (),
                 ):
-                    if (
-                        target_position not in selected_set
-                        and self._index.contains(source_position)
-                    ):
+                    if self._index.contains(source_position):
                         selected.append(target_position)
-                        selected_set.add(target_position)
         if target_changed:
             for target_position in range(previous_target_count, target_count):
                 source_position = target_source_positions[target_position]
                 if source_position is not None and source_position < self._covered:
-                    if (
-                        target_position not in selected_set
-                        and self._index.contains(source_position)
-                    ):
+                    if self._index.contains(source_position):
                         selected.append(target_position)
-                        selected_set.add(target_position)
             self._selected_targets = tuple(sorted(selected))
         elif source_changed:
             self._selected_targets = tuple(sorted(selected))
