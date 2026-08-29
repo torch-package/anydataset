@@ -1727,6 +1727,35 @@ class StoreSourceTest(unittest.TestCase):
                     )
                 )
 
+    def test_payload_group_validation_bounds_overlapping_progression_checks(self):
+        group_count = payload_groups_module._MAX_PROGRESSION_OVERLAP_CHECKS + 1
+        groups = tuple(
+            (
+                payload_groups_module.PayloadGroup(
+                    index,
+                    group_count,
+                    2,
+                ),
+            )
+            for index in range(group_count)
+        )
+
+        with mock.patch(
+            "anydataset.store.payload.groups._progressions_overlap",
+            wraps=payload_groups_module._progressions_overlap,
+        ) as overlap:
+            self.assertFalse(
+                payload_groups_module._covers_dense_indexes(
+                    groups,
+                    group_count * 2,
+                )
+            )
+
+        self.assertLessEqual(
+            overlap.call_count,
+            payload_groups_module._MAX_PROGRESSION_OVERLAP_CHECKS,
+        )
+
     def test_store_shuffle_uses_sidecar_for_selected_view_subset(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)

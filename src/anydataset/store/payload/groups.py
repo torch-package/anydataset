@@ -35,6 +35,10 @@ from ..paths import (
 )
 
 PAYLOAD_GROUPS_VERSION = 2
+# Arithmetic-progression intersection is exact but can require pairwise checks
+# when progression intervals overlap.  Keep that ambiguous validation bounded;
+# interval-disjoint plans take the O(G log G) sweep below without using budget.
+_MAX_PROGRESSION_OVERLAP_CHECKS = 4096
 ViewRef = tuple[Role, Modality, View]
 PayloadKey = tuple[tuple[ViewRef, str], ...]
 PayloadLayoutFingerprint = tuple[StatFingerprint, ...]
@@ -471,12 +475,29 @@ def _covers_dense_indexes(groups: PayloadGroups, sample_count: int) -> bool:
 
     # Every progression is bounded to [0, sample_count).  If the progressions
     # are pairwise disjoint and contain sample_count values, their union is the
-    # dense sample-index universe.  This validates the sidecar in O(G^2) in the
-    # number of compressed groups, without expanding O(N) indexes.
-    for index, group in enumerate(progressions):
-        for other in progressions[index + 1 :]:
+    # dense sample-index universe.  Sweep interval-overlapping progressions in
+    # start order so the common case is O(G log G); a hostile sidecar with many
+    # overlapping intervals is rejected after a fixed CRT-check budget.
+    ordered = sorted(
+        progressions,
+        key=lambda group: (
+            group.start,
+            group.start + group.step * (group.count - 1),
+        ),
+    )
+    active: list[tuple[int, int, PayloadGroup]] = []
+    overlap_checks = 0
+    for sequence, group in enumerate(ordered):
+        while active and active[0][0] < group.start:
+            heapq.heappop(active)
+        overlap_checks += len(active)
+        if overlap_checks > _MAX_PROGRESSION_OVERLAP_CHECKS:
+            return False
+        for _last, _sequence, other in active:
             if _progressions_overlap(group, other):
                 return False
+        last = group.start + group.step * (group.count - 1)
+        heapq.heappush(active, (last, sequence, group))
     return True
 
 
