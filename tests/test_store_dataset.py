@@ -7,6 +7,7 @@ import stat
 import tempfile
 import threading
 import unittest
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from pathlib import Path
 from unittest import mock
@@ -1588,6 +1589,56 @@ class StoreSourceTest(unittest.TestCase):
                 sorted(sorted(group) for group in groups),
                 [[0, 1], [2, 3]],
             )
+
+    def test_store_shuffle_keeps_payload_group_indexes_lazy(self):
+        """A large sidecar must not expand every group before the first yield."""
+
+        class _Samples:
+            def __len__(self):
+                return 20_000
+
+        class _Group:
+            def __init__(self, index):
+                self.index = index
+
+            def __len__(self):
+                return 1
+
+            def indexes(self):
+                nonlocal calls
+                calls += 1
+                return (self.index,)
+
+        class _Reader:
+            root = Path("unused")
+            samples = _Samples()
+            views = ()
+            _payload_group_cache = object()
+
+            def _reader_lock_for_current_process(self):
+                return nullcontext()
+
+            def _ensure_open(self):
+                return None
+
+        calls = 0
+        groups = tuple(_Group(index) for index in range(20_000))
+        with mock.patch.object(
+            store_reader,
+            "payload_groups",
+            return_value=((groups),),
+        ):
+            iterator = StoreDataset._shuffle(
+                _Reader(),
+                shuffle=True,
+                seed=0,
+                epoch=0,
+                num_replicas=1,
+                rank=0,
+            )
+            next(iterator)
+
+        self.assertLessEqual(calls, 4_097)
 
     def test_store_shuffle_prefix_reuses_full_manifest_and_payload_cache(self):
         with tempfile.TemporaryDirectory() as tmpdir:

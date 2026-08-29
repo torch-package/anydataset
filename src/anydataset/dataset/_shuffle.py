@@ -5,6 +5,7 @@ from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from itertools import islice
 
 
 @dataclass(frozen=True)
@@ -20,8 +21,13 @@ _SHUFFLE_PREFIX: ContextVar[_ShufflePrefix | None] = ContextVar(
 # Keep shuffle planning responsive for very large grouped datasets.  Small
 # datasets still use the historical whole-epoch shuffle (and therefore retain
 # byte-for-byte deterministic ordering), while larger streams are shuffled in
-# bounded windows so the first group does not wait for every source group.
+# bounded windows so the first group does not wait for every source group.  The
+# sample cap is separate from the group cap: a source is allowed to expose one
+# payload group per shard, and a single shard group can otherwise contain the
+# whole dataset.
 _SHUFFLE_BUFFER_GROUPS = 4096
+_SHUFFLE_BUFFER_SAMPLES = 65_536
+_SHUFFLE_GROUP_SAMPLE_CHUNK = 4096
 
 
 @contextmanager
@@ -83,26 +89,51 @@ def shuffle_index_groups(
 ) -> Iterator[Sequence[int]]:
     if shuffle:
         rng = random.Random(seed + epoch)
-        source = (group for group in groups if len(group) > 0)
-        buffered = list(_take_groups(source, _SHUFFLE_BUFFER_GROUPS))
-        try:
-            first_extra = next(source)
-        except StopIteration:
-            first_extra = None
-        if first_extra is None:
+        # Split oversized source groups before planning.  ``list(group)`` used
+        # to make one giant payload/range group a synchronous O(N) operation;
+        # bounded chunks keep both the first-yield work and retained memory
+        # independent of the source's total sample count.
+        source = (
+            chunk
+            for group in groups
+            for chunk in _bounded_group_chunks(
+                group,
+                _SHUFFLE_GROUP_SAMPLE_CHUNK,
+            )
+            if len(chunk) > 0
+        )
+        buffered, exhausted = _take_group_window(
+            source,
+            _SHUFFLE_BUFFER_GROUPS,
+            _SHUFFLE_BUFFER_SAMPLES,
+        )
+        if exhausted:
             # Preserve the exact historical ordering for bounded datasets.
             rng.shuffle(buffered)
             ordered: Iterable[Sequence[int]] = buffered
         else:
-            # The source exceeded the planning cap.  Shuffle bounded windows
-            # and continue consuming lazily; no full group list is built.
-            buffered.append(first_extra)
-            ordered = _windowed_shuffled_groups(
-                source,
-                buffered,
-                rng,
-                _SHUFFLE_BUFFER_GROUPS,
-            )
+            # Probe one bounded chunk to distinguish an exactly bounded source
+            # from a longer stream.  The probe itself is at most
+            # ``_SHUFFLE_GROUP_SAMPLE_CHUNK`` samples.
+            try:
+                first_extra = next(source)
+            except StopIteration:
+                first_extra = None
+            if first_extra is None:
+                rng.shuffle(buffered)
+                ordered = buffered
+            else:
+                # The source exceeded the planning cap.  Shuffle bounded
+                # windows and continue consuming lazily; no full group list is
+                # built and no individual group exceeds the sample chunk cap.
+                buffered.append(first_extra)
+                ordered = _windowed_shuffled_groups(
+                    source,
+                    buffered,
+                    rng,
+                    _SHUFFLE_BUFFER_GROUPS,
+                    _SHUFFLE_BUFFER_SAMPLES,
+                )
     else:
         ordered = groups
         rng = None
@@ -125,14 +156,56 @@ def shuffle_index_groups(
         yield indexes[offset::num_replicas]
 
 
-def _take_groups(
-    source: Iterator[Sequence[int]], count: int
+def _bounded_group_chunks(
+    group: Sequence[int],
+    chunk_size: int,
 ) -> Iterator[Sequence[int]]:
-    for _ in range(count):
-        try:
-            yield next(source)
-        except StopIteration:
+    """Yield bounded views/chunks of one source group.
+
+    ``range`` slicing is allocation-free, which covers the common map-style
+    and store paths.  Other sequences are consumed through a bounded iterator
+    window so a custom sequence cannot force a complete materialization merely
+    because its group is large.
+    """
+
+    size = len(group)
+    if size <= chunk_size:
+        yield group
+        return
+    if isinstance(group, range):
+        for start in range(0, size, chunk_size):
+            yield group[start : start + chunk_size]
+        return
+    source = iter(group)
+    while True:
+        chunk = tuple(islice(source, chunk_size))
+        if not chunk:
             return
+        yield chunk
+
+
+def _take_group_window(
+    source: Iterator[Sequence[int]],
+    max_groups: int,
+    max_samples: int,
+) -> tuple[list[Sequence[int]], bool]:
+    """Take a group window bounded by both group count and sample count.
+
+    The boolean is true only when the source was exhausted while filling the
+    window.  When either cap is reached, the caller may probe one additional
+    group; that probe is itself bounded by :func:`_bounded_group_chunks`.
+    """
+
+    buffered: list[Sequence[int]] = []
+    samples = 0
+    while len(buffered) < max_groups and samples < max_samples:
+        try:
+            group = next(source)
+        except StopIteration:
+            return buffered, True
+        buffered.append(group)
+        samples += len(group)
+    return buffered, False
 
 
 def _windowed_shuffled_groups(
@@ -140,6 +213,7 @@ def _windowed_shuffled_groups(
     initial: list[Sequence[int]],
     rng: random.Random,
     window_size: int,
+    sample_limit: int,
 ) -> Iterator[Sequence[int]]:
     """Yield shuffled bounded windows from an otherwise unbounded group stream."""
 
@@ -147,4 +221,11 @@ def _windowed_shuffled_groups(
     while window:
         rng.shuffle(window)
         yield from window
-        window = list(_take_groups(source, window_size))
+        window, exhausted = _take_group_window(source, window_size, sample_limit)
+        if exhausted:
+            # The final window has already been fully consumed from ``source``.
+            # Avoid one more probe and let the next loop yield it.
+            if window:
+                rng.shuffle(window)
+                yield from window
+            return

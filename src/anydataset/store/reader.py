@@ -293,10 +293,16 @@ class StoreDataset(MapStyleABC):
             )
             if sample_count != len(self.samples):
                 groups = prefix_payload_groups(groups, sample_count)
-            indexes: tuple[Sequence[int], ...] = (
-                tuple(group.indexes() for bucket in groups for group in bucket)
+            # Keep the payload-group plan lazy.  Expanding every arithmetic
+            # progression (or every ordered range) into a tuple here makes a
+            # first shuffled batch wait for an O(N) Python allocation even
+            # though the persisted sidecar already provides a streaming
+            # locality plan.  ``groups`` is immutable and retained by the
+            # generator after the reader lock is released.
+            indexes: Iterator[Sequence[int]] = (
+                (group.indexes() for bucket in groups for group in bucket)
                 if shuffle
-                else tuple(ordered_payload_groups(groups))
+                else ordered_payload_groups(groups)
             )
         yield from shuffle_index_groups(
             indexes,
