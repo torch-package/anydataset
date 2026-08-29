@@ -798,6 +798,15 @@ class SelectionView(MapStyleABC):
             )
             if indexed is not None:
                 return indexed
+            if not scan_allowed and sample_count <= _MAX_SELECTION_SCAN:
+                # Preserve the established Selection contract for bounded
+                # universes.  Some fixed mapped selections intentionally
+                # report a finite cardinality even when target IDs are absent;
+                # asking ``wait_complete`` for those would wait forever.
+                count = len(selection)
+                return tuple(
+                    selection.selected_index(position) for position in range(count)
+                )
             self._require_scan(
                 "SelectionView.indices",
                 sample_count=sample_count,
@@ -2072,15 +2081,34 @@ def _sealed(value: object, name: str) -> bool:
 
 
 def _selected_indices(selection: Selection) -> tuple[int, ...]:
-    _wait_complete(selection)
-    output: list[int] = []
-    for universe_index in range(len(selection.universe)):
-        state = selection.contains(universe_index)
-        if state is None:
-            raise UnknownDecisionError(universe_index)
-        if state:
-            output.append(universe_index)
-    return tuple(output)
+    """Materialize exact membership with at most one blocking retry.
+
+    Fixed mapped selections may have permanently absent target IDs.  Their
+    ``contains`` result is already ``False`` for those rows even though their
+    lifecycle is not ``sealed``; waiting for completion before inspecting the
+    rows would therefore block forever.  Probe membership first and only wait
+    when an unresolved decision is actually observed.
+    """
+
+    def collect() -> tuple[tuple[int, ...], bool]:
+        output: list[int] = []
+        unresolved = False
+        for universe_index in range(len(selection.universe)):
+            state = selection.contains(universe_index)
+            if state is None:
+                unresolved = True
+                continue
+            if state:
+                output.append(universe_index)
+        return tuple(output), unresolved
+
+    output, unresolved = collect()
+    if unresolved:
+        _wait_complete(selection)
+        output, unresolved = collect()
+        if unresolved:
+            raise UnknownDecisionError("selection contains unresolved decisions")
+    return output
 
 
 def _selected_length(selection: Selection) -> int:
