@@ -113,6 +113,10 @@ class CostManifest:
     lock; changed logs are imported while holding it. Different ranks still
     append to independent cost shards, while the claim log is shared so the
     same sample cannot be computed twice during an active lease.
+
+    ``allow_scan`` is a migration-only escape hatch. Opening a directory that
+    contains legacy JSONL logs but no SQLite sidecar otherwise fails fast,
+    rather than replaying complete logs on a foreground request.
     """
 
     schema_version = 1
@@ -124,18 +128,35 @@ class CostManifest:
         context: CostContext,
         *,
         rank: int | None = None,
+        allow_scan: bool = False,
     ) -> None:
         if not isinstance(context, CostContext):
             raise TypeError("context must be a CostContext.")
         self.path = Path(path)
         self.context = context
         self.rank = _rank() if rank is None else _non_negative_int(rank, "rank")
+        if not isinstance(allow_scan, bool):
+            raise TypeError("allow_scan must be a boolean.")
+        self._allow_scan = allow_scan
         make_directory(self.path, parents=True, exist_ok=True)
         self._metadata_path = self.path / "metadata.json"
         self._index_path = self.path / "costs.index.sqlite3"
         self._shard_path = self.path / f"costs.rank-{self.rank}.jsonl"
         self._claims_path = self.path / "claims.jsonl"
         self._lock_path = self.path / ".costs.lock"
+        # Rebuilding the SQLite sidecar from append-only logs is an
+        # intentionally explicit maintenance operation.  Without this guard,
+        # opening a legacy manifest on a hot foreground path would parse every
+        # historical JSONL row before the first lookup can return.
+        if not self._index_path.exists() and not allow_scan:
+            legacy_logs = tuple(self.path.glob("costs.rank-*.jsonl"))
+            if legacy_logs or (self.path / "claims.jsonl").exists():
+                raise ValueError(
+                    "cost manifest index is missing; opening this legacy "
+                    "manifest requires an explicit full-log import. "
+                    "Pass allow_scan=True for migration or rebuild the "
+                    "SQLite sidecar in a maintenance process."
+                )
         self._lock = threading.RLock()
         self._index = sqlite3.connect(
             self._index_path,
@@ -154,6 +175,21 @@ class CostManifest:
         with self._lock:
             self._load_shard_states()
             self._load_claim_state()
+            if not self._allow_scan:
+                unindexed_shards = tuple(
+                    shard
+                    for shard in self.path.glob("costs.rank-*.jsonl")
+                    if shard not in self._shard_state
+                )
+                claims_path = self.path / "claims.jsonl"
+                if unindexed_shards or (
+                    claims_path.exists() and self._claims_state is None
+                ):
+                    self._index.close()
+                    raise ValueError(
+                        "cost manifest contains unindexed legacy logs; "
+                        "opening requires allow_scan=True for migration."
+                    )
             self._refresh_unlocked()
             self._refresh_claims_unlocked()
 

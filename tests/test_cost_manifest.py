@@ -211,7 +211,7 @@ def test_manifest_imports_legacy_logs_once(
         encoding="utf-8",
     )
 
-    with CostManifest(path, CostContext("v1"), rank=1) as migrated:
+    with CostManifest(path, CostContext("v1"), rank=1, allow_scan=True) as migrated:
         assert migrated.lookup("sample") == 11
         assert migrated._has_active_claim("pending")
 
@@ -223,6 +223,18 @@ def test_manifest_imports_legacy_logs_once(
     with CostManifest(path, CostContext("v1"), rank=2) as reopened:
         assert reopened.lookup("sample") == 11
         assert reopened._has_active_claim("pending")
+
+
+def test_manifest_rejects_legacy_log_scan_without_opt_in(tmp_path: Path) -> None:
+    path = tmp_path / "costs"
+    (path).mkdir()
+    (path / "costs.rank-0.jsonl").write_text(
+        json.dumps({"sample_id": "sample", "cost": 11}) + "\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="allow_scan=True"):
+        CostManifest(path, CostContext("v1"), rank=0)
 
 
 def test_manifest_complete_malformed_row_is_explicit_error(tmp_path: Path) -> None:

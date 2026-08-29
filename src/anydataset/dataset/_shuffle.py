@@ -17,6 +17,12 @@ _SHUFFLE_PREFIX: ContextVar[_ShufflePrefix | None] = ContextVar(
     default=None,
 )
 
+# Keep shuffle planning responsive for very large grouped datasets.  Small
+# datasets still use the historical whole-epoch shuffle (and therefore retain
+# byte-for-byte deterministic ordering), while larger streams are shuffled in
+# bounded windows so the first group does not wait for every source group.
+_SHUFFLE_BUFFER_GROUPS = 4096
+
 
 @contextmanager
 def shuffle_prefix(sample_count: int | None) -> Iterator[None]:
@@ -76,10 +82,27 @@ def shuffle_index_groups(
     rank: int,
 ) -> Iterator[Sequence[int]]:
     if shuffle:
-        shuffled = [group for group in groups if len(group) > 0]
         rng = random.Random(seed + epoch)
-        rng.shuffle(shuffled)
-        ordered: Iterable[Sequence[int]] = shuffled
+        source = (group for group in groups if len(group) > 0)
+        buffered = list(_take_groups(source, _SHUFFLE_BUFFER_GROUPS))
+        try:
+            first_extra = next(source)
+        except StopIteration:
+            first_extra = None
+        if first_extra is None:
+            # Preserve the exact historical ordering for bounded datasets.
+            rng.shuffle(buffered)
+            ordered: Iterable[Sequence[int]] = buffered
+        else:
+            # The source exceeded the planning cap.  Shuffle bounded windows
+            # and continue consuming lazily; no full group list is built.
+            buffered.append(first_extra)
+            ordered = _windowed_shuffled_groups(
+                source,
+                buffered,
+                rng,
+                _SHUFFLE_BUFFER_GROUPS,
+            )
     else:
         ordered = groups
         rng = None
@@ -100,3 +123,28 @@ def shuffle_index_groups(
         indexes = list(group)
         random.Random(group_seed).shuffle(indexes)
         yield indexes[offset::num_replicas]
+
+
+def _take_groups(
+    source: Iterator[Sequence[int]], count: int
+) -> Iterator[Sequence[int]]:
+    for _ in range(count):
+        try:
+            yield next(source)
+        except StopIteration:
+            return
+
+
+def _windowed_shuffled_groups(
+    source: Iterator[Sequence[int]],
+    initial: list[Sequence[int]],
+    rng: random.Random,
+    window_size: int,
+) -> Iterator[Sequence[int]]:
+    """Yield shuffled bounded windows from an otherwise unbounded group stream."""
+
+    window = initial
+    while window:
+        rng.shuffle(window)
+        yield from window
+        window = list(_take_groups(source, window_size))

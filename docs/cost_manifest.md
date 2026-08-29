@@ -20,7 +20,9 @@ The JSONL shards and `claims.jsonl` are append-only recovery logs.
 stores costs, active claims, and durable byte cursors with file fingerprints.
 Reopening a stable manifest uses that index for point lookups and does not
 parse either historical log. An older manifest directory without the SQLite
-sidecar is imported once under `.costs.lock`; later opens reuse the index.
+sidecar must be opened with `allow_scan=True` in an explicit migration or
+maintenance process; the default constructor fails fast instead of replaying
+every historical row on a foreground request. Later opens reuse the index.
 Appends import only the suffix after the durable cursor. Replacing or
 truncating a cost shard invalidates that shard's rows and rebuilds only that
 shard from offset zero.

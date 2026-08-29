@@ -153,6 +153,9 @@
 
 ## 公开默认值与生产调优
 
+超大数据集的 shuffle 规划按有限 group 窗口增量产生，首个 group 不再等待
+完整 epoch 的 group 列表构造；小型数据集继续保持既有确定性顺序。
+
 ### 报告与告警
 
 运行不会等到结束才暴露性能信息：materializer/filter worker 在处理首个 batch
