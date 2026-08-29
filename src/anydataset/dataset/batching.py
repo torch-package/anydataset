@@ -36,6 +36,13 @@ _Costs = Optional[Sequence[int]]
 _DistributedPlanSync = Literal["epoch", "window"]
 CostAggregation = Literal["sum", "padded_max"]
 _MAX_CALLABLE_COST_CACHE = 4096
+# A plain iterable only exposes values in arrival order.  Looking up a later
+# index therefore requires advancing the iterator through the missing prefix.
+# Keep that implicit catch-up bounded so an accidentally shuffled/sparse index
+# stream cannot turn the first batch into a scan of an arbitrarily large cost
+# iterable.  Callers that need unrestricted random access should provide a
+# ``Sequence`` (or a callable/indexed ``CostSource``) instead.
+_MAX_ITERABLE_COST_CATCH_UP = 4096
 
 
 @runtime_checkable
@@ -233,6 +240,125 @@ class _CallableCosts(Sequence[int]):
         if isinstance(self.cost_fn, _IndexedCostSource):
             return operator.index(self.cost_fn.cost_for(index, row))
         return operator.index(self.cost_fn(row))
+
+
+class _IterableCosts(Sequence[int]):
+    """Lazily expose a one-pass iterable as an indexable cost sequence.
+
+    Cost metadata is conventionally supplied in global dataset-index order,
+    but accepting an arbitrary ``Iterable`` historically forced ``tuple()`` at
+    loader construction.  That made building a loader block on every cost row.
+    This adapter retains only the prefix requested by the planner and reuses it
+    on subsequent epochs.  A bounded catch-up guard protects the foreground
+    path when a shuffled or sparse sampler asks for a far-away unseen index;
+    such workloads need a random-access ``Sequence`` or callable source.
+    """
+
+    def __init__(self, source: Iterable[int], sample_count: int) -> None:
+        # Do not even initialize a potentially expensive custom iterable at
+        # loader construction.  ``iter(source)`` is deferred until the first
+        # cost lookup (or final exact-length validation).
+        self._source_input = source
+        self._source: Iterator[int] | None = None
+        self._sample_count = _non_negative_int("sample_count", sample_count)
+        self._values: list[int] = []
+        self._source_exhausted = False
+        self._validated = False
+        self._lock = RLock()
+
+    def __len__(self) -> int:
+        return self._sample_count
+
+    @property
+    def consumed(self) -> int:
+        """Return the number of source values consumed so far (diagnostics)."""
+
+        with self._lock:
+            return len(self._values)
+
+    @overload
+    def __getitem__(self, index: int) -> int: ...
+
+    @overload
+    def __getitem__(self, index: slice) -> Sequence[int]: ...
+
+    def __getitem__(self, index: int | slice) -> int | Sequence[int]:
+        with self._lock:
+            if isinstance(index, slice):
+                return tuple(
+                    self[offset] for offset in range(*index.indices(len(self)))
+                )
+            resolved = operator.index(index)
+            if resolved < 0:
+                resolved += len(self)
+            if resolved < 0 or resolved >= len(self):
+                raise IndexError("cost index out of range.")
+            self._ensure(resolved)
+            return self._values[resolved]
+
+    def validate_complete(self) -> None:
+        """Validate that the iterable has exactly the dataset's cost count.
+
+        Validation is deliberately deferred until the planner reaches the end
+        of an epoch.  It may consume at most one additional source value to
+        detect an overlong iterable; it is never called while yielding an
+        intermediate batch.
+        """
+
+        with self._lock:
+            if self._validated:
+                return
+            if self._sample_count == 0:
+                # There is no requested index that can prove an empty source
+                # is finite.  Avoid touching a potentially blocking iterator
+                # merely to probe for an extra value.
+                self._validated = True
+                return
+            if len(self._values) < self._sample_count:
+                # A custom sampler may intentionally cover only a subset of
+                # the dataset.  Without observing ``StopIteration`` there is
+                # no evidence that the source is short, so leave validation
+                # deferred until a later epoch requests the missing prefix.
+                if self._source_exhausted:
+                    raise ValueError("costs and dataset must have equal length.")
+                return
+            if not self._source_exhausted:
+                try:
+                    next(self._iterator())
+                except StopIteration:
+                    self._source_exhausted = True
+                else:
+                    raise ValueError("costs and dataset must have equal length.")
+            self._validated = True
+
+    def _ensure(self, index: int) -> None:
+        missing = index + 1 - len(self._values)
+        if missing <= 0:
+            return
+        if missing > _MAX_ITERABLE_COST_CATCH_UP:
+            raise RuntimeError(
+                "plain iterable costs cannot satisfy a far-away index lookup "
+                f"(index={index}, uncached={missing}); provide a Sequence, "
+                "callable, or indexed CostSource to avoid an implicit scan."
+            )
+        while len(self._values) <= index:
+            if self._source_exhausted:
+                raise ValueError("costs and dataset must have equal length.")
+            try:
+                value = next(self._iterator())
+            except StopIteration as error:
+                self._source_exhausted = True
+                raise ValueError(
+                    "costs and dataset must have equal length."
+                ) from error
+            self._values.append(value)
+
+    def _iterator(self) -> Iterator[int]:
+        source = self._source
+        if source is None:
+            source = iter(self._source_input)
+            self._source = source
+        return source
 
 
 @dataclass(frozen=True)
@@ -459,6 +585,11 @@ class _BatchSampler(Sampler[list[int]]):
                     ordered=self.ordered,
                     drop_oversized=self.drop_oversized,
                 )
+        if isinstance(costs, _IterableCosts):
+            # Do the exact-length check only after the index stream is
+            # exhausted.  In particular, never turn a first-batch request into
+            # a complete metadata scan merely to validate an iterable's tail.
+            costs.validate_complete()
 
     def __len__(self) -> int:
         raise TypeError("dataloader batch count is unavailable before planning.")
@@ -1159,11 +1290,15 @@ def _costs(
         return _CallableCosts(dataset, costs)
     if isinstance(costs, (str, bytes, bytearray)) or not isinstance(costs, Iterable):
         raise TypeError("costs must be None, an iterable of integers, or a callable.")
-    if not isinstance(costs, Sequence):
-        costs = tuple(costs)
-    if len(costs) != sample_count:
-        raise ValueError("costs and dataset must have equal length.")
-    return costs
+    if isinstance(costs, Sequence):
+        if len(costs) != sample_count:
+            raise ValueError("costs and dataset must have equal length.")
+        return costs
+    # A one-pass iterable used to be eagerly converted to ``tuple`` here,
+    # blocking loader construction on every cost row.  Keep it as a lazy,
+    # cached sequence; values are consumed only when the planner requests the
+    # corresponding prefix index.
+    return _IterableCosts(costs, sample_count)
 
 
 def _index_group_head(indexes: Sequence[int], limit: int = 8) -> tuple[int, ...]:

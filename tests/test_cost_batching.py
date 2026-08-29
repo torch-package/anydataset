@@ -22,7 +22,9 @@ from anydataset.dataset import (
 )
 from anydataset.dataset.batching import (
     _MAX_CALLABLE_COST_CACHE,
+    _MAX_ITERABLE_COST_CATCH_UP,
     _CallableCosts,
+    _IterableCosts,
     _Plan,
     _Record,
     _records,
@@ -522,6 +524,83 @@ def test_accepts_plain_iterable_costs() -> None:
     )
 
     assert list(loader) == [[4, 3], [1, 2]]
+
+
+def test_plain_iterable_costs_are_lazy_until_first_batch() -> None:
+    consumed: list[int] = []
+
+    class Values:
+        started = False
+
+        def __iter__(self):
+            self.started = True
+            for index in range(10_000):
+                consumed.append(index)
+                yield 1
+
+    values = Values()
+
+    plan = (
+        _dataset([1] * 10_000)
+        .loading("cost_aware")
+        .costs(values, max_batch_memory=1)
+        .batching(max_batch_samples=1, planning_window=64)
+    )
+
+    # Constructing a loader must not drain a one-pass cost source.
+    loader = plan.build()
+    assert values.started is False
+    assert consumed == []
+
+    iterator = iter(loader.batch_sampler)
+    assert next(iterator) == [0]
+    assert values.started is True
+    # max_batch_samples=1 keeps the planner lookahead at one record; in
+    # particular, it must not materialize the complete 10k-row source.
+    assert len(consumed) == 1
+    iterator.close()
+
+
+def test_plain_iterable_costs_validate_length_after_epoch() -> None:
+    def values():
+        yield from (1, 2, 3)
+
+    costs = _IterableCosts(values(), sample_count=3)
+    assert costs.consumed == 0
+    assert costs[0] == 1
+    assert costs.consumed == 1
+    assert costs[2] == 3
+    costs.validate_complete()
+    assert costs.consumed == 3
+
+    with pytest.raises(ValueError, match="costs and dataset must have equal length"):
+        _IterableCosts(iter((1, 2)), sample_count=3)[2]
+
+
+def test_plain_iterable_costs_bound_far_away_lookup() -> None:
+    consumed: list[int] = []
+
+    def values():
+        for index in range(100_000):
+            consumed.append(index)
+            yield 1
+
+    costs = _IterableCosts(values(), sample_count=100_000)
+    with pytest.raises(RuntimeError, match="far-away index lookup"):
+        costs[_MAX_ITERABLE_COST_CATCH_UP]
+    assert consumed == []
+
+
+def test_empty_dataset_does_not_probe_plain_iterable_costs() -> None:
+    consumed: list[int] = []
+
+    def values():
+        consumed.append(0)
+        yield 1
+
+    costs = _IterableCosts(values(), sample_count=0)
+    costs.validate_complete()
+    assert consumed == []
 
 
 def test_padded_max_enforces_padded_batch_cost() -> None:
