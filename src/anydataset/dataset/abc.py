@@ -249,12 +249,11 @@ class IterableAnyDataset(_Base, IterableDataset):
 
     def iter_runtime_shard(self, shard: Shard) -> Iterator[Sample]:
         # A modulo fallback makes every worker consume the complete stream.
-        # Keep it available to explicit ``iter_shard`` callers for compatibility,
-        # but fail fast for the runtime path where it would multiply I/O and
-        # delay the first batch on higher shard indexes.  The single-shard path
-        # intentionally calls the public method without the newer keyword so
-        # older subclasses overriding ``iter_shard(num_shards, shard_id)`` keep
-        # working.
+        # Keep it available only to callers that explicitly opt in, and fail
+        # fast for the runtime path where it would multiply I/O and delay the
+        # first batch on higher shard indexes. The single-shard path intentionally
+        # calls the public method without the newer keyword so older subclasses
+        # overriding ``iter_shard(num_shards, shard_id)`` keep working.
         if shard.count > 1:
             from .source.protocol import ShardingSource
 
@@ -273,7 +272,19 @@ class IterableAnyDataset(_Base, IterableDataset):
                 yield sample
             return
 
-        for _index, sample in self.iter_shard(shard.count, shard.index):
+        # A single runtime shard is the ordinary full-stream iteration. It is
+        # safe to opt into the sequential fallback here because no sibling
+        # worker would duplicate the scan. Preserve legacy subclass overrides
+        # that do not accept the optional keyword.
+        if type(self).iter_shard is IterableAnyDataset.iter_shard:
+            rows = self.iter_shard(
+                shard.count,
+                shard.index,
+                allow_scan_fallback=True,
+            )
+        else:
+            rows = self.iter_shard(shard.count, shard.index)
+        for _index, sample in rows:
             yield sample
 
     @staticmethod
@@ -290,7 +301,7 @@ class IterableAnyDataset(_Base, IterableDataset):
         num_shards: int,
         shard_id: int,
         *,
-        allow_scan_fallback: bool = True,
+        allow_scan_fallback: bool = False,
     ) -> Iterator[tuple[int, Sample]]:
         validate_shard(num_shards, shard_id)
         if not isinstance(allow_scan_fallback, bool):

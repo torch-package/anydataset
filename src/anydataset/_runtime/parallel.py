@@ -622,11 +622,18 @@ def iter_shard(
             else len(dataset) if can_select_indexes(dataset) else None
         )
         method = cast(Callable[..., Any], iter_shard)
+        if allow_scan_fallback is None and isinstance(dataset, IterableDataset):
+            # A multi-worker iterable must prove source-native sharding before
+            # iteration. A single shard is the ordinary full-stream path and
+            # may retain the sequential compatibility fallback.
+            allow_scan_fallback = num_shards == 1
         if allow_scan_fallback is False:
             rows = _strict_iter_shard(method, num_shards, shard_id)
+        elif allow_scan_fallback is True:
+            rows = _iter_shard_with_scan_fallback(method, num_shards, shard_id)
         else:
-            # The default path deliberately avoids passing the optional
-            # keyword so legacy dataset implementations remain callable.
+            # Map-style implementations may use the historical two-argument
+            # method; iterable defaults were resolved above.
             rows = method(num_shards, shard_id)
         yield from validated_shard_rows(
             rows,
@@ -680,6 +687,38 @@ def _strict_iter_shard(
         num_shards,
         shard_id,
         allow_scan_fallback=False,
+    )
+
+
+def _iter_shard_with_scan_fallback(
+    method: Callable[..., Any],
+    num_shards: int,
+    shard_id: int,
+) -> Any:
+    """Opt into sequential modulo fallback when a method supports it."""
+
+    try:
+        parameters = inspect.signature(method).parameters.values()
+    except (TypeError, ValueError):
+        return method(num_shards, shard_id)
+    accepts_keyword = any(
+        (
+            parameter.name == "allow_scan_fallback"
+            and parameter.kind
+            in {
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                inspect.Parameter.KEYWORD_ONLY,
+            }
+        )
+        or parameter.kind is inspect.Parameter.VAR_KEYWORD
+        for parameter in parameters
+    )
+    if not accepts_keyword:
+        return method(num_shards, shard_id)
+    return method(
+        num_shards,
+        shard_id,
+        allow_scan_fallback=True,
     )
 
 

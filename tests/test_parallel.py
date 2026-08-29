@@ -84,6 +84,28 @@ class ParallelRuntimeTest(unittest.TestCase):
             ):
                 list(RuntimeSampleIndexDataset(lambda: dataset))
 
+    def test_iter_shard_rejects_legacy_iterable_scan_by_default(self):
+        dataset = _LegacyIterableDataset(
+            spec=Spec(source=Source.HF, path="/tmp/missing"),
+        )
+        dataset._dataset = [{"value": index} for index in range(4)]
+
+        with self.assertRaisesRegex(
+            RuntimeError,
+            "requires a source-native.*contract",
+        ):
+            list(iter_shard(dataset, 2, 1))
+
+        self.assertEqual(
+            list(iter_shard(dataset, 1, 0)),
+            [
+                (0, {"value": 0}),
+                (1, {"value": 1}),
+                (2, {"value": 2}),
+                (3, {"value": 3}),
+            ],
+        )
+
     def test_strict_iterable_shard_does_not_probe_length(self):
         dataset = _LengthProbeIterableDataset()
 

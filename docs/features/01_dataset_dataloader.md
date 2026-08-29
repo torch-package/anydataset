@@ -183,8 +183,9 @@ modulo shard：每项是 `(sample_index, raw_row)`，`sample_index` 从 `shard_i
 `hf-disk`、`store`、`tsv` 和 `sharded_csv` 的 prepared dataset 支持按全局下标随机读取。
 Hugging Face `streaming=True` 在 `Source.HF` 入口显式拒绝；需要可索引本地数据时使用
 `Source.HF_DISK`。dataset 层的 `iter_shard()` 是唯一的全局 modulo shard 语义，产出
-`(sample_index, sample)`；`IterableAnyDataset` 不会机会主义地调用 raw dataset 的
-`shard()`。
+`(sample_index, sample)`；`IterableAnyDataset` 默认要求 source-native 分片，不会
+机会主义地调用 raw dataset 的 `shard()` 或扫描完整流。兼容旧 source 时必须显式传入
+`allow_scan_fallback=True`。
 
 ### 缓存与 identity
 

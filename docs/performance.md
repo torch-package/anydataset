@@ -28,7 +28,9 @@
   Parquet cache，因此也走 map-style indexed loader。
 - iterable source 只有显式实现全局 `iter_shard` 契约时才会走 source-native
   路径；契约要求返回原始全局 `sample_index`，并由入口校验已产出值的稠密 modulo
-  序列。Hugging Face `streaming=True` 已拒绝；不要依赖 streaming 做训练吞吐。
+  序列。默认不启用会消费完整流的 modulo fallback；兼容旧 source 时必须显式传入
+  `allow_scan_fallback=True`。Hugging Face `streaming=True` 已拒绝；不要依赖
+  streaming 做训练吞吐。
 - store 格式保持稳定；reader 侧可以只读 parquet metadata 和轻量 index 列，按 row group
   懒加载 sample/view manifest 的完整行。`preload=True` 仍表示显式加载并校验所有 view
   manifest。

@@ -732,7 +732,7 @@ class CanonicalDatasetTest(unittest.TestCase):
         self.assertEqual(values, [(1, 1), (3, 3)])
         self.assertEqual(dataset.dataset.shard_calls, [])
 
-    def test_iterable_dataset_falls_back_to_modulo_shard(self):
+    def test_iterable_dataset_rejects_modulo_shard_by_default(self):
         dataset = IterableAnyDataset(
             spec=Spec(source=Source.HF, path="/tmp/missing"),
             parse_fn=lambda row: row["value"],
@@ -748,7 +748,16 @@ class CanonicalDatasetTest(unittest.TestCase):
             {"value": index} for index, _ in enumerate(dataset.dataset)
         )
 
-        self.assertEqual(list(dataset.iter_shard(2, 1)), [(1, 1), (3, 3)])
+        with self.assertRaisesRegex(
+            RuntimeError,
+            "requires a source-native shard.*modulo scan fallback",
+        ):
+            list(dataset.iter_shard(2, 1))
+
+        self.assertEqual(
+            list(dataset.iter_shard(2, 1, allow_scan_fallback=True)),
+            [(1, 1), (3, 3)],
+        )
 
     def test_iterable_runtime_shard_rejects_scan_fallback(self):
         dataset = IterableAnyDataset(
@@ -781,6 +790,16 @@ class CanonicalDatasetTest(unittest.TestCase):
             list(dataset.iter_shard(2, 1, allow_scan_fallback=False))
 
         self.assertIsNone(dataset._dataset)
+
+    def test_iterable_runtime_single_shard_keeps_sequential_iteration(self):
+        dataset = IterableAnyDataset(
+            spec=Spec(source=Source.HF, path="/tmp/missing"),
+            parse_fn=lambda row: row["value"],
+        )
+        dataset._source = _PlainSource()
+        dataset._dataset = [{"value": 0}, {"value": 1}]
+
+        self.assertEqual(list(dataset), [0, 1])
 
     def test_iterable_runtime_shard_keeps_legacy_single_shard_override(self):
         dataset = _LegacyIterableDataset(
@@ -827,7 +846,7 @@ class CanonicalDatasetTest(unittest.TestCase):
         rows = _RawShardedRows([{"value": index} for index in range(4)])
         dataset._dataset = rows
 
-        values = list(dataset.iter_shard(2, 1))
+        values = list(dataset.iter_shard(2, 1, allow_scan_fallback=True))
 
         self.assertEqual(values, [(1, 1), (3, 3)])
         self.assertEqual(rows.shard_calls, [])
@@ -973,7 +992,10 @@ class CanonicalDatasetTest(unittest.TestCase):
             [{"value": index} for index in range(4)]
         )
 
-        self.assertEqual(list(dataset.iter_shard(2, 1)), [(1, 1), (3, 3)])
+        self.assertEqual(
+            list(dataset.iter_shard(2, 1, allow_scan_fallback=True)),
+            [(1, 1), (3, 3)],
+        )
 
     def test_iterable_dataset_merges_rank_and_worker_shards(self):
         # Same contract as ignores_dataset_native_shard: rank/worker flattening
