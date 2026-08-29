@@ -890,7 +890,7 @@ class SegmentPublisher:
         self.views = _schema_views(schema)
         self.max_shard_samples = max_shard_samples
         self.max_shard_bytes = max_shard_bytes
-        self.payload_integrity_level = payload_integrity_level
+        self.payload_integrity_level: IntegrityLevel = payload_integrity_level
         self.cache_permissions = validate_permissions(cache_permissions)
         self.permissions = validate_permissions(permissions)
         # Context variables do not cross thread boundaries.  Keep the
