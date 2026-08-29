@@ -727,6 +727,38 @@ def test_first_status_reuses_its_lineage_read_for_source_validation(
     assert reads == [0, 1, 2]
 
 
+def test_default_status_uses_entry_refs_without_directory_scan(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("ANYDATASET_HOME", str(tmp_path / "home"))
+    view, _observable = _projection_view(range(4), [])
+    _produce_projection(view)
+
+    def fail_scan(*_args, **_kwargs):
+        raise AssertionError("default lineage read must not scan the directory")
+
+    monkeypatch.setattr(catalog_module, "_scan_decision_lineage_sidecars", fail_scan)
+    fresh, _observable = _projection_view(range(4), [])
+
+    assert fresh.status().completed_samples == 4
+
+
+def test_allow_scan_reads_legacy_lineage_without_entry_refs(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("ANYDATASET_HOME", str(tmp_path / "home"))
+    view, _observable = _projection_view(range(2), [])
+    _produce_projection(view)
+    lineage_dir = next((tmp_path / "home" / "cache" / "decisions").glob("*/lineage"))
+    for ref in lineage_dir.glob("*-ref"):
+        ref.unlink()
+
+    fresh, _observable = _projection_view(range(2), [])
+    assert fresh.status(allow_scan=True).completed_samples == 2
+
+
 def test_aligned_source_free_mapping_keeps_a_positional_projection(
     tmp_path: Path,
     monkeypatch,
@@ -1236,6 +1268,27 @@ def test_blocking_rule_apply_returns_complete_selection_view(
         assert [_value(sample) for sample in selected] == [1, 3]
     finally:
         selected.close()
+
+
+def test_rule_apply_rejects_large_implicit_scan(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("ANYDATASET_HOME", str(tmp_path / "home"))
+    calls = 0
+
+    def source() -> _Rows:
+        nonlocal calls
+        calls += 1
+        return _Rows("large-apply", range(4097))
+
+    with pytest.raises(RuntimeError, match="allow_scan=True"):
+        FilterRule("large-apply", _rule_factory).apply(
+            dataset_factory=source,
+            device="cpu",
+            write_workers=0,
+        )
+    assert calls == 1
 
 
 def test_open_live_grows_with_publications(

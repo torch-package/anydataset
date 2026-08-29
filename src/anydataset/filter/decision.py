@@ -26,6 +26,7 @@ from ._catalog import (
     _DecisionCatalog,
     _DecisionCatalogEntry,
     _DecisionLineageIndex,
+    _MAX_DECISION_LINEAGE_SAMPLES,
     _backfill_decision_lineages,
     _catalog_entry,
     _covered_samples,
@@ -58,6 +59,7 @@ from .types import DecisionRecord, FilterLabel, JsonValue, _Rule
 
 
 _DEFAULT_RUNTIME = Runtime()
+_MAX_LINEAGE_VALIDATION_SAMPLES = _MAX_DECISION_LINEAGE_SAMPLES
 
 
 @dataclass(frozen=True)
@@ -285,8 +287,15 @@ class DecisionView:
                 )
         return catalog
 
-    def status(self) -> DecisionStatus:
-        """Inspect published decisions without running the rule."""
+    def status(self, *, allow_scan: bool = False) -> DecisionStatus:
+        """Inspect published decisions without running the rule.
+
+        Lineage integrity validation is bounded by default.  Use
+        ``allow_scan=True`` for complete historical validation.
+        """
+
+        if type(allow_scan) is not bool:
+            raise TypeError("decision allow_scan must be a boolean.")
 
         source, universe = _source(self.dataset_factory())
         try:
@@ -304,14 +313,33 @@ class DecisionView:
                 segments,
                 rule=self.rule,
                 input_id=self.input_id,
+                max_samples=(
+                    None if allow_scan else _MAX_LINEAGE_VALIDATION_SAMPLES
+                ),
             )
             if catalog is not None:
-                synced = self._lineage.sync(catalog)
+                reuse_lineage = (
+                    self._lineage.path == catalog.path
+                    and len(self._lineage.entries) >= len(entries)
+                )
+                if allow_scan or reuse_lineage:
+                    synced = self._lineage.sync(catalog, allow_scan=allow_scan)
+                    lineage_entries = entries[synced.previous_count :]
+                    lineage_segments = segments[synced.previous_count :]
+                    stored_lineages = synced.lineages
+                else:
+                    lineage_entries = entries
+                    lineage_segments = segments
+                    stored_lineages = None
                 _validate_decision_lineage_prefix(
                     catalog,
-                    entries[synced.previous_count :],
-                    segments[synced.previous_count :],
-                    stored_lineages=synced.lineages,
+                    lineage_entries,
+                    lineage_segments,
+                    stored_lineages=stored_lineages,
+                    max_samples=(
+                        None if allow_scan else _MAX_LINEAGE_VALIDATION_SAMPLES
+                    ),
+                    allow_scan=allow_scan,
                 )
             return _decision_status(len(universe), entries)
         finally:
@@ -330,8 +358,16 @@ class DecisionView:
         write_prefetch: int | None = None,
         worker_timeout: float | None = None,
         runtime: Runtime = _DEFAULT_RUNTIME,
+        allow_scan: bool = False,
     ) -> DecisionStatus:
-        """Publish at most the next missing committed decision window."""
+        """Publish at most the next missing committed decision window.
+
+        Historical lineage repair and duplicate validation are bounded by
+        default. Pass ``allow_scan=True`` for complete historical validation.
+        """
+
+        if type(allow_scan) is not bool:
+            raise TypeError("decision allow_scan must be a boolean.")
 
         with use_permissions(self.permissions):
             return self._produce(
@@ -345,6 +381,7 @@ class DecisionView:
                 write_prefetch=write_prefetch,
                 worker_timeout=worker_timeout,
                 runtime=runtime,
+                allow_scan=allow_scan,
             )
 
     def start(
@@ -360,6 +397,7 @@ class DecisionView:
         write_prefetch: int | None = None,
         worker_timeout: float | None = None,
         runtime: Runtime = _DEFAULT_RUNTIME,
+        allow_scan: bool = False,
     ) -> ProducerHandle[DecisionStatus]:
         """Start one bounded decision publication in a background process."""
 
@@ -376,6 +414,7 @@ class DecisionView:
                 write_prefetch=write_prefetch,
                 worker_timeout=worker_timeout,
                 runtime=runtime,
+                allow_scan=allow_scan,
             ),
             start_method=runtime.process_start_method,
             label="filter",
@@ -394,6 +433,7 @@ class DecisionView:
         write_prefetch: int | None,
         worker_timeout: float | None,
         runtime: Runtime,
+        allow_scan: bool,
     ) -> DecisionStatus:
 
         source, universe = _source(self.dataset_factory())
@@ -421,28 +461,51 @@ class DecisionView:
                 segments,
                 rule=self.rule,
                 input_id=self.input_id,
+                max_samples=(
+                    None if allow_scan else _MAX_LINEAGE_VALIDATION_SAMPLES
+                ),
             )
-            lineage_sidecars = _decision_lineage_sidecars(catalog)
-            missing_lineages = (
-                (entry, _segment_sample_ids(segments[index]))
-                for index, entry in enumerate(entries)
-                if not _decision_lineage_exists(
+            history_samples = _covered_samples(entries)
+            lineage_warm = (
+                self._lineage.path == catalog.path
+                and self._lineage.entries == entries
+            )
+            if not allow_scan and history_samples > _MAX_LINEAGE_VALIDATION_SAMPLES:
+                if not lineage_warm:
+                    raise RuntimeError(
+                        "decision production would read historical sample_id "
+                        "lineage; pass allow_scan=True or reuse a warm producer."
+                    )
+            else:
+                lineage_sidecars = _decision_lineage_sidecars(
                     catalog,
-                    entry,
-                    sidecars=lineage_sidecars,
+                    allow_scan=allow_scan,
                 )
-            )
-            _backfill_decision_lineages(
-                catalog,
-                missing_lineages,
-                permissions=self.permissions,
-            )
-            synced = self._lineage.sync(catalog)
+                missing_lineages = (
+                    (entry, _segment_sample_ids(segments[index]))
+                    for index, entry in enumerate(entries)
+                    if not _decision_lineage_exists(
+                        catalog,
+                        entry,
+                        sidecars=lineage_sidecars,
+                    )
+                )
+                _backfill_decision_lineages(
+                    catalog,
+                    missing_lineages,
+                    permissions=self.permissions,
+                    allow_scan=allow_scan,
+                )
+            synced = self._lineage.sync(catalog, allow_scan=allow_scan)
             _validate_decision_lineage_prefix(
                 catalog,
                 entries[synced.previous_count :],
                 segments[synced.previous_count :],
                 stored_lineages=synced.lineages,
+                max_samples=(
+                    None if allow_scan else _MAX_LINEAGE_VALIDATION_SAMPLES
+                ),
+                allow_scan=allow_scan,
             )
             while len(catalog.entries) < len(segments):
                 target = segments[len(catalog.entries)]
@@ -468,6 +531,7 @@ class DecisionView:
                     sample_ids=_segment_sample_ids(target),
                     lineage=self._lineage,
                     permissions=self.permissions,
+                    allow_scan=allow_scan,
                 )
             if len(catalog.entries) < len(segments):
                 target = segments[len(catalog.entries)]
@@ -505,6 +569,7 @@ class DecisionView:
                         sample_ids=_segment_sample_ids(target),
                         lineage=self._lineage,
                         permissions=self.permissions,
+                        allow_scan=allow_scan,
                     )
                 finally:
                     applied.generation.lease.close()
@@ -512,14 +577,20 @@ class DecisionView:
         finally:
             _close(source)
 
-    def iter_metrics(self) -> Iterator[DecisionRecord]:
-        """Iterate the fixed published metric prefix in universe order."""
+    def iter_metrics(self, *, allow_scan: bool = False) -> Iterator[DecisionRecord]:
+        """Iterate published metric records in universe order.
+
+        The default reader is bounded by the lineage sample budget. Complete
+        metric iteration requires the explicit ``allow_scan=True`` opt-in.
+        """
 
         if not self.metrics:
             raise ValueError("decision metrics were not enabled for this view.")
-        return self._iter_metrics()
+        if type(allow_scan) is not bool:
+            raise TypeError("decision allow_scan must be a boolean.")
+        return self._iter_metrics(allow_scan=allow_scan)
 
-    def _iter_metrics(self) -> Iterator[DecisionRecord]:
+    def _iter_metrics(self, *, allow_scan: bool) -> Iterator[DecisionRecord]:
         source, dataset = _source(self.dataset_factory())
         try:
             segments = _segments(
@@ -544,21 +615,57 @@ class DecisionView:
                 segments,
                 rule=self.rule,
                 input_id=self.input_id,
+                max_samples=(
+                    None if allow_scan else _MAX_LINEAGE_VALIDATION_SAMPLES
+                ),
             )
             if catalog is not None:
-                synced = self._lineage.sync(catalog)
+                reuse_lineage = (
+                    self._lineage.path == catalog.path
+                    and len(self._lineage.entries) >= len(entries)
+                )
+                if allow_scan or reuse_lineage:
+                    synced = self._lineage.sync(catalog, allow_scan=allow_scan)
+                    lineage_entries = entries[synced.previous_count :]
+                    lineage_segments = segments[synced.previous_count :]
+                    stored_lineages = synced.lineages
+                else:
+                    lineage_entries = entries
+                    lineage_segments = segments
+                    stored_lineages = None
                 _validate_decision_lineage_prefix(
                     catalog,
-                    entries[synced.previous_count :],
-                    segments[synced.previous_count :],
-                    stored_lineages=synced.lineages,
+                    lineage_entries,
+                    lineage_segments,
+                    stored_lineages=stored_lineages,
+                    max_samples=(
+                        None if allow_scan else _MAX_LINEAGE_VALIDATION_SAMPLES
+                    ),
+                    allow_scan=allow_scan,
                 )
+            emitted = 0
             for entry in entries:
                 if catalog is None:
                     raise RuntimeError(
                         "decision catalog disappeared while reading metrics."
                     )
-                sample_ids = _read_decision_lineage(catalog, entry)
+                if not allow_scan and (
+                    entry.sample_count > _MAX_LINEAGE_VALIDATION_SAMPLES
+                    or (
+                        emitted
+                        and emitted + entry.sample_count
+                        > _MAX_LINEAGE_VALIDATION_SAMPLES
+                    )
+                ):
+                    raise RuntimeError(
+                        "iter_metrics() would scan more than the bounded "
+                        "decision prefix; pass allow_scan=True."
+                    )
+                sample_ids = (
+                    _read_decision_lineage(catalog, entry, allow_scan=True)
+                    if allow_scan
+                    else _read_decision_lineage(catalog, entry)
+                )
                 generation = lease_filter_generation(_generation_path(entry))
                 try:
                     count = 0
@@ -590,13 +697,21 @@ class DecisionView:
                         raise ValueError(
                             "decision metric rows do not cover the catalog window."
                         )
+                    emitted += count
                 finally:
                     generation.lease.close()
         finally:
             _close(source)
 
-    def open(self) -> SelectionView:
-        """Open the fixed decision prefix using the configured labels."""
+    def open(self, *, allow_scan: bool = False) -> SelectionView:
+        """Open the fixed decision prefix using the configured labels.
+
+        The default validates only a bounded lineage prefix before opening.
+        Complete historical validation is available with ``allow_scan=True``.
+        """
+
+        if type(allow_scan) is not bool:
+            raise TypeError("decision allow_scan must be a boolean.")
 
         source, universe = _source(self.dataset_factory())
         if live_selection(source) is not None:
@@ -628,14 +743,33 @@ class DecisionView:
                 segments,
                 rule=self.rule,
                 input_id=self.input_id,
+                max_samples=(
+                    None if allow_scan else _MAX_LINEAGE_VALIDATION_SAMPLES
+                ),
             )
             if catalog is not None:
-                synced = self._lineage.sync(catalog)
+                reuse_lineage = (
+                    self._lineage.path == catalog.path
+                    and len(self._lineage.entries) >= len(entries)
+                )
+                if allow_scan or reuse_lineage:
+                    synced = self._lineage.sync(catalog, allow_scan=allow_scan)
+                    lineage_entries = entries[synced.previous_count :]
+                    lineage_segments = segments[synced.previous_count :]
+                    stored_lineages = synced.lineages
+                else:
+                    lineage_entries = entries
+                    lineage_segments = segments
+                    stored_lineages = None
                 _validate_decision_lineage_prefix(
                     catalog,
-                    entries[synced.previous_count :],
-                    segments[synced.previous_count :],
-                    stored_lineages=synced.lineages,
+                    lineage_entries,
+                    lineage_segments,
+                    stored_lineages=stored_lineages,
+                    max_samples=(
+                        None if allow_scan else _MAX_LINEAGE_VALIDATION_SAMPLES
+                    ),
+                    allow_scan=allow_scan,
                 )
             covered_samples = _covered_samples(entries)
             if segments and covered_samples == 0:
@@ -667,13 +801,21 @@ class DecisionView:
         follow: bool,
         timeout: float | None = None,
         poll_interval: float = 0.1,
+        allow_scan: bool = False,
     ) -> Selection:
-        """Open an optional fixed/live index map over an aligned universe."""
+        """Open an optional fixed/live index map over an aligned universe.
+
+        Mapping starts with a bounded sample-id prefix.  ``allow_scan=True``
+        explicitly permits the complete source/target scan required for a
+        sparse or reordered target without an indexed lookup contract.
+        """
 
         if not isinstance(universe, DatasetUniverse):
             raise TypeError("decision target must be a DatasetUniverse.")
         if type(follow) is not bool:
             raise TypeError("decision follow must be a boolean.")
+        if type(allow_scan) is not bool:
+            raise TypeError("decision allow_scan must be a boolean.")
         if self.source is None:
             raise ValueError(
                 "source-free decision mapping requires a stable DecisionSource."
@@ -697,6 +839,7 @@ class DecisionView:
             follow=follow,
             timeout=timeout,
             poll_interval=poll_interval,
+            allow_scan=allow_scan,
         )
 
     def map_selection(
@@ -706,12 +849,14 @@ class DecisionView:
         follow: bool,
         timeout: float | None = None,
         poll_interval: float = 0.1,
+        allow_scan: bool = False,
     ) -> MapStyleABC:
         selection = self.selection(
             universe,
             follow=follow,
             timeout=timeout,
             poll_interval=poll_interval,
+            allow_scan=allow_scan,
         )
         if follow:
             return _LiveSelectionView(
@@ -728,8 +873,13 @@ class DecisionView:
         *,
         timeout: float | None = None,
         poll_interval: float = 0.1,
+        allow_scan: bool = False,
     ) -> LiveMapStyleABC:
-        """Open a shared live reader over growing decisions and source rows."""
+        """Open a shared live reader over growing decisions and source rows.
+
+        Catalog lineage validation is bounded by default.  Complete historical
+        validation is available only with the explicit ``allow_scan`` opt-in.
+        """
 
         return _open_live_view(
             dataset_factory=self.dataset_factory,
@@ -741,6 +891,7 @@ class DecisionView:
             catalog_source=self._catalog_source(),
             timeout=timeout,
             poll_interval=poll_interval,
+            allow_scan=allow_scan,
         )
 
 
@@ -763,6 +914,7 @@ def _open_live_view(
     catalog_source: Mapping[str, str | None] | None,
     timeout: float | None,
     poll_interval: float,
+    allow_scan: bool = False,
 ) -> LiveMapStyleABC:
     source, decision_input = _source(dataset_factory())
     source_resource: object = source
@@ -795,6 +947,7 @@ def _open_live_view(
             source=catalog_source,
             timeout=timeout,
             poll_interval=poll_interval,
+            allow_scan=allow_scan,
         )
         return _LiveSelectionView(
             universe,

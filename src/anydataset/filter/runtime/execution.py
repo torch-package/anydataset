@@ -49,7 +49,10 @@ from ..types import (
 )
 from .writer import write_partitions
 
-_CACHE_LOCK_TIMEOUT = 3600.0
+# Cache generation writes can scan a complete decision window.  Never make a
+# foreground reader wait for another process to finish that work; callers can
+# retry after observing the published generation instead.
+_CACHE_LOCK_TIMEOUT = 0.5
 _CACHE_LOCK_POLL = 0.2
 
 

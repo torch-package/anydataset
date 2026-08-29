@@ -44,6 +44,19 @@ _MAX_CACHED_DECISION_SEGMENTS = 8
 # callers that explicitly need complete validation can opt into a full scan.
 _MAX_DECISION_ALIGNMENT_SCAN = 4096
 
+
+def _read_lineage(
+    catalog: _DecisionCatalog,
+    entry: _DecisionCatalogEntry,
+    *,
+    allow_scan: bool,
+) -> tuple[str, ...]:
+    """Read a lineage sidecar while preserving the narrow legacy call shape."""
+
+    if allow_scan:
+        return _read_decision_lineage(catalog, entry, allow_scan=True)
+    return _read_decision_lineage(catalog, entry)
+
 _REFERENCED_SELECTION_STATE_FIELDS = frozenset(
     {
         "_universe",
@@ -949,7 +962,11 @@ class _ReferencedDecisionSelection:
                     assert self._source_target_positions is not None
                     for entry in new_entries:
                         for offset, sample_id in enumerate(
-                            _read_decision_lineage(catalog, entry)
+                            _read_lineage(
+                                catalog,
+                                entry,
+                                allow_scan=self._allow_scan,
+                            )
                         ):
                             position = entry.start + offset
                             previous = self._source_positions.get(sample_id)
@@ -1072,7 +1089,11 @@ class _ReferencedDecisionSelection:
             ):
                 self._alignment_deferred = True
                 break
-            sample_ids = _read_decision_lineage(catalog, entry)
+            sample_ids = _read_lineage(
+                catalog,
+                entry,
+                allow_scan=self._allow_scan,
+            )
             for sample_id in sample_ids:
                 if sample_id in seen:
                     raise ValueError(f"duplicate decision sample_id {sample_id!r}.")
@@ -1207,7 +1228,11 @@ class _ReferencedDecisionSelection:
             if entry.start >= stop:
                 break
             sample_ids = (
-                _read_decision_lineage(catalog, entry)
+                _read_lineage(
+                    catalog,
+                    entry,
+                    allow_scan=self._allow_scan,
+                )
                 if lineages is None or entry.revision not in lineages
                 else lineages[entry.revision]
             )
@@ -1228,7 +1253,13 @@ class _ReferencedDecisionSelection:
             )
         source_positions: dict[str, int] = {}
         for entry in self._entries:
-            for offset, sample_id in enumerate(_read_decision_lineage(catalog, entry)):
+            for offset, sample_id in enumerate(
+                _read_lineage(
+                    catalog,
+                    entry,
+                    allow_scan=self._allow_scan,
+                )
+            ):
                 position = entry.start + offset
                 previous = source_positions.get(sample_id)
                 if previous is not None and previous != position:
@@ -1802,6 +1833,7 @@ class _LiveDecisionSelection:
                         catalog,
                         entries[lineage_start:lineage_stop],
                         self._segments[lineage_start:lineage_stop],
+                        allow_scan=self._allow_scan,
                     )
                     self._lineage_checked_entries = lineage_stop
             if entries[: len(self._entries)] != self._entries:

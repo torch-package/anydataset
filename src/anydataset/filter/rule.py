@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING
 
 from .._runtime.devices import Devices
 from .._io.permissions import validate_permissions
-from ..dataset.abc import MapStyleABC
+from ..dataset.abc import AnyDataset, MapStyleABC
 from ..dataset.view import SelectionView
 from ..permissions import WritePermissions
 from ..runtime import Runtime
@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from .decision import DecisionSource, DecisionView
 
 _DEFAULT_RUNTIME = Runtime()
+_MAX_BLOCKING_APPLY_SAMPLES = 4096
 _FILTER_RULE_PICKLE_FIELDS = frozenset(
     {"_content_id", "_factory", "_name", "_rule_id", "_version"}
 )
@@ -156,8 +157,44 @@ class FilterRule:
         worker_timeout: float | None = None,
         runtime: Runtime = _DEFAULT_RUNTIME,
         permissions: WritePermissions | None = None,
+        allow_scan: bool = False,
     ) -> SelectionView:
-        """Produce the current universe completely and open its selection."""
+        """Produce the current universe completely and open its selection.
+
+        The convenience path is bounded by default for large inputs.  Pass
+        ``allow_scan=True`` when a synchronous complete scan is intentional;
+        otherwise use ``bind(...).start()`` and ``open_live()`` for background
+        incremental production.
+        """
+
+        if type(allow_scan) is not bool:
+            raise TypeError("allow_scan must be a boolean.")
+        if not allow_scan:
+            candidate = dataset_factory()
+            try:
+                source_name = None
+                if isinstance(candidate, AnyDataset) and candidate._dataset is None:
+                    source_value = candidate.spec.source
+                    source_name = getattr(source_value, "value", source_value)
+                if source_name in {"tsv", "sharded_csv"}:
+                    raise RuntimeError(
+                        "FilterRule.apply() cannot probe an unprepared tabular "
+                        "AnyDataset without risking a full source preparation; "
+                        "call prepare() first, pass allow_scan=True, or use "
+                        "bind(...).start() for background production."
+                    )
+                sample_count = len(candidate)
+            finally:
+                # Factories may return a shared caller-owned dataset.  Do not
+                # close it here; this probe only establishes the bounded gate.
+                del candidate
+            if sample_count > _MAX_BLOCKING_APPLY_SAMPLES:
+                raise RuntimeError(
+                    "FilterRule.apply() would synchronously scan "
+                    f"{sample_count} samples; pass allow_scan=True for an "
+                    "explicit full scan or use bind(...).start() with "
+                    "open_live() for background production."
+                )
 
         decisions = self.bind(
             dataset_factory=dataset_factory,
@@ -167,7 +204,7 @@ class FilterRule:
             max_new_samples=max_new_samples,
             permissions=permissions,
         )
-        status = decisions.status()
+        status = decisions.status(allow_scan=allow_scan)
         while status.completed_samples < status.total_samples:
             previous = status.completed_samples
             status = decisions.produce(
@@ -181,13 +218,14 @@ class FilterRule:
                 write_prefetch=write_prefetch,
                 worker_timeout=worker_timeout,
                 runtime=runtime,
+                allow_scan=allow_scan,
             )
             if (
                 status.completed_samples < status.total_samples
                 and status.completed_samples <= previous
             ):
                 raise RuntimeError("filter decision production made no progress.")
-        return decisions.open()
+        return decisions.open(allow_scan=allow_scan)
 
     def bind(
         self,

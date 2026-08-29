@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import operator
+import os
 from collections.abc import Iterable, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -46,8 +47,14 @@ _DECISION_CATALOG_FILENAME = "catalog.json"
 _DECISION_CATALOG_LOCK_FILENAME = ".catalog.lock"
 _DECISION_LINEAGE_SCHEMA_VERSION = 1
 _DECISION_LINEAGE_DIRNAME = "lineage"
-_CATALOG_LOCK_TIMEOUT = 3600.0
+_DECISION_LINEAGE_REF_SCHEMA_VERSION = 1
+# Catalog publication is retried by the caller/producer. Keep a foreground
+# reader from waiting behind a stalled writer for an unbounded interval.
+_CATALOG_LOCK_TIMEOUT = 0.5
 _CATALOG_LOCK_POLL = 0.2
+# Keep default reader/producer lineage work bounded.  A caller that needs
+# complete historical validation must opt in explicitly through ``allow_scan``.
+_MAX_DECISION_LINEAGE_SAMPLES = 4096
 
 
 @dataclass(frozen=True)
@@ -98,9 +105,16 @@ class _DecisionLineageIndex:
         self.entries = ()
         self.sample_ids.clear()
 
-    def sync(self, catalog: _DecisionCatalog) -> _DecisionLineageSync:
+    def sync(
+        self,
+        catalog: _DecisionCatalog,
+        *,
+        allow_scan: bool = False,
+    ) -> _DecisionLineageSync:
         """Load only newly published sidecars and return that read snapshot."""
 
+        if type(allow_scan) is not bool:
+            raise TypeError("decision lineage allow_scan must be a boolean.")
         if self.path != catalog.path:
             self.clear()
             self.path = catalog.path
@@ -108,7 +122,11 @@ class _DecisionLineageIndex:
             raise ValueError("Decision lineage catalog prefix changed between reads.")
         previous_count = len(self.entries)
         lineages = tuple(
-            _read_decision_lineage(catalog, entry)
+            (
+                _read_decision_lineage(catalog, entry, allow_scan=True)
+                if allow_scan
+                else _read_decision_lineage(catalog, entry)
+            )
             for entry in catalog.entries[previous_count:]
         )
         seen = set(self.sample_ids)
@@ -807,9 +825,11 @@ def _ensure_decision_lineage(
             )
         if sidecars is not None and path not in sidecars.get(entry.revision, ()):
             sidecars.setdefault(entry.revision, []).append(path)
+        _write_decision_lineage_ref(catalog, entry, path)
         return
     make_directory(path.parent, parents=True, exist_ok=True)
     write_json(path, expected)
+    _write_decision_lineage_ref(catalog, entry, path)
     if sidecars is not None and path not in sidecars.get(entry.revision, ()):
         sidecars.setdefault(entry.revision, []).append(path)
 
@@ -817,11 +837,19 @@ def _ensure_decision_lineage(
 def _read_decision_lineage(
     catalog: _DecisionCatalog,
     entry: _DecisionCatalogEntry,
+    *,
+    allow_scan: bool = False,
 ) -> tuple[str, ...]:
     """Read one published segment's stable IDs for source-free joins."""
 
-    sidecars = _decision_lineage_sidecars(catalog)
-    paths = _decision_lineage_paths(catalog, entry, sidecars=sidecars)
+    if type(allow_scan) is not bool:
+        raise TypeError("decision lineage allow_scan must be a boolean.")
+    paths = _decision_lineage_paths(
+        catalog,
+        entry,
+        sidecars=None,
+        allow_scan=allow_scan,
+    )
     if not paths:
         raise ValueError(
             "Decision catalog entry has no sample lineage sidecar; "
@@ -879,9 +907,17 @@ def _decision_lineage_paths(
     entry: _DecisionCatalogEntry,
     *,
     sidecars: Mapping[int, Sequence[Path]] | None,
+    allow_scan: bool = False,
 ) -> tuple[Path, ...]:
+    if type(allow_scan) is not bool:
+        raise TypeError("decision lineage allow_scan must be a boolean.")
     prefix = _decision_lineage_prefix(catalog, entry)
     if sidecars is None:
+        referenced = _read_decision_lineage_ref(catalog, entry)
+        if referenced is not None:
+            return (referenced,)
+        if not allow_scan:
+            return _bounded_decision_lineage_paths(prefix)
         return tuple(sorted(prefix.parent.glob(f"{prefix.name}*.json")))
     return tuple(
         path
@@ -890,14 +926,107 @@ def _decision_lineage_paths(
     )
 
 
+def _decision_lineage_ref_path(
+    catalog: _DecisionCatalog,
+    entry: _DecisionCatalogEntry,
+) -> Path:
+    prefix = _decision_lineage_prefix(catalog, entry)
+    return prefix.parent / f"{prefix.name}ref"
+
+
+def _read_decision_lineage_ref(
+    catalog: _DecisionCatalog,
+    entry: _DecisionCatalogEntry,
+) -> Path | None:
+    path = _decision_lineage_ref_path(catalog, entry)
+    if not path.is_file():
+        return None
+    value = read_json(path)
+    if not isinstance(value, Mapping):
+        raise TypeError("Decision lineage ref must be a mapping.")
+    if set(value) != {"schema_version", "filename"}:
+        raise ValueError("Decision lineage ref fields are invalid.")
+    if value["schema_version"] != _DECISION_LINEAGE_REF_SCHEMA_VERSION:
+        raise ValueError("Unsupported decision lineage ref schema_version.")
+    filename = value["filename"]
+    prefix = _decision_lineage_prefix(catalog, entry)
+    if (
+        not isinstance(filename, str)
+        or not filename
+        or Path(filename).name != filename
+        or not filename.startswith(prefix.name)
+        or not filename.endswith(".json")
+    ):
+        raise ValueError("Decision lineage ref filename is invalid.")
+    target = path.parent / filename
+    return target if target.is_file() else None
+
+
+def _write_decision_lineage_ref(
+    catalog: _DecisionCatalog,
+    entry: _DecisionCatalogEntry,
+    target: Path,
+) -> None:
+    ref = _decision_lineage_ref_path(catalog, entry)
+    write_json(
+        ref,
+        {
+            "schema_version": _DECISION_LINEAGE_REF_SCHEMA_VERSION,
+            "filename": target.name,
+        },
+    )
+
+
+def _bounded_decision_lineage_paths(prefix: Path) -> tuple[Path, ...]:
+    """Find a legacy sidecar without allowing an unbounded directory walk."""
+
+    parent = prefix.parent
+    if not parent.is_dir():
+        return ()
+    matches: list[Path] = []
+    scanned = 0
+    try:
+        entries = os.scandir(parent)
+    except FileNotFoundError:
+        return ()
+    with entries:
+        for item in entries:
+            scanned += 1
+            if scanned > _MAX_DECISION_LINEAGE_SAMPLES:
+                raise RuntimeError(
+                    "decision lineage sidecar lookup exceeded the bounded "
+                    "directory budget; pass allow_scan=True."
+                )
+            name = item.name
+            if name.startswith(prefix.name) and name.endswith(".json"):
+                matches.append(parent / name)
+    return tuple(sorted(matches))
+
+
 def _decision_lineage_sidecars(
     catalog: _DecisionCatalog,
+    *,
+    allow_scan: bool = False,
 ) -> dict[int, tuple[Path, ...]]:
-    """Index published lineage files once by catalog revision."""
+    """Index published lineage files once by catalog revision.
+
+    The normal path follows one ref per catalog entry.  A full directory scan
+    is reserved for maintenance and explicit historical validation.
+    """
+
+    if type(allow_scan) is not bool:
+        raise TypeError("decision lineage allow_scan must be a boolean.")
 
     directory = catalog.path.parent / _DECISION_LINEAGE_DIRNAME
     if not directory.is_dir():
         return {}
+    if not allow_scan:
+        grouped: dict[int, tuple[Path, ...]] = {}
+        for entry in catalog.entries:
+            path = _read_decision_lineage_ref(catalog, entry)
+            if path is not None:
+                grouped[entry.revision] = (path,)
+        return grouped
     try:
         stat = directory.stat()
     except FileNotFoundError:
@@ -936,30 +1065,56 @@ def _validate_decision_lineage_prefix(
     segments: Sequence[DatasetSegment],
     *,
     stored_lineages: Sequence[Sequence[str]] | None = None,
+    max_samples: int | None = None,
+    allow_scan: bool = False,
 ) -> None:
     if len(entries) > len(segments):
         raise ValueError("Decision lineage exceeds the source segment prefix.")
+    if type(allow_scan) is not bool:
+        raise TypeError("decision lineage allow_scan must be a boolean.")
+    if max_samples is not None:
+        if type(max_samples) is not int or max_samples <= 0:
+            raise ValueError("decision lineage max_samples must be positive.")
+        bounded_entries: list[_DecisionCatalogEntry] = []
+        bounded_segments: list[DatasetSegment] = []
+        samples = 0
+        for entry, segment in zip(entries, segments):
+            if entry.sample_count > max_samples:
+                break
+            if samples and samples + entry.sample_count > max_samples:
+                break
+            bounded_entries.append(entry)
+            bounded_segments.append(segment)
+            samples += entry.sample_count
+        entries = tuple(bounded_entries)
+        segments = tuple(bounded_segments)
+        if stored_lineages is not None:
+            stored_lineages = tuple(stored_lineages[: len(entries)])
     if stored_lineages is not None and len(stored_lineages) != len(entries):
         raise ValueError("Decision lineage snapshot does not match catalog entries.")
     seen: set[str] = set()
     for index, (entry, segment) in enumerate(zip(entries, segments)):
         stored = (
-            _read_decision_lineage(catalog, entry)
+            (
+                _read_decision_lineage(catalog, entry, allow_scan=True)
+                if allow_scan
+                else _read_decision_lineage(catalog, entry)
+            )
             if stored_lineages is None
             else stored_lineages[index]
         )
         current = _segment_sample_ids(segment)
         for offset, (stored_id, current_id) in enumerate(zip(stored, current)):
             source_position = entry.start + offset
+            if stored_id in seen:
+                raise ValueError(
+                    f"duplicate decision sample_id {stored_id!r} across catalog entries."
+                )
             if stored_id != current_id:
                 raise ValueError(
                     "Decision sample lineage changed at source position "
                     f"{source_position}: catalog sample_id={stored_id!r}, "
                     f"current sample_id={current_id!r}."
-                )
-            if stored_id in seen:
-                raise ValueError(
-                    f"duplicate decision sample_id {stored_id!r} across catalog entries."
                 )
             seen.add(stored_id)
 
@@ -969,6 +1124,7 @@ def _backfill_decision_lineages(
     lineages: Iterable[tuple[_DecisionCatalogEntry, Sequence[str]]],
     *,
     permissions: WritePermissions | None = None,
+    allow_scan: bool = False,
 ) -> None:
     """Backfill several missing immutable sidecars from one directory snapshot."""
 
@@ -978,6 +1134,8 @@ def _backfill_decision_lineages(
     except StopIteration:
         return
     pending = chain((first,), iterator)
+    if type(allow_scan) is not bool:
+        raise TypeError("decision lineage allow_scan must be a boolean.")
     root = catalog.path.parent
     with (
         use_permissions(permissions),
@@ -991,7 +1149,10 @@ def _backfill_decision_lineages(
         _scan_decision_lineage_sidecars.cache_clear()
         sidecars = {
             revision: list(paths)
-            for revision, paths in _decision_lineage_sidecars(catalog).items()
+            for revision, paths in _decision_lineage_sidecars(
+                catalog,
+                allow_scan=allow_scan,
+            ).items()
         }
         try:
             for entry, sample_ids in pending:
@@ -1015,7 +1176,10 @@ def _publish_decision_entry(
     sample_ids: Sequence[str],
     lineage: _DecisionLineageIndex,
     permissions: WritePermissions | None = None,
+    allow_scan: bool = False,
 ) -> _DecisionCatalog:
+    if type(allow_scan) is not bool:
+        raise TypeError("decision allow_scan must be a boolean.")
     root = catalog.path.parent
     with (
         use_permissions(permissions),
@@ -1030,7 +1194,7 @@ def _publish_decision_entry(
             current = _read_decision_catalog(catalog.path, catalog.contract)
         else:
             current = _DecisionCatalog(catalog.path, catalog.contract, ())
-        lineage.sync(current)
+        _sync_lineage_for_publish(lineage, current, allow_scan=allow_scan)
         covered = _covered_samples(current.entries)
         if entry.start < covered:
             existing = next(
@@ -1080,8 +1244,41 @@ def _publish_decision_entry(
         with use_permissions(permissions, exact=True):
             make_directory(root, parents=True, exist_ok=True)
             write_json(updated.path, _decision_catalog_dict(updated))
-        lineage.sync(updated)
+        _sync_lineage_for_publish(
+            lineage,
+            updated,
+            allow_scan=allow_scan,
+            allow_append=True,
+        )
         return updated
+
+
+def _sync_lineage_for_publish(
+    lineage: _DecisionLineageIndex,
+    catalog: _DecisionCatalog,
+    *,
+    allow_scan: bool,
+    allow_append: bool = False,
+) -> None:
+    """Synchronize publication state without an implicit historical scan."""
+
+    if not allow_scan and _covered_samples(catalog.entries) > _MAX_DECISION_LINEAGE_SAMPLES:
+        # A warm index can append the newly published suffix without opening
+        # historical sidecars. A cold process must fail before publishing.
+        warm_prefix = (
+            lineage.path == catalog.path
+            and (
+                catalog.entries == lineage.entries
+                if not allow_append
+                else catalog.entries[: len(lineage.entries)] == lineage.entries
+            )
+        )
+        if not warm_prefix:
+            raise RuntimeError(
+                "publishing decisions requires reading historical sample_id "
+                "lineage; pass allow_scan=True or use a warm producer."
+            )
+    lineage.sync(catalog, allow_scan=allow_scan)
 
 
 def _decision_catalog_dict(catalog: _DecisionCatalog) -> dict[str, Any]:
@@ -1126,10 +1323,21 @@ def _validate_catalog_prefix(
     *,
     rule: _Rule,
     input_id: str | None,
+    max_samples: int | None = None,
 ) -> None:
+    if max_samples is not None and (
+        type(max_samples) is not int or max_samples <= 0
+    ):
+        raise ValueError("decision catalog max_samples must be positive.")
     if len(entries) > len(segments):
         raise ValueError("Decision catalog exceeds the source segment prefix.")
+    validated_samples = 0
     for entry, segment in zip(entries, segments):
+        if max_samples is not None:
+            if entry.sample_count > max_samples:
+                break
+            if validated_samples and validated_samples + entry.sample_count > max_samples:
+                break
         identity = filter_identity(
             segment.dataset,
             input_id=_segment_input_id(input_id, segment),
@@ -1148,6 +1356,7 @@ def _validate_catalog_prefix(
             )
         ):
             raise ValueError("Decision catalog prefix changed between reads.")
+        validated_samples += entry.sample_count
 
 
 def _validate_referenced_catalog(
@@ -1156,8 +1365,14 @@ def _validate_referenced_catalog(
     *,
     metrics: bool,
     max_new_samples: int,
+    max_samples: int | None = None,
 ) -> None:
     """Validate committed generations without consulting source rows or length."""
+
+    if max_samples is not None and (
+        type(max_samples) is not int or max_samples <= 0
+    ):
+        raise ValueError("referenced catalog max_samples must be positive.")
 
     expected_rule_key = rule_cache_key(
         rule.name,
@@ -1165,7 +1380,13 @@ def _validate_referenced_catalog(
         rule.version,
         rule.content_id,
     )
+    validated_samples = 0
     for entry in entries:
+        if max_samples is not None:
+            if entry.sample_count > max_samples:
+                break
+            if validated_samples and validated_samples + entry.sample_count > max_samples:
+                break
         if entry.rule_key != expected_rule_key:
             raise ValueError("Decision catalog rule key does not match.")
         if entry.sample_count > max_new_samples:
@@ -1215,6 +1436,7 @@ def _validate_referenced_catalog(
                 )
         finally:
             generation.lease.close()
+        validated_samples += entry.sample_count
 
 
 def _covered_samples(entries: Sequence[_DecisionCatalogEntry]) -> int:
