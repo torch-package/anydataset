@@ -2017,7 +2017,9 @@ class ViewMaterializer:
         progress = context.Queue()
         barrier = context.Barrier(len(devices))
         master_addr = os.environ.get("MASTER_ADDR", "127.0.0.1")
-        master_port = os.environ.get("MASTER_PORT", free_port())
+        # Resolve the environment override before allocating a free port;
+        # ``dict.get`` would evaluate ``free_port()`` eagerly.
+        master_port = os.environ.get("MASTER_PORT") or free_port()
         worker_completed_indexes = () if use_map_style_loader else completed_indexes
         worker_materializer = MaterializerWorker(
             replace(
