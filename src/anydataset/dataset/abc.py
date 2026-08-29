@@ -721,6 +721,11 @@ class AnyDataset(_Base, MapStyleABC):
 
     def sample_ids(self, indexes: Sequence[int]) -> tuple[str, ...]:
         raw = tuple(operator.index(index) for index in indexes)
+        if not raw:
+            # An empty identity batch has no positions to validate or resolve.
+            # Keep it lazy so callers can construct empty projections without
+            # implicitly preparing a physical source.
+            return ()
         positions = raw
         if any(index < 0 for index in raw):
             length = len(self)

@@ -353,6 +353,13 @@ def test_empty_sample_id_selection_does_not_prepare_physical_dataset() -> None:
     assert source.prepare_calls == 0
 
 
+def test_empty_sample_id_batch_does_not_prepare_physical_dataset() -> None:
+    source = _UnpreparedIdentityDataset()
+
+    assert source.sample_ids(()) == ()
+    assert source.prepare_calls == 0
+
+
 def test_select_sample_ids_rejects_duplicate_requests_before_scanning() -> None:
     class _ObservedDataset(_Dataset):
         calls = 0
