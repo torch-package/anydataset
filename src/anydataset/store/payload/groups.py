@@ -5,6 +5,8 @@ from __future__ import annotations
 import hashlib
 import heapq
 import json
+import mmap
+import os
 import threading
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
@@ -39,6 +41,18 @@ PAYLOAD_GROUPS_VERSION = 2
 # when progression intervals overlap.  Keep that ambiguous validation bounded;
 # interval-disjoint plans take the O(G log G) sweep below without using budget.
 _MAX_PROGRESSION_OVERLAP_CHECKS = 4096
+# A persisted sidecar is a single JSON document.  Small plans retain the
+# historical eager path (and its in-memory cache), while large documents are
+# streamed from an mmap-backed reader so the first shuffled window does not
+# wait for Python to allocate every group.  The threshold is deliberately a
+# byte budget rather than a sample-count heuristic: a pathological sidecar
+# can contain many short runs even for a modest sample count.
+_LAZY_SIDECAR_BYTES = 256 * 1024
+# Keep exact global progression validation bounded in the lazy path.  The
+# checksum and per-group bounds are still checked for arbitrarily large plans;
+# small/medium plans additionally use the existing exact overlap validator.
+_LAZY_VALIDATION_GROUPS = 4096
+_JSON_WHITESPACE = frozenset((9, 10, 13, 32))
 ViewRef = tuple[Role, Modality, View]
 PayloadKey = tuple[tuple[ViewRef, str], ...]
 PayloadLayoutFingerprint = tuple[StatFingerprint, ...]
@@ -154,6 +168,20 @@ def read_payload_groups(root: str | Path) -> dict[str, Any] | None:
     return data
 
 
+def payload_groups_sidecar_is_large(root: str | Path) -> bool:
+    """Return whether the persisted sidecar should use the streaming path.
+
+    This check intentionally performs only one metadata lookup.  Missing or
+    inaccessible sidecars stay on the strict loader path so its existing
+    error/fallback semantics remain unchanged.
+    """
+
+    try:
+        return payload_groups_path(root).stat().st_size >= _LAZY_SIDECAR_BYTES
+    except OSError:
+        return False
+
+
 def payload_groups(
     root: Path,
     samples: SampleManifestSequence,
@@ -266,6 +294,471 @@ def groups_from_sidecar(
     if not _covers_dense_indexes(decoded, sample_count):
         return None
     return decoded
+
+
+class _MappedJSON:
+    """Small, forward-only JSON cursor used for the large sidecar path.
+
+    ``json.load`` necessarily constructs the complete ``groups`` list.  This
+    cursor only materializes scalar metadata and one arithmetic progression at
+    a time.  It is intentionally private and specialized to the sidecar
+    schema; callers that need a regular mapping continue to use
+    :func:`read_payload_groups`.
+    """
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self._file = path.open("rb")
+        self._map: mmap.mmap | None = None
+        try:
+            stat = os.fstat(self._file.fileno())
+            if stat.st_size <= 0:
+                raise ValueError("empty sidecar")
+            self.fingerprint = stat_fingerprint(stat)
+            self._map = mmap.mmap(
+                self._file.fileno(),
+                0,
+                access=mmap.ACCESS_READ,
+            )
+            # The writer publishes sidecars atomically.  If a replacement
+            # raced the open, discard this snapshot rather than mixing bytes
+            # from two revisions.
+            if stat_fingerprint(path.stat()) != self.fingerprint:
+                raise ValueError("sidecar changed while opening")
+        except BaseException:
+            self.close()
+            raise
+        self.position = 0
+
+    @property
+    def size(self) -> int:
+        mapped = self._map
+        if mapped is None:
+            raise ValueError("sidecar cursor is closed")
+        return len(mapped)
+
+    def close(self) -> None:
+        mapped = self._map
+        self._map = None
+        try:
+            if mapped is not None:
+                mapped.close()
+        finally:
+            self._file.close()
+
+    def _data(self) -> mmap.mmap:
+        mapped = self._map
+        if mapped is None:
+            raise ValueError("sidecar cursor is closed")
+        return mapped
+
+    def peek(self) -> int | None:
+        if self.position >= self.size:
+            return None
+        return self._data()[self.position]
+
+    def skip_whitespace(self) -> None:
+        data = self._data()
+        size = len(data)
+        position = self.position
+        while position < size and data[position] in _JSON_WHITESPACE:
+            position += 1
+        self.position = position
+
+    def expect(self, character: int) -> None:
+        self.skip_whitespace()
+        if self.peek() != character:
+            raise ValueError(
+                f"unexpected sidecar byte at offset {self.position}; "
+                f"expected {chr(character)!r}"
+            )
+        self.position += 1
+
+    def value_end(self, start: int | None = None) -> int:
+        data = self._data()
+        size = len(data)
+        if start is None:
+            self.skip_whitespace()
+            start = self.position
+        if start >= size:
+            raise ValueError("unexpected end of sidecar")
+        first = data[start]
+        if first == ord('"'):
+            position = start + 1
+            escaped = False
+            while position < size:
+                byte = data[position]
+                if escaped:
+                    escaped = False
+                elif byte == ord("\\"):
+                    escaped = True
+                elif byte == ord('"'):
+                    return position + 1
+                position += 1
+            raise ValueError("unterminated sidecar string")
+        if first in (ord("{"), ord("[")):
+            closing = {ord("{"): ord("}"), ord("["): ord("]")}
+            stack = [closing[first]]
+            position = start + 1
+            in_string = False
+            escaped = False
+            while position < size:
+                byte = data[position]
+                if in_string:
+                    if escaped:
+                        escaped = False
+                    elif byte == ord("\\"):
+                        escaped = True
+                    elif byte == ord('"'):
+                        in_string = False
+                elif byte == ord('"'):
+                    in_string = True
+                elif byte in closing:
+                    stack.append(closing[byte])
+                elif byte in (ord("}"), ord("]")):
+                    if not stack or byte != stack[-1]:
+                        raise ValueError("mismatched sidecar delimiters")
+                    stack.pop()
+                    if not stack:
+                        return position + 1
+                position += 1
+            raise ValueError("unterminated sidecar container")
+
+        position = start
+        delimiters = _JSON_WHITESPACE | {ord(","), ord("}"), ord("]")}
+        while position < size and data[position] not in delimiters:
+            position += 1
+        return position
+
+    def read_value(self) -> Any:
+        self.skip_whitespace()
+        start = self.position
+        end = self.value_end(start)
+        try:
+            value = json.loads(bytes(self._data()[start:end]))
+        except (TypeError, ValueError, json.JSONDecodeError) as error:
+            raise ValueError("invalid sidecar JSON value") from error
+        self.position = end
+        return value
+
+    def read_string(self) -> str:
+        value = self.read_value()
+        if not isinstance(value, str):
+            raise ValueError("sidecar object keys must be strings")
+        return value
+
+    def read_int(self) -> int:
+        value = self.read_value()
+        if type(value) is not int:
+            raise ValueError("sidecar group values must be integers")
+        return value
+
+
+@dataclass
+class _LazyGroupState:
+    digest: Any
+    covered: int = 0
+    index_sum: int = 0
+    index_square_sum: int = 0
+    group_count: int = 0
+    bucket_count: int = 0
+    first_index: int | None = None
+    last_index: int | None = None
+    validation_buckets: list[tuple[PayloadGroup, ...]] | None = None
+
+
+def iter_payload_groups_from_sidecar(
+    root: str | Path,
+    sample_count: int,
+    views: StoreViews,
+    *,
+    prefix: int | None = None,
+) -> Iterator[PayloadGroup]:
+    """Stream validated payload groups from a large v2 sidecar.
+
+    The persisted format remains unchanged.  The sidecar's canonical group
+    checksum and layout fingerprints are checked when the iterator reaches
+    the end of the document; per-group bounds are checked before each yield.
+    This lets the shuffle planner produce a bounded first window without
+    constructing the complete Python group tree.  Small plans continue to use
+    :func:`load_payload_groups`, which performs the historical eager global
+    coverage validation.
+    """
+
+    if isinstance(sample_count, bool) or not isinstance(sample_count, int):
+        raise TypeError("sample_count must be an integer.")
+    if sample_count < 0:
+        raise ValueError("sample_count must be non-negative.")
+    if prefix is not None:
+        if isinstance(prefix, bool) or not isinstance(prefix, int):
+            raise TypeError("prefix must be an integer or None.")
+        if prefix < 0 or prefix > sample_count:
+            raise ValueError("prefix must be within sample_count.")
+    if sample_count == 0:
+        return
+    if not views:
+        raise ValueError("Store payload groups require at least one store view.")
+
+    path = payload_groups_path(root)
+    try:
+        cursor = _MappedJSON(path)
+    except (FileNotFoundError, OSError, TypeError, ValueError) as error:
+        raise ValueError(
+            "Store payload groups sidecar is missing or invalid; "
+            "rebuild the store payload groups before shuffling."
+        ) from error
+
+    state = _LazyGroupState(
+        digest=hashlib.sha256(),
+        validation_buckets=[],
+    )
+    try:
+        yield from _stream_sidecar_groups(
+            cursor,
+            root,
+            sample_count,
+            views,
+            prefix,
+            state,
+        )
+    except GeneratorExit:
+        raise
+    except (OSError, TypeError, ValueError, json.JSONDecodeError) as error:
+        raise ValueError(
+            "Store payload groups sidecar is missing or invalid; "
+            "rebuild the store payload groups before shuffling."
+        ) from error
+    finally:
+        try:
+            cursor.close()
+        except OSError:
+            pass
+
+
+def _stream_sidecar_groups(
+    cursor: _MappedJSON,
+    root: str | Path,
+    sample_count: int,
+    views: StoreViews,
+    prefix: int | None,
+    state: _LazyGroupState,
+) -> Iterator[PayloadGroup]:
+    cursor.expect(ord("{"))
+    fields: dict[str, Any] = {}
+    seen: set[str] = set()
+    cursor.skip_whitespace()
+    if cursor.peek() == ord("}"):
+        raise ValueError("sidecar object is empty")
+
+    while True:
+        key = cursor.read_string()
+        if key in seen:
+            raise ValueError(f"duplicate sidecar field {key!r}")
+        seen.add(key)
+        cursor.expect(ord(":"))
+        if key == "groups":
+            yield from _stream_group_array(cursor, sample_count, prefix, state)
+        elif key in {
+            "version",
+            "sample_count",
+            "fingerprints",
+            "portable_fingerprints",
+            "groups_sha256",
+        }:
+            fields[key] = cursor.read_value()
+        else:
+            # Preserve the eager loader's forward-compatible treatment of
+            # unknown fields without materializing a potentially huge value.
+            cursor.skip_whitespace()
+            start = cursor.position
+            end = cursor.value_end(start)
+            if end <= start:
+                raise ValueError("missing sidecar field value")
+            cursor.position = end
+
+        cursor.skip_whitespace()
+        separator = cursor.peek()
+        if separator == ord(","):
+            cursor.position += 1
+            cursor.skip_whitespace()
+            continue
+        if separator == ord("}"):
+            cursor.position += 1
+            break
+        raise ValueError("invalid sidecar object separator")
+
+    cursor.skip_whitespace()
+    if cursor.position != cursor.size:
+        raise ValueError("trailing data after sidecar object")
+    _finish_stream_validation(
+        cursor,
+        root,
+        sample_count,
+        views,
+        fields,
+        seen,
+        state,
+    )
+
+
+def _stream_group_array(
+    cursor: _MappedJSON,
+    sample_count: int,
+    prefix: int | None,
+    state: _LazyGroupState,
+) -> Iterator[PayloadGroup]:
+    if state.bucket_count != 0 or state.group_count != 0:
+        raise ValueError("duplicate groups value")
+    cursor.expect(ord("["))
+    state.digest.update(b"[")
+    first_bucket = True
+    while True:
+        cursor.skip_whitespace()
+        if cursor.peek() == ord("]"):
+            cursor.position += 1
+            state.digest.update(b"]")
+            return
+        if not first_bucket:
+            cursor.expect(ord(","))
+            state.digest.update(b",")
+        cursor.expect(ord("["))
+        state.digest.update(b"[")
+        first_group = True
+        previous = -1
+        bucket: list[PayloadGroup] = []
+        while True:
+            cursor.skip_whitespace()
+            if cursor.peek() == ord("]"):
+                cursor.position += 1
+                if first_group:
+                    raise ValueError("payload group bucket must not be empty")
+                state.digest.update(b"]")
+                state.bucket_count += 1
+                if state.validation_buckets is not None:
+                    state.validation_buckets.append(tuple(bucket))
+                break
+            if not first_group:
+                cursor.expect(ord(","))
+                state.digest.update(b",")
+            cursor.expect(ord("["))
+            start = cursor.read_int()
+            cursor.expect(ord(","))
+            step = cursor.read_int()
+            cursor.expect(ord(","))
+            count = cursor.read_int()
+            cursor.expect(ord("]"))
+            state.digest.update(f"[{start},{step},{count}]".encode("ascii"))
+
+            if start < 0 or step <= 0 or count <= 0 or start <= previous:
+                raise ValueError("invalid payload group progression")
+            last = start + step * (count - 1)
+            if last >= sample_count:
+                raise ValueError("payload group exceeds sample_count")
+            group = PayloadGroup(start, step, count)
+            previous = last
+            state.covered += count
+            if state.covered > sample_count:
+                raise ValueError("payload groups cover more than sample_count")
+            state.index_sum += count * (2 * start + step * (count - 1)) // 2
+            state.index_square_sum += (
+                count * start * start
+                + start
+                * step
+                * count
+                * (count - 1)
+                + step
+                * step
+                * count
+                * (count - 1)
+                * (2 * count - 1)
+                // 6
+            )
+            state.group_count += 1
+            if state.first_index is None or start < state.first_index:
+                state.first_index = start
+            if state.last_index is None or last > state.last_index:
+                state.last_index = last
+            if state.validation_buckets is not None:
+                bucket.append(group)
+                if state.group_count > _LAZY_VALIDATION_GROUPS:
+                    state.validation_buckets = None
+                    bucket.clear()
+
+            if prefix is None or start < prefix:
+                clipped_count = count
+                if prefix is not None:
+                    clipped_count = min(
+                        count,
+                        (prefix - start - 1) // step + 1,
+                    )
+                if clipped_count > 0:
+                    yield PayloadGroup(start, step, clipped_count)
+            first_group = False
+        first_bucket = False
+
+
+def _finish_stream_validation(
+    cursor: _MappedJSON,
+    root: str | Path,
+    sample_count: int,
+    views: StoreViews,
+    fields: Mapping[str, Any],
+    seen: set[str],
+    state: _LazyGroupState,
+) -> None:
+    required = {"version", "sample_count", "fingerprints", "groups", "groups_sha256"}
+    if not required.issubset(seen):
+        raise ValueError("sidecar is missing required fields")
+    version = fields.get("version")
+    if type(version) is not int or version != PAYLOAD_GROUPS_VERSION:
+        raise ValueError("unsupported payload groups sidecar version")
+    if (
+        type(fields.get("sample_count")) is not int
+        or fields.get("sample_count") != sample_count
+    ):
+        raise ValueError("payload groups sample_count does not match store")
+    fingerprints = fields.get("fingerprints")
+    if not isinstance(fingerprints, Mapping):
+        raise ValueError("payload groups fingerprints are invalid")
+    checksum = fields.get("groups_sha256")
+    if not isinstance(checksum, str) or state.digest.hexdigest() != checksum:
+        raise ValueError("payload groups checksum is invalid")
+    if state.covered != sample_count or state.group_count == 0:
+        raise ValueError("payload groups do not cover the store")
+    if state.first_index != 0 or state.last_index != sample_count - 1:
+        raise ValueError("payload groups do not cover the store bounds")
+    if state.index_sum != sample_count * (sample_count - 1) // 2:
+        raise ValueError("payload groups do not cover the store indexes")
+    expected_square_sum = (
+        sample_count * (sample_count - 1) * (2 * sample_count - 1) // 6
+    )
+    if state.index_square_sum != expected_square_sum:
+        raise ValueError("payload groups do not cover the store indexes")
+    if state.validation_buckets is not None and not _covers_dense_indexes(
+        tuple(state.validation_buckets),
+        sample_count,
+    ):
+        raise ValueError("payload groups overlap or leave gaps")
+
+    portable_fingerprints = fields.get("portable_fingerprints")
+    paths = [samples_parquet_path(Path(root))]
+    paths.extend(view_manifest_parquet_path(Path(root), view) for view in views)
+    for path in paths:
+        key = _relative_path(Path(root), path)
+        expected = fingerprints.get(key)
+        portable = (
+            portable_fingerprints.get(key)
+            if isinstance(portable_fingerprints, Mapping)
+            else None
+        )
+        stat = path.stat()
+        if not _fingerprint_matches(expected, stat_fingerprint(stat)) and not (
+            _fingerprint_matches(portable, portable_stat_fingerprint(stat))
+        ):
+            raise ValueError("payload group manifest fingerprint mismatch")
+
+    if stat_fingerprint(payload_groups_path(root).stat()) != cursor.fingerprint:
+        raise ValueError("payload groups sidecar changed while reading")
 
 
 def layout_fingerprint(

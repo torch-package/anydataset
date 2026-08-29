@@ -137,6 +137,10 @@
   分组；多 part 的 modulo 索引不会退化为每样本一条 JSON 记录。shuffle 优先读取该
   sidecar，缺失、损坏或 fingerprint 失效时回退逐样本扫描并生成同样的压缩分组，因此旧
   store 无需迁移即可读取；非 shuffle 读取始终保持全局 sample-index 顺序。
+- 大型 `payload-groups.json` sidecar 在 shuffle 首批路径按 mmap 逐组读取，避免先把整个
+  `groups` 数组解码成 Python 对象；每组边界校验即时执行，checksum、manifest fingerprint
+  与全局覆盖校验在迭代结束时完成。需要在产生任何索引前完成严格全量校验时，调用方应
+  显式使用 eager payload-group loader。
 - `sharded_csv` 的 `iter_shard` 按 Parquet file/row group 顺序读取，只对当前 shard
   过滤全局 sample index；CSV cache fingerprint 额外包含 device、inode 和 ctime，旧记录
   缺少这些字段时自动失效重建。

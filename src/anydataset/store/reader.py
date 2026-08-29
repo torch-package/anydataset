@@ -46,7 +46,9 @@ from .manifest.io import (
 from .payload.groups import (
     PayloadGroupCache,
     iter_sequential_payload_groups,
+    iter_payload_groups_from_sidecar,
     payload_groups,
+    payload_groups_sidecar_is_large,
     prefix_payload_groups,
 )
 from .paths import samples_parquet_path
@@ -295,6 +297,24 @@ class StoreDataset(MapStyleABC):
                     self.samples,
                     self.views,
                     sample_count,
+                )
+            elif payload_groups_sidecar_is_large(self.root):
+                # A large v2 sidecar is still one JSON document, but its
+                # groups array can be consumed incrementally.  Keep the
+                # existing eager/cache path for small plans so their exact
+                # validation and deterministic behavior remain unchanged.
+                indexes = (
+                    group.indexes()
+                    for group in iter_payload_groups_from_sidecar(
+                        self.root,
+                        len(self.samples),
+                        self.views,
+                        prefix=(
+                            None
+                            if sample_count == len(self.samples)
+                            else sample_count
+                        ),
+                    )
                 )
             else:
                 groups = payload_groups(
