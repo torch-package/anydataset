@@ -831,6 +831,11 @@ class DecisionView:
             raise TypeError("decision follow must be a boolean.")
         if type(allow_scan) is not bool:
             raise TypeError("decision allow_scan must be a boolean.")
+        _reject_unprepared_anydataset(
+            universe,
+            "DecisionView.selection",
+            allow_scan=allow_scan,
+        )
         if self.source is None:
             raise ValueError(
                 "source-free decision mapping requires a stable DecisionSource."
@@ -935,6 +940,11 @@ def _open_live_view(
     source_resource: object = source
     decision: _LiveDecisionSelection | None = None
     try:
+        _reject_unprepared_anydataset(
+            decision_input,
+            "DecisionView.open_live",
+            allow_scan=allow_scan,
+        )
         source_live = live_selection(source)
         if source_live is not None and not isinstance(
             source_live,
@@ -1036,16 +1046,30 @@ def _reject_unprepared_anydataset(
 ) -> None:
     """Fail before a foreground reader can implicitly prepare its source."""
 
-    if (
-        not allow_scan
-        and isinstance(dataset, AnyDataset)
-        and dataset._dataset is None
-    ):
-        raise RuntimeError(
-            f"{operation}() requires a prepared AnyDataset by default; call "
-            "prepare() first, pass allow_scan=True where supported, or use "
-            "open_live() for background production."
-        )
+    if allow_scan:
+        return
+    current = dataset
+    seen: set[int] = set()
+    while id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, AnyDataset):
+            if current._dataset is None:
+                raise RuntimeError(
+                    f"{operation}() requires a prepared AnyDataset by default; call "
+                    "prepare() first, pass allow_scan=True where supported, or use "
+                    "open_live() for background production."
+                )
+            return
+        if isinstance(current, DatasetUniverse):
+            current = current.dataset
+            continue
+        if isinstance(current, SelectionView):
+            current = current.universe.dataset
+            continue
+        if isinstance(current, _LiveSelectionView):
+            current = current.universe.dataset
+            continue
+        return
 
 
 __all__ = ["DecisionStatus", "DecisionView"]

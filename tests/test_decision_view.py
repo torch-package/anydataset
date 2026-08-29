@@ -1332,17 +1332,16 @@ def test_default_filter_readers_reject_unprepared_anydataset(
     assert dataset.prepare_calls == 0
 
 
-def test_open_live_does_not_prepare_unprepared_anydataset() -> None:
+def test_open_live_rejects_unprepared_anydataset() -> None:
     dataset = _CountingAnyDataset((0, 1))
     view = FilterRule("unprepared-live", _rule_factory).bind(
         dataset_factory=lambda: dataset,
     )
 
-    live = view.open_live()
-    try:
-        assert dataset.prepare_calls == 0
-    finally:
-        live.close()
+    with pytest.raises(RuntimeError, match=r"prepare\(\) first"):
+        view.open_live()
+
+    assert dataset.prepare_calls == 0
 
 
 def test_open_live_grows_with_publications(
