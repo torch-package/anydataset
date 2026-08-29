@@ -193,6 +193,8 @@ class CostAwareSampleIndexDataset(Dataset):
         return self.dataset.cost_row(index)
 
     def refresh(self) -> _Growth | None:
+        if self._dataset is None and self.sample_count is not None:
+            return None
         growth = self.dataset.refresh()
         if self.sample_count is not None:
             return None
@@ -901,7 +903,8 @@ def cost_aware_sample_index_loader(
 ) -> DataLoader:
     """Load indexed materialization batches with the dataset cost planner."""
 
-    if dataset is None:
+    defer_source = dataset is None and sample_count is not None and not shuffle
+    if dataset is None and not defer_source:
         dataset = dataset_factory()
     batching = CostBatching() if cost_batching is None else cost_batching
     if not isinstance(batching, CostBatching):
@@ -911,11 +914,16 @@ def cost_aware_sample_index_loader(
             "materialization cost loaders require drop_oversized=False because "
             "every input index must produce a committed output sample."
         )
-    if not isinstance(dataset, _BatchDataset):
-        raise TypeError("cost-aware materialization requires MapStyleABC.")
-    resolved_count = resolve_setup_sample_count(dataset, sample_count)
-    _wait_for_setup_sample_count(dataset, resolved_count)
-    changed = sample_count != resolved_count
+    if defer_source:
+        resolved_count = _sample_count_cap(sample_count)
+        assert resolved_count is not None
+        changed = False
+    else:
+        if not isinstance(dataset, _BatchDataset):
+            raise TypeError("cost-aware materialization requires MapStyleABC.")
+        resolved_count = resolve_setup_sample_count(dataset, sample_count)
+        _wait_for_setup_sample_count(dataset, resolved_count)
+        changed = sample_count != resolved_count
     shard = runtime_shard()
     indexes: Sequence[int]
     if sample_indexes is None:
@@ -928,7 +936,7 @@ def cost_aware_sample_index_loader(
         )
     indexed = CostAwareSampleIndexDataset(
         dataset_factory,
-        dataset,
+        dataset if isinstance(dataset, _BatchDataset) else None,
         sample_count=resolved_count,
     )
     sampler: Sampler[int]

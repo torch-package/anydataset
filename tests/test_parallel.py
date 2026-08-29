@@ -541,6 +541,25 @@ class ParallelRuntimeTest(unittest.TestCase):
 
         self.assertEqual(sorted(index for index, _value in rows), [0, 1, 2, 3])
 
+    def test_cost_loader_defers_explicit_count_source_open(self):
+        factory = mock.Mock(return_value=_CostSourceShuffledDataset(3))
+
+        loader = cost_aware_sample_index_loader(
+            factory,
+            costs=None,
+            max_batch_memory=2,
+            max_batch_samples=2,
+            sample_count=3,
+            shuffle=False,
+            num_workers=0,
+        )
+
+        factory.assert_not_called()
+        rows = [row for batch in loader for row in batch]
+
+        self.assertEqual(rows, [(0, 0), (1, 1), (2, 2)])
+        factory.assert_called_once_with()
+
     def test_cost_loader_waits_for_broadcast_prefix_when_source_lags(self):
         dataset = _LaggingCostDataset(2, planned_count=4)
 
