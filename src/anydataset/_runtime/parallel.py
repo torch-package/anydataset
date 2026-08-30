@@ -649,19 +649,33 @@ def iter_shard(
         if not defer_sample_count and not isinstance(dataset, IterableDataset):
             sample_count = len(dataset) if can_select_indexes(dataset) else None
         method = cast(Callable[..., Any], iter_shard)
-        if allow_scan_fallback is None and isinstance(dataset, IterableDataset):
+        # Canonical AnyDataset adapters expose a private native capability so
+        # the runtime can avoid routing through their public ``iter_shard``
+        # adapter.  That adapter performs its own direct-call tail validation;
+        # using it here would cause a second deferred ``len(dataset)`` probe
+        # after the outer validator below.  Generic datasets keep the public
+        # method path and its established compatibility behavior.
+        native_method = getattr(dataset, "_iter_native_shard_for_runtime", None)
+        native_rows = None
+        rows: Any = None
+        if callable(native_method):
+            native_rows = native_method(num_shards, shard_id)
+        if native_rows is not None:
+            rows = native_rows
+        elif allow_scan_fallback is None and isinstance(dataset, IterableDataset):
             # A multi-worker iterable must prove source-native sharding before
             # iteration. A single shard is the ordinary full-stream path and
             # may retain the sequential compatibility fallback.
             allow_scan_fallback = num_shards == 1
-        if allow_scan_fallback is False:
-            rows = _strict_iter_shard(method, num_shards, shard_id)
-        elif allow_scan_fallback is True:
-            rows = _iter_shard_with_scan_fallback(method, num_shards, shard_id)
-        else:
-            # Map-style implementations may use the historical two-argument
-            # method; iterable defaults were resolved above.
-            rows = method(num_shards, shard_id)
+        if native_rows is None:
+            if allow_scan_fallback is False:
+                rows = _strict_iter_shard(method, num_shards, shard_id)
+            elif allow_scan_fallback is True:
+                rows = _iter_shard_with_scan_fallback(method, num_shards, shard_id)
+            else:
+                # Map-style implementations may use the historical two-argument
+                # method; iterable defaults were resolved above.
+                rows = method(num_shards, shard_id)
         if defer_sample_count:
             # A map-style ``__len__`` may itself enumerate a remote catalog.
             # Let the native shard publish its first row before probing that

@@ -973,6 +973,166 @@ class CanonicalDatasetTest(unittest.TestCase):
                 with self.assertRaisesRegex(error, message):
                     list(dataset.iter_shard(2, 1))
 
+    def test_map_native_shard_defers_expensive_length_probe_until_exhaustion(self):
+        class _Rows:
+            rows = ({"value": 0}, {"value": 1})
+
+            def __len__(self):
+                raise AssertionError("native map shard must defer length")
+
+            def __getitem__(self, index):
+                return self.rows[index]
+
+        class _Source:
+            def prepare(self, spec, cache_path):
+                raise AssertionError("prepared dataset was injected")
+
+            def iter_shard(self, dataset, *, num_shards, shard_id):
+                del num_shards
+                return ((shard_id, dataset.rows[shard_id]),)
+
+        dataset = AnyDataset(
+            spec=Spec(source=Source.HF, path="/tmp/missing"),
+            parse_fn=lambda row: row["value"],
+        )
+        dataset._source = _Source()
+        dataset._dataset = _Rows()
+
+        rows = iter(dataset.iter_shard(2, 1))
+        self.assertEqual(next(rows), (1, 1))
+        with self.assertRaisesRegex(AssertionError, "defer length"):
+            next(rows)
+
+    def test_map_native_runtime_shard_defers_length_probe_until_exhaustion(self):
+        class _Rows:
+            rows = ({"value": 0}, {"value": 1})
+            len_calls = 0
+
+            def __len__(self):
+                self.len_calls += 1
+                raise AssertionError("runtime native map shard must defer length")
+
+            def __getitem__(self, index):
+                return self.rows[index]
+
+        class _Source:
+            def prepare(self, spec, cache_path):
+                raise AssertionError("prepared dataset was injected")
+
+            def iter_shard(self, dataset, *, num_shards, shard_id):
+                # Deliberately avoid len(dataset): the source can publish its
+                # first indexed row without a separate cardinality probe.
+                rows = dataset.rows
+                return (
+                    (index, rows[index])
+                    for index in range(shard_id, len(rows), num_shards)
+                )
+
+        dataset = AnyDataset(
+            spec=Spec(source=Source.HF, path="/tmp/missing"),
+            parse_fn=lambda row: row["value"],
+        )
+        dataset._source = _Source()
+        rows = _Rows()
+        dataset._dataset = rows
+
+        iterator = iter(
+            dataset.iter_runtime_shard(
+                Shard(count=1, index=0, rank_count=1, rank_index=0)
+            )
+        )
+        self.assertEqual(next(iterator), 0)
+        self.assertEqual(rows.len_calls, 0)
+        self.assertEqual(next(iterator), 1)
+        self.assertEqual(rows.len_calls, 0)
+        with self.assertRaisesRegex(AssertionError, "defer length"):
+            next(iterator)
+        self.assertEqual(rows.len_calls, 1)
+
+    def test_map_native_runtime_shard_drops_only_rank_tail(self):
+        dataset = AnyDataset(
+            spec=Spec(source=Source.HF, path="/tmp/missing"),
+            parse_fn=lambda row: row["value"],
+        )
+        source = _ShardedSource()
+        dataset._source = source
+        dataset._dataset = _RowsWithShardAttribute(
+            [{"value": index} for index in range(5)]
+        )
+
+        values_by_rank = []
+        for rank in range(2):
+            values_by_rank.append(
+                list(
+                    dataset.iter_runtime_shard(
+                        Shard(
+                            count=2,
+                            index=rank,
+                            rank_count=2,
+                            rank_index=rank,
+                        )
+                    )
+                )
+            )
+
+        self.assertEqual(values_by_rank, [[0, 2], [1, 3]])
+        self.assertEqual(source.calls, [(2, 0), (2, 1)])
+
+    def test_parallel_native_map_shard_performs_one_deferred_length_probe(self):
+        from anydataset._runtime.parallel import iter_shard as runtime_iter_shard
+
+        class _Rows:
+            rows = ({"value": 0}, {"value": 1})
+
+            def __init__(self):
+                self.len_calls = 0
+
+            def __len__(self):
+                self.len_calls += 1
+                return len(self.rows)
+
+            def __getitem__(self, index):
+                return self.rows[index]
+
+        class _Source:
+            def prepare(self, spec, cache_path):
+                raise AssertionError("prepared dataset was injected")
+
+            def iter_shard(self, dataset, *, num_shards, shard_id):
+                del dataset, num_shards
+                return ((shard_id, {"value": shard_id}),)
+
+        dataset = AnyDataset(
+            spec=Spec(source=Source.HF, path="/tmp/missing"),
+            parse_fn=lambda row: row["value"],
+        )
+        dataset._source = _Source()
+        rows = _Rows()
+        dataset._dataset = rows
+
+        self.assertEqual(list(runtime_iter_shard(dataset, 2, 1)), [(1, 1)])
+        self.assertEqual(rows.len_calls, 1)
+
+    def test_parallel_shard_honors_anydataset_iter_shard_override(self):
+        from anydataset._runtime.parallel import iter_shard as runtime_iter_shard
+
+        class _Override(AnyDataset):
+            def iter_shard(self, num_shards, shard_id):
+                del num_shards
+                yield shard_id, "override"
+
+        dataset = _Override(
+            spec=Spec(source=Source.HF, path="/tmp/missing"),
+            parse_fn=lambda row: row,
+        )
+        dataset._source = _ShardedSource()
+        dataset._dataset = _RowsWithShardAttribute([{"value": 0}])
+
+        self.assertEqual(
+            list(runtime_iter_shard(dataset, 1, 0)),
+            [(0, "override")],
+        )
+
     def test_iterable_native_shard_does_not_require_a_known_tail(self):
         dataset = IterableAnyDataset(
             spec=Spec(source=Source.HF, path="/tmp/missing"),

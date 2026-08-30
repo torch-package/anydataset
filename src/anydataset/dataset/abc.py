@@ -662,6 +662,63 @@ class AnyDataset(_Base, MapStyleABC):
     def __len__(self) -> int:
         return len(self.dataset)
 
+    def iter_runtime_shard(self, shard: Shard) -> Iterator[Sample]:
+        """Iterate one runtime shard without an upfront map-length probe.
+
+        ``MapStyleABC.iter_runtime_shard`` computes the distributed tail
+        boundary from ``len(self)`` before asking a source-native shard for its
+        first row.  For an ``AnyDataset`` that length call can be a remote
+        cardinality query even when the source can already stream an indexed
+        shard.  Prefer the native source contract and defer the final length
+        (and tail) check until the native iterator is exhausted.  Sources
+        without a native shard retain the established map-style path.
+        """
+
+        from .source.protocol import ShardingSource
+
+        if isinstance(self.source, ShardingSource):
+            dataset = self.dataset
+            native = self._iter_native_shard_for_runtime(
+                shard.flat_count,
+                shard.flat_index,
+            )
+            if native is not None:
+                yield from _iter_runtime_native_shard_rows(
+                    native,
+                    dataset=dataset,
+                    shard=shard,
+                )
+                return
+        yield from super().iter_runtime_shard(shard)
+
+    def _iter_native_shard_for_runtime(
+        self,
+        num_shards: int,
+        shard_id: int,
+    ) -> Iterator[tuple[int, Sample]] | None:
+        """Return source-native rows without a cardinality probe.
+
+        The parallel runtime can call this private capability directly so it
+        does not route through ``iter_shard`` and perform a second deferred
+        tail validation.  Returning ``None`` keeps non-native sources on the
+        established map-style fallback path.
+        """
+
+        # A subclass may provide its own public shard semantics. Do not let
+        # the runtime's private fast path silently bypass that override.
+        if type(self).iter_shard is not AnyDataset.iter_shard:
+            return None
+        from .source.protocol import ShardingSource
+
+        if not isinstance(self.source, ShardingSource):
+            return None
+        return self._iter_native_source_shard(
+            self.dataset,
+            num_shards=num_shards,
+            shard_id=shard_id,
+            sample_count=None,
+        )
+
     def __getitem__(self, index: int) -> Sample:
         started = time.perf_counter_ns()
         audit_event(
@@ -875,18 +932,120 @@ class AnyDataset(_Base, MapStyleABC):
     ) -> Iterator[tuple[int, Sample]]:
         validate_shard(num_shards, shard_id)
         dataset = self.dataset
-        native = self._iter_native_source_shard(
-            dataset,
+        native = self._iter_native_shard_for_runtime(
             num_shards=num_shards,
             shard_id=shard_id,
-            sample_count=len(dataset),
         )
         if native is not None:
-            yield from native
+            yield from _validated_native_map_shard_rows(
+                native,
+                dataset=dataset,
+                num_shards=num_shards,
+                shard_id=shard_id,
+            )
             return
 
         for index, row in iter_map_style_shard(dataset, num_shards, shard_id):
             yield index, self.transform_sample(self.parse_fn(row))
+
+
+def _validated_native_map_shard_rows(
+    rows: Iterator[tuple[int, Sample]],
+    *,
+    dataset: object,
+    num_shards: int,
+    shard_id: int,
+) -> Iterator[tuple[int, Sample]]:
+    """Validate a native map shard without an upfront length probe.
+
+    ``_native_shard`` validates the dense index sequence, but checking that a
+    shard covers the complete dataset traditionally required calling
+    ``len(dataset)`` before iteration.  A map-style backend may implement that
+    length operation by querying a remote catalog or otherwise walking all
+    rows.  Keep the first native row available immediately and perform the
+    final coverage check only once the source iterator is exhausted.
+    """
+
+    validate_shard(num_shards, shard_id)
+    expected = shard_id
+    last_index: int | None = None
+    for index, sample in rows:
+        # ``_native_shard`` has already checked density.  Tracking the same
+        # expected position here lets us report a useful tail error after the
+        # deferred cardinality probe without retaining any samples.
+        if index != expected:
+            raise ValueError(
+                "Source shard must yield dense global sample indexes: "
+                f"expected {expected}, got {index}."
+            )
+        yield index, sample
+        last_index = index
+        expected += num_shards
+
+    sample_count = len(cast(Any, dataset))
+    if last_index is not None and last_index >= sample_count:
+        raise ValueError(
+            "Source shard must stop before sample index "
+            f"{sample_count}; got extra index {last_index}."
+        )
+    if expected < sample_count:
+        raise ValueError(
+            "Source shard must cover global shard indexes below "
+            f"{sample_count}; stopped before index {expected}."
+        )
+
+
+def _iter_runtime_native_shard_rows(
+    rows: Iterator[tuple[int, Sample]],
+    *,
+    dataset: object,
+    shard: Shard,
+) -> Iterator[Sample]:
+    """Yield a native runtime shard while deferring its cardinality probe.
+
+    Only the final native row can fall into the distributed tail because the
+    source indexes advance by ``shard.flat_count`` and the dropped tail is
+    shorter than ``shard.rank_count``.  Keep that one row pending for
+    multi-rank runs; a single-rank run has no dropped tail and can yield every
+    row immediately.  The source length is consulted only after exhaustion.
+    """
+
+    expected = shard.flat_index
+    last_index: int | None = None
+    pending: tuple[int, Sample] | None = None
+    for index, sample in rows:
+        if index != expected:
+            raise ValueError(
+                "Source shard must yield dense global sample indexes: "
+                f"expected {expected}, got {index}."
+            )
+        if shard.rank_count == 1:
+            yield sample
+        else:
+            if pending is not None:
+                # For a valid native shard this row is known not to be in the
+                # final distributed tail once a successor has arrived.
+                yield pending[1]
+            pending = (index, sample)
+        last_index = index
+        expected += shard.flat_count
+
+    # The final length probe is intentionally after all safely-yieldable rows.
+    sample_count = len(cast(Any, dataset))
+    if last_index is not None and last_index >= sample_count:
+        raise ValueError(
+            "Source shard must stop before sample index "
+            f"{sample_count}; got extra index {last_index}."
+        )
+    if expected < sample_count:
+        raise ValueError(
+            "Source shard must cover global shard indexes below "
+            f"{sample_count}; stopped before index {expected}."
+        )
+    if pending is not None:
+        usable = sample_count // shard.rank_count * shard.rank_count
+        if pending[0] < usable:
+            yield pending[1]
 
 
 def _map_position(index: int, length: int) -> int:
