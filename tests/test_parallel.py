@@ -116,6 +116,15 @@ class ParallelRuntimeTest(unittest.TestCase):
             [(1, "one")],
         )
 
+    def test_iter_shard_native_map_defers_length_probe_until_exhaustion(self):
+        dataset = _LengthProbeMapShardedDataset()
+
+        rows = iter(iter_shard(dataset, 2, 1))
+
+        self.assertEqual(next(rows), (1, "one"))
+        with self.assertRaisesRegex(AssertionError, "must defer length"):
+            next(rows)
+
     def test_iter_shard_rejects_malformed_global_indexes(self):
         cases = (
             (None, TypeError, "return an iterable"),
@@ -986,6 +995,18 @@ class _LengthProbeIterableDataset(IterableDataset):
         allow_scan_fallback: bool = True,
     ):
         assert not allow_scan_fallback
+        return ((shard_id, "one"),)
+
+
+class _LengthProbeMapShardedDataset:
+    def __len__(self):
+        raise AssertionError("native map shard must defer length")
+
+    def __getitem__(self, index):
+        raise AssertionError(f"native map shard unexpectedly loaded index {index}")
+
+    def iter_shard(self, num_shards, shard_id):
+        del num_shards
         return ((shard_id, "one"),)
 
 
