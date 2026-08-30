@@ -168,6 +168,58 @@ def test_preserves_base_groups_and_distributes_positions() -> None:
     assert set(first) | set(second) == set(range(len(selected)))
 
 
+def test_selected_group_intersection_is_bounded_before_first_yield() -> None:
+    class _LazyGroup(Sequence[int]):
+        def __init__(self, length: int) -> None:
+            self.length = length
+            self.reads = 0
+
+        def __len__(self) -> int:
+            return self.length
+
+        def __getitem__(self, index: int) -> int:
+            self.reads += 1
+            if index < 0 or index >= self.length:
+                raise IndexError(index)
+            return index
+
+    group = _LazyGroup(1_000_000)
+
+    class _LazyGroupedDataset(_Dataset):
+        def __init__(self) -> None:
+            super().__init__((0,))
+
+        def __len__(self) -> int:
+            return group.length
+
+        def _shuffle(
+            self,
+            *,
+            shuffle: bool,
+            seed: int,
+            epoch: int,
+            num_replicas: int,
+            rank: int,
+        ) -> Iterator[Sequence[int]]:
+            del shuffle, seed, epoch, num_replicas, rank
+            yield group
+
+    selected = OrderedIndexView(_LazyGroupedDataset(), (0,))
+
+    assert tuple(
+        next(
+            selected._shuffle(
+                shuffle=False,
+                seed=0,
+                epoch=0,
+                num_replicas=1,
+                rank=0,
+            )
+        )
+    ) == (0,)
+    assert group.reads <= 4096
+
+
 def test_supports_plain_map_style_dataset() -> None:
     class _PlainDataset(Dataset[Sample]):
         def __len__(self) -> int:
