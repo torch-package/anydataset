@@ -141,12 +141,18 @@ def shuffle_index_groups(
         # second O(N) list before the caller can receive its first batch.  The
         # chunk boundaries are transparent to rank ownership because
         # ``position`` is carried across every yielded chunk.
+        # ``range`` and internal segment-group slicing are constant-space and
+        # preserve the useful source-owned lazy view (including its full
+        # length) for the common map-style path. Generic sequences are
+        # chunked because their ``group[offset::num_replicas]`` implementation
+        # may materialize the complete group before yielding.
         ordered = (
             chunk
             for group in groups
             for chunk in _bounded_group_chunks(
                 group,
                 _SHUFFLE_GROUP_SAMPLE_CHUNK,
+                preserve_lazy=True,
             )
             if len(chunk) > 0
         )
@@ -173,6 +179,8 @@ def shuffle_index_groups(
 def _bounded_group_chunks(
     group: Sequence[int],
     chunk_size: int,
+    *,
+    preserve_lazy: bool = False,
 ) -> Iterator[Sequence[int]]:
     """Yield bounded views/chunks of one source group.
 
@@ -186,9 +194,16 @@ def _bounded_group_chunks(
     if size <= chunk_size:
         yield group
         return
-    if isinstance(group, range):
-        for start in range(0, size, chunk_size):
-            yield group[start : start + chunk_size]
+    lazy_slices = isinstance(group, range) or getattr(
+        group,
+        "_preserves_lazy_slices",
+        False,
+    ) is True
+    if preserve_lazy and lazy_slices:
+        # Internal segment groups expose an allocation-free slice operation
+        # just like ``range``. Preserve the whole group; the caller's rank
+        # slice remains lazy and retains source locality.
+        yield group
         return
     source = iter(group)
     while True:

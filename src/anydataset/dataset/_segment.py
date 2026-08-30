@@ -351,6 +351,12 @@ class _SegmentIndexGroup(Sequence[int]):
     start: int
     local_count: int
 
+    @property
+    def _preserves_lazy_slices(self) -> bool:
+        """Tell the shuffle router that strided slices stay lazy."""
+
+        return True
+
     def __len__(self) -> int:
         return len(self.positions)
 
