@@ -4,7 +4,7 @@ import json
 import os
 import threading
 from collections import OrderedDict
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
@@ -192,6 +192,34 @@ def read_samples_manifest(
         yield _sample_entry(row)
 
 
+def read_samples_manifest_range(
+    root: str | Path,
+    start: int,
+    stop: int | None = None,
+    *,
+    cache: ManifestParquetCache | None = None,
+) -> Iterator[SampleManifestEntry]:
+    """Read sample-manifest rows intersecting ``[start, stop)``.
+
+    Fragment manifests are ordered by their global ``sample_index`` and are
+    written as Parquet row groups with min/max statistics.  Use those
+    statistics to seek directly to the row groups that can contribute to an
+    incremental commit instead of decoding the already-published prefix.
+    A row group without usable statistics is read and filtered, preserving the
+    historical correctness fallback.
+    """
+
+    yield from _read_manifest_range(
+        samples_parquet_path(root),
+        _SAMPLE_SCHEMA,
+        kind="sample",
+        start=start,
+        stop=stop,
+        decode=_sample_entry,
+        cache=cache,
+    )
+
+
 def sample_manifest_row_count(
     root: str | Path,
     *,
@@ -292,6 +320,32 @@ def read_view_manifest(
 ) -> Iterator[ViewManifestEntry]:
     for row in _read_view_manifest_rows(root, view, cache=cache):
         yield _view_entry(row)
+
+
+def read_view_manifest_range(
+    root: str | Path,
+    view: tuple[Role, Modality, View],
+    start: int,
+    stop: int | None = None,
+    *,
+    cache: ManifestParquetCache | None = None,
+) -> Iterator[ViewManifestEntry]:
+    """Read view-manifest rows intersecting ``[start, stop)``.
+
+    The range is applied using row-group statistics before decoding rows.  It
+    is primarily used by append-only segment publication, where older fragment
+    rows must not delay a suffix commit.
+    """
+
+    yield from _read_manifest_range(
+        view_manifest_parquet_path(root, view),
+        _VIEW_SCHEMA,
+        kind="view",
+        start=start,
+        stop=stop,
+        decode=_view_entry,
+        cache=cache,
+    )
 
 
 def view_manifest_row_count(
@@ -575,6 +629,73 @@ def _read_manifest_rows(
         else:
             rows = iter(parquet.read_row_group(row_group).to_pylist())
         yield from rows
+
+
+def _read_manifest_range(
+    path: str | Path,
+    fields: tuple[tuple[str, str], ...],
+    *,
+    kind: str,
+    start: int,
+    stop: int | None,
+    decode: Callable[[dict[str, Any]], Any],
+    cache: ManifestParquetCache | None,
+) -> Iterator[Any]:
+    """Stream rows in an index range while skipping disjoint row groups."""
+
+    if isinstance(start, bool) or not isinstance(start, int) or start < 0:
+        raise ValueError("manifest range start must be a non-negative integer.")
+    if stop is not None and (
+        isinstance(stop, bool)
+        or not isinstance(stop, int)
+        or stop < start
+    ):
+        raise ValueError("manifest range stop must be an integer >= start or None.")
+    if stop is not None and stop == start:
+        return
+
+    active_cache = _active_cache(cache)
+    with active_cache.hold():
+        parquet = _validated_parquet(
+            path,
+            fields,
+            kind=kind,
+            cache=active_cache,
+        )
+        column_index = parquet.schema_arrow.get_field_index("sample_index")
+        metadata = parquet.metadata
+        for row_group in range(metadata.num_row_groups):
+            statistics = (
+                metadata.row_group(row_group).column(column_index).statistics
+                if column_index >= 0
+                else None
+            )
+            if statistics is not None and statistics.has_min_max:
+                try:
+                    lower = int(statistics.min)
+                    upper = int(statistics.max)
+                except (TypeError, ValueError, OverflowError):
+                    lower = upper = 0
+                    usable_statistics = False
+                else:
+                    usable_statistics = lower <= upper
+                if usable_statistics and (
+                    upper < start or (stop is not None and lower >= stop)
+                ):
+                    continue
+
+            for row in _read_manifest_rows(
+                path,
+                fields,
+                kind=kind,
+                row_group=row_group,
+                cache=active_cache,
+            ):
+                index = row.get("sample_index")
+                if type(index) is int and index >= start and (
+                    stop is None or index < stop
+                ):
+                    yield decode(row)
 
 
 _SAMPLE_SCHEMA = (

@@ -54,7 +54,9 @@ from ..manifest.schema import (
 from ..manifest.io import (
     ManifestParquetCache,
     read_samples_manifest,
+    read_samples_manifest_range,
     read_view_manifest,
+    read_view_manifest_range,
     sample_manifest_row_count,
     sample_manifest_writer,
     view_manifest_writer,
@@ -634,6 +636,7 @@ def _commit_roots_to_tmp(
         repack_max_shard_bytes=repack_max_shard_bytes,
         shard_prefix=shard_prefix,
         sample_start=sample_start,
+        sample_stop=(sample_start + sample_count if dense else None),
         progress=progress,
         copy_payloads=copy_payloads,
     )
@@ -659,6 +662,7 @@ def _write_committed_view_manifests(
     repack_max_shard_bytes: int | None,
     shard_prefix: str,
     sample_start: int,
+    sample_stop: int | None,
     progress: CommitProgress | None,
     copy_payloads: bool,
 ) -> None:
@@ -678,6 +682,7 @@ def _write_committed_view_manifests(
                 max_shard_bytes=repack_max_shard_bytes,
                 shard_prefix=shard_prefix,
                 sample_start=sample_start,
+                sample_stop=sample_stop,
                 progress=progress,
             )
             shards: Mapping[str, int] = {}
@@ -689,6 +694,7 @@ def _write_committed_view_manifests(
                 view,
                 sample_indexes_by_ref.get(view[:2], ()),
                 sample_start=sample_start,
+                sample_stop=sample_stop,
                 progress=progress,
             )
         if view_count != expected_view_count:
@@ -747,7 +753,16 @@ def _write_ordered_samples_manifest(
     pending = 0
     sample_ids = UniqueSampleIds(root)
     try:
-        for entry in _merged_sample_entries(stores):
+        source_stop = (
+            None
+            if expected_sample_count is None
+            else sample_start + expected_sample_count
+        )
+        for entry in _merged_sample_entries(
+            stores,
+            start_index=sample_start,
+            stop_index=source_stop,
+        ):
             if previous_index is not None:
                 if entry.sample_index == previous_index:
                     raise ValueError(f"Duplicate sample_index {entry.sample_index}.")
@@ -814,10 +829,20 @@ def _write_ordered_view_manifest(
     sample_indexes: Iterable[int],
     *,
     sample_start: int,
+    sample_stop: int | None,
     progress: CommitProgress | None,
 ) -> tuple[int, int, Mapping[str, int]]:
     writer = view_manifest_writer(root, view)
-    entries = iter(_unique_view_entries(_merged_view_entries(stores, view)))
+    entries = iter(
+        _unique_view_entries(
+            _merged_view_entries(
+                stores,
+                view,
+                start_index=sample_start,
+                stop_index=sample_stop,
+            )
+        )
+    )
     current = _next_entry(entries)
     count = 0
     expected_count = 0
@@ -878,6 +903,7 @@ def _write_repacked_view_manifest(
     max_shard_bytes: int | None,
     shard_prefix: str,
     progress: CommitProgress | None,
+    sample_stop: int | None,
 ) -> tuple[int, int]:
     indexes = iter(sample_indexes)
     try:
@@ -886,7 +912,14 @@ def _write_repacked_view_manifest(
         first_index = None
 
     entries = iter(
-        _unique_sourced_view_entries(_merged_sourced_view_entries(stores, view))
+        _unique_sourced_view_entries(
+            _merged_sourced_view_entries(
+                stores,
+                view,
+                start_index=sample_start,
+                stop_index=sample_stop,
+            )
+        )
     )
     current = _next_sourced_entry(entries)
     if first_index is None:
@@ -969,11 +1002,27 @@ def _sample_indexes_by_ref(
     return indexes
 
 
-def _merged_sample_entries(stores: tuple[Path, ...]) -> Iterator[SampleManifestEntry]:
+def _merged_sample_entries(
+    stores: tuple[Path, ...],
+    *,
+    start_index: int = 0,
+    stop_index: int | None = None,
+) -> Iterator[SampleManifestEntry]:
     cache = ManifestParquetCache(max_open_files=max(1, len(stores)))
     try:
+        readers = (
+            read_samples_manifest(store, cache=cache)
+            if start_index == 0 and stop_index is None
+            else read_samples_manifest_range(
+                store,
+                start_index,
+                stop_index,
+                cache=cache,
+            )
+            for store in stores
+        )
         yield from _merged_iterators(
-            (read_samples_manifest(store, cache=cache) for store in stores),
+            readers,
             _sample_entry_key,
         )
     finally:
@@ -983,13 +1032,26 @@ def _merged_sample_entries(stores: tuple[Path, ...]) -> Iterator[SampleManifestE
 def _merged_view_entries(
     stores: tuple[Path, ...],
     view: tuple[Role, Modality, View],
+    *,
+    start_index: int = 0,
+    stop_index: int | None = None,
 ) -> Iterator[ViewManifestEntry]:
     selected = tuple(store for store in stores if view_ready_path(store, view).exists())
     cache = ManifestParquetCache(max_open_files=max(1, len(selected)))
     try:
         entries = (
             _validated_view_entries(
-                read_view_manifest(store, view, cache=cache),
+                (
+                    read_view_manifest(store, view, cache=cache)
+                    if start_index == 0 and stop_index is None
+                    else read_view_manifest_range(
+                        store,
+                        view,
+                        start_index,
+                        stop_index,
+                        cache=cache,
+                    )
+                ),
                 view,
             )
             for store in selected
@@ -1002,6 +1064,9 @@ def _merged_view_entries(
 def _merged_sourced_view_entries(
     stores: tuple[Path, ...],
     view: tuple[Role, Modality, View],
+    *,
+    start_index: int = 0,
+    stop_index: int | None = None,
 ) -> Iterator[tuple[Path, ViewManifestEntry]]:
     selected = tuple(store for store in stores if view_ready_path(store, view).exists())
     cache = ManifestParquetCache(max_open_files=max(1, len(selected)))
@@ -1010,7 +1075,17 @@ def _merged_sourced_view_entries(
             _sourced_view_entries(
                 store,
                 _validated_view_entries(
-                    read_view_manifest(store, view, cache=cache),
+                    (
+                        read_view_manifest(store, view, cache=cache)
+                        if start_index == 0 and stop_index is None
+                        else read_view_manifest_range(
+                            store,
+                            view,
+                            start_index,
+                            stop_index,
+                            cache=cache,
+                        )
+                    ),
                     view,
                 ),
             )
