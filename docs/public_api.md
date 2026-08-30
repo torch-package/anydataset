@@ -32,7 +32,9 @@ Use these paths for application code:
   and `LiveMapStyleABC`, plus `DatasetGrowth`, the `LoadingPlan` builder and immutable `CostBatching`
   planner configuration, index selection, explicit-order `OrderedIndexView`,
   ordered lineage lookup through `select_sample_ids(...)` /
-  `MissingSampleIdsError`, generic collate helpers, fixed `SelectionView`, and morphology
+  `MissingSampleIdsError`, `CostContext`, `CostManifest`,
+  `ManifestCostSource`, and `CostFallbackStats` direct-fallback counters;
+  generic collate helpers, fixed `SelectionView`, and morphology
   collate/view contracts, plus `SegmentedDataset` / `DatasetSegment` for
   composing immutable dense segment prefixes. Focused universe and selection
   extension contracts are listed below.
@@ -67,6 +69,30 @@ Use these paths for application code:
   filter client factories.
 - `anydataset.quality`: quality rule-building utilities for text,
   translation, and speech filters.
+
+Cost-aware loading may use a persistent manifest and an optional dedicated
+cache root:
+
+```python
+from anydataset import CostContext, CostManifest, ManifestCostSource
+from anydataset import anydataset_cost_home
+
+manifest = CostManifest(
+    anydataset_cost_home() / "my-manifest",
+    CostContext(signature="my-cost-v1", universe_id="dataset-revision"),
+)
+```
+
+`CostFallbackStats` is available from both `anydataset` and
+`anydataset.dataset`. `anydataset_cost_home()` reads `ANYDATASET_COST_HOME`
+when set and otherwise uses the cost subdirectory under `ANYDATASET_HOME`;
+all DDP ranks sharing a manifest must use the same override. The foreground
+`ManifestCostSource.cost_for()` path uses bounded lock/index waits and lazy
+point lookups by default. Direct `CostManifest.lookup()`, `refresh()`, and
+`len()` calls are blocking maintenance/read APIs and may replay an unindexed
+suffix; keep them off a latency-sensitive training path. Explicit
+legacy-log migration may also opt into a full replay with `allow_scan=True`;
+do not use that mode on a foreground training path.
 
 Inspect a published canonical store without opening its sample payloads:
 

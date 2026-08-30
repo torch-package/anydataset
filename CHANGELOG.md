@@ -6,6 +6,11 @@
   dedicated volume, bound manifest/SQLite lock waits, and make foreground
   cost lookups compute exact values outside active producer claims by default.
   Single-flight waiting remains available through `busy_policy="wait"`.
+- Split cost-manifest coordination into a metadata lock, one claim-log lock,
+  and one append/refresh lock per rank shard. The legacy `.costs.lock` writer
+  protocol must not be mixed concurrently with the split-lock protocol. Expose
+  `CostFallbackStats` and rate-limited INFO summaries so direct-compute
+  overhead can be measured when duplicate work is chosen to avoid waiting.
 - Synchronize windowed DDP planning errors before re-raising so a rank-local
   cost failure cannot strand healthy ranks in a collective.
 - Make the `locality_aware` loading preset keep callable costs lazy and use

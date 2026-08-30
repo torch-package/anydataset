@@ -10,6 +10,7 @@ from .abc import (
 from .batching import CostBatching, LengthBucketOrder
 from .cost import (
     CostContext,
+    CostFallbackStats,
     CostManifest,
     CostManifestMismatch,
     CostSource,
@@ -79,6 +80,7 @@ __all__ = [
     "BatchSampleIdentity",
     "CostBatching",
     "CostContext",
+    "CostFallbackStats",
     "CostManifest",
     "CostManifestMismatch",
     "CostSource",

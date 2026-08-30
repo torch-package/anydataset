@@ -12,13 +12,14 @@ sample. A synchronous miss remains correct when no producer is running.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sqlite3
 import threading
 import time
 import uuid
 from collections.abc import Callable, Iterable, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from math import isfinite
 from pathlib import Path
@@ -30,6 +31,14 @@ from .._io.files import StatFingerprint, atomic_write_text, stat_fingerprint
 from .._io.locking import FileLock, FileLockError
 from .._io.permissions import make_directory
 from .._validation import optional_non_negative_float, positive_float
+
+
+_LOGGER = logging.getLogger(__name__)
+_NONBLOCKING_LOCK_TIMEOUT = 1e-6
+_NONBLOCKING_LOCAL_TIMEOUT = 0.01
+_NONBLOCKING_SQLITE_TIMEOUT_MS = 1
+_INDEX_BATCH_ROWS = 256
+_MAX_TAIL_REPAIR_BYTES = 64 * 1024
 
 
 @dataclass(frozen=True)
@@ -76,8 +85,13 @@ class CostManifestMismatch(ValueError):
     """Raised when a manifest is opened with a different cost context."""
 
 
-class _CostManifestBusy(RuntimeError):
-    """Internal signal for a bounded manifest lock acquisition failure."""
+class _CostManifestBusy(TimeoutError, RuntimeError):
+    """Internal signal for a bounded manifest lock acquisition failure.
+
+    ``RuntimeError`` is retained as a compatibility base for older private
+    callers, while ``TimeoutError`` lets generic bounded-I/O handling classify
+    the signal without inspecting its message.
+    """
 
 
 @dataclass
@@ -98,6 +112,23 @@ class _CostClaim:
     expires_at: float
 
 
+@dataclass(frozen=True)
+class CostFallbackStats:
+    """Cumulative direct-compute fallbacks caused by concurrent warm work."""
+
+    count: int
+    total_seconds: float
+    active_claims: int
+    lock_contention: int
+    lost_claims: int
+
+    @property
+    def average_seconds(self) -> float:
+        """Return the mean time spent in direct fallback computations."""
+
+        return self.total_seconds / self.count if self.count else 0.0
+
+
 @dataclass
 class _ClaimState:
     """Read cursor for the append-only claim event log."""
@@ -113,12 +144,12 @@ class CostManifest:
     A persistent SQLite sidecar indexes sample IDs to costs and shard state, so
     reopening a stable manifest does not rebuild an in-memory index from every
     historical JSONL row. The JSONL shards remain the recovery source of truth.
-    One writer should own each rank shard. A process-wide manifest lock
-    serializes writers and protects metadata, cost appends, and short-lived
-    in-flight claims. Stable lookups use the SQLite index without taking that
-    lock; changed logs are imported while holding it. Different ranks still
-    append to independent cost shards, while the claim log is shared so the
-    same sample cannot be computed twice during an active lease.
+    One writer should own each rank shard. Initialization uses a manifest lock;
+    claims use one shared claim lock; and each rank shard has its own append
+    lock. Stable lookups use the SQLite index without taking any of these locks;
+    changed logs are imported while holding only the corresponding shard lock.
+    Different ranks append to independent cost shards, while the claim log is
+    shared so the same sample can be de-duplicated during an active lease.
 
     ``allow_scan`` is a migration-only escape hatch. Opening a directory that
     contains legacy JSONL logs but no SQLite sidecar otherwise fails fast,
@@ -151,7 +182,9 @@ class CostManifest:
         self._index_path = self.path / "costs.index.sqlite3"
         self._shard_path = self.path / f"costs.rank-{self.rank}.jsonl"
         self._claims_path = self.path / "claims.jsonl"
-        self._lock_path = self.path / ".costs.lock"
+        self._manifest_lock_path = self.path / ".manifest.lock"
+        self._claims_lock_path = self.path / ".claims.lock"
+        self._shard_lock_path = self.path / f".costs.rank-{self.rank}.lock"
         # Rebuilding the SQLite sidecar from append-only logs is an
         # intentionally explicit maintenance operation.  Without this guard,
         # opening a legacy manifest on a hot foreground path would parse every
@@ -175,38 +208,42 @@ class CostManifest:
             2_147_483_647,
             max(1, int(self.lock_wait_timeout * 1000.0)),
         )
+        self._sqlite_timeout_ms = sqlite_timeout_ms
         self._index.execute(f"PRAGMA busy_timeout={sqlite_timeout_ms}")
         self._shard_state: dict[Path, _ShardState] = {}
+        # Shards can become visible before their durable SQLite cursor is
+        # committed (for example while another DDP rank is appending).  Keep
+        # those paths quarantined so a nonblocking planner never publishes a
+        # second row against an incompletely indexed manifest.
+        self._unindexed_shards: set[Path] = set()
         self._claims: dict[str, _CostClaim] = {}
         self._claims_state: _ClaimState | None = None
-        # Schema setup is serialized with writers. Historical log import also
-        # acquires this lock only when a durable cursor is missing or stale.
-        # Manifest creation is a setup boundary. It may race with other DDP
-        # ranks creating the same SQLite sidecar, so retain a generous setup
-        # wait while keeping foreground claim/publish operations bounded.
-        with self._process_lock(wait_timeout=60.0):
+        # Schema setup is serialized with writers. Historical log import is
+        # explicit maintenance work; normal construction must stay bounded.
+        with self._manifest_lock(wait_timeout=self.lock_wait_timeout):
             self._ensure_metadata()
             self._ensure_index()
         with self._lock:
             self._load_shard_states()
-            self._load_claim_state()
-            if not self._allow_scan:
-                unindexed_shards = tuple(
-                    shard
-                    for shard in self.path.glob("costs.rank-*.jsonl")
-                    if shard not in self._shard_state
-                )
-                claims_path = self.path / "claims.jsonl"
-                if unindexed_shards or (
-                    claims_path.exists() and self._claims_state is None
-                ):
-                    self._index.close()
-                    raise ValueError(
-                        "cost manifest contains unindexed legacy logs; "
-                        "opening requires allow_scan=True for migration."
-                    )
-            self._refresh_unlocked()
-            self._refresh_claims_unlocked()
+            # Loading every active claim is unnecessary for a foreground
+            # opener.  Keep only the durable log cursor; claim probes below
+            # fetch the requested sample by primary key.  An explicit
+            # ``allow_scan`` migration still loads/replays the full claim log.
+            self._load_claim_state(load_active=self._allow_scan)
+            # A normal foreground construction must not replay append-only
+            # logs.  A rank can be opening a newly selected loader while a
+            # producer has accumulated a large suffix, and doing that replay
+            # here would put the first planner window back behind an
+            # unbounded scan.  The SQLite sidecar is the bounded point-lookup
+            # source; a nonblocking refresh only reloads the indexed
+            # active-claim snapshot when it changed.  Full log import is kept
+            # behind the explicit migration-only ``allow_scan`` switch.  A
+            # shard/claim log that is visible before its cursor transaction
+            # commits is intentionally accepted here; its writer will finish
+            # the cursor update, and a foreground miss may safely recompute.
+            self._refresh_unlocked(blocking=self._allow_scan)
+            if self._allow_scan:
+                self._refresh_claims_unlocked(blocking=True)
 
     @property
     def shard_path(self) -> Path:
@@ -214,10 +251,22 @@ class CostManifest:
 
         return self._shard_path
 
+    @property
+    def shard_lock_path(self) -> Path:
+        """Return the lock protecting this rank's append-only cost shard."""
+
+        return self._shard_lock_path
+
+    @property
+    def claims_lock_path(self) -> Path:
+        """Return the lock protecting the shared claim event log."""
+
+        return self._claims_lock_path
+
     def close(self) -> None:
         """Close the local persistent index connection."""
 
-        with self._lock:
+        with self._local_lock():
             self._index.close()
 
     def __enter__(self) -> CostManifest:
@@ -236,8 +285,16 @@ class CostManifest:
         """Return a persisted cost, refreshing shards if they changed."""
 
         sample_id = _nonempty_string(sample_id, "sample_id")
-        with self._lock:
-            self._refresh_unlocked()
+        return self._lookup(sample_id, blocking=True)
+
+    def _lookup(self, sample_id: str, *, blocking: bool) -> int | None:
+        """Look up one sample with an explicit local-lock policy."""
+
+        sample_id = _nonempty_string(sample_id, "sample_id")
+        if type(blocking) is not bool:
+            raise TypeError("blocking must be a boolean.")
+        with self._local_lock(blocking=blocking):
+            self._refresh_unlocked(blocking=blocking)
             return self._lookup_index(sample_id)
 
     def put(self, sample_id: str, cost: int) -> None:
@@ -245,31 +302,42 @@ class CostManifest:
 
         sample_id = _nonempty_string(sample_id, "sample_id")
         cost = _positive_int(cost, "cost")
-        with self._lock:
-            with self._process_lock():
-                self._refresh_unlocked(assume_locked=True)
-                self._refresh_claims_unlocked(assume_locked=True)
-                existing = self._lookup_index(sample_id)
-                if existing is not None:
-                    if existing != cost:
-                        raise ValueError(
-                            f"manifest cost conflict for sample_id={sample_id!r}: "
-                            f"existing={existing}, new={cost}."
-                        )
+        with self._local_lock():
+            # Public writes are a maintenance/synchronization boundary. Make
+            # every known shard current before checking for an existing value;
+            # otherwise an unindexed row on another rank could later replay as
+            # a conflicting duplicate. This blocking refresh is never used by
+            # the foreground planner path.
+            self._refresh_unlocked(blocking=True)
+            with self._shard_lock(blocking=True):
+                self._refresh_owned_shard_for_append(blocking=True)
+                # The shared claim lock makes the check-and-append transition
+                # atomic across ranks too; otherwise two ranks can append
+                # conflicting rows before SQLite reports the conflict.
+                with self._claims_lock(blocking=True):
+                    self._refresh_claims_for_append(
+                        blocking=True,
+                        sample_id=sample_id,
+                    )
+                    existing = self._lookup_index(sample_id)
+                    if existing is not None:
+                        if existing != cost:
+                            raise ValueError(
+                                f"manifest cost conflict for sample_id={sample_id!r}: "
+                                f"existing={existing}, new={cost}."
+                            )
+                    else:
+                        self._append_cost_unlocked(sample_id, cost)
                     current = self._claims.get(sample_id)
                     if current is not None:
                         self._release_claim_unlocked(current)
-                    return
-                self._append_cost_unlocked(sample_id, cost)
-                current = self._claims.get(sample_id)
-                if current is not None:
-                    self._release_claim_unlocked(current)
 
     def _try_claim(
         self,
         sample_id: str,
         *,
         lease_seconds: float,
+        blocking: bool = True,
     ) -> _CostClaim | None:
         """Claim a missing sample, or return ``None`` when it is busy.
 
@@ -279,12 +347,23 @@ class CostManifest:
 
         sample_id = _nonempty_string(sample_id, "sample_id")
         lease_seconds = positive_float("lease_seconds", lease_seconds)
-        with self._lock:
-            with self._process_lock():
-                self._refresh_unlocked(assume_locked=True)
-                self._refresh_claims_unlocked(assume_locked=True)
+        if type(blocking) is not bool:
+            raise TypeError("blocking must be a boolean.")
+        with self._local_lock(blocking=blocking):
+            dirty_shards = self._refresh_unlocked(blocking=blocking)
+            with self._claims_lock(blocking=blocking):
+                self._refresh_claims_for_append(
+                    blocking=blocking,
+                    sample_id=sample_id,
+                )
                 if self._lookup_index(sample_id) is not None:
                     return None
+                if not blocking and dirty_shards:
+                    # A complete row may be visible in another rank's JSONL
+                    # shard before its SQLite cursor transaction commits. Do
+                    # not append a new claim while that suffix is unindexed;
+                    # the caller computes directly outside the manifest.
+                    raise _CostManifestBusy("cost manifest has an unindexed shard")
                 now = time.time()
                 current = self._claims.get(sample_id)
                 if current is not None and current.expires_at > now:
@@ -304,16 +383,32 @@ class CostManifest:
                 )
                 return claim
 
-    def _has_active_claim(self, sample_id: str) -> bool:
+    def _has_active_claim(self, sample_id: str, *, blocking: bool = True) -> bool:
         """Return whether another owner currently holds a sample claim."""
 
         sample_id = _nonempty_string(sample_id, "sample_id")
-        with self._lock:
-            self._refresh_claims_unlocked()
-            claim = self._claims.get(sample_id)
-            return claim is not None and claim.expires_at > time.time()
+        if type(blocking) is not bool:
+            raise TypeError("blocking must be a boolean.")
+        with self._local_lock(blocking=blocking):
+            with self._claims_lock(blocking=blocking):
+                if blocking:
+                    self._refresh_claims_unlocked(
+                        assume_locked=True,
+                        blocking=True,
+                    )
+                # Always use a primary-key lookup for the requested sample.
+                # In particular, a nonblocking planner probe must not load
+                # the entire active-claim table when a warm queue is large.
+                claim = self._load_active_claim(sample_id)
+                return claim is not None and claim.expires_at > time.time()
 
-    def _publish_claim(self, claim: _CostClaim, cost: int) -> int | None:
+    def _publish_claim(
+        self,
+        claim: _CostClaim,
+        cost: int,
+        *,
+        blocking: bool = True,
+    ) -> int | None:
         """Publish a claimed cost if the ownership token is still current.
 
         ``None`` means the lease was lost before publication; the caller must
@@ -325,52 +420,78 @@ class CostManifest:
         if not isinstance(claim, _CostClaim):
             raise TypeError("claim must be a CostManifest claim.")
         cost = _positive_int(cost, "cost")
-        with self._lock:
-            with self._process_lock():
-                self._refresh_unlocked(assume_locked=True)
-                self._refresh_claims_unlocked(assume_locked=True)
-                existing = self._lookup_index(claim.sample_id)
-                current = self._claims.get(claim.sample_id)
-                owns_claim = current is not None and current.token == claim.token
-                if not owns_claim:
-                    if existing is None:
-                        return None
-                    if existing != cost:
-                        raise ValueError(
-                            "manifest cost conflict for sample_id="
-                            f"{claim.sample_id!r}: existing={existing}, new={cost}."
-                        )
-                    return existing
-                if existing is not None:
-                    if existing != cost:
-                        raise ValueError(
-                            "manifest cost conflict for sample_id="
-                            f"{claim.sample_id!r}: existing={existing}, new={cost}."
-                        )
-                else:
-                    self._append_cost_unlocked(claim.sample_id, cost)
-                self._release_claim_unlocked(claim)
-                return cost
+        if type(blocking) is not bool:
+            raise TypeError("blocking must be a boolean.")
+        with self._local_lock(blocking=blocking):
+            # A blocking publication is also a consistency boundary: import
+            # any other-rank suffix before deciding whether this sample is
+            # already present. The nonblocking planner path only checks file
+            # cursors and falls back outside the manifest when one is dirty.
+            dirty_shards = self._refresh_unlocked(blocking=blocking)
+            if not blocking and dirty_shards:
+                raise _CostManifestBusy("cost manifest has an unindexed shard")
+            # Lock order is shard -> claims everywhere publication needs both.
+            # Holding both across the ownership check and append closes the
+            # lease-takeover window: a stale owner can never append after a
+            # replacement claim has become visible.
+            with self._shard_lock(blocking=blocking):
+                self._refresh_owned_shard_for_append(blocking=blocking)
+                with self._claims_lock(blocking=blocking):
+                    self._refresh_claims_for_append(
+                        blocking=blocking,
+                        sample_id=claim.sample_id,
+                    )
+                    existing = self._lookup_index(claim.sample_id)
+                    current = self._claims.get(claim.sample_id)
+                    owns_claim = (
+                        current is not None
+                        and current.token == claim.token
+                        and current.expires_at > time.time()
+                    )
+                    if not owns_claim:
+                        if existing is None:
+                            return None
+                        if existing != cost:
+                            raise ValueError(
+                                "manifest cost conflict for sample_id="
+                                f"{claim.sample_id!r}: existing={existing}, new={cost}."
+                            )
+                        return existing
+                    if existing is not None:
+                        if existing != cost:
+                            raise ValueError(
+                                "manifest cost conflict for sample_id="
+                                f"{claim.sample_id!r}: existing={existing}, new={cost}."
+                            )
+                    else:
+                        self._append_cost_unlocked(claim.sample_id, cost)
+                    self._release_claim_unlocked(claim)
+                    return cost
 
-    def _release_claim(self, claim: _CostClaim) -> None:
+    def _release_claim(self, claim: _CostClaim, *, blocking: bool = True) -> None:
         """Release an owned claim after a failed calculation."""
 
         if not isinstance(claim, _CostClaim):
             raise TypeError("claim must be a CostManifest claim.")
-        with self._lock:
-            with self._process_lock():
-                self._refresh_claims_unlocked(assume_locked=True)
+        if type(blocking) is not bool:
+            raise TypeError("blocking must be a boolean.")
+        with self._local_lock(blocking=blocking):
+            with self._claims_lock(blocking=blocking):
+                self._refresh_claims_for_append(
+                    blocking=blocking,
+                    sample_id=claim.sample_id,
+                )
                 self._release_claim_unlocked(claim)
 
     def refresh(self) -> None:
         """Merge rows appended by other ranks or a background producer."""
 
-        with self._lock:
-            self._refresh_unlocked()
+        with self._local_lock():
+            self._refresh_unlocked(blocking=True)
 
     def __len__(self) -> int:
-        with self._lock:
-            self.refresh()
+        with self._local_lock():
+            self._refresh_unlocked(blocking=True)
             row = self._index.execute(
                 "SELECT cost_count FROM manifest_stats WHERE singleton = 1"
             ).fetchone()
@@ -513,7 +634,37 @@ class CostManifest:
             ) in rows
         }
 
-    def _load_claim_state(self) -> None:
+    def _load_shard_state(self, shard: Path) -> _ShardState | None:
+        """Load one durable shard cursor without scanning every rank."""
+
+        row = self._index.execute(
+            """
+            SELECT device, inode, size, mtime_ns, ctime_ns, offset,
+                   line_number
+            FROM shard_state
+            WHERE shard = ?
+            """,
+            (shard.name,),
+        ).fetchone()
+        return (
+            None
+            if row is None
+            else _ShardState(
+                fingerprint=(
+                    int(row[0]),
+                    int(row[1]),
+                    int(row[2]),
+                    int(row[3]),
+                    int(row[4]),
+                ),
+                offset=int(row[5]),
+                line_number=int(row[6]),
+            )
+        )
+
+    def _load_claim_state(self, *, load_active: bool = True) -> None:
+        if type(load_active) is not bool:
+            raise TypeError("load_active must be a boolean.")
         row = self._index.execute(
             """
             SELECT device, inode, size, mtime_ns, ctime_ns, offset, line_number
@@ -536,6 +687,44 @@ class CostManifest:
                 line_number=int(row[6]),
             )
         )
+        if load_active:
+            self._load_active_claims()
+
+    def _load_claim_cursor(self) -> _ClaimState | None:
+        """Load only the durable claim-log cursor.
+
+        Append paths may have a stale in-memory cursor after a different
+        process appended a claim event.  Reloading the cursor is deliberately
+        separate from ``_load_claim_state``: the latter also selects every
+        active claim, which is unnecessary while preparing one append.
+        """
+
+        row = self._index.execute(
+            """
+            SELECT device, inode, size, mtime_ns, ctime_ns, offset, line_number
+            FROM claim_log_state
+            WHERE singleton = 1
+            """
+        ).fetchone()
+        return (
+            None
+            if row is None
+            else _ClaimState(
+                fingerprint=(
+                    int(row[0]),
+                    int(row[1]),
+                    int(row[2]),
+                    int(row[3]),
+                    int(row[4]),
+                ),
+                offset=int(row[5]),
+                line_number=int(row[6]),
+            )
+        )
+
+    def _load_active_claims(self) -> None:
+        """Refresh only the indexed active-claim snapshot."""
+
         rows = self._index.execute(
             "SELECT sample_id, token, expires_at FROM active_claims"
         )
@@ -547,6 +736,24 @@ class CostManifest:
             )
             for sample_id, token, expires_at in rows
         }
+
+    def _load_active_claim(self, sample_id: str) -> _CostClaim | None:
+        """Load one active claim by primary key without scanning the table."""
+
+        row = self._index.execute(
+            "SELECT token, expires_at FROM active_claims WHERE sample_id = ?",
+            (sample_id,),
+        ).fetchone()
+        if row is None:
+            self._claims.pop(sample_id, None)
+            return None
+        claim = _CostClaim(
+            sample_id=sample_id,
+            token=str(row[0]),
+            expires_at=float(row[1]),
+        )
+        self._claims[sample_id] = claim
+        return claim
 
     def _lookup_index(self, sample_id: str) -> int | None:
         rows = self._index.execute(
@@ -677,13 +884,199 @@ class CostManifest:
         self._claims_state = None
 
     @contextmanager
-    def _process_lock(self, *, wait_timeout: float | None = None) -> Iterator[None]:
-        # Foreground operations wait only briefly. A caller that cannot acquire
-        # the lock can use the lock-free cost fallback rather than stalling a
-        # DDP collective behind a producer on shared storage.
-        timeout = self.lock_wait_timeout if wait_timeout is None else wait_timeout
-        with FileLock(self._lock_path, wait_timeout=timeout):
+    def _local_lock(self, *, blocking: bool = True) -> Iterator[None]:
+        """Guard one SQLite handle without allowing an unbounded wait.
+
+        ``CostManifest`` is commonly shared by a planner and a background
+        producer in one process.  A plain ``RLock`` acquire would let a slow
+        suffix import strand the planner forever, even though the file locks
+        below have bounded waits.  Nonblocking source calls can therefore
+        fail fast and compute the exact value outside the manifest.
+        """
+
+        if type(blocking) is not bool:
+            raise TypeError("blocking must be a boolean.")
+        timeout = self.lock_wait_timeout if blocking else _NONBLOCKING_LOCAL_TIMEOUT
+        acquired = self._lock.acquire(timeout=timeout)
+        if not acquired:
+            raise TimeoutError("timed out waiting for local cost manifest handle")
+        try:
+            if not blocking:
+                self._index.execute(
+                    f"PRAGMA busy_timeout={_NONBLOCKING_SQLITE_TIMEOUT_MS}"
+                )
             yield
+        finally:
+            try:
+                if not blocking:
+                    try:
+                        self._index.execute(
+                            f"PRAGMA busy_timeout={self._sqlite_timeout_ms}"
+                        )
+                    except sqlite3.Error:
+                        # Restoring a connection-local pragma is best effort;
+                        # never mask the operation's original busy/error
+                        # signal while releasing the local lock.
+                        pass
+            finally:
+                self._lock.release()
+
+    @contextmanager
+    def _manifest_lock(
+        self,
+        *,
+        wait_timeout: float | None = None,
+        blocking: bool = True,
+    ) -> Iterator[None]:
+        if type(blocking) is not bool:
+            raise TypeError("blocking must be a boolean.")
+        timeout = (
+            wait_timeout
+            if wait_timeout is not None
+            else self.lock_wait_timeout
+            if blocking
+            else _NONBLOCKING_LOCK_TIMEOUT
+        )
+        with FileLock(self._manifest_lock_path, wait_timeout=timeout):
+            yield
+
+    @contextmanager
+    def _claims_lock(
+        self,
+        *,
+        wait_timeout: float | None = None,
+        blocking: bool = True,
+    ) -> Iterator[None]:
+        if type(blocking) is not bool:
+            raise TypeError("blocking must be a boolean.")
+        timeout = (
+            wait_timeout
+            if wait_timeout is not None
+            else self.lock_wait_timeout
+            if blocking
+            else _NONBLOCKING_LOCK_TIMEOUT
+        )
+        with FileLock(self._claims_lock_path, wait_timeout=timeout):
+            yield
+
+    @contextmanager
+    def _shard_lock(
+        self,
+        shard: Path | None = None,
+        *,
+        wait_timeout: float | None = None,
+        blocking: bool = True,
+    ) -> Iterator[None]:
+        if type(blocking) is not bool:
+            raise TypeError("blocking must be a boolean.")
+        timeout = (
+            wait_timeout
+            if wait_timeout is not None
+            else self.lock_wait_timeout
+            if blocking
+            else _NONBLOCKING_LOCK_TIMEOUT
+        )
+        path = self._shard_lock_path if shard is None else self._shard_lock_for(shard)
+        with FileLock(path, wait_timeout=timeout):
+            yield
+
+    def _shard_lock_for(self, shard: Path) -> Path:
+        return self.path / f".{shard.stem}.lock"
+
+    def _refresh_owned_shard_for_append(self, *, blocking: bool) -> None:
+        """Make the owned shard cursor exact before appending one row.
+
+        The caller holds this rank's shard lock.  Another manifest instance
+        with the same rank may have appended since this instance last loaded
+        its cursor.  Reuse a cursor already advanced in SQLite, then replay
+        only the remaining suffix.  Nonblocking producers decline to replay a
+        suffix so planner-adjacent work cannot inherit an unbounded scan.
+        """
+
+        durable = self._load_shard_state(self._shard_path)
+        if durable is None:
+            self._shard_state.pop(self._shard_path, None)
+        else:
+            self._shard_state[self._shard_path] = durable
+        fingerprint = _file_state(self._shard_path)
+        previous = self._shard_state.get(self._shard_path)
+        if fingerprint is None:
+            if previous is not None:
+                if not blocking:
+                    raise _CostManifestBusy("cost shard changed before append")
+                self._delete_shard_index(self._shard_path)
+                self._index.commit()
+                self._shard_state.pop(self._shard_path, None)
+            return
+        if (
+            previous is not None
+            and previous.offset == fingerprint[2]
+            and _same_file_version(previous.fingerprint, fingerprint)
+        ):
+            return
+        if not blocking:
+            raise _CostManifestBusy("cost shard has an unindexed suffix")
+        if previous is not None and _requires_shard_reload(previous, fingerprint):
+            self._delete_shard_index(self._shard_path)
+            self._index.commit()
+            previous = None
+            self._shard_state.pop(self._shard_path, None)
+        self._read_shard(
+            self._shard_path,
+            fingerprint=fingerprint,
+            offset=0 if previous is None else previous.offset,
+            line_number=0 if previous is None else previous.line_number,
+        )
+
+    def _refresh_claims_for_append(
+        self,
+        *,
+        blocking: bool,
+        sample_id: str | None = None,
+    ) -> None:
+        """Make the shared claim cursor exact before appending one event.
+
+        The caller holds ``.claims.lock``.  The durable SQLite state is loaded
+        first so a stale instance cannot advance the cursor over another
+        process's event.  Remaining JSONL work is replayed only by an explicit
+        blocking path; best-effort producers report contention instead.
+        """
+
+        if sample_id is not None:
+            sample_id = _nonempty_string(sample_id, "sample_id")
+        self._claims_state = self._load_claim_cursor()
+        fingerprint = _file_state(self._claims_path)
+        previous = self._claims_state
+        if fingerprint is None:
+            if previous is not None:
+                if not blocking:
+                    raise _CostManifestBusy("cost claim log changed before append")
+                self._clear_claim_index()
+                self._index.commit()
+            if sample_id is not None:
+                self._load_active_claim(sample_id)
+            return
+        if (
+            previous is not None
+            and previous.offset == fingerprint[2]
+            and _same_file_version(previous.fingerprint, fingerprint)
+        ):
+            if sample_id is not None:
+                self._load_active_claim(sample_id)
+            return
+        if not blocking:
+            raise _CostManifestBusy("cost claim log has an unindexed suffix")
+        if previous is not None and _requires_shard_reload(previous, fingerprint):
+            self._clear_claim_index()
+            self._index.commit()
+            previous = None
+        self._read_claims(
+            fingerprint=fingerprint,
+            offset=0 if previous is None else previous.offset,
+            line_number=0 if previous is None else previous.line_number,
+        )
+        if sample_id is not None:
+            self._load_active_claim(sample_id)
 
     def _append_cost_unlocked(self, sample_id: str, cost: int) -> None:
         payload = json.dumps(
@@ -692,25 +1085,54 @@ class CostManifest:
             separators=(",", ":"),
         )
         _repair_incomplete_tail(self._shard_path)
+        # Reload the durable cursor while the caller still owns the shard
+        # lock.  A sibling process may have appended a row after this object
+        # last refreshed; never advance a stale cursor over that suffix.
+        previous = self._load_shard_state(self._shard_path)
+        if previous is None:
+            self._shard_state.pop(self._shard_path, None)
+        else:
+            self._shard_state[self._shard_path] = previous
+        before = _file_state(self._shard_path)
+        cursor_current = _cursor_matches(previous, before)
         with self._shard_path.open("a", encoding="utf-8") as handle:
             handle.write(payload + "\n")
             handle.flush()
         fingerprint = _file_state(self._shard_path)
         if fingerprint is not None:
-            previous = self._shard_state.get(self._shard_path)
             state = _ShardState(
                 fingerprint=fingerprint,
                 offset=fingerprint[2],
                 line_number=1 if previous is None else previous.line_number + 1,
             )
-            self._index_row(sample_id, self._shard_path, cost)
-            self._save_shard_state(self._shard_path, state)
-            self._shard_state[self._shard_path] = state
-            self._index.commit()
+            try:
+                self._index_row(sample_id, self._shard_path, cost)
+                if cursor_current:
+                    self._save_shard_state(self._shard_path, state)
+                self._index.commit()
+            except BaseException:
+                # The append-only row is intentionally retained as the
+                # recovery source of truth.  Roll back the cursor/index so a
+                # later refresh can replay that row after SQLite contention.
+                try:
+                    self._index.rollback()
+                except BaseException:
+                    pass
+                raise
+            if cursor_current:
+                self._shard_state[self._shard_path] = state
 
     def _append_claim_event_unlocked(self, event: Mapping[str, object]) -> None:
         payload = json.dumps(event, ensure_ascii=False, separators=(",", ":"))
         _repair_incomplete_tail(self._claims_path)
+        # As with cost shards, do not let a stale claim cursor jump over an
+        # event appended by another process.  The active-claim row can still
+        # be updated immediately; the append-only log will be replayed from
+        # the old cursor by a later maintenance refresh.
+        previous = self._load_claim_cursor()
+        self._claims_state = previous
+        before = _file_state(self._claims_path)
+        cursor_current = _cursor_matches(previous, before)
         with self._claims_path.open("a", encoding="utf-8") as handle:
             handle.write(payload + "\n")
             handle.flush()
@@ -723,16 +1145,34 @@ class CostManifest:
             offset=fingerprint[2],
             line_number=1 if previous is None else previous.line_number + 1,
         )
-        self._index.execute("BEGIN")
         try:
+            self._index.execute("BEGIN")
             self._apply_claim_event(event, line_number=state.line_number)
-            self._save_claim_state(state)
+            if cursor_current:
+                self._save_claim_state(state)
             self._index.commit()
         except BaseException:
-            self._index.rollback()
-            self._load_claim_state()
+            try:
+                self._index.rollback()
+            except BaseException:
+                pass
+            # Restore only the affected sample.  This path is also used by
+            # nonblocking foreground calls, so reloading every active claim
+            # after a SQLite contention would recreate the cold-start scan we
+            # are avoiding. Cleanup must not replace the original error.
+            try:
+                self._claims_state = self._load_claim_cursor()
+            except BaseException:
+                pass
+            sample_id = event.get("sample_id")
+            if isinstance(sample_id, str) and sample_id:
+                try:
+                    self._load_active_claim(sample_id)
+                except BaseException:
+                    pass
             raise
-        self._claims_state = state
+        if cursor_current:
+            self._claims_state = state
 
     def _release_claim_unlocked(self, claim: _CostClaim) -> None:
         current = self._claims.get(claim.sample_id)
@@ -746,7 +1186,16 @@ class CostManifest:
             }
         )
 
-    def _refresh_unlocked(self, *, assume_locked: bool = False) -> None:
+    def _refresh_unlocked(
+        self,
+        *,
+        assume_locked: bool = False,
+        blocking: bool = True,
+    ) -> bool:
+        if type(assume_locked) is not bool:
+            raise TypeError("assume_locked must be a boolean.")
+        if type(blocking) is not bool:
+            raise TypeError("blocking must be a boolean.")
         snapshots: list[tuple[Path, StatFingerprint]] = []
         for shard in sorted(self.path.glob("costs.rank-*.jsonl")):
             fingerprint = _file_state(shard)
@@ -755,6 +1204,7 @@ class CostManifest:
         snapshot_by_shard = dict(snapshots)
         changed = any(
             shard not in snapshot_by_shard
+            or previous.offset != snapshot_by_shard[shard][2]
             or not _same_file_version(previous.fingerprint, snapshot_by_shard[shard])
             for shard, previous in self._shard_state.items()
         )
@@ -762,17 +1212,33 @@ class CostManifest:
             shard not in self._shard_state for shard in snapshot_by_shard
         )
         if not changed:
-            return
-        if not assume_locked:
-            with self._process_lock():
-                self._refresh_unlocked(assume_locked=True)
-            return
+            self._unindexed_shards.clear()
+            return False
+        # A foreground planner must never turn a changed/legacy log into a
+        # synchronous replay.  The SQLite index is still a safe point lookup;
+        # an explicit blocking maintenance/read call can advance the cursor
+        # below when the append-only log has not been indexed yet.
+        if not blocking:
+            self._unindexed_shards = {
+                shard
+                for shard, previous in self._shard_state.items()
+                if shard not in snapshot_by_shard
+                or previous.offset != snapshot_by_shard[shard][2]
+                or not _same_file_version(
+                    previous.fingerprint, snapshot_by_shard[shard]
+                )
+            }
+            self._unindexed_shards.update(
+                shard for shard in snapshot_by_shard if shard not in self._shard_state
+            )
+            return True
 
         # Another process may already have imported the changed suffix into
         # the shared index while this instance retained an older local cursor.
         self._load_shard_states()
-        # Recheck the files after acquiring the process lock. A concurrent
-        # writer may have advanced a shard since the initial stat snapshot.
+        # Recheck each file while holding only its rank-local append lock. This
+        # lets rank 0 and rank 1 refresh concurrently; SQLite serializes only
+        # the short index transactions performed by _read_shard().
         snapshots = []
         for shard in sorted(self.path.glob("costs.rank-*.jsonl")):
             fingerprint = _file_state(shard)
@@ -781,44 +1247,109 @@ class CostManifest:
         snapshot_by_shard = dict(snapshots)
         for shard in tuple(self._shard_state):
             if shard not in snapshot_by_shard:
-                self._delete_shard_index(shard)
-                self._shard_state.pop(shard, None)
+                # A replace/delete can make a shard disappear briefly. Take
+                # its lock and recheck before deleting the durable index.
+                with self._shard_lock(shard, blocking=True):
+                    if _file_state(shard) is None:
+                        self._delete_shard_index(shard)
+                        self._shard_state.pop(shard, None)
+                    else:
+                        fingerprint = _file_state(shard)
+                        if fingerprint is not None:
+                            snapshots.append((shard, fingerprint))
+                            snapshot_by_shard[shard] = fingerprint
 
-        self._index.commit()
         for shard, fingerprint in snapshots:
-            previous = self._shard_state.get(shard)
-            if previous is not None and _requires_shard_reload(previous, fingerprint):
-                self._delete_shard_index(shard)
-                self._shard_state.pop(shard, None)
-                self._index.commit()
-
-            previous = self._shard_state.get(shard)
-            if previous is not None and _same_file_version(
-                previous.fingerprint, fingerprint
-            ):
-                continue
-            self._read_shard(
-                shard,
-                fingerprint=fingerprint,
-                offset=0 if previous is None else previous.offset,
-                line_number=0 if previous is None else previous.line_number,
+            lock_context = (
+                nullcontext()
+                if assume_locked
+                else self._shard_lock(shard, blocking=True)
             )
-        self._index.commit()
+            with lock_context:
+                current_fingerprint = _file_state(shard)
+                if current_fingerprint is None:
+                    continue
+                fingerprint = current_fingerprint
+                previous = self._shard_state.get(shard)
+                if previous is not None and _requires_shard_reload(
+                    previous, fingerprint
+                ):
+                    self._delete_shard_index(shard)
+                    self._shard_state.pop(shard, None)
+                    self._index.commit()
 
-    def _refresh_claims_unlocked(self, *, assume_locked: bool = False) -> None:
+                previous = self._shard_state.get(shard)
+                if (
+                    previous is not None
+                    and previous.offset == fingerprint[2]
+                    and _same_file_version(previous.fingerprint, fingerprint)
+                ):
+                    continue
+                self._read_shard(
+                    shard,
+                    fingerprint=fingerprint,
+                    offset=0 if previous is None else previous.offset,
+                    line_number=0 if previous is None else previous.line_number,
+                )
+        self._index.commit()
+        # Keep a conservative dirty set for a growing/incomplete file or a
+        # writer that committed its log before its cursor transaction. A
+        # nonblocking publisher must quarantine itself until maintenance has
+        # indexed that suffix; extra direct computation is safe and bounded.
+        current_snapshots: list[tuple[Path, StatFingerprint]] = []
+        for shard in sorted(self.path.glob("costs.rank-*.jsonl")):
+            fingerprint = _file_state(shard)
+            if fingerprint is not None:
+                current_snapshots.append((shard, fingerprint))
+        current_by_shard = dict(current_snapshots)
+        self._unindexed_shards = {
+            shard
+            for shard, state in self._shard_state.items()
+            if shard not in current_by_shard
+            or state.offset != current_by_shard[shard][2]
+            or not _same_file_version(state.fingerprint, current_by_shard[shard])
+        }
+        self._unindexed_shards.update(
+            shard for shard in current_by_shard if shard not in self._shard_state
+        )
+        return bool(self._unindexed_shards)
+
+    def _refresh_claims_unlocked(
+        self,
+        *,
+        assume_locked: bool = False,
+        blocking: bool = True,
+    ) -> None:
+        if type(assume_locked) is not bool:
+            raise TypeError("assume_locked must be a boolean.")
+        if type(blocking) is not bool:
+            raise TypeError("blocking must be a boolean.")
         fingerprint = _file_state(self._claims_path)
         previous = self._claims_state
         changed = (
             previous is not None or bool(self._claims)
             if fingerprint is None
             else previous is None
+            or previous.offset != fingerprint[2]
             or not _same_file_version(previous.fingerprint, fingerprint)
         )
         if not changed:
             return
+        if not blocking:
+            # New writers update ``active_claims`` in the same short SQLite
+            # transaction as the claim-log append.  Do not replay or select
+            # the whole claim table on a planner thread; callers that need a
+            # claim use ``_load_active_claim(sample_id)`` under the claim
+            # lock.  Refreshing the durable cursor here is a single-row
+            # operation and is useful to a later append path.
+            self._claims_state = self._load_claim_cursor()
+            return
         if not assume_locked:
-            with self._process_lock():
-                self._refresh_claims_unlocked(assume_locked=True)
+            with self._claims_lock(blocking=True):
+                self._refresh_claims_unlocked(
+                    assume_locked=True,
+                    blocking=True,
+                )
             return
 
         # Reuse a cursor and active-claim set advanced by another process.
@@ -831,7 +1362,9 @@ class CostManifest:
                 self._index.commit()
             return
         if previous is not None:
-            if _same_file_version(previous.fingerprint, fingerprint):
+            if previous.offset == fingerprint[2] and _same_file_version(
+                previous.fingerprint, fingerprint
+            ):
                 return
             if _requires_shard_reload(previous, fingerprint):
                 self._clear_claim_index()
@@ -854,7 +1387,30 @@ class CostManifest:
             with self._claims_path.open("rb") as handle:
                 handle.seek(offset)
                 consumed = offset
-                self._index.execute("BEGIN")
+                pending = 0
+                pending_sample_ids: set[str] = set()
+                transaction_open = False
+
+                def commit_chunk() -> None:
+                    nonlocal fingerprint, pending, transaction_open
+                    current_fingerprint = _file_state(self._claims_path)
+                    if (
+                        current_fingerprint is not None
+                        and current_fingerprint[2] == consumed
+                    ):
+                        fingerprint = current_fingerprint
+                    state = _ClaimState(
+                        fingerprint=fingerprint,
+                        offset=consumed,
+                        line_number=line_number,
+                    )
+                    self._save_claim_state(state)
+                    self._index.commit()
+                    self._claims_state = state
+                    pending = 0
+                    pending_sample_ids.clear()
+                    transaction_open = False
+
                 try:
                     while True:
                         raw_line = handle.readline()
@@ -875,27 +1431,40 @@ class CostManifest:
                                 "invalid cost claim row: "
                                 f"{self._claims_path}:{line_number}"
                             ) from error
+                        if not transaction_open:
+                            self._index.execute("BEGIN")
+                            transaction_open = True
+                        if isinstance(event, Mapping):
+                            sample_id = event.get("sample_id")
+                            if isinstance(sample_id, str) and sample_id:
+                                pending_sample_ids.add(sample_id)
                         self._apply_claim_event(event, line_number=line_number)
-                    current_fingerprint = _file_state(self._claims_path)
-                    if (
-                        current_fingerprint is not None
-                        and current_fingerprint[2] == consumed
-                    ):
-                        fingerprint = current_fingerprint
-                    state = _ClaimState(
-                        fingerprint=fingerprint,
-                        offset=consumed,
-                        line_number=line_number,
-                    )
-                    self._save_claim_state(state)
-                    self._index.commit()
+                        pending += 1
+                        if pending >= _INDEX_BATCH_ROWS:
+                            commit_chunk()
+                    if not transaction_open:
+                        self._index.execute("BEGIN")
+                        transaction_open = True
+                    commit_chunk()
                 except BaseException:
-                    self._index.rollback()
-                    self._load_claim_state()
+                    if transaction_open or self._index.in_transaction:
+                        try:
+                            self._index.rollback()
+                        except BaseException:
+                            pass
+                    # ``_apply_claim_event`` updates the in-memory claim map
+                    # before SQLite writes. Restore only samples touched by
+                    # the rolled-back chunk; reloading the whole active-claim
+                    # table here would turn an error path into another large
+                    # foreground scan and could mask the original exception.
+                    for sample_id in tuple(pending_sample_ids):
+                        try:
+                            self._load_active_claim(sample_id)
+                        except BaseException:
+                            pass
                     raise
         except FileNotFoundError:
             return
-        self._claims_state = state
 
     def _apply_claim_event(self, event: object, *, line_number: int) -> None:
         if not isinstance(event, Mapping):
@@ -949,7 +1518,28 @@ class CostManifest:
             with shard.open("rb") as handle:
                 handle.seek(offset)
                 consumed = offset
-                self._index.execute("BEGIN")
+                pending = 0
+                transaction_open = False
+
+                def commit_chunk() -> None:
+                    nonlocal fingerprint, pending, transaction_open
+                    current_fingerprint = _file_state(shard)
+                    if (
+                        current_fingerprint is not None
+                        and current_fingerprint[2] == consumed
+                    ):
+                        fingerprint = current_fingerprint
+                    state = _ShardState(
+                        fingerprint=fingerprint,
+                        offset=consumed,
+                        line_number=line_number,
+                    )
+                    self._save_shard_state(shard, state)
+                    self._index.commit()
+                    self._shard_state[shard] = state
+                    pending = 0
+                    transaction_open = False
+
                 try:
                     while True:
                         raw_line = handle.readline()
@@ -976,26 +1566,26 @@ class CostManifest:
                             )
                         sample_id = _nonempty_string(row.get("sample_id"), "sample_id")
                         cost = _positive_int(row.get("cost"), "cost")
+                        if not transaction_open:
+                            self._index.execute("BEGIN")
+                            transaction_open = True
                         self._index_row(sample_id, shard, cost)
-                    current_fingerprint = _file_state(shard)
-                    if (
-                        current_fingerprint is not None
-                        and current_fingerprint[2] == consumed
-                    ):
-                        fingerprint = current_fingerprint
-                    state = _ShardState(
-                        fingerprint=fingerprint,
-                        offset=consumed,
-                        line_number=line_number,
-                    )
-                    self._save_shard_state(shard, state)
-                    self._index.commit()
+                        pending += 1
+                        if pending >= _INDEX_BATCH_ROWS:
+                            commit_chunk()
+                    if not transaction_open:
+                        self._index.execute("BEGIN")
+                        transaction_open = True
+                    commit_chunk()
                 except BaseException:
-                    self._index.rollback()
+                    if transaction_open or self._index.in_transaction:
+                        try:
+                            self._index.rollback()
+                        except BaseException:
+                            pass
                     raise
         except FileNotFoundError:
             return
-        self._shard_state[shard] = state
 
 
 @runtime_checkable
@@ -1050,12 +1640,32 @@ class ManifestCostSource:
         self.wait_timeout = wait_timeout
         self.poll_interval = poll_interval
         self.busy_policy = busy_policy
+        self._fallback_stats_lock = threading.Lock()
+        self._fallback_count = 0
+        self._fallback_total_seconds = 0.0
+        self._fallback_active_claims = 0
+        self._fallback_lock_contention = 0
+        self._fallback_lost_claims = 0
+        self._attempt_state = threading.local()
 
     @property
     def prefetch_enabled(self) -> bool:
         """Whether this source has a producer callback for prefetching."""
 
         return self._prefetch_submit is not None
+
+    @property
+    def fallback_stats(self) -> CostFallbackStats:
+        """Return cumulative direct-compute fallback observations."""
+
+        with self._fallback_stats_lock:
+            return CostFallbackStats(
+                count=self._fallback_count,
+                total_seconds=self._fallback_total_seconds,
+                active_claims=self._fallback_active_claims,
+                lock_contention=self._fallback_lock_contention,
+                lost_claims=self._fallback_lost_claims,
+            )
 
     def cost_for(self, index: int, row: Any) -> int:
         resolved_index = _non_negative_int(index, "index")
@@ -1065,55 +1675,102 @@ class ManifestCostSource:
         )
         while True:
             try:
-                published = self._try_compute(sample_id, row)
+                published = self._try_compute(
+                    sample_id,
+                    row,
+                    blocking=self.busy_policy == "wait",
+                )
             except _CostManifestBusy:
                 if self.busy_policy != "compute":
                     raise
                 # A producer may be updating the shared manifest on a slow
                 # filesystem. Return an exact value without taking its lock;
                 # the owner can still publish the durable value later.
-                return self._compute_direct(row)
+                return self._compute_direct(row, reason="lock_contention")
             if published is not None:
                 return published
             if self.busy_policy == "compute":
                 # The miss is owned by another producer. Do not wait for an
                 # arbitrarily slow cost function while every DDP rank is
                 # waiting to enter the plan-count collective.
-                return self._compute_direct(row)
+                reason = getattr(self._attempt_state, "reason", None) or "active_claim"
+                return self._compute_direct(row, reason=reason)
             # An active owner or a lost lease requires another foreground
             # attempt; never return an uncommitted value from a stale owner.
             self._wait_for_claim(sample_id, deadline=deadline)
 
-    def _try_compute(self, sample_id: str, row: Any) -> int | None:
+    def _try_compute(
+        self,
+        sample_id: str,
+        row: Any,
+        *,
+        blocking: bool,
+    ) -> int | None:
         """Compute and publish one miss without waiting for another owner."""
 
-        cached = _manifest_call(lambda: self.manifest.lookup(sample_id))
+        self._attempt_state.reason = None
+        if type(blocking) is not bool:
+            raise TypeError("blocking must be a boolean.")
+        cached = _manifest_call(
+            lambda: _call_manifest_method(
+                self.manifest._lookup,
+                sample_id,
+                blocking=blocking,
+            )
+        )
         if cached is not None:
             return cached
         claim = _manifest_call(
-            lambda: self.manifest._try_claim(
+            lambda: _call_manifest_method(
+                self.manifest._try_claim,
                 sample_id,
                 lease_seconds=self.claim_timeout,
+                blocking=blocking,
             )
         )
         if claim is None:
             # A concurrent publisher may have completed between the first
             # lookup and the claim transition. Re-read once so that race is
             # reported as a cache hit rather than as a busy sample.
-            return _manifest_call(lambda: self.manifest.lookup(sample_id))
+            self._attempt_state.reason = "active_claim"
+            return _manifest_call(
+                lambda: _call_manifest_method(
+                    self.manifest._lookup,
+                    sample_id,
+                    blocking=blocking,
+                )
+            )
         try:
             cost = _positive_int(self.cost_fn(row), "cost")
-            return _manifest_call(lambda: self.manifest._publish_claim(claim, cost))
+            published = _manifest_call(
+                lambda: _call_manifest_method(
+                    self.manifest._publish_claim,
+                    claim,
+                    cost,
+                    blocking=blocking,
+                )
+            )
+            if published is None:
+                self._attempt_state.reason = "lost_claim"
+            return published
         except _CostManifestBusy:
             # Publication can lose the lock after an expensive calculation.
             # The lease may remain visible until it expires; do not turn this
             # normal contention into a producer-fatal error.
-            _release_claim_best_effort(self.manifest, claim)
+            _release_claim_best_effort(
+                self.manifest,
+                claim,
+                blocking=blocking,
+            )
             raise
         except BaseException:
             # Keep the original cost-function failure if the best-effort
             # cleanup races with another manifest writer.
-            _release_claim_best_effort(self.manifest, claim)
+            _release_claim_best_effort(
+                self.manifest,
+                claim,
+                blocking=blocking,
+            )
             raise
 
     def try_compute_if_missing(self, index: int, row: Any) -> int | None:
@@ -1128,14 +1785,45 @@ class ManifestCostSource:
         resolved_index = _non_negative_int(index, "index")
         sample_id = _nonempty_string(self.sample_id(resolved_index), "sample_id")
         try:
-            return self._try_compute(sample_id, row)
+            return self._try_compute(sample_id, row, blocking=False)
         except _CostManifestBusy:
             # Lock contention is normal for a best-effort background worker;
             # leave the candidate for a later planner lookup or retry.
             return None
 
-    def _compute_direct(self, row: Any) -> int:
-        return _positive_int(self.cost_fn(row), "cost")
+    def _compute_direct(self, row: Any, *, reason: str) -> int:
+        started = time.monotonic()
+        cost = _positive_int(self.cost_fn(row), "cost")
+        elapsed = time.monotonic() - started
+        with self._fallback_stats_lock:
+            self._fallback_count += 1
+            self._fallback_total_seconds += elapsed
+            if reason == "active_claim":
+                self._fallback_active_claims += 1
+            elif reason == "lock_contention":
+                self._fallback_lock_contention += 1
+            elif reason == "lost_claim":
+                self._fallback_lost_claims += 1
+            count = self._fallback_count
+            total = self._fallback_total_seconds
+            active_claims = self._fallback_active_claims
+            lock_contention = self._fallback_lock_contention
+            lost_claims = self._fallback_lost_claims
+        if count == 1 or count % 32 == 0:
+            _LOGGER.info(
+                "cost.direct_fallback path=%s rank=%d count=%d "
+                "total_seconds=%.3f average_seconds=%.6f "
+                "active_claims=%d lock_contention=%d lost_claims=%d",
+                self.manifest.path,
+                self.manifest.rank,
+                count,
+                total,
+                total / count,
+                active_claims,
+                lock_contention,
+                lost_claims,
+            )
+        return cost
 
     def _wait_for_claim(
         self,
@@ -1145,8 +1833,20 @@ class ManifestCostSource:
     ) -> None:
         if deadline is not None and time.monotonic() >= deadline:
             # A zero-length wait can race with the owner publishing just
-            # before this check. Re-read once before reporting a timeout.
-            if self.manifest.lookup(sample_id) is not None:
+            # before this check. Re-read once before reporting a timeout, but
+            # keep that final probe nonblocking as well; a stale JSONL suffix
+            # must never turn a timeout boundary into a full replay.
+            try:
+                cached = _manifest_call(
+                    lambda: _call_manifest_method(
+                        self.manifest._lookup,
+                        sample_id,
+                        blocking=False,
+                    )
+                )
+            except _CostManifestBusy:
+                cached = None
+            if cached is not None:
                 return
             raise TimeoutError(
                 f"timed out waiting for cost claim for sample_id={sample_id!r}."
@@ -1169,9 +1869,19 @@ class ManifestCostSource:
             resolved = _non_negative_int(index, "index")
             sample_id = _nonempty_string(self.sample_id(resolved), "sample_id")
             try:
-                cached = _manifest_call(lambda: self.manifest.lookup(sample_id))
+                cached = _manifest_call(
+                    lambda: _call_manifest_method(
+                        self.manifest._lookup,
+                        sample_id,
+                        blocking=False,
+                    )
+                )
                 active = _manifest_call(
-                    lambda: self.manifest._has_active_claim(sample_id)
+                    lambda: _call_manifest_method(
+                        self.manifest._has_active_claim,
+                        sample_id,
+                        blocking=False,
+                    )
                 )
             except _CostManifestBusy:
                 continue
@@ -1210,17 +1920,47 @@ def _manifest_call(operation: Callable[[], Any]) -> Any:
         raise
 
 
-def _release_claim_best_effort(manifest: CostManifest, claim: _CostClaim) -> None:
+def _call_manifest_method(
+    method: Callable[..., Any],
+    *args: Any,
+    blocking: bool,
+    **kwargs: Any,
+) -> Any:
+    """Call a manifest operation with compatibility for older test doubles."""
+
+    try:
+        return method(*args, blocking=blocking, **kwargs)
+    except TypeError as error:
+        # ``_try_claim`` and friends are private hooks, but callers/tests may
+        # provide a pre-split implementation without the optional keyword.
+        # Retry only for that precise signature mismatch; never hide a real
+        # TypeError raised by the operation body.
+        if "unexpected keyword argument 'blocking'" not in str(error):
+            raise
+        return method(*args, **kwargs)
+
+
+def _release_claim_best_effort(
+    manifest: CostManifest,
+    claim: _CostClaim,
+    *,
+    blocking: bool = True,
+) -> None:
     """Release a claim without masking the operation that owns cleanup."""
 
     try:
-        manifest._release_claim(claim)
-    except (FileLockError, TimeoutError):
+        _call_manifest_method(
+            manifest._release_claim,
+            claim,
+            blocking=blocking,
+        )
+    except BaseException:
+        # This helper is called from an exception handler around the cost
+        # function or publication.  Releasing a claim may need to replay a
+        # stale suffix, and that replay can fail independently (for example,
+        # on a malformed row or a closed SQLite handle).  Never let cleanup
+        # replace the exception that explains the failed computation.
         return
-    except sqlite3.OperationalError as error:
-        if "locked" in str(error).lower():
-            return
-        raise
 
 
 def _file_state(path: Path) -> StatFingerprint | None:
@@ -1232,7 +1972,13 @@ def _file_state(path: Path) -> StatFingerprint | None:
 
 
 def _repair_incomplete_tail(path: Path) -> None:
-    """Drop an unterminated JSONL suffix before appending a new row."""
+    """Drop an unterminated JSONL suffix before appending a new row.
+
+    A malformed tail with no newline can otherwise make repair scan the whole
+    append-only log backwards.  Keep this write-side recovery bounded; a
+    larger tail belongs in an explicit maintenance repair rather than a
+    foreground planner call.
+    """
 
     try:
         with path.open("r+b") as handle:
@@ -1244,15 +1990,25 @@ def _repair_incomplete_tail(path: Path) -> None:
             if handle.read(1) == b"\n":
                 return
             search_end = size
-            while search_end > 0:
-                chunk_start = max(0, search_end - 64 * 1024)
+            scanned = 0
+            while search_end > 0 and scanned < _MAX_TAIL_REPAIR_BYTES:
+                chunk_start = max(
+                    0,
+                    search_end - min(64 * 1024, _MAX_TAIL_REPAIR_BYTES - scanned),
+                )
                 handle.seek(chunk_start)
                 chunk = handle.read(search_end - chunk_start)
                 newline = chunk.rfind(b"\n")
                 if newline >= 0:
                     handle.truncate(chunk_start + newline + 1)
                     return
+                scanned += search_end - chunk_start
                 search_end = chunk_start
+            if search_end > 0:
+                raise _CostManifestBusy(
+                    "incomplete cost-manifest tail exceeds the bounded "
+                    f"repair window of {_MAX_TAIL_REPAIR_BYTES} bytes"
+                )
             handle.truncate(0)
     except FileNotFoundError:
         return
@@ -1289,6 +2045,20 @@ def _same_file_version(
     """Compare a shared file without its host-local device identifier."""
 
     return left[1:] == right[1:]
+
+
+def _cursor_matches(
+    previous: _ShardState | _ClaimState | None,
+    fingerprint: StatFingerprint | None,
+) -> bool:
+    """Return whether a durable cursor reaches the current file boundary."""
+
+    if previous is None or fingerprint is None:
+        return previous is None and fingerprint is None
+    return previous.offset == fingerprint[2] and _same_file_version(
+        previous.fingerprint,
+        fingerprint,
+    )
 
 
 def _rank() -> int:
@@ -1339,6 +2109,7 @@ def _finite_positive_float(value: object, name: str) -> float:
 
 __all__ = [
     "CostContext",
+    "CostFallbackStats",
     "CostManifest",
     "CostManifestMismatch",
     "CostSource",

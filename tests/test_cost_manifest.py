@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
+import sqlite3
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from multiprocessing import get_context
 from pathlib import Path
 from typing import Any
@@ -152,6 +155,75 @@ def test_manifest_reopen_uses_persistent_index_without_scanning_rows(
         assert len(reopened) == 2
 
 
+def test_manifest_reopen_does_not_scan_unindexed_suffix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "costs"
+    with CostManifest(path, CostContext("v1"), rank=0) as manifest:
+        manifest.put("indexed", 11)
+
+    with (path / "costs.rank-0.jsonl").open("a", encoding="utf-8") as handle:
+        for index in range(2_048):
+            handle.write(
+                json.dumps({"sample_id": f"suffix-{index}", "cost": index + 1})
+            )
+            handle.write("\n")
+
+    def fail_scan(*_args: Any, **_kwargs: Any) -> None:
+        raise AssertionError("foreground construction must not scan a stale suffix")
+
+    monkeypatch.setattr(CostManifest, "_read_shard", fail_scan)
+    with CostManifest(path, CostContext("v1"), rank=1) as reopened:
+        assert reopened._lookup("indexed", blocking=False) == 11
+        assert reopened._lookup("suffix-0", blocking=False) is None
+
+
+def test_manifest_constructor_and_probe_do_not_scan_active_claim_table(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "costs"
+    owner = CostManifest(path, CostContext("v1"), rank=0)
+    claim = owner._try_claim("pending", lease_seconds=30.0)
+    assert claim is not None
+
+    def fail_scan(*_args: Any, **_kwargs: Any) -> None:
+        raise AssertionError("foreground claim probes must use a point lookup")
+
+    monkeypatch.setattr(CostManifest, "_load_active_claims", fail_scan)
+    with CostManifest(path, CostContext("v1"), rank=1) as reopened:
+        assert reopened._has_active_claim("pending", blocking=False)
+        source = ManifestCostSource(
+            reopened,
+            lambda row: int(row),
+            lambda _index: "pending",
+            busy_policy="compute",
+        )
+        assert source.cost_for(0, 17) == 17
+
+    owner._release_claim(claim)
+
+
+def test_manifest_accepts_new_rank_log_during_cursor_setup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "costs"
+    with CostManifest(path, CostContext("v1"), rank=0) as manifest:
+        manifest.put("indexed", 11)
+        new_shard = path / "costs.rank-7.jsonl"
+        new_shard.write_text(
+            json.dumps({"sample_id": "racing", "cost": 13}) + "\n",
+            encoding="utf-8",
+        )
+
+    def fail_scan(*_args: Any, **_kwargs: Any) -> None:
+        raise AssertionError("a racing constructor must not replay a new shard")
+
+    monkeypatch.setattr(CostManifest, "_read_shard", fail_scan)
+    with CostManifest(path, CostContext("v1"), rank=1) as reopened:
+        assert reopened._lookup("indexed", blocking=False) == 11
+        assert reopened._lookup("racing", blocking=False) is None
+
+
 def test_manifest_live_reader_reuses_cursor_advanced_by_another_instance(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -165,6 +237,96 @@ def test_manifest_live_reader_reuses_cursor_advanced_by_another_instance(
 
     monkeypatch.setattr(reader, "_read_shard", fail_scan)
     assert reader.lookup("sample") == 11
+
+
+def test_manifest_same_rank_writer_preserves_an_external_unindexed_append(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "costs"
+    stale = CostManifest(path, CostContext("v1"), rank=0)
+    current = CostManifest(path, CostContext("v1"), rank=0)
+    current.put("external", 11)
+
+    # Simulate the durable index update failing after a supported append.  A
+    # stale same-rank writer must import this suffix before advancing the
+    # cursor over its own row.
+    with stale.shard_path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps({"sample_id": "orphan", "cost": 13}) + "\n")
+
+    stale.put("local", 17)
+
+    with CostManifest(path, CostContext("v1"), rank=1) as reopened:
+        assert reopened.lookup("external") == 11
+        assert reopened.lookup("orphan") == 13
+        assert reopened.lookup("local") == 17
+
+
+def test_manifest_same_rank_nonblocking_writer_declines_unindexed_suffix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "costs"
+    manifest = CostManifest(path, CostContext("v1"), rank=0)
+    manifest.put("indexed", 11)
+    with manifest.shard_path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps({"sample_id": "orphan", "cost": 13}) + "\n")
+
+    def fail_scan(*_args: Any, **_kwargs: Any) -> None:
+        raise AssertionError("a nonblocking writer must not replay a stale suffix")
+
+    monkeypatch.setattr(manifest, "_read_shard", fail_scan)
+    source = ManifestCostSource(
+        manifest,
+        lambda row: int(row),
+        lambda _index: "new",
+        busy_policy="compute",
+    )
+
+    assert source.cost_for(0, 17) == 17
+    assert source.fallback_stats.lock_contention == 1
+    assert manifest._lookup("orphan", blocking=False) is None
+
+
+def test_manifest_nonblocking_claim_declines_other_rank_unindexed_shard(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "costs"
+    manifest = CostManifest(path, CostContext("v1"), rank=0)
+    # Rank 1 has published a complete JSONL row, but its SQLite cursor has not
+    # observed the shard yet from rank 0's point of view. A nonblocking claim
+    # must quarantine itself before appending to the shared claim log; mixing a
+    # new claim with an unindexed rank shard could otherwise make the next
+    # planner lookup race a suffix replay.
+    (path / "costs.rank-1.jsonl").write_text(
+        json.dumps({"sample_id": "other-rank", "cost": 13}) + "\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(TimeoutError, match="unindexed shard"):
+        manifest._try_claim(
+            "direct-claim",
+            lease_seconds=30.0,
+            blocking=False,
+        )
+
+    source = ManifestCostSource(
+        manifest,
+        lambda row: int(row) + 1,
+        lambda _index: "fallback-claim",
+        busy_policy="compute",
+    )
+    assert source.cost_for(0, 16) == 17
+    assert source.fallback_stats.lock_contention == 1
+
+    claims_path = path / "claims.jsonl"
+    assert not claims_path.exists()
+    with sqlite3.connect(path / "costs.index.sqlite3") as index:
+        assert (
+            index.execute(
+                "SELECT 1 FROM active_claims WHERE sample_id IN (?, ?)",
+                ("direct-claim", "fallback-claim"),
+            ).fetchone()
+            is None
+        )
 
 
 def test_manifest_reopen_does_not_replay_claim_history(
@@ -186,6 +348,69 @@ def test_manifest_reopen_does_not_replay_claim_history(
     monkeypatch.setattr(CostManifest, "_read_claims", fail_scan)
     with CostManifest(path, CostContext("v1"), rank=2) as reopened:
         assert not reopened._has_active_claim("sample")
+
+
+def test_manifest_stale_claim_writer_preserves_an_external_unindexed_event(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "costs"
+    stale = CostManifest(path, CostContext("v1"), rank=0)
+    current = CostManifest(path, CostContext("v1"), rank=1)
+    claim = current._try_claim("external", lease_seconds=30.0)
+    assert claim is not None
+
+    # Simulate a durable-index failure after a supported claim append.  The
+    # stale writer must replay the suffix instead of advancing the cursor over
+    # the external event with its own claim.
+    with (path / "claims.jsonl").open("a", encoding="utf-8") as handle:
+        handle.write(
+            json.dumps(
+                {
+                    "op": "claim",
+                    "sample_id": "orphan",
+                    "token": "orphan-token",
+                    "expires_at": time.time() + 30.0,
+                }
+            )
+            + "\n"
+        )
+
+    local = stale._try_claim("local", lease_seconds=30.0)
+    assert local is not None
+
+    with CostManifest(path, CostContext("v1"), rank=2) as reopened:
+        assert reopened._has_active_claim("external")
+        assert reopened._has_active_claim("orphan")
+        assert reopened._has_active_claim("local")
+
+
+def test_manifest_nonblocking_claim_writer_declines_unindexed_event(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "costs"
+    manifest = CostManifest(path, CostContext("v1"), rank=0)
+    claim = manifest._try_claim("indexed", lease_seconds=30.0)
+    assert claim is not None
+    with (path / "claims.jsonl").open("a", encoding="utf-8") as handle:
+        handle.write(
+            json.dumps(
+                {
+                    "op": "claim",
+                    "sample_id": "orphan",
+                    "token": "orphan-token",
+                    "expires_at": time.time() + 30.0,
+                }
+            )
+            + "\n"
+        )
+
+    def fail_scan(*_args: Any, **_kwargs: Any) -> None:
+        raise AssertionError("a nonblocking writer must not replay claim history")
+
+    monkeypatch.setattr(manifest, "_read_claims", fail_scan)
+    source = ManifestCostSource(manifest, lambda row: int(row), lambda _index: "new")
+
+    assert source.try_compute_if_missing(0, 17) is None
 
 
 def test_manifest_imports_legacy_logs_once(
@@ -285,6 +510,19 @@ def test_manifest_put_repairs_an_incomplete_cost_tail(tmp_path: Path) -> None:
     )
 
 
+def test_manifest_put_bounds_large_incomplete_tail_repair(tmp_path: Path) -> None:
+    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
+    manifest.put("seed", 11)
+    with manifest.shard_path.open("ab") as handle:
+        handle.write(b"x" * (128 * 1024))
+
+    started = time.monotonic()
+    with pytest.raises(TimeoutError, match="bounded repair window"):
+        manifest.put("sample", 13)
+
+    assert time.monotonic() - started < 0.2
+
+
 def test_manifest_claim_recovers_after_incomplete_tail(tmp_path: Path) -> None:
     manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
     claim_path = manifest.path / "claims.jsonl"
@@ -314,7 +552,7 @@ def test_manifest_reads_do_not_wait_for_process_writer_lock(tmp_path: Path) -> N
     manifest = CostManifest(path, CostContext("v1"), rank=0)
     manifest.put("sample", 11)
 
-    with FileLock(path / ".costs.lock"):
+    with FileLock(manifest.shard_lock_path):
         assert manifest.lookup("sample") == 11
         manifest.refresh()
         assert len(manifest) == 1
@@ -335,7 +573,7 @@ def test_manifest_reader_waits_for_a_complete_cost_append(tmp_path: Path) -> Non
             {"sample_id": "sample", "cost": 17},
             separators=(",", ":"),
         ).encode("utf-8")
-        with FileLock(path / ".costs.lock"):
+        with FileLock(writer.shard_lock_path):
             with writer.shard_path.open("wb") as handle:
                 split = len(payload) // 2
                 handle.write(payload[:split])
@@ -391,7 +629,7 @@ def test_manifest_reader_waits_for_a_complete_claim_append(tmp_path: Path) -> No
             },
             separators=(",", ":"),
         ).encode("utf-8")
-        with FileLock(path / ".costs.lock"):
+        with FileLock(reader.claims_lock_path):
             with (path / "claims.jsonl").open("wb") as handle:
                 split = len(payload) // 2
                 handle.write(payload[:split])
@@ -529,6 +767,13 @@ def test_manifest_cost_source_compute_policy_does_not_wait_for_busy_claim(
 
     assert source.cost_for(0, 7) == 14
     assert time.monotonic() - started < 1.0
+    stats = source.fallback_stats
+    assert stats.count == 1
+    assert stats.active_claims == 1
+    assert stats.lock_contention == 0
+    assert stats.lost_claims == 0
+    assert stats.total_seconds >= 0.0
+    assert stats.average_seconds == stats.total_seconds
     manifest._release_claim(claim)
 
 
@@ -548,8 +793,164 @@ def test_manifest_cost_source_compute_policy_falls_back_on_lock_timeout(
         lambda _index: "sample",
         busy_policy="compute",
     )
-    with FileLock(path / ".costs.lock"):
+    with FileLock(manifest.shard_lock_path):
         assert source.cost_for(0, 8) == 9
+    stats = source.fallback_stats
+    assert stats.count == 1
+    assert stats.active_claims == 0
+    assert stats.lock_contention == 1
+    assert stats.lost_claims == 0
+
+
+def test_manifest_cost_source_compute_policy_does_not_wait_for_sqlite_writer(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "costs"
+    manifest = CostManifest(
+        path,
+        CostContext("v1"),
+        rank=0,
+        lock_wait_timeout=1.0,
+    )
+    source = ManifestCostSource(
+        manifest,
+        lambda row: int(row) + 1,
+        lambda _index: "sample",
+        busy_policy="compute",
+    )
+    blocker = sqlite3.connect(path / "costs.index.sqlite3")
+    blocker.execute("BEGIN EXCLUSIVE")
+    blocker.execute(
+        "UPDATE manifest_stats SET cost_count = cost_count WHERE singleton = 1"
+    )
+    started = time.monotonic()
+    try:
+        assert source.cost_for(0, 8) == 9
+    finally:
+        blocker.rollback()
+        blocker.close()
+
+    assert time.monotonic() - started < 0.2
+    assert source.fallback_stats.lock_contention == 1
+
+
+def test_manifest_cost_source_fallback_stats_classify_lost_claim(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "costs"
+    owner = CostManifest(path, CostContext("v1"), rank=0)
+    replacement = CostManifest(path, CostContext("v1"), rank=1)
+    replacement_claims: list[Any] = []
+    calls = 0
+
+    def cost_fn(row: object) -> int:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            # Let the first lease expire, then replace it before publication.
+            time.sleep(0.03)
+            claim = replacement._try_claim("sample", lease_seconds=1.0)
+            assert claim is not None
+            replacement_claims.append(claim)
+        return int(row) + 1
+
+    source = ManifestCostSource(
+        owner,
+        cost_fn,
+        lambda _index: "sample",
+        claim_timeout=0.01,
+        busy_policy="compute",
+    )
+
+    try:
+        assert source.cost_for(0, 7) == 8
+        assert calls == 2, "lost publication should trigger one direct retry"
+        stats = source.fallback_stats
+        assert stats.count == 1
+        assert stats.active_claims == 0
+        assert stats.lock_contention == 0
+        assert stats.lost_claims == 1
+    finally:
+        if replacement_claims:
+            replacement._release_claim(replacement_claims[0])
+
+
+def test_manifest_cost_source_fallback_log_is_rate_limited(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    path = tmp_path / "costs"
+    manifest = CostManifest(path, CostContext("v1"), rank=0)
+    claims: list[Any] = []
+    for index in range(33):
+        claim = manifest._try_claim(f"sample-{index}", lease_seconds=30.0)
+        assert claim is not None
+        claims.append(claim)
+
+    source = ManifestCostSource(
+        manifest,
+        lambda row: int(row),
+        lambda index: f"sample-{index}",
+        busy_policy="compute",
+    )
+    caplog.set_level(logging.INFO, logger=cost_module.__name__)
+    try:
+        assert [source.cost_for(index, index + 1) for index in range(33)] == list(
+            range(1, 34)
+        )
+        records = [
+            record
+            for record in caplog.records
+            if record.name == cost_module.__name__
+            and record.getMessage().startswith("cost.direct_fallback")
+        ]
+        assert len(records) == 2
+        assert "count=1" in records[0].getMessage()
+        assert "count=32" in records[1].getMessage()
+        assert "active_claims=1" in records[0].getMessage()
+        assert "active_claims=32" in records[1].getMessage()
+        assert source.fallback_stats.count == 33
+    finally:
+        for claim in claims:
+            manifest._release_claim(claim)
+
+
+def test_manifest_cost_source_fallback_stats_are_thread_safe(
+    tmp_path: Path,
+) -> None:
+    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
+    claims: list[Any] = []
+    count = 40
+    for index in range(count):
+        claim = manifest._try_claim(f"sample-{index}", lease_seconds=30.0)
+        assert claim is not None
+        claims.append(claim)
+
+    source = ManifestCostSource(
+        manifest,
+        lambda row: int(row),
+        lambda index: f"sample-{index}",
+        busy_policy="compute",
+    )
+    try:
+        with ThreadPoolExecutor(max_workers=8) as executor:
+            values = list(
+                executor.map(
+                    lambda index: source.cost_for(index, index + 1),
+                    range(count),
+                )
+            )
+        assert values == list(range(1, count + 1))
+        stats = source.fallback_stats
+        assert stats.count == count
+        # Nonblocking calls may observe either the active claim or a local/
+        # manifest lock held by a sibling thread. Every fallback must land in
+        # exactly one diagnosed category.
+        assert stats.active_claims + stats.lock_contention + stats.lost_claims == count
+        assert stats.lost_claims == 0
+        assert stats.total_seconds >= 0.0
+    finally:
+        for claim in claims:
+            manifest._release_claim(claim)
 
 
 def test_manifest_cost_source_rejects_unknown_busy_policy(tmp_path: Path) -> None:
@@ -589,7 +990,9 @@ def test_manifest_cost_source_try_returns_concurrent_publication(
 
     source = ManifestCostSource(manifest, unexpected, lambda _index: "sample")
 
-    def publish_then_decline(_sample_id: str, *, lease_seconds: float) -> None:
+    def publish_then_decline(
+        _sample_id: str, *, lease_seconds: float, **_kwargs: object
+    ) -> None:
         del lease_seconds
         publisher.put("sample", 13)
 
