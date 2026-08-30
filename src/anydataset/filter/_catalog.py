@@ -130,27 +130,83 @@ class _DecisionLineageIndex:
         # there is no new publication to validate.
         if self.entries is catalog.entries:
             return _DecisionLineageSync(len(self.entries), ())
-        if catalog.entries[: len(self.entries)] != self.entries:
-            raise ValueError("Decision lineage catalog prefix changed between reads.")
         previous_count = len(self.entries)
+        current_count = len(catalog.entries)
+        if current_count < previous_count:
+            raise ValueError("Decision lineage catalog prefix changed between reads.")
+
+        if allow_scan and catalog.entries[:previous_count] != self.entries:
+            raise ValueError("Decision lineage catalog prefix changed between reads.")
+
+        # Catalogs are atomically published append-only snapshots.  The v1
+        # format has no persisted prefix digest, so the bounded reader checks
+        # only immutable boundary entries and trusts the publisher for the
+        # interior historical prefix.  Explicit maintenance callers can still
+        # request the strict O(history) comparison.
+        if previous_count:
+            previous_last = self.entries[-1]
+            current_last = catalog.entries[previous_count - 1]
+            if current_last != previous_last:
+                raise ValueError(
+                    "Decision lineage catalog prefix changed between reads."
+                )
+            if catalog.entries[0] != self.entries[0]:
+                raise ValueError(
+                    "Decision lineage catalog prefix changed between reads."
+                )
+        if current_count == previous_count:
+            if allow_scan and catalog.entries != self.entries:
+                raise ValueError(
+                    "Decision lineage catalog prefix changed between reads."
+                )
+            # A fresh process may parse an equivalent immutable publication into
+            # a new tuple.  Keep it as the current snapshot without walking the
+            # historical prefix on the default path.
+            self.entries = catalog.entries
+            return _DecisionLineageSync(previous_count, ())
+
+        if (
+            previous_count
+            and catalog.entries[previous_count].start != self.entries[-1].stop
+        ):
+            raise ValueError(
+                "Decision lineage catalog prefix changed between reads."
+            )
+
+        if not allow_scan:
+            new_samples = 0
+            for entry_index in range(previous_count, current_count):
+                new_samples += catalog.entries[entry_index].sample_count
+                if new_samples > _MAX_DECISION_LINEAGE_SAMPLES:
+                    raise RuntimeError(
+                        "decision lineage refresh exceeded the bounded sample "
+                        "budget; pass allow_scan=True."
+                    )
+
         lineages = tuple(
             (
                 _read_decision_lineage(catalog, entry, allow_scan=True)
                 if allow_scan
                 else _read_decision_lineage(catalog, entry)
             )
-            for entry in catalog.entries[previous_count:]
+            for entry in (
+                catalog.entries[entry_index]
+                for entry_index in range(previous_count, current_count)
+            )
         )
-        seen = set(self.sample_ids)
+        # Validate only the new suffix.  Copying ``self.sample_ids`` on every
+        # append made a tiny publication O(total history); the existing set can
+        # be updated in place after the bounded duplicate check succeeds.
+        new_sample_ids: set[str] = set()
         for lineage_ids in lineages:
             for sample_id in lineage_ids:
-                if sample_id in seen:
+                if sample_id in self.sample_ids or sample_id in new_sample_ids:
                     raise ValueError(
                         f"duplicate decision sample_id {sample_id!r} "
                         "across catalog entries."
                     )
-                seen.add(sample_id)
-        self.sample_ids = seen
+                new_sample_ids.add(sample_id)
+        self.sample_ids.update(new_sample_ids)
         self.entries = catalog.entries
         return _DecisionLineageSync(previous_count, lineages)
 
@@ -1333,9 +1389,15 @@ def _sync_lineage_for_publish(
         warm_prefix = (
             lineage.path == catalog.path
             and (
-                catalog.entries == lineage.entries
-                if not allow_append
-                else catalog.entries[: len(lineage.entries)] == lineage.entries
+                _bounded_lineage_prefix_matches(catalog.entries, lineage.entries)
+                if allow_append
+                else (
+                    len(catalog.entries) == len(lineage.entries)
+                    and _bounded_lineage_prefix_matches(
+                        catalog.entries,
+                        lineage.entries,
+                    )
+                )
             )
         )
         if not warm_prefix:
@@ -1344,6 +1406,28 @@ def _sync_lineage_for_publish(
                 "lineage; pass allow_scan=True or use a warm producer."
             )
     lineage.sync(catalog, allow_scan=allow_scan)
+
+
+def _bounded_lineage_prefix_matches(
+    current: Sequence[_DecisionCatalogEntry],
+    previous: Sequence[_DecisionCatalogEntry],
+) -> bool:
+    """Check an append-only catalog prefix without copying its history.
+
+    v1 catalogs do not carry a hash chain.  Boundary checks are therefore the
+    strongest constant-time validation available here; full interior
+    validation remains the explicit ``allow_scan=True`` maintenance path.
+    """
+
+    previous_count = len(previous)
+    if len(current) < previous_count:
+        return False
+    if previous_count == 0:
+        return True
+    return (
+        current[0] == previous[0]
+        and current[previous_count - 1] == previous[previous_count - 1]
+    )
 
 
 def _decision_catalog_dict(catalog: _DecisionCatalog) -> dict[str, Any]:

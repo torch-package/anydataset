@@ -28,6 +28,7 @@ from ._catalog import (
     _DecisionLineageIndex,
     _MAX_DECISION_LINEAGE_SAMPLES,
     _backfill_decision_lineages,
+    _bounded_lineage_prefix_matches,
     _catalog_entry,
     _covered_samples,
     _decision_catalog,
@@ -509,7 +510,12 @@ class DecisionView:
             history_samples = _covered_samples(entries)
             lineage_warm = (
                 self._lineage.path == catalog.path
-                and self._lineage.entries == entries
+                and len(self._lineage.entries) <= len(entries)
+                and bool(self._lineage.entries)
+                and _bounded_lineage_prefix_matches(
+                    entries,
+                    self._lineage.entries,
+                )
             )
             if not allow_scan and history_samples > _MAX_LINEAGE_VALIDATION_SAMPLES:
                 if not lineage_warm:
