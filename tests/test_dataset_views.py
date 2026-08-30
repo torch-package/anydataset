@@ -769,6 +769,55 @@ def test_selection_view_allow_scan_enables_large_exact_operations() -> None:
     assert groups[0] == (0,)
 
 
+def test_selection_view_allow_scan_reaches_private_static_index_cache() -> None:
+    count = 5_000
+    universe = DatasetUniverse(
+        _Dataset(
+            tuple(range(count)),
+            tuple(f"sample-{index}" for index in range(count)),
+        )
+    )
+    # Keep the permission on the owning view only.  The view must not invoke
+    # StaticSelection.indices/__len__ with their default bounded policy.
+    selection = DecisionSet(
+        universe,
+        tuple(index % 2 == 0 for index in range(count)),
+    ).select(True)
+    view = SelectionView(universe, (selection,), allow_scan=True)
+
+    assert len(view) == (count + 1) // 2
+    assert view.indices == tuple(range(0, count, 2))
+    assert view.resolved_length() == (count + 1) // 2
+
+
+@pytest.mark.parametrize("operation", ("rebase", "project"))
+def test_selection_view_allow_scan_reaches_borrowed_lineage_length(
+    operation: str,
+) -> None:
+    count = 5_000
+    source = DatasetUniverse(
+        _Dataset(
+            tuple(range(count)),
+            tuple(f"sample-{index}" for index in range(count)),
+        )
+    )
+    target = DatasetUniverse(
+        _Dataset(
+            tuple(range(count)),
+            tuple(f"sample-{index}" for index in range(count)),
+        )
+    )
+    selection = DecisionSet(
+        source,
+        tuple(index % 2 == 0 for index in range(count)),
+    ).select(True)
+    view = SelectionView(source, (selection,), allow_scan=True)
+
+    projected = getattr(view, operation)(target)
+
+    assert len(projected) == (count + 1) // 2
+
+
 def test_large_index_selection_view_uses_materialized_indexes_without_scan() -> None:
     count = 100_000
     universe = DatasetUniverse(

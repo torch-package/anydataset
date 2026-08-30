@@ -1071,12 +1071,17 @@ class SelectionView(MapStyleABC):
             return len(self.universe)
         if len(self.selections) == 1:
             selection = self.selections[0]
-            if isinstance(selection, IncrementalSelection):
-                return _resolved_selection_length(selection)
             sample_count = len(self.universe)
+            scan_allowed = self._scan_allowed()
+            if isinstance(selection, IncrementalSelection):
+                return _resolved_selection_length(
+                    selection,
+                    allow_scan=scan_allowed,
+                    sample_count=sample_count,
+                )
             indexed = _materialized_selection_indices(
                 selection,
-                allow_scan=self._scan_allowed(),
+                allow_scan=scan_allowed,
                 sample_count=sample_count,
             )
             if indexed is not None:
@@ -1084,7 +1089,14 @@ class SelectionView(MapStyleABC):
             self._require_scan(
                 "SelectionView.__len__",
                 sample_count=sample_count,
+                allow_scan=scan_allowed,
             )
+            if scan_allowed:
+                # A borrowed/rebased selection may hide its private index
+                # state behind ``__len__``.  Collect membership once here so
+                # the owning view's explicit scan permission is not lost at
+                # that wrapper boundary (and avoid repeated scalar scans).
+                return len(_selected_indices(selection))
             return len(selection)
         indexed_intersection = _indexed_selection_intersection(
             self.selections,
@@ -2777,11 +2789,50 @@ def _materialized_selection_indices(
     to ``indices`` only for a small universe or an explicit scan opt-in.
     """
 
+    # ``SelectionView.rebase``/``project`` retain ownership through a
+    # transparent ``_BorrowedSelection`` wrapper.  Inspect the wrapped
+    # selection's private cache directly so an outer scan permission does not
+    # fall through to its default ``__len__`` guard (or repeat a membership
+    # scan).  Recurse for nested projections produced by chained rebases.
+    if isinstance(selection, _BorrowedSelection):
+        return _materialized_selection_indices(
+            selection.selection,
+            allow_scan=allow_scan,
+            sample_count=sample_count,
+        )
+
     state = _selection_storage(selection, "_index_state")
     if isinstance(state, _SelectionIndexState):
         state.ensure_current_process()
         with state.lock:
             if state.complete_waited:
+                return tuple(state.indices)
+
+        # These built-ins keep their index state private and expose ``indices``
+        # as a property.  Calling that property would lose an outer
+        # ``allow_scan=True`` and re-enter the default guard; fill the same
+        # state directly so explicit authorization reaches the cache.
+        if isinstance(
+            selection,
+            (StaticSelection, _LineageSelection, _PrefixProjectionSelection),
+        ):
+            if not allow_scan and (
+                sample_count is None or sample_count > _MAX_SELECTION_SCAN
+            ):
+                return None
+            try:
+                _cached_selected_length(
+                    selection,
+                    state,
+                    allow_scan=allow_scan,
+                    sample_count=sample_count,
+                )
+            except UnknownDecisionError:
+                # An unresolved member can still be dominated by a later
+                # selection in an intersection.  Preserve that short-circuit
+                # path instead of turning the index probe into a hard wait.
+                return None
+            with state.lock:
                 return tuple(state.indices)
 
     # A concrete index selection stores its validated tuple directly.  Reading
@@ -2880,6 +2931,14 @@ def _resolved_indexed_selection_intersection(
         return ()
     materialized: list[tuple[int, ...]] = []
     for selection in selections:
+        if isinstance(selection, _BorrowedSelection):
+            values = _resolved_selection_indices(
+                selection.selection,
+                allow_scan=allow_scan,
+                sample_count=sample_count,
+            )
+            materialized.append(values)
+            continue
         stored = _selection_storage(selection, "_indices")
         if isinstance(stored, tuple) and all(type(index) is int for index in stored):
             materialized.append(stored)
@@ -2944,6 +3003,12 @@ def _resolved_selection_length(
         raise TypeError("allow_scan must be a boolean.")
     if sample_count is None:
         sample_count = len(selection.universe)
+    if isinstance(selection, _BorrowedSelection):
+        return _resolved_selection_length(
+            selection.selection,
+            allow_scan=allow_scan,
+            sample_count=sample_count,
+        )
     method = getattr(selection, "resolved_length", None)
     if callable(method):
         return _validated_resolved_length(method(), selection.universe)
@@ -2970,7 +3035,13 @@ def _resolved_selection_length(
                 sample_count=sample_count,
                 allow_scan=allow_scan,
             )
-        return _cached_selected_length(selection, state, wait=False)
+        return _cached_selected_length(
+            selection,
+            state,
+            wait=False,
+            allow_scan=allow_scan,
+            sample_count=sample_count,
+        )
     _require_resolved_scan(
         "SelectionView.resolved_length",
         sample_count=sample_count,
@@ -2996,6 +3067,12 @@ def _resolved_selection_indices(
         raise TypeError("allow_scan must be a boolean.")
     if sample_count is None:
         sample_count = len(selection.universe)
+    if isinstance(selection, _BorrowedSelection):
+        return _resolved_selection_indices(
+            selection.selection,
+            allow_scan=allow_scan,
+            sample_count=sample_count,
+        )
     stored = _selection_storage(selection, "_indices")
     if isinstance(stored, tuple) and all(type(index) is int for index in stored):
         return stored
@@ -3054,7 +3131,17 @@ def _resolved_selection_indices(
         return tuple(selection.selected_index(position) for position in range(count))
     state = _selection_storage(selection, "_index_state")
     if isinstance(state, _SelectionIndexState):
-        _fill_cached_selection(selection, state, None, blocking=False)
+        _fill_cached_selection(
+            selection,
+            state,
+            None,
+            blocking=False,
+            max_covered=_selection_scan_stop(
+                sample_count,
+                len(cached_indexes),
+                allow_scan=allow_scan,
+            ),
+        )
         return tuple(state.indices)
     _require_resolved_scan(
         "SelectionView.resolved_indices",
