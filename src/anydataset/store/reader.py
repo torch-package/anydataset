@@ -287,6 +287,11 @@ class StoreDataset(MapStyleABC):
         with self._reader_lock_for_current_process():
             self._ensure_open()
             sample_count = planned_shuffle_length(len(self.samples))
+            # A zero-length planning prefix has no groups to produce.  Return
+            # before touching payload sidecars or manifest readers so callers
+            # can probe an empty rank without an otherwise unbounded scan.
+            if sample_count == 0:
+                return
             if not shuffle:
                 # Derive shard-local groups incrementally from the manifests.
                 # Reading the persisted sidecar here would parse a whole JSON

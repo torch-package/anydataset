@@ -8,6 +8,7 @@ import pytest
 
 import anydataset.store.payload.groups as groups_module
 from anydataset._io.files import stat_fingerprint
+from anydataset.dataset._shuffle import shuffle_prefix
 from anydataset.store.jsonio import write_json
 from anydataset.store.paths import (
     payload_groups_path,
@@ -194,3 +195,56 @@ def test_store_shuffle_selects_streaming_path_for_large_sidecar(
         (_VIEW,),
         prefix=None,
     )
+
+
+@pytest.mark.parametrize("shuffle", (False, True))
+def test_store_shuffle_zero_prefix_skips_payload_and_manifest_reads(
+    tmp_path: Path,
+    shuffle: bool,
+) -> None:
+    class _Samples:
+        def __len__(self) -> int:
+            return 10_000
+
+    class _Reader:
+        root = tmp_path
+        samples = _Samples()
+        views = (_VIEW,)
+
+        def _reader_lock_for_current_process(self):
+            return nullcontext()
+
+        def _ensure_open(self) -> None:
+            return None
+
+    # Any of these calls would either inspect the sidecar or start reading a
+    # manifest.  A zero planning prefix should finish before all of them.
+    forbidden = (
+        mock.patch.object(
+            reader_module,
+            "payload_groups_sidecar_is_large",
+            side_effect=AssertionError("zero prefix touched payload sidecar"),
+        ),
+        mock.patch.object(
+            reader_module,
+            "payload_groups",
+            side_effect=AssertionError("zero prefix loaded payload groups"),
+        ),
+        mock.patch.object(
+            reader_module,
+            "iter_sequential_payload_groups",
+            side_effect=AssertionError("zero prefix read manifests"),
+        ),
+    )
+    with shuffle_prefix(0):
+        with forbidden[0], forbidden[1], forbidden[2]:
+            iterator = StoreDataset._shuffle(
+                _Reader(),
+                shuffle=shuffle,
+                seed=0,
+                epoch=0,
+                num_replicas=1,
+                rank=0,
+            )
+            with pytest.raises(StopIteration):
+                next(iterator)
