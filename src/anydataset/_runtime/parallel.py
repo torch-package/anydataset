@@ -642,11 +642,12 @@ def iter_shard(
         # An IterableDataset may expose ``__len__`` for an estimate or an
         # expensive source cardinality probe.  Runtime sharding must not invoke
         # that probe before the first native shard is yielded.
-        sample_count = (
-            None
-            if isinstance(dataset, IterableDataset)
-            else len(dataset) if can_select_indexes(dataset) else None
+        defer_sample_count = not isinstance(dataset, IterableDataset) and can_select_indexes(
+            dataset
         )
+        sample_count = None
+        if not defer_sample_count and not isinstance(dataset, IterableDataset):
+            sample_count = len(dataset) if can_select_indexes(dataset) else None
         method = cast(Callable[..., Any], iter_shard)
         if allow_scan_fallback is None and isinstance(dataset, IterableDataset):
             # A multi-worker iterable must prove source-native sharding before
@@ -661,13 +662,26 @@ def iter_shard(
             # Map-style implementations may use the historical two-argument
             # method; iterable defaults were resolved above.
             rows = method(num_shards, shard_id)
-        yield from validated_shard_rows(
-            rows,
-            num_shards=num_shards,
-            shard_id=shard_id,
-            sample_count=sample_count,
-            label="dataset iter_shard()",
-        )
+        if defer_sample_count:
+            # A map-style ``__len__`` may itself enumerate a remote catalog.
+            # Let the native shard publish its first row before probing that
+            # optional cardinality, then validate the final boundary after the
+            # native iterator is exhausted.
+            yield from _validated_deferred_map_shard_rows(
+                rows,
+                dataset=dataset,
+                num_shards=num_shards,
+                shard_id=shard_id,
+                label="dataset iter_shard()",
+            )
+        else:
+            yield from validated_shard_rows(
+                rows,
+                num_shards=num_shards,
+                shard_id=shard_id,
+                sample_count=sample_count,
+                label="dataset iter_shard()",
+            )
         return
 
     if hasattr(dataset, "__len__") and hasattr(dataset, "__getitem__"):
@@ -675,6 +689,57 @@ def iter_shard(
         return
 
     raise TypeError("dataset must provide iter_shard() or be map-style.")
+
+
+def _validated_deferred_map_shard_rows(
+    rows: Any,
+    *,
+    dataset: Any,
+    num_shards: int,
+    shard_id: int,
+    label: str,
+) -> Iterator[tuple[int, Any]]:
+    """Validate a native map shard while deferring its length probe.
+
+    Native map sharding can be useful for datasets whose cardinality is costly
+    to discover.  The index stream already proves density while it is yielded;
+    only the final tail check needs the dataset length, so perform that check
+    after the first row has been made visible to the caller.
+    """
+
+    validate_shard(num_shards, shard_id)
+    try:
+        iterator = iter(rows)
+    except TypeError as exc:
+        raise TypeError(f"{label} must return an iterable.") from exc
+    expected = shard_id
+    last_index: int | None = None
+    for entry in iterator:
+        if not isinstance(entry, tuple) or len(entry) != 2:
+            raise TypeError(f"{label} must yield (sample_index, value) tuples.")
+        sample_index, value = entry
+        if isinstance(sample_index, bool) or not isinstance(sample_index, int):
+            raise TypeError(f"{label} sample indexes must be integers.")
+        if sample_index != expected:
+            raise ValueError(
+                f"{label} must yield dense global sample indexes: "
+                f"expected {expected}, got {sample_index}."
+            )
+        yield sample_index, value
+        last_index = sample_index
+        expected += num_shards
+
+    sample_count = len(dataset)
+    if last_index is not None and last_index >= sample_count:
+        raise ValueError(
+            f"{label} must stop before sample index {sample_count}; "
+            f"got extra index {last_index}."
+        )
+    if expected < sample_count:
+        raise ValueError(
+            f"{label} must cover global shard indexes below {sample_count}; "
+            f"stopped before index {expected}."
+        )
 
 
 def _strict_iter_shard(

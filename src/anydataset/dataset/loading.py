@@ -19,6 +19,7 @@ from .batching import (
     LengthBucketOrder,
 )
 from .cost import CostSource
+from ._guards import require_prepared
 
 if TYPE_CHECKING:
     from torch.utils.data import DataLoader, Sampler
@@ -249,6 +250,14 @@ class LoadingPlan:
             )
         if self.preset == "locality_aware" and self.cost_source is None:
             raise ValueError("locality_aware loading preset requires explicit costs.")
+        # ``_DataLoader`` constructs its batch sampler synchronously.  The
+        # sampler needs the dataset length to validate costs, and asking a cold
+        # ``AnyDataset`` for that length would implicitly run source.prepare()
+        # (which may download or convert the complete dataset).  Keep source
+        # preparation explicit at this public loader boundary; the guard walks
+        # known wrappers through private storage and therefore cannot trigger a
+        # prepare as a side effect.
+        require_prepared(self.dataset, "LoadingPlan.build")
         from .batching import _DataLoader
 
         return _DataLoader(

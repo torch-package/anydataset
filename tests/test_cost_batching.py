@@ -43,6 +43,18 @@ def _dataset(rows, *, parse_fn=lambda row: row):
     return dataset
 
 
+class _ColdDataset(AnyDataset):
+    def __init__(self) -> None:
+        super().__init__(Spec(source=Source.HF, path="example/cold-loading"))
+        self.prepare_calls = 0
+
+    def prepare(self) -> list[int]:
+        if self._dataset is None:
+            self.prepare_calls += 1
+            self._dataset = [1]
+        return self._dataset
+
+
 def test_loading_plan_is_public() -> None:
     assert anydataset.dataset.LoadingPlan is LoadingPlan
     assert anydataset.dataset.CostBatching is CostBatching
@@ -51,6 +63,24 @@ def test_loading_plan_is_public() -> None:
     assert parameters["locality_window"].default is None
     assert parameters["max_batch_samples"].default is None
     assert parameters["length_bucket"].default is None
+
+
+def test_loading_build_rejects_cold_dataset_without_preparing() -> None:
+    dataset = _ColdDataset()
+
+    with pytest.raises(RuntimeError, match=r"prepare\(\) first"):
+        dataset.loading().batching(batch_size=1).build()
+
+    assert dataset.prepare_calls == 0
+
+    dataset.prepare()
+    loader = (
+        dataset.loading()
+        .batching(batch_size=1)
+        .runtime(collate_fn=list)
+        .build()
+    )
+    assert list(loader) == [[1]]
 
 
 def test_loading_builds_sequential_dataloader() -> None:
