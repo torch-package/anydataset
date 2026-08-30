@@ -559,7 +559,12 @@ class StaticSelection:
             "StaticSelection.selected_index",
             allow_scan=scan_allowed,
         )
-        return _cached_selected_index(self, self._index_state, position)
+        return _cached_selected_index(
+            self,
+            self._index_state,
+            position,
+            allow_scan=scan_allowed,
+        )
 
     @property
     def indices(self) -> tuple[int, ...]:
@@ -568,7 +573,11 @@ class StaticSelection:
             "StaticSelection.indices",
             allow_scan=self._scan_allowed(),
         )
-        _cached_selected_length(self, self._index_state)
+        _cached_selected_length(
+            self,
+            self._index_state,
+            allow_scan=self._scan_allowed(),
+        )
         return tuple(self._index_state.indices)
 
     def __len__(self) -> int:
@@ -577,7 +586,11 @@ class StaticSelection:
             "StaticSelection.__len__",
             allow_scan=self._scan_allowed(),
         )
-        return _cached_selected_length(self, self._index_state)
+        return _cached_selected_length(
+            self,
+            self._index_state,
+            allow_scan=self._scan_allowed(),
+        )
 
     def rebase(
         self,
@@ -621,8 +634,13 @@ class _LineageSelection:
         position = _position(universe_index, len(self.universe))
         return self.source.contains(self.source_indices[position])
 
-    def selected_index(self, position: int) -> int:
-        return _cached_selected_index(self, self._index_state, position)
+    def selected_index(self, position: int, *, allow_scan: bool = False) -> int:
+        return _cached_selected_index(
+            self,
+            self._index_state,
+            position,
+            allow_scan=allow_scan,
+        )
 
     def __len__(self) -> int:
         return _cached_selected_length(self, self._index_state)
@@ -691,8 +709,13 @@ class _PrefixProjectionSelection:
         position = _position(universe_index, len(self.universe))
         return self.source.contains(position)
 
-    def selected_index(self, position: int) -> int:
-        universe_index = _cached_selected_index(self, self._index_state, position)
+    def selected_index(self, position: int, *, allow_scan: bool = False) -> int:
+        universe_index = _cached_selected_index(
+            self,
+            self._index_state,
+            position,
+            allow_scan=allow_scan,
+        )
         if self.validate:
             source_id = self.source.universe.sample_id(universe_index)
             target_id = self.universe.sample_id(universe_index)
@@ -870,26 +893,79 @@ class SelectionView(MapStyleABC):
             if callable(wait):
                 wait()
 
-    def selected_index(self, position: int) -> int:
-        self._require_ready()
+    def selected_index(
+        self,
+        position: int,
+        *,
+        allow_scan: bool | None = None,
+    ) -> int:
+        scan_allowed = self._scan_allowed(allow_scan)
+        self._require_ready(allow_scan=scan_allowed)
+        sample_count = len(self.universe)
         if not self.selections:
-            return _position(position, len(self.universe))
+            return _position(position, sample_count)
         if len(self.selections) == 1:
-            return self.selections[0].selected_index(position)
+            return _selection_scalar_index(
+                self.selections[0],
+                position,
+                allow_scan=scan_allowed,
+                sample_count=sample_count,
+                state=self._index_state,
+            )
+
         logical = operator.index(position)
+        indexed = _indexed_selection_intersection(
+            self.selections,
+            allow_scan=scan_allowed,
+            sample_count=sample_count,
+        )
+        if indexed is not None:
+            return indexed[_position(logical, len(indexed))]
         if logical < 0:
-            logical += len(self)
-        if logical < 0:
-            raise IndexError("selection index out of range")
-        self._fill_index(logical + 1)
-        if logical >= len(self._index_state.indices):
+            with self._index_state.lock:
+                complete_waited = self._index_state.complete_waited
+                cached_length = len(self._index_state.indices)
+            if complete_waited:
+                logical += cached_length
+            else:
+                if not scan_allowed and sample_count > _MAX_SELECTION_SCAN:
+                    raise RuntimeError(
+                        "SelectionView.selected_index with a negative position "
+                        f"would synchronously scan {sample_count} samples; pass "
+                        "allow_scan=True for an explicit full scan."
+                    )
+                self._fill_index(None, max_covered=sample_count)
+                logical += len(self._index_state.indices)
+        else:
+            with self._index_state.lock:
+                covered = self._index_state.covered
+            scan_stop = _selection_scan_stop(
+                sample_count,
+                covered,
+                allow_scan=scan_allowed,
+            )
+            self._fill_index(logical + 1, max_covered=scan_stop)
+            if logical >= len(self._index_state.indices):
+                if scan_stop < sample_count:
+                    raise RuntimeError(
+                        "SelectionView.selected_index would synchronously scan "
+                        f"more than {_MAX_SELECTION_SCAN} samples; pass "
+                        "allow_scan=True for an explicit full scan."
+                    )
+                raise IndexError("selection index out of range")
+        if logical < 0 or logical >= len(self._index_state.indices):
             raise IndexError("selection index out of range")
         return self._index_state.indices[logical]
 
-    def universe_index(self, logical_index: int) -> int:
+    def universe_index(
+        self,
+        logical_index: int,
+        *,
+        allow_scan: bool | None = None,
+    ) -> int:
         """Map a returned logical position to the complete universe."""
 
-        return self.selected_index(logical_index)
+        return self.selected_index(logical_index, allow_scan=allow_scan)
 
     @property
     def indices(self) -> tuple[int, ...]:
@@ -1191,11 +1267,16 @@ class SelectionView(MapStyleABC):
         selected_count: int | None,
         *,
         blocking: bool = True,
+        max_covered: int | None = None,
     ) -> None:
         state = self._index_state
         with state.lock:
             sample_count = len(self.universe)
-            while state.covered < sample_count and (
+            coverage_limit = sample_count if max_covered is None else min(
+                sample_count,
+                max_covered,
+            )
+            while state.covered < coverage_limit and (
                 selected_count is None or len(state.indices) < selected_count
             ):
                 position = state.covered
@@ -1691,29 +1772,164 @@ class _LiveSelectionView(LiveMapStyleABC):
                 raise TimeoutError("Live selection did not seal within timeout.")
             time.sleep(self._poll_interval)
 
-    def selected_index(self, position: int) -> int:
-        self._ensure_open()
-        logical = operator.index(position)
-        if logical < 0:
-            self._refresh(limit=self._visible_count())
-            logical += self._visible_count()
-        if logical < 0:
-            raise IndexError("live selection index out of range")
-        if logical >= self._visible_count():
-            self._refresh(limit=logical + 1)
-        if logical >= self._visible_count():
-            self._wait_for(logical + 1)
-        if logical >= self._visible_count():
-            raise IndexError("live selection index out of range")
-        if not self.selections:
-            return logical
-        direct = self._direct_selection()
-        if direct is not None:
-            return direct.selected_index(logical)
-        return self._indices[logical]
+    def selected_index(
+        self,
+        position: int,
+        *,
+        allow_scan: bool = False,
+    ) -> int:
+        """Resolve one live ordinal without an implicit unbounded wait.
 
-    def universe_index(self, logical_index: int) -> int:
-        return self.selected_index(logical_index)
+        A live view over opaque selections can only discover its next selected
+        ordinal by probing the unresolved universe prefix.  Keep that
+        foreground probe bounded for large universes; callers that own the
+        eventual wait/scan can opt in explicitly with ``allow_scan=True``.
+        Direct incremental selections retain their existing append-only
+        waiting contract because they expose a resolved-length index.
+        """
+
+        self._ensure_open()
+        if type(allow_scan) is not bool:
+            raise TypeError("allow_scan must be a boolean.")
+        logical = operator.index(position)
+        direct = self._direct_selection()
+
+        # An unfiltered live universe has no membership work to perform.  Keep
+        # its historical refresh/negative-index behavior unchanged.
+        if not self.selections:
+            if logical < 0:
+                self._refresh(limit=self._visible_count())
+                logical += self._visible_count()
+            if logical < 0:
+                raise IndexError("live selection index out of range")
+            if logical >= self._visible_count():
+                self._refresh(limit=logical + 1)
+            if logical >= self._visible_count():
+                self._wait_for(logical + 1)
+            if logical >= self._visible_count():
+                raise IndexError("live selection index out of range")
+            return logical
+
+        # A single IncrementalSelection already owns an append-only resolved
+        # index.  Preserve its exact delegation (including custom counters),
+        # while forwarding the explicit scan permission to the projected
+        # implementation that can otherwise perform a full lineage refresh.
+        if direct is not None:
+            if logical < 0:
+                self._refresh(limit=self._visible_count())
+                logical += self._visible_count()
+            if logical < 0:
+                raise IndexError("live selection index out of range")
+            if logical >= self._visible_count():
+                self._refresh(limit=logical + 1)
+            if logical >= self._visible_count():
+                self._wait_for(logical + 1)
+            if logical >= self._visible_count():
+                raise IndexError("live selection index out of range")
+            if isinstance(direct, _AppendOnlyProjectedSelection):
+                return direct.selected_index(logical, allow_scan=allow_scan)
+            return direct.selected_index(logical)
+
+        # Opaque intersections are different: ``_wait_for`` can block until a
+        # stream seals, and each ``contains`` probe may be a substantial CPU or
+        # I/O operation.  Reuse any visible prefix first, then extend coverage
+        # by at most one bounded budget on a large default path.
+        with self._lock:
+            covered = self._covered
+            visible = len(self._indices)
+            sealed = self._sealed
+
+        # A cache hit should remain allocation/length-refresh free.  In
+        # particular, ``DatasetUniverse.__len__`` may refresh a growing
+        # physical source, so defer that probe until a guard decision is
+        # actually needed.
+        if logical >= 0 and logical < visible:
+            return self._indices[logical]
+
+        sample_count = len(self.universe)
+
+        if logical < 0:
+            # The exact cardinality is available only after the current
+            # universe prefix is complete.  Do not infer it from a partial
+            # append-only prefix, since that would make ``-1`` unstable.
+            if not allow_scan and sample_count > _MAX_SELECTION_SCAN:
+                if not sealed and covered < sample_count:
+                    raise RuntimeError(
+                        "Live selection.selected_index with a negative position "
+                        f"would synchronously scan {sample_count} samples; pass "
+                        "allow_scan=True for an explicit full scan."
+                    )
+            if allow_scan or sample_count <= _MAX_SELECTION_SCAN:
+                self._refresh(limit=self._visible_count())
+                with self._lock:
+                    visible = len(self._indices)
+                    covered = self._covered
+                    sealed = self._sealed
+            if not sealed and covered < sample_count:
+                # This can only occur for an inconsistent third-party sealed
+                # signal, but failing fast is preferable to returning a
+                # guessed negative position.
+                raise RuntimeError(
+                    "Live selection.selected_index could not resolve its "
+                    "negative position without waiting; pass allow_scan=True "
+                    "for an explicit full scan."
+                )
+            logical += visible
+            if logical < 0:
+                raise IndexError("live selection index out of range")
+            if logical >= visible:
+                raise IndexError("live selection index out of range")
+            return self._indices[logical]
+
+        if allow_scan or sample_count <= _MAX_SELECTION_SCAN:
+            # Preserve the historical exact/live wait behavior for explicitly
+            # authorized or bounded universes.
+            self._refresh(limit=logical + 1)
+            if logical >= self._visible_count():
+                self._wait_for(logical + 1)
+            if logical >= self._visible_count():
+                raise IndexError("live selection index out of range")
+            return self._indices[logical]
+
+        scan_stop = _selection_scan_stop(
+            sample_count,
+            covered,
+            allow_scan=False,
+        )
+        # ``_refresh`` may itself grow by its normal 1024-row chunk.  Passing
+        # this capped limit keeps that implementation detail within the
+        # per-call scan budget.
+        self._refresh(limit=min(sample_count, scan_stop, logical + 1))
+        with self._lock:
+            visible = len(self._indices)
+            covered = self._covered
+            sealed = self._sealed
+        if logical < visible:
+            return self._indices[logical]
+        if scan_stop < sample_count:
+            raise RuntimeError(
+                "Live selection.selected_index would synchronously scan more "
+                f"than {_MAX_SELECTION_SCAN} samples; pass allow_scan=True "
+                "for an explicit full scan."
+            )
+        if covered < sample_count and sealed:
+            raise UnknownDecisionError(covered)
+        if covered >= sample_count or sealed:
+            raise IndexError("live selection index out of range")
+        # The current universe is fully covered but remains appendable.  Do
+        # not wait for future rows on a default scalar lookup.
+        raise RuntimeError(
+            "Live selection.selected_index would wait for additional samples; "
+            "pass allow_scan=True for an explicit wait."
+        )
+
+    def universe_index(
+        self,
+        logical_index: int,
+        *,
+        allow_scan: bool = False,
+    ) -> int:
+        return self.selected_index(logical_index, allow_scan=allow_scan)
 
     @property
     def indices(self) -> tuple[int, ...]:
@@ -2061,28 +2277,90 @@ class _AppendOnlyProjectedSelection:
         if self._resolved < len(self.universe):
             raise UnknownDecisionError(self._resolved)
 
-    def selected_index(self, position: int) -> int:
+    def selected_index(
+        self,
+        position: int,
+        *,
+        allow_scan: bool = False,
+    ) -> int:
+        if type(allow_scan) is not bool:
+            raise TypeError("allow_scan must be a boolean.")
         logical = operator.index(position)
+        sample_count = len(self.universe)
+
+        # Small universes and explicit opt-in retain the historical exact/live
+        # behavior, including waiting for an append-only source to resolve.
+        if allow_scan or sample_count <= _MAX_SELECTION_SCAN:
+            if logical < 0:
+                logical += len(self)
+            if logical < 0:
+                raise IndexError("selection index out of range")
+            while True:
+                if logical < len(self._indices):
+                    return self._indices[logical]
+                self._refresh(
+                    limit=min(
+                        sample_count,
+                        max(self._validated + 1024, self._resolved + 1),
+                    )
+                )
+                if logical < len(self._indices):
+                    return self._indices[logical]
+                if self.sealed:
+                    if logical < len(self._indices):
+                        return self._indices[logical]
+                    if self._resolved < sample_count:
+                        raise UnknownDecisionError(self._resolved)
+                    raise IndexError("selection index out of range")
+                time.sleep(self._poll_interval)
+
+        # A negative ordinal needs the exact cardinality.  It is safe only when
+        # the append-only projection has already resolved its complete target.
         if logical < 0:
-            logical += len(self)
+            if self._validated >= sample_count and self._resolved >= sample_count:
+                logical += len(self._indices)
+            else:
+                raise RuntimeError(
+                    "Append-only projected selected_index with a negative "
+                    f"position would synchronously scan more than {_MAX_SELECTION_SCAN} "
+                    "samples; pass allow_scan=True for an explicit full scan."
+                )
         if logical < 0:
             raise IndexError("selection index out of range")
-        while True:
-            if logical < len(self._indices):
-                return self._indices[logical]
-            self._refresh(
-                limit=min(
-                    len(self.universe),
-                    max(self._validated + 1024, self._resolved + 1),
-                )
+        if logical < len(self._indices):
+            return self._indices[logical]
+
+        # Extend only one bounded prefix per foreground lookup.  Do not call
+        # ``sealed`` here: that property intentionally performs a complete
+        # refresh and would defeat this guard.
+        scan_stop = min(
+            sample_count,
+            max(self._validated, self._resolved) + _MAX_SELECTION_SCAN,
+        )
+        while logical >= len(self._indices):
+            next_limit = min(
+                scan_stop,
+                max(self._validated + 1024, self._resolved + 1),
             )
+            if next_limit <= max(self._validated, self._resolved):
+                break
+            self._refresh(limit=next_limit)
             if logical < len(self._indices):
                 return self._indices[logical]
-            if self.sealed:
-                if self._resolved < len(self.universe):
-                    raise UnknownDecisionError(self._resolved)
-                raise IndexError("selection index out of range")
-            time.sleep(self._poll_interval)
+            if max(self._validated, self._resolved) >= scan_stop:
+                break
+
+        if logical < len(self._indices):
+            return self._indices[logical]
+        if scan_stop < sample_count:
+            raise RuntimeError(
+                "Append-only projected selected_index would synchronously scan "
+                f"more than {_MAX_SELECTION_SCAN} samples; pass "
+                "allow_scan=True for an explicit full scan."
+            )
+        if self._resolved < sample_count:
+            raise UnknownDecisionError(self._resolved)
+        raise IndexError("selection index out of range")
 
     def __len__(self) -> int:
         self.wait_complete()
@@ -2134,22 +2412,191 @@ class _AppendOnlyProjectedSelection:
         self._lock = Lock()
 
 
+def _selection_scan_stop(
+    sample_count: int,
+    covered: int,
+    *,
+    allow_scan: bool,
+) -> int:
+    """Return the furthest universe row a scalar lookup may inspect."""
+
+    if type(sample_count) is not int or sample_count < 0:
+        raise ValueError("selection sample_count must be a non-negative integer.")
+    if type(covered) is not int or covered < 0:
+        raise ValueError("selection coverage must be a non-negative integer.")
+    if type(allow_scan) is not bool:
+        raise TypeError("allow_scan must be a boolean.")
+    if allow_scan or sample_count <= _MAX_SELECTION_SCAN:
+        return sample_count
+    # Coverage is append-only for all cached selection implementations.  A
+    # scalar lookup may therefore extend the existing prefix by one bounded
+    # budget without repeating work already paid for by an earlier lookup.
+    return min(sample_count, covered + _MAX_SELECTION_SCAN)
+
+
+def _decision_index_backed(selection: Selection) -> bool:
+    """Whether a selection exposes the private logarithmic decision index."""
+
+    index = _selection_storage(selection, "_index")
+    if index is None:
+        return False
+    # Avoid importing the optional filter module from this core module.  The
+    # three built-in decision selections share these two helpers; arbitrary
+    # duck-typed selections are intentionally handled through the bounded
+    # membership fallback below.
+    return callable(getattr(index, "selected_index", None)) and callable(
+        getattr(index, "selected_index_before", None)
+    )
+
+
+def _selection_scalar_index(
+    selection: Selection,
+    position: int,
+    *,
+    allow_scan: bool,
+    sample_count: int,
+    state: _SelectionIndexState | None = None,
+) -> int:
+    """Resolve one selected ordinal without an implicit unbounded scan.
+
+    Selection is deliberately a small duck-typed protocol, so an arbitrary
+    implementation's ``selected_index`` method cannot be assumed to be
+    indexed.  Known built-ins use their own indexed/cached paths; unknown
+    implementations fall back to the shared membership cache, whose default
+    foreground coverage is bounded by ``_MAX_SELECTION_SCAN``.
+    """
+
+    if type(allow_scan) is not bool:
+        raise TypeError("allow_scan must be a boolean.")
+    if type(sample_count) is not int or sample_count < 0:
+        raise ValueError("selection sample_count must be a non-negative integer.")
+
+    # Borrowed wrappers are transparent.  Unwrapping here also lets an outer
+    # SelectionView's explicit ``allow_scan`` reach the built-in cached path.
+    if isinstance(selection, _BorrowedSelection):
+        return _selection_scalar_index(
+            selection.selection,
+            position,
+            allow_scan=allow_scan,
+            sample_count=sample_count,
+            state=state,
+        )
+
+    if isinstance(selection, SelectionView):
+        return selection.selected_index(position, allow_scan=allow_scan)
+
+    if isinstance(selection, _LiveSelectionView):
+        # Live views own their append-only waiting contract.  Forward the
+        # caller's explicit scan permission so opaque live intersections do
+        # not silently fall back to an unbounded wait.
+        return selection.selected_index(position, allow_scan=allow_scan)
+
+    if isinstance(selection, _AppendOnlyProjectedSelection):
+        return selection.selected_index(position, allow_scan=allow_scan)
+
+    if isinstance(selection, (StaticSelection, _LineageSelection, _PrefixProjectionSelection)):
+        # Call the concrete method so prefix projections retain their
+        # per-access lineage validation after the cached lookup.
+        return selection.selected_index(position, allow_scan=allow_scan)
+
+    # A concrete immutable index is safe even on a very large universe.  Read
+    # it through the guarded helper so a legacy property cannot be evaluated
+    # on an unbounded foreground path.
+    indexed = _materialized_selection_indices(
+        selection,
+        allow_scan=allow_scan,
+        sample_count=sample_count,
+    )
+    if indexed is not None:
+        return indexed[_position(position, len(indexed))]
+
+    if _decision_index_backed(selection):
+        # Decision selections validate any required lineage before delegating
+        # to their logarithmic segment index.  No universe membership scan is
+        # introduced here.
+        return selection.selected_index(position)
+
+    # Unknown implementations are resolved through contains() under the shared
+    # cache instead of trusting an opaque selected_index method.  Explicit
+    # opt-in simply removes the coverage limit, preserving complete behavior
+    # while still avoiding recursive/custom implementations that delegate back
+    # to SelectionView.
+    cached_state = _SelectionIndexState() if state is None else state
+    return _cached_selected_index(
+        selection,
+        cached_state,
+        position,
+        allow_scan=allow_scan,
+        sample_count=sample_count,
+    )
+
+
 def _cached_selected_index(
     selection: Selection,
     state: _SelectionIndexState,
     position: int,
+    *,
+    allow_scan: bool = False,
+    sample_count: int | None = None,
 ) -> int:
+    if type(allow_scan) is not bool:
+        raise TypeError("allow_scan must be a boolean.")
+    if sample_count is None:
+        sample_count = len(selection.universe)
     logical = operator.index(position)
+    state.ensure_current_process()
+    with state.lock:
+        cached_length = len(state.indices)
+        cached_covered = state.covered
+        complete_waited = state.complete_waited
     if logical < 0:
-        logical += _cached_selected_length(selection, state)
+        if complete_waited:
+            logical += cached_length
+        else:
+            if not allow_scan and sample_count > _MAX_SELECTION_SCAN:
+                raise RuntimeError(
+                    "Selection.selected_index with a negative position would "
+                    f"synchronously scan {sample_count} samples; pass "
+                    "allow_scan=True for an explicit full scan."
+                )
+            logical += _cached_selected_length(
+                selection,
+                state,
+                allow_scan=allow_scan,
+                sample_count=sample_count,
+            )
     if logical < 0:
         raise IndexError("selection index out of range")
-    state.ensure_current_process()
     with state.lock:
         if logical < len(state.indices):
             return state.indices[logical]
-    _fill_cached_selection(selection, state, logical + 1)
+        covered = state.covered
+    scan_stop = _selection_scan_stop(
+        sample_count,
+        max(cached_covered, covered),
+        allow_scan=allow_scan,
+    )
+    # If every row in the bounded prefix were selected, an ordinal at or past
+    # the prefix boundary cannot be resolved without crossing the scan budget.
+    if logical >= scan_stop and scan_stop < sample_count:
+        raise RuntimeError(
+            "Selection.selected_index would synchronously scan more than "
+            f"{_MAX_SELECTION_SCAN} samples; pass allow_scan=True for an "
+            "explicit full scan."
+        )
+    _fill_cached_selection(
+        selection,
+        state,
+        logical + 1,
+        max_covered=scan_stop,
+    )
     if logical >= len(state.indices):
+        if scan_stop < sample_count:
+            raise RuntimeError(
+                "Selection.selected_index would synchronously scan more than "
+                f"{_MAX_SELECTION_SCAN} samples; pass allow_scan=True for an "
+                "explicit full scan."
+            )
         raise IndexError("selection index out of range")
     return state.indices[logical]
 
@@ -2159,14 +2606,52 @@ def _cached_selected_length(
     state: _SelectionIndexState,
     *,
     wait: bool = True,
+    allow_scan: bool = False,
+    sample_count: int | None = None,
 ) -> int:
+    if type(allow_scan) is not bool:
+        raise TypeError("allow_scan must be a boolean.")
+    if sample_count is None:
+        sample_count = len(selection.universe)
     state.ensure_current_process()
+    with state.lock:
+        complete_waited = state.complete_waited
+        cached_length = len(state.indices)
+        cached_covered = state.covered
+    if (
+        wait
+        and not complete_waited
+        and not allow_scan
+        and sample_count > _MAX_SELECTION_SCAN
+    ):
+        raise RuntimeError(
+            "Selection.__len__ would synchronously scan "
+            f"{sample_count} samples; pass allow_scan=True for an explicit "
+            "full scan."
+        )
     with state.lock:
         if wait and not state.complete_waited:
             _wait_complete(selection)
             state.complete_waited = True
-    _fill_cached_selection(selection, state, None, blocking=wait)
-    return len(state.indices)
+    scan_stop = _selection_scan_stop(
+        sample_count,
+        cached_covered,
+        allow_scan=allow_scan,
+    )
+    _fill_cached_selection(
+        selection,
+        state,
+        None,
+        blocking=wait,
+        max_covered=scan_stop,
+    )
+    if wait and scan_stop < sample_count:
+        raise RuntimeError(
+            "Selection.__len__ would synchronously scan more than "
+            f"{_MAX_SELECTION_SCAN} samples; pass allow_scan=True for an "
+            "explicit full scan."
+        )
+    return len(state.indices) if wait else max(cached_length, len(state.indices))
 
 
 def _fill_cached_selection(
@@ -2175,11 +2660,16 @@ def _fill_cached_selection(
     selected_count: int | None,
     *,
     blocking: bool = True,
+    max_covered: int | None = None,
 ) -> None:
     state.ensure_current_process()
     with state.lock:
         sample_count = len(selection.universe)
-        while state.covered < sample_count and (
+        coverage_limit = sample_count if max_covered is None else min(
+            sample_count,
+            max_covered,
+        )
+        while state.covered < coverage_limit and (
             selected_count is None or len(state.indices) < selected_count
         ):
             position = state.covered

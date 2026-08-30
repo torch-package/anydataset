@@ -539,6 +539,122 @@ def test_large_selection_view_rejects_implicit_full_scans() -> None:
     assert selection.contains_calls == 0
 
 
+def test_large_scalar_selection_lookup_rejects_tail_scan() -> None:
+    count = 10_000
+    universe = DatasetUniverse(
+        _Dataset(
+            tuple(range(count)),
+            tuple(f"sample-{index}" for index in range(count)),
+        )
+    )
+    selection = _ScanningSelection(
+        universe,
+        (False,) * (count - 1) + (True,),
+    )
+    view = SelectionView(universe, (selection,))
+
+    with pytest.raises(RuntimeError, match="allow_scan=True"):
+        view.selected_index(0)
+
+    assert selection.contains_calls == 4096
+
+
+def test_large_scalar_selection_lookup_allows_explicit_scan() -> None:
+    count = 10_000
+    universe = DatasetUniverse(
+        _Dataset(
+            tuple(range(count)),
+            tuple(f"sample-{index}" for index in range(count)),
+        )
+    )
+    selection = _ScanningSelection(
+        universe,
+        (False,) * (count - 1) + (True,),
+    )
+    view = SelectionView(universe, (selection,))
+
+    assert view.selected_index(0, allow_scan=True) == count - 1
+    assert selection.contains_calls == count
+
+
+def test_scalar_selection_cache_hit_skips_large_scan_guard() -> None:
+    count = 10_000
+    universe = DatasetUniverse(
+        _Dataset(
+            tuple(range(count)),
+            tuple(f"sample-{index}" for index in range(count)),
+        )
+    )
+    selection = DecisionSet(
+        universe,
+        (False,) * (count - 1) + (True,),
+    ).select(True)
+    view = SelectionView(universe, (selection,))
+
+    assert view.selected_index(0, allow_scan=True) == count - 1
+    assert view.selected_index(0) == count - 1
+
+
+def test_large_multi_selection_scalar_lookup_is_bounded() -> None:
+    count = 10_000
+    universe = DatasetUniverse(
+        _Dataset(
+            tuple(range(count)),
+            tuple(f"sample-{index}" for index in range(count)),
+        )
+    )
+    first = _ScanningSelection(
+        universe,
+        (False,) * (count - 1) + (True,),
+    )
+    second = _ScanningSelection(universe, tuple(True for _ in range(count)))
+    view = SelectionView(universe, (first, second))
+
+    with pytest.raises(RuntimeError, match="allow_scan=True"):
+        view.selected_index(0)
+
+    assert first.contains_calls == 4096
+    assert second.contains_calls <= 4096
+
+    assert view.selected_index(0, allow_scan=True) == count - 1
+
+
+def test_large_multi_selection_negative_cache_hit_is_exact() -> None:
+    count = 10_000
+    universe = DatasetUniverse(
+        _Dataset(
+            tuple(range(count)),
+            tuple(f"sample-{index}" for index in range(count)),
+        )
+    )
+    first = IndexSelection(universe, (count - 2, count - 1))
+    second = IndexSelection(universe, (count - 1,))
+    view = SelectionView(universe, (first, second))
+
+    assert view.selected_index(-1) == count - 1
+
+
+def test_append_only_projected_scalar_lookup_is_bounded() -> None:
+    count = 10_000
+    ids = tuple(f"sample-{index}" for index in range(count))
+    source = DatasetUniverse(_Dataset(tuple(range(count)), ids))
+    target = DatasetUniverse(_Dataset(tuple(range(count)), ids))
+    selection = DecisionSet(
+        source,
+        (False,) * (count - 1) + (True,),
+    ).select(True)
+    projected = _AppendOnlyProjectedSelection(
+        selection,
+        target,
+        poll_interval=0.001,
+    )
+
+    with pytest.raises(RuntimeError, match="allow_scan=True"):
+        projected.selected_index(0)
+
+    assert projected.selected_index(0, allow_scan=True) == count - 1
+
+
 def test_large_intersection_rejects_implicit_full_scans() -> None:
     count = 4097
     universe = DatasetUniverse(
@@ -874,6 +990,39 @@ def test_live_selection_reuses_cached_prefix_for_scalar_and_batch_reads() -> Non
 
     assert live.selected_index(-1) == 3
     assert dataset.length_calls > after_open
+
+
+def test_large_live_opaque_scalar_lookup_is_bounded() -> None:
+    count = 10_000
+    universe = DatasetUniverse(
+        _Dataset(
+            tuple(range(count)),
+            tuple(f"sample-{index}" for index in range(count)),
+        )
+    )
+    selected = _ScanningSelection(
+        universe,
+        (False,) * (count - 1) + (True,),
+    )
+    live = _LiveSelectionView(
+        universe,
+        (selected,),
+        resources=(universe, selected),
+        poll_interval=0.0001,
+    )
+    initial_calls = selected.contains_calls
+
+    with pytest.raises(RuntimeError, match="allow_scan=True"):
+        live.selected_index(0)
+
+    # Opening a live reader publishes a small prefix.  A scalar lookup may
+    # extend that prefix by one bounded budget, but must not wait for sealing.
+    assert selected.contains_calls - initial_calls <= 4096
+    assert selected.contains_calls < count
+
+    with pytest.warns(RuntimeWarning, match="waiting"):
+        assert live.selected_index(0, allow_scan=True) == count - 1
+    assert selected.contains_calls == count
 
 
 def test_live_selection_preserves_source_shuffle_and_fixed_prefix() -> None:
