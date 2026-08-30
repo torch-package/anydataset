@@ -646,6 +646,31 @@ def test_loader_workers_cover_every_sample(
     assert sum(status.counts.values()) == 10
 
 
+def test_collect_shard_defers_explicit_iterable_factory(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fail_factory():
+        raise AssertionError("explicit iterable source opened before loader use")
+
+    monkeypatch.setattr(filter_runtime, "_filter_loader", lambda *args, **kwargs: ())
+
+    chunks = filter_runtime.collect_shard(
+        fail_factory,
+        _mod_three,
+        False,
+        1,
+        worker_id=0,
+        batch_size=1,
+        num_workers=0,
+        prefetch_factor=None,
+        runtime=Runtime(process_start_method="spawn"),
+        sample_count=None,
+        use_map_style_loader=False,
+    )
+
+    assert tuple(chunks) == ()
+
+
 def test_parallel_devices_cover_tail_samples(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

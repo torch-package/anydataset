@@ -677,7 +677,12 @@ def collect_shard(
             ),
         )
     dataset = None
-    if use_map_style_loader is None or sample_count is None:
+    # An explicitly iterable loader can discover and open its source in the
+    # runtime worker.  Do not construct it here merely because no count was
+    # supplied; source preparation may perform a complete scan.
+    if use_map_style_loader is None or (
+        use_map_style_loader and sample_count is None
+    ):
         dataset = dataset_factory()
     loader = _filter_loader(
         dataset,
