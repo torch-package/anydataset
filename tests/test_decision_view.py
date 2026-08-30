@@ -1175,6 +1175,11 @@ def test_decision_index_append_reads_only_new_catalog_suffix() -> None:
         slices: list[int | None] = []
         integers: list[int] = []
 
+        @classmethod
+        def reset(cls) -> None:
+            cls.slices = []
+            cls.integers = []
+
         def __getitem__(self, index):
             if isinstance(index, slice):
                 self.slices.append(index.start)
@@ -1187,6 +1192,7 @@ def test_decision_index_append_reads_only_new_catalog_suffix() -> None:
         def __iter__(self):
             raise AssertionError("historical catalog was iterated")
 
+    _SuffixProbe.reset()
     current = _SuffixProbe((*previous, entry(len(previous), len(previous))))
     index = selection_module._DecisionIndex(previous, ("accept",))
     index.update(current)
@@ -1196,6 +1202,23 @@ def test_decision_index_append_reads_only_new_catalog_suffix() -> None:
     assert _SuffixProbe.slices == [len(previous)]
     with pytest.raises(ValueError, match="catalog prefix changed"):
         index.update(previous)
+
+
+def test_decision_index_rejects_catalog_shrink_without_scanning_history() -> None:
+    entry = catalog_module._DecisionCatalogEntry(
+        revision=0,
+        segment_id="segment-0",
+        start=0,
+        sample_count=1,
+        identity_key="0" * 16,
+        rule_key="1" * 16,
+        generation="0" * 32,
+        counts=(("accept", 1),),
+    )
+    index = selection_module._DecisionIndex((entry,), ("accept",))
+
+    with pytest.raises(ValueError, match="catalog prefix changed"):
+        index.update(())
 
 
 def test_referenced_mapping_refresh_rejects_same_length_catalog_replacement(

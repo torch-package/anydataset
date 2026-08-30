@@ -138,7 +138,9 @@ def _catalog_delta(
             # Preserve the old object so downstream cursors remain on the same
             # immutable snapshot after an explicitly validated rebind.
             return previous, ()
-        if allow_rebind and values[-1] == previous[-1]:
+        if allow_rebind and (
+            values[0] == previous[0] and values[-1] == previous[-1]
+        ):
             # A v1 catalog has no prefix digest.  A cold reader (for example a
             # restored worker) can therefore only bind an equal-length snapshot
             # at its tail boundary without replaying the complete history.
@@ -1996,7 +1998,9 @@ class _LiveDecisionSelection:
             if entries_changed:
                 _validate_catalog_prefix(
                     new_entries,
-                    segments[previous_entry_count:],
+                    segments[
+                        previous_entry_count : previous_entry_count + len(new_entries)
+                    ],
                     rule=self._rule,
                     input_id=self._input_id,
                     max_samples=(
@@ -2016,10 +2020,9 @@ class _LiveDecisionSelection:
                     if self._allow_scan
                     else previous_entry_count
                 )
+                deferred_before = self._lineage_deferred
                 lineage_stop = len(entries)
-                if self._lineage_deferred and not self._allow_scan:
-                    lineage_stop = lineage_start
-                elif not self._allow_scan:
+                if not self._allow_scan:
                     samples = 0
                     lineage_stop = lineage_start
                     while lineage_stop < len(entries):
@@ -2039,7 +2042,8 @@ class _LiveDecisionSelection:
                         segments[lineage_start:lineage_stop],
                         allow_scan=self._allow_scan,
                     )
-                    self._lineage_checked_entries = lineage_stop
+                    if self._allow_scan or not deferred_before:
+                        self._lineage_checked_entries = lineage_stop
             if entries_changed:
                 self._index.update(entries)
                 self._entries = entries
