@@ -13,6 +13,7 @@ from itertools import chain
 from pathlib import Path
 from typing import Any, cast
 
+from .._io.files import StatFingerprint, stat_fingerprint
 from .._io.locking import FileLock
 from ..cache import anydataset_home
 from ..dataset._segment import DatasetSegment, GrowingSegmentPartitioned
@@ -56,6 +57,10 @@ _CATALOG_LOCK_POLL = 0.2
 # Keep default reader/producer lineage work bounded.  A caller that needs
 # complete historical validation must opt in explicitly through ``allow_scan``.
 _MAX_DECISION_LINEAGE_SAMPLES = 4096
+# Catalogs are append-only and replaced atomically. Keep a small process-local
+# parse cache so repeated readers/polls only pay a stat call while a snapshot
+# is unchanged.
+_MAX_PARSED_DECISION_CATALOGS = 8
 
 
 @dataclass(frozen=True)
@@ -435,7 +440,18 @@ def _load_decision_catalog(
         if missing_ok:
             return None
         raise FileNotFoundError(expected.path)
-    return _read_decision_catalog(expected.path, expected.contract)
+    fingerprint = stat_fingerprint(expected.path.stat())
+    parsed = _parse_decision_catalog(
+        str(expected.path),
+        fingerprint,
+        json.dumps(
+            expected.contract,
+            ensure_ascii=True,
+            sort_keys=True,
+            separators=(",", ":"),
+        ),
+    )
+    return _DecisionCatalog(parsed.path, dict(parsed.contract), parsed.entries)
 
 
 def _load_referenced_decision_catalog(
@@ -459,7 +475,18 @@ def _load_referenced_decision_catalog(
         if missing_ok:
             return None
         raise FileNotFoundError(expected.path)
-    return _read_decision_catalog(expected.path, expected.contract)
+    fingerprint = stat_fingerprint(expected.path.stat())
+    parsed = _parse_decision_catalog(
+        str(expected.path),
+        fingerprint,
+        json.dumps(
+            expected.contract,
+            ensure_ascii=True,
+            sort_keys=True,
+            separators=(",", ":"),
+        ),
+    )
+    return _DecisionCatalog(parsed.path, dict(parsed.contract), parsed.entries)
 
 
 def _load_referenced_complete_generation(
@@ -569,6 +596,21 @@ def _read_decision_catalog(
         entries.append(entry)
         start = entry.stop
     return _DecisionCatalog(path, dict(contract), tuple(entries))
+
+
+@lru_cache(maxsize=_MAX_PARSED_DECISION_CATALOGS)
+def _parse_decision_catalog(
+    path: str,
+    fingerprint: StatFingerprint,
+    expected_contract_json: str,
+) -> _DecisionCatalog:
+    """Decode one immutable catalog snapshot keyed by its file fingerprint."""
+
+    del fingerprint  # The key invalidates the parsed snapshot on replacement.
+    expected_contract = json.loads(expected_contract_json)
+    if not isinstance(expected_contract, Mapping):
+        raise TypeError("Decision catalog contract must be a mapping.")
+    return _read_decision_catalog(Path(path), expected_contract)
 
 
 def _decision_catalog_entry(
