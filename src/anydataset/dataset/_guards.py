@@ -274,6 +274,7 @@ def require_prepared(
     *,
     allow_scan: bool = False,
     allow_prepare: bool = False,
+    allow_store_prepare: bool = False,
 ) -> None:
     """Reject a foreground operation that would implicitly prepare a source."""
 
@@ -281,6 +282,8 @@ def require_prepared(
         raise TypeError("allow_scan must be a boolean.")
     if type(allow_prepare) is not bool:
         raise TypeError("allow_prepare must be a boolean.")
+    if type(allow_store_prepare) is not bool:
+        raise TypeError("allow_store_prepare must be a boolean.")
     # Preparing one branch can reveal another nested physical source (for
     # example a custom source returning a wrapper).  Keep resolving until the
     # complete graph is ready, while detecting a broken prepare() contract that
@@ -293,7 +296,15 @@ def require_prepared(
         marker = _attribute(unprepared, "_prepared_before_pickle", False)
         if type(marker) is not bool:
             raise TypeError("_prepared_before_pickle must be a boolean when provided.")
-        permitted = allow_scan or allow_prepare or marker
+        spec = _attribute(unprepared, "spec")
+        source = _attribute(spec, "source")
+        source_key = _attribute(source, "value", source)
+        permitted = (
+            allow_scan
+            or allow_prepare
+            or marker
+            or (allow_store_prepare and source_key == "store")
+        )
         if not permitted:
             raise RuntimeError(
                 f"{operation}() requires a prepared AnyDataset by default; call "

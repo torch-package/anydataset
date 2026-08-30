@@ -44,8 +44,8 @@ def _dataset(rows, *, parse_fn=lambda row: row):
 
 
 class _ColdDataset(AnyDataset):
-    def __init__(self) -> None:
-        super().__init__(Spec(source=Source.HF, path="example/cold-loading"))
+    def __init__(self, source: Source = Source.HF) -> None:
+        super().__init__(Spec(source=source, path="example/cold-loading"))
         self.prepare_calls = 0
 
     def prepare(self) -> list[int]:
@@ -81,6 +81,20 @@ def test_loading_build_rejects_cold_dataset_without_preparing() -> None:
         .build()
     )
     assert list(loader) == [[1]]
+
+
+def test_loading_build_allows_cold_store_prepare_without_scan() -> None:
+    dataset = _ColdDataset(source=Source.STORE)
+
+    loader = (
+        dataset.loading()
+        .batching(batch_size=1)
+        .runtime(collate_fn=list)
+        .build()
+    )
+
+    assert list(loader) == [[1]]
+    assert dataset.prepare_calls == 1
 
 
 def test_loading_builds_sequential_dataloader() -> None:

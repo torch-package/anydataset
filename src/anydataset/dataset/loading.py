@@ -257,7 +257,15 @@ class LoadingPlan:
         # preparation explicit at this public loader boundary; the guard walks
         # known wrappers through private storage and therefore cannot trigger a
         # prepare as a side effect.
-        require_prepared(self.dataset, "LoadingPlan.build")
+        # Store preparation opens manifest metadata and row-group layout; it
+        # does not validate every sample ID unless ``preload=True``.  Preserve
+        # the established cold store loader path while keeping source scans
+        # (HF/TSV/CSV) explicitly prepared by the caller.
+        require_prepared(
+            self.dataset,
+            "LoadingPlan.build",
+            allow_store_prepare=True,
+        )
         from .batching import _DataLoader
 
         return _DataLoader(
