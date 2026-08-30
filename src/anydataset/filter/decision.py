@@ -173,6 +173,24 @@ class DecisionView:
         compare=False,
         default=None,
     )
+    _status_entries: tuple[_DecisionCatalogEntry, ...] | None = field(
+        init=False,
+        repr=False,
+        compare=False,
+        default=None,
+    )
+    _status_total_samples: int | None = field(
+        init=False,
+        repr=False,
+        compare=False,
+        default=None,
+    )
+    _status_snapshot: DecisionStatus | None = field(
+        init=False,
+        repr=False,
+        compare=False,
+        default=None,
+    )
 
     def __post_init__(self) -> None:
         if not isinstance(self.rule, _Rule):
@@ -347,7 +365,18 @@ class DecisionView:
                     ),
                     allow_scan=allow_scan,
                 )
-            return _decision_status(len(universe), entries)
+            total_samples = len(universe)
+            if (
+                self._status_snapshot is not None
+                and self._status_entries is entries
+                and self._status_total_samples == total_samples
+            ):
+                return self._status_snapshot
+            status = _decision_status(total_samples, entries)
+            self._status_entries = entries
+            self._status_total_samples = total_samples
+            self._status_snapshot = status
+            return status
         finally:
             _close(source)
 

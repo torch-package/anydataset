@@ -835,6 +835,29 @@ def test_repeated_status_does_not_rescan_published_lineage(
     assert lineage_reads == [0, 1, 2]
 
 
+def test_repeated_status_reuses_aggregated_counts(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("ANYDATASET_HOME", str(tmp_path / "home"))
+    view, _observable = _projection_view(range(6), [])
+    _produce_projection(view)
+    calls = 0
+    original = decision_module._decision_status
+
+    def counted(total_samples, entries):
+        nonlocal calls
+        calls += 1
+        return original(total_samples, entries)
+
+    monkeypatch.setattr(decision_module, "_decision_status", counted)
+    first = view.status()
+    second = view.status()
+
+    assert first == second
+    assert calls == 1
+
+
 def test_first_status_reuses_its_lineage_read_for_source_validation(
     tmp_path: Path,
     monkeypatch,
@@ -1074,6 +1097,34 @@ def test_open_live_reuses_unchanged_catalog_snapshot(
         assert loads == 2
     finally:
         live.close()
+
+
+def test_repeated_fixed_open_reuses_catalog_parse(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("ANYDATASET_HOME", str(tmp_path / "home"))
+    producer = FilterRule("fixed-catalog-cache", _rule_factory).bind(
+        dataset_factory=_source
+    )
+    producer.produce(device="cpu", write_workers=0)
+
+    parses = 0
+    original = catalog_module._read_decision_catalog
+
+    def counted(*args, **kwargs):
+        nonlocal parses
+        parses += 1
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(catalog_module, "_read_decision_catalog", counted)
+    reader = FilterRule("fixed-catalog-cache", _rule_factory).bind(
+        dataset_factory=_source
+    )
+    for _ in range(3):
+        with reader.open() as accepted:
+            assert [_value(sample) for sample in accepted] == [0, 2]
+    assert parses == 1
 
 
 def test_decision_status_reports_changed_sample_id_position(
