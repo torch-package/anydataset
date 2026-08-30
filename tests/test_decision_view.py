@@ -1042,6 +1042,40 @@ def test_live_mapping_reuses_partition_indexes_when_catalog_is_unchanged(
         selection.close()
 
 
+def test_open_live_reuses_unchanged_catalog_snapshot(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("ANYDATASET_HOME", str(tmp_path / "home"))
+    view = FilterRule("live-catalog-cache", _rule_factory).bind(
+        dataset_factory=_source
+    )
+    view.produce(device="cpu", write_workers=0)
+
+    loads = 0
+    original = selection_module._load_decision_catalog
+
+    def counted(*args, **kwargs):
+        nonlocal loads
+        loads += 1
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(selection_module, "_load_decision_catalog", counted)
+    live = view.open_live(poll_interval=0.001)
+    try:
+        assert loads == 1
+        for _ in range(5):
+            assert len(live) == 2
+            assert live.sealed is False
+        assert loads == 1
+
+        view.produce(device="cpu", write_workers=0)
+        assert len(live) == 3
+        assert loads == 2
+    finally:
+        live.close()
+
+
 def test_decision_status_reports_changed_sample_id_position(
     tmp_path: Path,
     monkeypatch,

@@ -119,6 +119,12 @@ class _DecisionLineageIndex:
         if self.path != catalog.path:
             self.clear()
             self.path = catalog.path
+        # Catalog entries are immutable tuples and the hot readers retain the
+        # same catalog snapshot while its publication fingerprint is stable.
+        # Avoid copying the complete sample-ID set on every status/poll when
+        # there is no new publication to validate.
+        if self.entries is catalog.entries:
+            return _DecisionLineageSync(len(self.entries), ())
         if catalog.entries[: len(self.entries)] != self.entries:
             raise ValueError("Decision lineage catalog prefix changed between reads.")
         previous_count = len(self.entries)

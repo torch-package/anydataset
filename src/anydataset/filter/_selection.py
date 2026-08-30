@@ -1639,6 +1639,11 @@ class _LiveDecisionSelection:
         self._allow_scan = allow_scan
         self._segments: tuple[DatasetSegment, ...] = ()
         self._entries: tuple[_DecisionCatalogEntry, ...] = ()
+        # Catalog files are immutable between publications. Keep the parsed
+        # snapshot and its publication fingerprint so live polling does not
+        # repeatedly decode the complete catalog when nothing changed.
+        self._catalog: _DecisionCatalog | None = None
+        self._catalog_signature: tuple[int, int, int] | None = None
         self._index = _DecisionIndex((), labels)
         self._covered = 0
         self._lineage_checked_entries = 0
@@ -1747,6 +1752,10 @@ class _LiveDecisionSelection:
             raise TypeError("Live decision selection pickle entries must be a tuple.")
         self._entries = cast(tuple[_DecisionCatalogEntry, ...], entries)
         self._index = index
+        # Parsed catalog snapshots are intentionally process-local and omitted
+        # from pickle state; workers reopen the immutable publication lazily.
+        self._catalog = None
+        self._catalog_signature = None
         self._covered = cast(int, state["covered"])
         lineage_checked_entries = state["lineage_checked_entries"]
         if (
@@ -1787,63 +1796,99 @@ class _LiveDecisionSelection:
                 max_new_samples=self._max_new_samples,
                 allow_scan=self._allow_scan,
             )
-            _validate_segment_prefix(self._segments, segments)
+            segments_changed = segments is not self._segments
+            if segments_changed:
+                _validate_segment_prefix(self._segments, segments)
             self._segments = segments
-            catalog = _load_decision_catalog(
-                self._decision_input,
-                self._rule,
-                input_id=self._input_id,
-                metrics=self._metrics,
-                max_new_samples=self._max_new_samples,
-                missing_ok=True,
-                source=self._source,
-            )
+            catalog = self._cached_catalog()
             entries = () if catalog is None else catalog.entries
-            _validate_catalog_prefix(
-                entries,
-                self._segments,
-                rule=self._rule,
-                input_id=self._input_id,
-                max_samples=(
-                    None
-                    if self._allow_scan
-                    else _MAX_DECISION_ALIGNMENT_SCAN
-                ),
-            )
+            entries_changed = entries is not self._entries
+            if entries_changed or segments_changed:
+                _validate_catalog_prefix(
+                    entries,
+                    self._segments,
+                    rule=self._rule,
+                    input_id=self._input_id,
+                    max_samples=(
+                        None
+                        if self._allow_scan
+                        else _MAX_DECISION_ALIGNMENT_SCAN
+                    ),
+                )
             if catalog is not None:
-                lineage_start = min(self._lineage_checked_entries, len(entries))
-                lineage_stop = len(entries)
-                if self._lineage_deferred and not self._allow_scan:
-                    lineage_stop = lineage_start
-                elif not self._allow_scan:
-                    samples = 0
-                    lineage_stop = lineage_start
-                    while lineage_stop < len(entries):
-                        entry = entries[lineage_stop]
-                        if entry.sample_count > _MAX_DECISION_ALIGNMENT_SCAN:
-                            self._lineage_deferred = True
-                            break
-                        if samples and samples + entry.sample_count > _MAX_DECISION_ALIGNMENT_SCAN:
-                            self._lineage_deferred = True
-                            break
-                        samples += entry.sample_count
-                        lineage_stop += 1
-                if lineage_start < lineage_stop:
-                    _validate_decision_lineage_prefix(
-                        catalog,
-                        entries[lineage_start:lineage_stop],
-                        self._segments[lineage_start:lineage_stop],
-                        allow_scan=self._allow_scan,
-                    )
-                    self._lineage_checked_entries = lineage_stop
-            if entries[: len(self._entries)] != self._entries:
-                raise ValueError("Decision catalog prefix changed between reads.")
-            self._entries = entries
-            self._index.update(entries)
+                if entries_changed:
+                    lineage_start = min(self._lineage_checked_entries, len(entries))
+                    lineage_stop = len(entries)
+                    if self._lineage_deferred and not self._allow_scan:
+                        lineage_stop = lineage_start
+                    elif not self._allow_scan:
+                        samples = 0
+                        lineage_stop = lineage_start
+                        while lineage_stop < len(entries):
+                            entry = entries[lineage_stop]
+                            if entry.sample_count > _MAX_DECISION_ALIGNMENT_SCAN:
+                                self._lineage_deferred = True
+                                break
+                            if samples and samples + entry.sample_count > _MAX_DECISION_ALIGNMENT_SCAN:
+                                self._lineage_deferred = True
+                                break
+                            samples += entry.sample_count
+                            lineage_stop += 1
+                    if lineage_start < lineage_stop:
+                        _validate_decision_lineage_prefix(
+                            catalog,
+                            entries[lineage_start:lineage_stop],
+                            self._segments[lineage_start:lineage_stop],
+                            allow_scan=self._allow_scan,
+                        )
+                        self._lineage_checked_entries = lineage_stop
+            if entries_changed:
+                if entries[: len(self._entries)] != self._entries:
+                    raise ValueError("Decision catalog prefix changed between reads.")
+                self._entries = entries
+                self._index.update(entries)
             self._covered = self._index.covered_samples
             self._sealed = _source_is_sealed(
                 self._decision_input
             ) and self._covered == len(self._universe)
+
+    def _cached_catalog(self) -> _DecisionCatalog | None:
+        """Reuse a catalog snapshot until its atomic publication changes."""
+
+        cached = self._catalog
+        if cached is not None:
+            try:
+                stat = cached.path.stat()
+            except FileNotFoundError:
+                cached = None
+            else:
+                signature = (stat.st_ino, stat.st_size, stat.st_mtime_ns)
+                if signature == self._catalog_signature:
+                    return cached
+        catalog = _load_decision_catalog(
+            self._decision_input,
+            self._rule,
+            input_id=self._input_id,
+            metrics=self._metrics,
+            max_new_samples=self._max_new_samples,
+            missing_ok=True,
+            source=self._source,
+        )
+        self._catalog = catalog
+        if catalog is None:
+            self._catalog_signature = None
+        else:
+            try:
+                stat = catalog.path.stat()
+            except FileNotFoundError:
+                self._catalog_signature = None
+            else:
+                self._catalog_signature = (
+                    stat.st_ino,
+                    stat.st_size,
+                    stat.st_mtime_ns,
+                )
+        return catalog
 
     def contains(self, universe_index: int) -> bool | None:
         self._ensure_open()
