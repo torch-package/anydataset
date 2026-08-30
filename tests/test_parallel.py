@@ -26,6 +26,7 @@ from anydataset._runtime.parallel import (
     multiprocessing_context,
     _cap_selected_indexes,
     restore_environment,
+    sample_index_loader,
     set_isolated_worker_environment,
     set_single_worker_environment,
     validate_process_parent,
@@ -405,6 +406,22 @@ class ParallelRuntimeTest(unittest.TestCase):
             factory,
             sample_count=3,
             shuffle=False,
+            batch_size=2,
+            num_workers=0,
+        )
+
+        factory.assert_not_called()
+        rows = [row for batch in loader for row in batch]
+
+        self.assertEqual(rows, [(0, 0), (1, 1), (2, 2)])
+        factory.assert_called_once_with()
+
+    def test_sample_index_loader_defers_explicit_iterable_source_open(self):
+        factory = mock.Mock(return_value=list(range(3)))
+
+        loader = sample_index_loader(
+            factory,
+            use_map_style_loader=False,
             batch_size=2,
             num_workers=0,
         )

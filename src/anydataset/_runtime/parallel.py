@@ -857,7 +857,12 @@ def sample_index_loader(
     start_method: StartMethod = "spawn",
 ) -> DataLoader:
     if dataset is None:
-        if use_map_style_loader is None or sample_count is None:
+        # An explicit iterable choice does not need the source until the
+        # runtime loader starts iterating.  In particular, do not probe a
+        # potentially expensive source just because no count was supplied.
+        if use_map_style_loader is None or (
+            use_map_style_loader and sample_count is None
+        ):
             dataset = dataset_factory()
     if use_map_style_loader is None:
         use_map_style_loader = can_select_indexes(dataset)
