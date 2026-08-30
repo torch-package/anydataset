@@ -3078,6 +3078,7 @@ def _resolved_selection_indices(
     stored = _selection_storage(selection, "_indices")
     if isinstance(stored, tuple) and all(type(index) is int for index in stored):
         return stored
+    cached_indexes: tuple[int, ...] = ()
     state = _selection_storage(selection, "_index_state")
     if isinstance(state, _SelectionIndexState):
         state.ensure_current_process()

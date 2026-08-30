@@ -5,10 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 from functools import lru_cache
 from importlib import import_module
-from typing import TYPE_CHECKING, Any, cast
-
-if TYPE_CHECKING:
-    from .abc import AnyDataset
+from typing import Any, cast
 
 
 # Optional wrappers can be imported after this module is first used (for
@@ -29,7 +26,7 @@ _OPTIONAL_WRAPPER_SPECS = (
 )
 
 
-def unprepared_anydataset(value: object) -> AnyDataset | None:
+def unprepared_anydataset(value: object) -> Any | None:
     """Find an unprepared :class:`AnyDataset` below known dataset wrappers.
 
     The traversal deliberately uses private storage fields instead of public
