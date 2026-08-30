@@ -29,6 +29,10 @@ from ..paths import samples_parquet_path, view_manifest_parquet_path
 
 
 _DEFAULT_MAX_OPEN_MANIFESTS = 16
+# A range read without row-group statistics has no safe way to seek to the
+# requested indexes. Keep the compatibility fallback bounded so a foreground
+# suffix read cannot silently decode an entire historical manifest.
+_MAX_MANIFEST_RANGE_FALLBACK_ROWS = 4096
 _ACTIVE_CACHE: ContextVar[ManifestParquetCache | None] = ContextVar(
     "anydataset_manifest_cache",
     default=None,
@@ -198,6 +202,7 @@ def read_samples_manifest_range(
     stop: int | None = None,
     *,
     cache: ManifestParquetCache | None = None,
+    allow_scan: bool = False,
 ) -> Iterator[SampleManifestEntry]:
     """Read sample-manifest rows intersecting ``[start, stop)``.
 
@@ -205,8 +210,10 @@ def read_samples_manifest_range(
     written as Parquet row groups with min/max statistics.  Use those
     statistics to seek directly to the row groups that can contribute to an
     incremental commit instead of decoding the already-published prefix.
-    A row group without usable statistics is read and filtered, preserving the
-    historical correctness fallback.
+    A row group without usable statistics is read and filtered as a bounded
+    compatibility fallback. By default no more than
+    ``_MAX_MANIFEST_RANGE_FALLBACK_ROWS`` such rows are decoded; pass
+    ``allow_scan=True`` to authorize an unbounded fallback scan.
     """
 
     yield from _read_manifest_range(
@@ -217,6 +224,7 @@ def read_samples_manifest_range(
         stop=stop,
         decode=_sample_entry,
         cache=cache,
+        allow_scan=allow_scan,
     )
 
 
@@ -329,12 +337,16 @@ def read_view_manifest_range(
     stop: int | None = None,
     *,
     cache: ManifestParquetCache | None = None,
+    allow_scan: bool = False,
 ) -> Iterator[ViewManifestEntry]:
     """Read view-manifest rows intersecting ``[start, stop)``.
 
     The range is applied using row-group statistics before decoding rows.  It
     is primarily used by append-only segment publication, where older fragment
-    rows must not delay a suffix commit.
+    rows must not delay a suffix commit. If a row group has no usable
+    ``sample_index`` statistics, the default compatibility fallback decodes at
+    most ``_MAX_MANIFEST_RANGE_FALLBACK_ROWS`` rows; pass ``allow_scan=True``
+    for an unbounded fallback scan.
     """
 
     yield from _read_manifest_range(
@@ -345,6 +357,7 @@ def read_view_manifest_range(
         stop=stop,
         decode=_view_entry,
         cache=cache,
+        allow_scan=allow_scan,
     )
 
 
@@ -640,9 +653,12 @@ def _read_manifest_range(
     stop: int | None,
     decode: Callable[[dict[str, Any]], Any],
     cache: ManifestParquetCache | None,
+    allow_scan: bool = False,
 ) -> Iterator[Any]:
-    """Stream rows in an index range while skipping disjoint row groups."""
+    """Stream an index range while bounding statistics-free fallback reads."""
 
+    if type(allow_scan) is not bool:
+        raise TypeError("allow_scan must be a boolean.")
     if isinstance(start, bool) or not isinstance(start, int) or start < 0:
         raise ValueError("manifest range start must be a non-negative integer.")
     if stop is not None and (
@@ -664,25 +680,39 @@ def _read_manifest_range(
         )
         column_index = parquet.schema_arrow.get_field_index("sample_index")
         metadata = parquet.metadata
+        fallback_rows = 0
         for row_group in range(metadata.num_row_groups):
+            row_group_metadata = metadata.row_group(row_group)
             statistics = (
-                metadata.row_group(row_group).column(column_index).statistics
+                row_group_metadata.column(column_index).statistics
                 if column_index >= 0
                 else None
             )
+            usable_statistics = False
+            lower = upper = 0
             if statistics is not None and statistics.has_min_max:
                 try:
                     lower = int(statistics.min)
                     upper = int(statistics.max)
                 except (TypeError, ValueError, OverflowError):
-                    lower = upper = 0
-                    usable_statistics = False
+                    pass
                 else:
                     usable_statistics = lower <= upper
                 if usable_statistics and (
                     upper < start or (stop is not None and lower >= stop)
                 ):
                     continue
+
+            if not usable_statistics and not allow_scan:
+                fallback_rows += int(row_group_metadata.num_rows)
+                if fallback_rows > _MAX_MANIFEST_RANGE_FALLBACK_ROWS:
+                    raise RuntimeError(
+                        f"{kind.capitalize()} manifest range read would "
+                        "synchronously scan more than "
+                        f"{_MAX_MANIFEST_RANGE_FALLBACK_ROWS} rows without "
+                        "usable sample_index statistics; pass allow_scan=True "
+                        "for an explicit full scan."
+                    )
 
             for row in _read_manifest_rows(
                 path,
