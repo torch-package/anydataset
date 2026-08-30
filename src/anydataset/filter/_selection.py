@@ -985,14 +985,12 @@ class _ReferencedDecisionSelection:
                                     [],
                                 ).append(target_position)
                 else:
-                    target_count = len(self.universe)
                     lineages = self._load_aligned_source_lineages(
                         catalog,
                         new_entries,
                         max_samples=(
                             None
                             if self._allow_scan
-                            or target_count <= _MAX_DECISION_ALIGNMENT_SCAN
                             else _MAX_DECISION_ALIGNMENT_SCAN
                         ),
                     )

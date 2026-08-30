@@ -422,6 +422,115 @@ def test_decision_mapping_is_source_free_and_clips_mid_window(
     assert observations == []
 
 
+def test_referenced_aligned_mapping_bounds_lineage_for_small_target(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """A small target must not force a complete source-catalog lineage read."""
+
+    _ = tmp_path
+    view, _observable = _projection_view(range(2), [])
+    limit = selection_module._MAX_DECISION_ALIGNMENT_SCAN
+    catalog_size = limit + 7
+    entries: list[catalog_module._DecisionCatalogEntry] = []
+    start = 0
+    for revision in range(catalog_size):
+        sample_count = 2 if revision == limit - 1 else 1
+        entries.append(
+            catalog_module._DecisionCatalogEntry(
+                revision=revision,
+                segment_id=f"segment-{revision}",
+                start=start,
+                sample_count=sample_count,
+                identity_key="0" * 16,
+                rule_key="1" * 16,
+                generation=f"{revision:032x}",
+                counts=(("reject", sample_count),),
+            )
+        )
+        start += sample_count
+    catalog = catalog_module._DecisionCatalog(
+        Path("/synthetic/decision/catalog.json"),
+        {},
+        tuple(entries),
+    )
+    reads: list[int] = []
+
+    monkeypatch.setattr(
+        selection_module._ReferencedDecisionSelection,
+        "_cached_catalog",
+        lambda _self: catalog,
+    )
+    monkeypatch.setattr(
+        selection_module,
+        "_validate_referenced_catalog",
+        lambda *_args, **_kwargs: None,
+    )
+
+    def read_lineage(_catalog, entry, *, allow_scan):
+        _ = allow_scan
+        reads.append(entry.revision)
+        return tuple(
+            f"sample-{entry.start + offset}" for offset in range(entry.sample_count)
+        )
+
+    monkeypatch.setattr(selection_module, "_read_lineage", read_lineage)
+    monkeypatch.setattr(
+        selection_module,
+        "read_partitions",
+        lambda _path: {"accept": ()},
+    )
+    # Keep this regression focused on lineage reads; the synthetic catalog has
+    # no on-disk filter generations for the selection index to open.
+    monkeypatch.setattr(
+        selection_module._DecisionIndex,
+        "_indices",
+        lambda _self, _entry_index: (),
+    )
+
+    target = DatasetUniverse(_Rows("bounded-target", range(2)))
+    bounded = selection_module._ReferencedDecisionSelection(
+        universe=target,
+        source={},
+        rule=view.rule,
+        labels=("accept",),
+        metrics=False,
+        max_new_samples=100_000,
+        follow=False,
+        timeout=None,
+        poll_interval=0.01,
+    )
+    try:
+        with pytest.raises(RuntimeError, match="oversized lineage sidecar"):
+            len(bounded)
+        # The final entry would cross the cap, so the bounded loader stops
+        # before opening that sidecar rather than partially reading it.
+        assert len(reads) == limit - 1
+        assert max(reads) == limit - 2
+    finally:
+        bounded.close()
+
+    reads.clear()
+    complete = selection_module._ReferencedDecisionSelection(
+        universe=target,
+        source={},
+        rule=view.rule,
+        labels=("accept",),
+        metrics=False,
+        max_new_samples=100_000,
+        follow=False,
+        timeout=None,
+        poll_interval=0.01,
+        allow_scan=True,
+    )
+    try:
+        assert len(complete) == 0
+        assert len(reads) == catalog_size
+    finally:
+        complete.close()
+        target.close()
+
+
 def test_decision_mapping_rejects_complete_generation_without_lineage(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
