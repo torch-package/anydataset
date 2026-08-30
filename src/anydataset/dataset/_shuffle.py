@@ -135,7 +135,21 @@ def shuffle_index_groups(
                     _SHUFFLE_BUFFER_SAMPLES,
                 )
     else:
-        ordered = groups
+        # Keep the non-shuffled path bounded as well.  A source is allowed to
+        # expose one large locality group (for example a list containing the
+        # entire dataset).  Slicing that group directly below would allocate a
+        # second O(N) list before the caller can receive its first batch.  The
+        # chunk boundaries are transparent to rank ownership because
+        # ``position`` is carried across every yielded chunk.
+        ordered = (
+            chunk
+            for group in groups
+            for chunk in _bounded_group_chunks(
+                group,
+                _SHUFFLE_GROUP_SAMPLE_CHUNK,
+            )
+            if len(chunk) > 0
+        )
         rng = None
 
     position = 0
