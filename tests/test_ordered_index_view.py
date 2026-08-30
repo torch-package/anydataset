@@ -15,6 +15,7 @@ from anydataset.dataset import (
     select_sample_ids,
 )
 from anydataset.dataset.index_view import SampleIdLookupUnavailableError
+from anydataset.dataset._selection import selected_index_groups
 from anydataset.types import AudioItem, AudioView, Modality, Role, Sample, Source, Spec
 
 
@@ -218,6 +219,38 @@ def test_selected_group_intersection_is_bounded_before_first_yield() -> None:
         )
     ) == (0,)
     assert group.reads <= 4096
+
+
+def test_sorted_selected_group_mapping_does_not_materialize_positions() -> None:
+    accesses = 0
+
+    class _LazySortedIndexes(Sequence[int]):
+        def __len__(self) -> int:
+            return 1_000_000
+
+        def __getitem__(self, index: int) -> int:
+            nonlocal accesses
+            if index < 0 or index >= len(self):
+                raise IndexError(index)
+            accesses += 1
+            return index * 2
+
+        def __iter__(self):
+            raise AssertionError("sorted lookup must not enumerate the index list")
+
+    iterator = selected_index_groups(
+        _Dataset((0,)),
+        _LazySortedIndexes(),
+        shuffle=False,
+        seed=0,
+        epoch=0,
+        num_replicas=1,
+        rank=0,
+        indices_sorted=True,
+    )
+
+    assert tuple(next(iterator)) == (0,)
+    assert accesses < 64
 
 
 def test_supports_plain_map_style_dataset() -> None:

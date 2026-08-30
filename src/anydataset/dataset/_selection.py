@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from bisect import bisect_left
 from collections.abc import Iterator, Sequence
 from itertools import islice
 from typing import TYPE_CHECKING
@@ -20,10 +21,25 @@ def selected_index_groups(
     epoch: int,
     num_replicas: int,
     rank: int,
+    indices_sorted: bool = False,
 ) -> Iterator[Sequence[int]]:
-    """Map base index groups into a selected dataset's position space."""
+    """Map base index groups into a selected dataset's position space.
 
-    positions = {index: position for position, index in enumerate(indices)}
+    ``OrderedIndexView`` accepts an arbitrary caller-defined order and thus
+    needs the compatibility dictionary below.  Selection views, on the other
+    hand, expose universe-order indexes; callers can opt into the sorted path
+    so a large selected index list is searched logarithmically instead of being
+    copied into another O(N) dictionary before the first source group arrives.
+    """
+
+    if type(indices_sorted) is not bool:
+        raise TypeError("indices_sorted must be a boolean.")
+    positions = (
+        None
+        if indices_sorted
+        else {index: position for position, index in enumerate(indices)}
+    )
+    index_count = len(indices) if indices_sorted else 0
     selected_position = 0
     groups = dataset._shuffle(
         shuffle=shuffle,
@@ -35,7 +51,17 @@ def selected_index_groups(
     for group in groups:
         source = iter(group)
         while chunk := tuple(islice(source, _MAX_SELECTED_GROUP_SAMPLES)):
-            selected = [positions[index] for index in chunk if index in positions]
+            if indices_sorted:
+                selected = []
+                for index in chunk:
+                    position = bisect_left(indices, index, hi=index_count)
+                    if position < index_count and indices[position] == index:
+                        selected.append(position)
+            else:
+                # ``positions`` is populated above whenever the compatibility
+                # (arbitrary-order) path is selected.
+                assert positions is not None
+                selected = [positions[index] for index in chunk if index in positions]
             if not selected:
                 continue
             offset = (rank - selected_position) % num_replicas

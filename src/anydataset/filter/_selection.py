@@ -30,7 +30,6 @@ from ._catalog import (
     _validate_catalog_prefix,
     _validate_decision_lineage_prefix,
     _validate_referenced_catalog,
-    _validate_segment_prefix,
 )
 from .cache.generations import lease_filter_generation
 from .cache.storage import merged_index, read_partitions
@@ -106,6 +105,129 @@ def selected_index(
     return merged_index(indexes)
 
 
+def _catalog_delta(
+    previous: tuple[_DecisionCatalogEntry, ...],
+    current: Sequence[_DecisionCatalogEntry],
+    *,
+    allow_scan: bool = False,
+    allow_rebind: bool = False,
+) -> tuple[
+    tuple[_DecisionCatalogEntry, ...],
+    tuple[_DecisionCatalogEntry, ...],
+]:
+    """Bind one atomic append-only snapshot and return only its new suffix.
+
+    Schema v1 has no prefix digest, so a growing publication deliberately
+    trusts its immutable historical prefix.  The old tail and the dense new
+    suffix are the bounded consistency boundary.
+    """
+
+    values = current if isinstance(current, tuple) else tuple(current)
+    if values is previous:
+        return values, ()
+    previous_count = len(previous)
+    value_count = len(values)
+    if value_count < previous_count:
+        raise ValueError("Decision catalog prefix changed between reads.")
+    if value_count == 0:
+        return values, ()
+    if value_count == previous_count:
+        if allow_scan:
+            if values != previous:
+                raise ValueError("Decision catalog prefix changed between reads.")
+            # Preserve the old object so downstream cursors remain on the same
+            # immutable snapshot after an explicitly validated rebind.
+            return previous, ()
+        if allow_rebind and values[-1] == previous[-1]:
+            # A v1 catalog has no prefix digest.  A cold reader (for example a
+            # restored worker) can therefore only bind an equal-length snapshot
+            # at its tail boundary without replaying the complete history.
+            return values, ()
+        raise ValueError("Decision catalog prefix changed between reads.")
+    if allow_scan and previous_count and values[:previous_count] != previous:
+        raise ValueError("Decision catalog prefix changed between reads.")
+    if previous_count and values[previous_count - 1] != previous[-1]:
+        raise ValueError("Decision catalog prefix changed between reads.")
+
+    suffix = values[previous_count:]
+    revision = previous_count
+    start = 0 if not previous else previous[-1].stop
+    for entry in suffix:
+        if entry.revision != revision or entry.start != start:
+            raise ValueError("Decision catalog prefix changed between reads.")
+        revision += 1
+        start = entry.stop
+    return values, suffix
+
+
+def _same_segment(previous: DatasetSegment, current: DatasetSegment) -> bool:
+    return (
+        previous.segment_id == current.segment_id
+        and previous.start == current.start
+        and previous.sample_count == current.sample_count
+    )
+
+
+def _segment_delta(
+    previous: tuple[DatasetSegment, ...],
+    current: Sequence[DatasetSegment],
+    *,
+    strict_same_length: bool = False,
+) -> tuple[tuple[DatasetSegment, ...], tuple[DatasetSegment, ...]]:
+    """Return an append-only segment suffix without revisiting its history."""
+
+    values = current if isinstance(current, tuple) else tuple(current)
+    if values is previous:
+        return values, ()
+    previous_count = len(previous)
+    if len(values) < previous_count:
+        raise ValueError("Decision source segment prefix changed between reads.")
+    if len(values) == previous_count:
+        if not previous_count:
+            return values, ()
+        if strict_same_length:
+            if any(
+                not _same_segment(old, new)
+                for old, new in zip(previous, values, strict=True)
+            ):
+                raise ValueError("Decision source segment prefix changed between reads.")
+        elif not (
+            _same_segment(previous[0], values[0])
+            and _same_segment(previous[-1], values[-1])
+        ):
+            # Without a source-provided generation/digest, a same-length
+            # publication can only be trusted at its bounded endpoints.  A
+            # caller requiring complete mutation detection opts into the strict
+            # scan explicitly.
+            raise ValueError("Decision source segment prefix changed between reads.")
+        return values, ()
+
+    if previous_count:
+        if strict_same_length:
+            if any(
+                not _same_segment(old, new)
+                for old, new in zip(
+                    previous,
+                    values[:previous_count],
+                    strict=True,
+                )
+            ):
+                raise ValueError("Decision source segment prefix changed between reads.")
+        elif not (
+            _same_segment(previous[0], values[0])
+            and _same_segment(previous[-1], values[previous_count - 1])
+        ):
+            raise ValueError("Decision source segment prefix changed between reads.")
+
+    suffix = values[previous_count:]
+    start = 0 if not previous else previous[-1].stop
+    for segment in suffix:
+        if segment.start != start:
+            raise ValueError("Decision source segment prefix changed between reads.")
+        start = segment.stop
+    return values, suffix
+
+
 class _DecisionIndex:
     """Lazy catalog index with bounded loaded decision segments."""
 
@@ -125,8 +247,15 @@ class _DecisionIndex:
         ):
             raise ValueError("decision index covered_samples must be non-negative.")
         self._covered_samples = covered_samples
-        self._segment_stops: tuple[int, ...] = ()
-        self._selected_stops: tuple[int, ...] = ()
+        # These cursors grow with append-only catalog publications.  Keep them
+        # mutable so extending a live index does not copy every historical stop
+        # on each refresh (tuple concatenation would make polling O(history)).
+        self._segment_stops: list[int] = []
+        self._selected_stops: list[int] = []
+        # Retain the immutable raw catalog snapshot even when a fixed index
+        # clips its usable entry prefix.  Refreshes can then validate only a
+        # publication boundary and its new suffix.
+        self._catalog_snapshot: tuple[_DecisionCatalogEntry, ...] = ()
         self._cache: OrderedDict[int, tuple[int, ...]] = OrderedDict()
         self._pid = os.getpid()
         self._lock = Lock()
@@ -165,27 +294,67 @@ class _DecisionIndex:
         return 0 if not self._entries else self._entries[-1].stop
 
     def update(self, entries: Sequence[_DecisionCatalogEntry]) -> None:
-        values = tuple(entries)
-        if values[: len(self._entries)] != self._entries:
-            raise ValueError("Decision catalog prefix changed between reads.")
+        snapshot = self._catalog_snapshot
+        values, suffix = _catalog_delta(snapshot, entries)
+        if not suffix:
+            return
         available = 0 if not values else values[-1].stop
         covered = available if self._covered_samples is None else self._covered_samples
         if covered > available:
             raise ValueError("decision index coverage exceeds its catalog entries.")
-        if self._covered_samples is not None:
-            values = tuple(entry for entry in values if entry.start < covered)
-        self._entries = values
-        self._segment_stops = tuple(entry.stop for entry in values)
+
+        if self._covered_samples is None:
+            # Every newly published entry is fully covered.  Counts in the
+            # catalog are enough to extend both cursors; no historical index
+            # sidecar needs to be opened or revisited.
+            selected = self._selected_stops[-1] if self._selected_stops else 0
+            new_segment_stops: list[int] = []
+            new_selected_stops: list[int] = []
+            for entry in suffix:
+                selected += entry.selected_count(self._labels)
+                new_segment_stops.append(entry.stop)
+                new_selected_stops.append(selected)
+            self._entries = values
+            self._segment_stops.extend(new_segment_stops)
+            self._selected_stops.extend(new_selected_stops)
+            self._catalog_snapshot = values
+            return
+
+        # A fixed/terminal index keeps only the prefix through its requested
+        # coverage.  Once that prefix is represented, later catalog entries are
+        # irrelevant to this index and can be acknowledged in O(1).
+        if (self._entries and self._entries[-1].stop >= covered) or (
+            not self._entries and covered == 0
+        ):
+            self._catalog_snapshot = values
+            return
+
+        # Initial construction of a fixed index (or an unusually incomplete
+        # prior state) still needs one complete build.  This path is not used
+        # by steady-state live polling.
+        filtered_values: list[_DecisionCatalogEntry] = []
+        for entry in values:
+            if entry.start >= covered:
+                break
+            filtered_values.append(entry)
+        filtered = tuple(filtered_values)
+        segment_stops: list[int] = []
+        selected_stops: list[int] = []
         selected = 0
-        stops: list[int] = []
-        for entry_index, entry in enumerate(values):
+        # ``_indices`` resolves entries through ``self._entries``.  Publish the
+        # clipped prefix before resolving a partially covered final entry.
+        self._entries = filtered
+        for entry_index, entry in enumerate(filtered):
             if entry.stop <= covered:
                 selected += entry.selected_count(self._labels)
             else:
                 local_stop = covered - entry.start
                 selected += bisect_left(self._indices(entry_index), local_stop)
-            stops.append(selected)
-        self._selected_stops = tuple(stops)
+            segment_stops.append(entry.stop)
+            selected_stops.append(selected)
+        self._segment_stops = segment_stops
+        self._selected_stops = selected_stops
+        self._catalog_snapshot = values
 
     def contains(self, universe_index: int) -> bool:
         entry_index = bisect_left(self._segment_stops, universe_index + 1)
@@ -804,6 +973,7 @@ class _ReferencedDecisionSelection:
         self._covered = 0
         self._catalog: _DecisionCatalog | None = None
         self._catalog_signature: tuple[int, int, int] | None = None
+        self._catalog_cold = False
         # Most downstream views preserve the source order exactly.  Keep that
         # common case as a positional projection and allocate the ID maps only
         # after an actual sparse/reordered target is observed.
@@ -900,6 +1070,7 @@ class _ReferencedDecisionSelection:
             setattr(self, field, values[field])
         self._catalog = None
         self._catalog_signature = None
+        self._catalog_cold = True
         self._pid = os.getpid()
         self._lock = Lock()
 
@@ -914,14 +1085,20 @@ class _ReferencedDecisionSelection:
         with self._lock:
             if self._closed or (not self._follow and self._loaded):
                 return
+            cold_catalog = self._catalog_cold
             catalog = self._cached_catalog()
             available = () if catalog is None else catalog.entries
-            if available[: len(self._entries)] != self._entries:
-                raise ValueError("Decision catalog prefix changed between reads.")
-            covered = _covered_samples(available)
-            entries = tuple(available)
+            entries, new_entries = _catalog_delta(
+                self._entries,
+                available,
+                allow_scan=self._allow_scan,
+                allow_rebind=cold_catalog,
+            )
+            self._catalog_cold = False
+            entries_changed = bool(new_entries)
+            covered = _covered_samples(entries)
             _validate_referenced_catalog(
-                entries[len(self._entries) :],
+                new_entries,
                 self._rule,
                 metrics=self._metrics,
                 max_new_samples=self._max_new_samples,
@@ -931,10 +1108,8 @@ class _ReferencedDecisionSelection:
                     else _MAX_DECISION_ALIGNMENT_SCAN
                 ),
             )
-            entries_changed = entries != self._entries
             lineages: dict[int, tuple[str, ...]] | None = None
             if catalog is not None and entries_changed:
-                new_entries = entries[len(self._entries) :]
                 if self._mapping_mode == "mapped":
                     if not self._allow_scan:
                         samples = 0
@@ -995,9 +1170,9 @@ class _ReferencedDecisionSelection:
                         ),
                     )
             if entries_changed:
+                self._index.update(entries)
                 self._entries = entries
                 self._covered = covered
-                self._index.update(entries)
             elif covered != self._covered:
                 # A catalog is append-only, so this is defensive rather than
                 # expected.  Keep the index and coverage in sync if a custom
@@ -1645,6 +1820,7 @@ class _LiveDecisionSelection:
         self._catalog: _DecisionCatalog | None = None
         self._catalog_signature: tuple[int, int, int] | None = None
         self._index = _DecisionIndex((), labels)
+        self._catalog_cold = False
         self._covered = 0
         self._lineage_checked_entries = 0
         self._lineage_deferred = False
@@ -1756,6 +1932,7 @@ class _LiveDecisionSelection:
         # from pickle state; workers reopen the immutable publication lazily.
         self._catalog = None
         self._catalog_signature = None
+        self._catalog_cold = bool(self._entries)
         self._covered = cast(int, state["covered"])
         lineage_checked_entries = state["lineage_checked_entries"]
         if (
@@ -1790,23 +1967,36 @@ class _LiveDecisionSelection:
         with self._lock:
             if self._sealed or self._closed:
                 return
-            segments = _segments(
+            raw_segments = _segments(
                 self._decision_input,
                 input_id=self._input_id,
                 max_new_samples=self._max_new_samples,
                 allow_scan=self._allow_scan,
             )
-            segments_changed = segments is not self._segments
+            segments, new_segments = _segment_delta(
+                self._segments,
+                raw_segments,
+                strict_same_length=self._allow_scan,
+            )
+            segments_changed = bool(new_segments)
             if segments_changed:
-                _validate_segment_prefix(self._segments, segments)
-            self._segments = segments
+                self._segments = segments
+            cold_catalog = self._catalog_cold
             catalog = self._cached_catalog()
-            entries = () if catalog is None else catalog.entries
-            entries_changed = entries is not self._entries
-            if entries_changed or segments_changed:
+            raw_entries = () if catalog is None else catalog.entries
+            entries, new_entries = _catalog_delta(
+                self._entries,
+                raw_entries,
+                allow_scan=self._allow_scan,
+                allow_rebind=cold_catalog,
+            )
+            self._catalog_cold = False
+            entries_changed = bool(new_entries)
+            previous_entry_count = len(self._entries)
+            if entries_changed:
                 _validate_catalog_prefix(
-                    entries,
-                    self._segments,
+                    new_entries,
+                    segments[previous_entry_count:],
                     rule=self._rule,
                     input_id=self._input_id,
                     max_samples=(
@@ -1815,38 +2005,44 @@ class _LiveDecisionSelection:
                         else _MAX_DECISION_ALIGNMENT_SCAN
                     ),
                 )
-            if catalog is not None:
-                if entries_changed:
-                    lineage_start = min(self._lineage_checked_entries, len(entries))
-                    lineage_stop = len(entries)
-                    if self._lineage_deferred and not self._allow_scan:
-                        lineage_stop = lineage_start
-                    elif not self._allow_scan:
-                        samples = 0
-                        lineage_stop = lineage_start
-                        while lineage_stop < len(entries):
-                            entry = entries[lineage_stop]
-                            if entry.sample_count > _MAX_DECISION_ALIGNMENT_SCAN:
-                                self._lineage_deferred = True
-                                break
-                            if samples and samples + entry.sample_count > _MAX_DECISION_ALIGNMENT_SCAN:
-                                self._lineage_deferred = True
-                                break
-                            samples += entry.sample_count
-                            lineage_stop += 1
-                    if lineage_start < lineage_stop:
-                        _validate_decision_lineage_prefix(
-                            catalog,
-                            entries[lineage_start:lineage_stop],
-                            self._segments[lineage_start:lineage_stop],
-                            allow_scan=self._allow_scan,
-                        )
-                        self._lineage_checked_entries = lineage_stop
+            if catalog is not None and entries_changed:
+                # The default reader never backtracks into an already
+                # published prefix.  A legacy/cold pickle may carry a stale
+                # lineage cursor; replaying that history here would turn one
+                # append into an O(history) refresh.  Explicit full scans may
+                # intentionally resume from the persisted cursor.
+                lineage_start = (
+                    min(self._lineage_checked_entries, previous_entry_count)
+                    if self._allow_scan
+                    else previous_entry_count
+                )
+                lineage_stop = len(entries)
+                if self._lineage_deferred and not self._allow_scan:
+                    lineage_stop = lineage_start
+                elif not self._allow_scan:
+                    samples = 0
+                    lineage_stop = lineage_start
+                    while lineage_stop < len(entries):
+                        entry = entries[lineage_stop]
+                        if entry.sample_count > _MAX_DECISION_ALIGNMENT_SCAN:
+                            self._lineage_deferred = True
+                            break
+                        if samples and samples + entry.sample_count > _MAX_DECISION_ALIGNMENT_SCAN:
+                            self._lineage_deferred = True
+                            break
+                        samples += entry.sample_count
+                        lineage_stop += 1
+                if lineage_start < lineage_stop:
+                    _validate_decision_lineage_prefix(
+                        catalog,
+                        entries[lineage_start:lineage_stop],
+                        segments[lineage_start:lineage_stop],
+                        allow_scan=self._allow_scan,
+                    )
+                    self._lineage_checked_entries = lineage_stop
             if entries_changed:
-                if entries[: len(self._entries)] != self._entries:
-                    raise ValueError("Decision catalog prefix changed between reads.")
-                self._entries = entries
                 self._index.update(entries)
+                self._entries = entries
             self._covered = self._index.covered_samples
             self._sealed = _source_is_sealed(
                 self._decision_input

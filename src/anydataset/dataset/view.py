@@ -1219,6 +1219,7 @@ class SelectionView(MapStyleABC):
                 epoch=epoch,
                 num_replicas=num_replicas,
                 rank=rank,
+                indices_sorted=True,
             )
 
     def select(
@@ -1694,6 +1695,7 @@ class _LiveSelectionView(LiveMapStyleABC):
                 epoch=epoch,
                 num_replicas=num_replicas,
                 rank=rank,
+                indices_sorted=True,
             )
 
     def contains(self, universe_index: int) -> bool | None:

@@ -1065,6 +1065,181 @@ def test_live_mapping_reuses_partition_indexes_when_catalog_is_unchanged(
         selection.close()
 
 
+def test_referenced_mapping_refresh_reuses_unchanged_catalog_entries(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """An unchanged catalog must not copy its complete entry prefix."""
+
+    monkeypatch.setenv("ANYDATASET_HOME", str(tmp_path / "home"))
+    view, _observable = _projection_view(range(6), [])
+    _produce_projection(view)
+    selection = view.selection(
+        DatasetUniverse(_Rows("stable-target", range(6))),
+        follow=True,
+    )
+    try:
+        catalog = selection._catalog
+        assert catalog is not None
+
+        class _NoSliceEntries(tuple):
+            def __getitem__(self, index):
+                if isinstance(index, slice):
+                    raise AssertionError("unchanged catalog entries were sliced")
+                return super().__getitem__(index)
+
+            def __iter__(self):
+                raise AssertionError("unchanged catalog entries were iterated")
+
+        entries = _NoSliceEntries(selection._entries)
+        selection._entries = entries
+        stable_catalog = catalog_module._DecisionCatalog(
+            catalog.path,
+            catalog.contract,
+            entries,
+        )
+        monkeypatch.setattr(
+            selection,
+            "_cached_catalog",
+            lambda: stable_catalog,
+        )
+
+        selection._refresh()
+    finally:
+        selection.close()
+
+
+def test_decision_index_builds_fixed_partial_entry_before_loading_indexes(
+    monkeypatch,
+) -> None:
+    entries = (
+        catalog_module._DecisionCatalogEntry(
+            revision=0,
+            segment_id="segment-0",
+            start=0,
+            sample_count=4,
+            identity_key="0" * 16,
+            rule_key="1" * 16,
+            generation="0" * 32,
+            counts=(("accept", 2), ("reject", 2)),
+        ),
+        catalog_module._DecisionCatalogEntry(
+            revision=1,
+            segment_id="segment-1",
+            start=4,
+            sample_count=3,
+            identity_key="0" * 16,
+            rule_key="1" * 16,
+            generation="1" * 32,
+            counts=(("accept", 3),),
+        ),
+    )
+    reads: list[int] = []
+
+    def indexes(index: selection_module._DecisionIndex, entry_index: int):
+        reads.append(entry_index)
+        assert len(index._entries) == 2
+        assert index._entries[entry_index] is entries[1]
+        return (0, 1)
+
+    monkeypatch.setattr(selection_module._DecisionIndex, "_indices", indexes)
+    index = selection_module._DecisionIndex(
+        entries,
+        ("accept",),
+        covered_samples=5,
+    )
+
+    assert index.covered_samples == 5
+    assert len(index) == 3
+    assert index.selected_count_before(5) == 3
+    assert index.selected_index(2) == 4
+    assert reads and set(reads) == {1}
+
+
+def test_decision_index_append_reads_only_new_catalog_suffix() -> None:
+    def entry(revision: int, start: int) -> catalog_module._DecisionCatalogEntry:
+        return catalog_module._DecisionCatalogEntry(
+            revision=revision,
+            segment_id=f"segment-{revision}",
+            start=start,
+            sample_count=1,
+            identity_key="0" * 16,
+            rule_key="1" * 16,
+            generation=f"{revision:032x}",
+            counts=(("accept", 1),),
+        )
+
+    previous = tuple(entry(revision, revision) for revision in range(128))
+
+    class _SuffixProbe(tuple):
+        slices: list[int | None] = []
+        integers: list[int] = []
+
+        def __getitem__(self, index):
+            if isinstance(index, slice):
+                self.slices.append(index.start)
+            else:
+                self.integers.append(index)
+                if index not in (-1, len(previous) - 1):
+                    raise AssertionError("historical catalog entry was accessed")
+            return super().__getitem__(index)
+
+        def __iter__(self):
+            raise AssertionError("historical catalog was iterated")
+
+    current = _SuffixProbe((*previous, entry(len(previous), len(previous))))
+    index = selection_module._DecisionIndex(previous, ("accept",))
+    index.update(current)
+
+    assert len(index) == len(previous) + 1
+    assert index._catalog_snapshot is current
+    assert _SuffixProbe.slices == [len(previous)]
+    with pytest.raises(ValueError, match="catalog prefix changed"):
+        index.update(previous)
+
+
+def test_referenced_mapping_refresh_rejects_same_length_catalog_replacement(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("ANYDATASET_HOME", str(tmp_path / "home"))
+    view, _observable = _projection_view(range(6), [])
+    _produce_projection(view)
+    selection = view.selection(
+        DatasetUniverse(_Rows("mutable-target", range(6))),
+        follow=True,
+    )
+    try:
+        catalog = selection._catalog
+        assert catalog is not None
+        original = catalog.entries[0]
+        mutated = catalog_module._DecisionCatalogEntry(
+            revision=original.revision,
+            segment_id="mutated-segment",
+            start=original.start,
+            sample_count=original.sample_count,
+            identity_key=original.identity_key,
+            rule_key=original.rule_key,
+            generation=original.generation,
+            counts=original.counts,
+        )
+        changed_catalog = catalog_module._DecisionCatalog(
+            catalog.path,
+            catalog.contract,
+            (mutated, *catalog.entries[1:]),
+        )
+        monkeypatch.setattr(
+            selection,
+            "_cached_catalog",
+            lambda: changed_catalog,
+        )
+
+        with pytest.raises(ValueError, match="catalog prefix changed"):
+            selection._refresh()
+    finally:
+        selection.close()
+
+
 def test_open_live_reuses_unchanged_catalog_snapshot(
     tmp_path: Path,
     monkeypatch,
