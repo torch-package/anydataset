@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Let `CostManifest` constructors validate a ready schema without taking the
+  setup lock. Concurrent first openers poll the committed schema or take over
+  initialization within the existing bounded runtime lock budget.
 - Add `ANYDATASET_COST_HOME` for placing lock-heavy cost manifests on a
   dedicated volume, bound manifest/SQLite lock waits, and make foreground
   cost lookups compute exact values outside active producer claims by default.

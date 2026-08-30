@@ -218,11 +218,7 @@ class CostManifest:
         self._unindexed_shards: set[Path] = set()
         self._claims: dict[str, _CostClaim] = {}
         self._claims_state: _ClaimState | None = None
-        # Schema setup is serialized with writers. Historical log import is
-        # explicit maintenance work; normal construction must stay bounded.
-        with self._manifest_lock(wait_timeout=self.lock_wait_timeout):
-            self._ensure_metadata()
-            self._ensure_index()
+        self._prepare_schema()
         with self._lock:
             self._load_shard_states()
             # Loading every active claim is unnecessary for a foreground
@@ -496,6 +492,68 @@ class CostManifest:
                 "SELECT cost_count FROM manifest_stats WHERE singleton = 1"
             ).fetchone()
             return 0 if row is None else int(row[0])
+
+    def _prepare_schema(self) -> None:
+        """Initialize a missing schema without serializing ready openers."""
+
+        deadline = time.monotonic() + self.lock_wait_timeout
+        last_contention: TimeoutError | None = None
+        while True:
+            if self._schema_ready():
+                return
+            try:
+                with self._manifest_lock(blocking=False):
+                    if self._schema_ready():
+                        return
+                    self._ensure_metadata()
+                    self._ensure_index()
+                    return
+            except TimeoutError as error:
+                last_contention = error
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                raise TimeoutError(
+                    "timed out waiting for cost manifest schema initialization: "
+                    f"{self.path}"
+                ) from last_contention
+            time.sleep(min(0.01, remaining))
+
+    def _schema_ready(self) -> bool:
+        """Return whether metadata and the committed SQLite schema are usable."""
+
+        if not self._metadata_path.exists():
+            return False
+        try:
+            self._ensure_metadata()
+        except FileNotFoundError:
+            return False
+
+        self._index.execute(f"PRAGMA busy_timeout={_NONBLOCKING_SQLITE_TIMEOUT_MS}")
+        try:
+            try:
+                current = self._index.execute(
+                    "SELECT value FROM index_meta WHERE key = 'schema_version'"
+                ).fetchone()
+                stats = self._index.execute(
+                    "SELECT cost_count FROM manifest_stats WHERE singleton = 1"
+                ).fetchone()
+            except sqlite3.OperationalError as error:
+                detail = str(error).lower()
+                if "no such table" in detail or "locked" in detail:
+                    return False
+                raise
+        finally:
+            self._index.execute(f"PRAGMA busy_timeout={self._sqlite_timeout_ms}")
+
+        if current is None or stats is None:
+            return False
+        if current[0] != str(self.index_schema_version):
+            raise ValueError(
+                "unsupported cost index schema version: "
+                f"{current[0]!r}; expected {self.index_schema_version}."
+            )
+        return True
 
     def _ensure_metadata(self) -> None:
         expected = {

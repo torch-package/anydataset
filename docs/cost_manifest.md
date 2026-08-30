@@ -41,7 +41,13 @@ the durable cursor. Replacing or
 truncating a cost shard invalidates that shard's rows and rebuilds only that
 shard from offset zero.
 
-Metadata creation/validation takes an OS-level `flock` on `.manifest.lock`.
+Metadata and SQLite schema creation takes an OS-level `flock` on
+`.manifest.lock`. A constructor first validates an already committed schema
+without taking that lock. When the schema is missing, concurrent openers poll
+for the initializer's committed schema and nonblocking contenders can take over
+if the initializer exits. The whole wait remains bounded by the configured
+`lock_wait_timeout`; ready manifests do not queue every rank through the setup
+lock.
 Each shard append or refresh uses the lock for that shard
 (`.costs.rank-N.lock`), while the shared claim log uses `.claims.lock`; this
 lets different ranks write and refresh different shards concurrently. A reader

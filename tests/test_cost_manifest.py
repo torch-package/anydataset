@@ -56,6 +56,25 @@ def _single_flight_cost_worker(
         output.put(("ok", result))
 
 
+def _open_manifest_worker(
+    path: str,
+    rank: int,
+    started: Any,
+    output: Any,
+) -> None:
+    started.set()
+    try:
+        with CostManifest(
+            path,
+            CostContext("v1"),
+            rank=rank,
+            lock_wait_timeout=0.01,
+        ) as manifest:
+            output.put(("ok", manifest.rank))
+    except BaseException as error:
+        output.put(("error", rank, type(error).__name__, str(error)))
+
+
 def test_manifest_round_trip_and_rank_refresh(tmp_path: Path) -> None:
     context = CostContext(
         signature="speech-v1",
@@ -98,6 +117,45 @@ def test_manifest_prefers_initialized_ddp_rank(
 
     assert manifest.rank == 2
     assert manifest.shard_path.name == "costs.rank-2.jsonl"
+
+
+def test_manifest_concurrent_open_skips_ready_setup_lock(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "costs"
+    CostManifest(path, CostContext("v1"), rank=0).close()
+    setup_lock = path / ".manifest.lock"
+    context = get_context("spawn")
+    started = [context.Event() for _ in range(8)]
+    output = context.Queue()
+    processes = []
+    try:
+        with FileLock(setup_lock):
+            for rank, event in enumerate(started):
+                process = context.Process(
+                    target=_open_manifest_worker,
+                    args=(str(path), rank, event, output),
+                )
+                process.start()
+                processes.append(process)
+            assert all(event.wait(timeout=10.0) for event in started)
+            results = [output.get(timeout=10.0) for _ in processes]
+        for process in processes:
+            process.join(timeout=10.0)
+            assert not process.is_alive()
+            assert process.exitcode == 0
+    finally:
+        for process in processes:
+            if process.is_alive():
+                process.terminate()
+            process.join(timeout=5.0)
+        output.close()
+        output.join_thread()
+
+    assert sorted(result[1] for result in results if result[0] == "ok") == list(
+        range(8)
+    )
+    assert all(result[0] == "ok" for result in results)
 
 
 def test_manifest_refresh_reads_only_appended_bytes(
