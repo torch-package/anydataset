@@ -15,6 +15,13 @@ index+1 from each lookup would create overlapping windows and overproduce
 metadata. Changing the context signature requires a new manifest namespace and
 is rejected when opening an existing directory.
 
+The source and cost roots are separate deployment concerns. `anydataset_home()`
+continues to own source, store, filter, and runtime caches. `anydataset_cost_home()`
+uses `ANYDATASET_COST_HOME` when set and otherwise resolves to
+`<ANYDATASET_HOME>/cache/costs`. Every DDP rank must receive the same override
+when sharing a manifest; a rank-local NVMe override is an intentional isolated
+cache and will recompute missing rows independently.
+
 The JSONL shards and `claims.jsonl` are append-only recovery logs.
 `costs.index.sqlite3` is a persistent random-access index over those logs. It
 stores costs, active claims, and durable byte cursors with file fingerprints.
@@ -41,16 +48,26 @@ rank).
 `ManifestCostSource` also coordinates misses across processes. It records a
 short-lived ownership claim in `claims.jsonl` under the same `.costs.lock`, then
 runs `cost_fn` after releasing the lock and publishes the cost with the claim's
-random token. A foreground `cost_for()` waits for an active owner to publish
-the requested sample; it does not silently skip a planner index. The blocking
-compatibility entry point `compute_if_missing(index, row)` keeps the same
-wait-for-owner behavior. Background workers that can move on to independent
-work should instead call `try_compute_if_missing(index, row)`: it returns
+random token. A foreground `cost_for()` computes an exact fallback outside the
+manifest lock when an active owner is present; it does not silently skip a
+planner index. The `compute_if_missing(index, row)` entry point follows the
+same policy. Background workers that can move on to independent work should
+instead call `try_compute_if_missing(index, row)`: it returns
 `None` immediately when another process owns an active claim, so the worker can
 continue with the next sample. It also returns `None` if the worker loses its
 lease before durable publication; cached, newly published, and concurrently
 published costs are returned as integers. Cost-function, validation, and I/O
 failures still propagate after the worker releases any claim it owns.
+
+Foreground callers default to `busy_policy="compute"`, so they never wait behind
+an asynchronous warm. On an active claim or a bounded lock/index contention,
+`cost_for()` computes the exact row outside the manifest lock and returns it
+immediately; the background owner may still publish the durable value later.
+This can duplicate a cost calculation, but it prevents a single slow producer
+from holding every DDP rank outside the window collective. Set
+`busy_policy="wait"` only for callers that require single-flight computation
+and explicitly accept the wait. Manifest lock and SQLite busy waits
+are bounded by `CostManifest(lock_wait_timeout=...)` (one second by default).
 
 A crashed or overdue owner can be replaced after `claim_timeout` seconds, and a
 late owner cannot publish over the replacement because its token is no longer

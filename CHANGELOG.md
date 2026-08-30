@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Add `ANYDATASET_COST_HOME` for placing lock-heavy cost manifests on a
+  dedicated volume, bound manifest/SQLite lock waits, and make foreground
+  cost lookups compute exact values outside active producer claims by default.
+  Single-flight waiting remains available through `busy_policy="wait"`.
+- Synchronize windowed DDP planning errors before re-raising so a rank-local
+  cost failure cannot strand healthy ranks in a collective.
 - Make the `locality_aware` loading preset keep callable costs lazy and use
   windowed DDP plan synchronization by default, so first-batch planning stays
   bounded. Dense callable-cost materialization remains an explicit opt-in.

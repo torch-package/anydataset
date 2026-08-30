@@ -3,8 +3,10 @@
 The manifest is deliberately independent from the planner. A planner can use
 ManifestCostSource as a normal cost source, while a training runtime may
 submit indexed misses to a background producer. Foreground ``cost_for`` calls
-wait for an in-flight owner; ``try_compute_if_missing`` lets a producer skip a
-busy sample. A synchronous miss remains correct when no producer is running.
+use lock-free fallback by default, so an in-flight owner cannot stall a
+planner; callers that require single-flight waiting can opt into
+``busy_policy="wait"``. ``try_compute_if_missing`` lets a producer skip a busy
+sample. A synchronous miss remains correct when no producer is running.
 """
 
 from __future__ import annotations
@@ -25,7 +27,7 @@ from typing import Any, Iterator, Protocol, runtime_checkable
 import torch.distributed as dist
 
 from .._io.files import StatFingerprint, atomic_write_text, stat_fingerprint
-from .._io.locking import FileLock
+from .._io.locking import FileLock, FileLockError
 from .._io.permissions import make_directory
 from .._validation import optional_non_negative_float, positive_float
 
@@ -72,6 +74,10 @@ class CostContext:
 
 class CostManifestMismatch(ValueError):
     """Raised when a manifest is opened with a different cost context."""
+
+
+class _CostManifestBusy(RuntimeError):
+    """Internal signal for a bounded manifest lock acquisition failure."""
 
 
 @dataclass
@@ -129,6 +135,7 @@ class CostManifest:
         *,
         rank: int | None = None,
         allow_scan: bool = False,
+        lock_wait_timeout: float = 1.0,
     ) -> None:
         if not isinstance(context, CostContext):
             raise TypeError("context must be a CostContext.")
@@ -137,6 +144,7 @@ class CostManifest:
         self.rank = _rank() if rank is None else _non_negative_int(rank, "rank")
         if not isinstance(allow_scan, bool):
             raise TypeError("allow_scan must be a boolean.")
+        self.lock_wait_timeout = positive_float("lock_wait_timeout", lock_wait_timeout)
         self._allow_scan = allow_scan
         make_directory(self.path, parents=True, exist_ok=True)
         self._metadata_path = self.path / "metadata.json"
@@ -160,16 +168,23 @@ class CostManifest:
         self._lock = threading.RLock()
         self._index = sqlite3.connect(
             self._index_path,
-            timeout=60.0,
+            timeout=self.lock_wait_timeout,
             check_same_thread=False,
         )
-        self._index.execute("PRAGMA busy_timeout=60000")
+        sqlite_timeout_ms = min(
+            2_147_483_647,
+            max(1, int(self.lock_wait_timeout * 1000.0)),
+        )
+        self._index.execute(f"PRAGMA busy_timeout={sqlite_timeout_ms}")
         self._shard_state: dict[Path, _ShardState] = {}
         self._claims: dict[str, _CostClaim] = {}
         self._claims_state: _ClaimState | None = None
         # Schema setup is serialized with writers. Historical log import also
         # acquires this lock only when a durable cursor is missing or stale.
-        with self._process_lock():
+        # Manifest creation is a setup boundary. It may race with other DDP
+        # ranks creating the same SQLite sidecar, so retain a generous setup
+        # wait while keeping foreground claim/publish operations bounded.
+        with self._process_lock(wait_timeout=60.0):
             self._ensure_metadata()
             self._ensure_index()
         with self._lock:
@@ -662,10 +677,12 @@ class CostManifest:
         self._claims_state = None
 
     @contextmanager
-    def _process_lock(self) -> Iterator[None]:
-        # Writers wait briefly for another producer rather than turning normal
-        # cross-process contention into an immediate cache failure.
-        with FileLock(self._lock_path, wait_timeout=60.0):
+    def _process_lock(self, *, wait_timeout: float | None = None) -> Iterator[None]:
+        # Foreground operations wait only briefly. A caller that cannot acquire
+        # the lock can use the lock-free cost fallback rather than stalling a
+        # DDP collective behind a producer on shared storage.
+        timeout = self.lock_wait_timeout if wait_timeout is None else wait_timeout
+        with FileLock(self._lock_path, wait_timeout=timeout):
             yield
 
     def _append_cost_unlocked(self, sample_id: str, cost: int) -> None:
@@ -1002,6 +1019,10 @@ class ManifestCostSource:
         claim_timeout: float = 300.0,
         wait_timeout: float | None = None,
         poll_interval: float = 0.05,
+        # Never let a slow producer stall a foreground planner by default.
+        # Callers that require historical single-flight behavior can opt into
+        # ``busy_policy="wait"`` explicitly.
+        busy_policy: str = "compute",
     ) -> None:
         if not isinstance(manifest, CostManifest):
             raise TypeError("manifest must be a CostManifest.")
@@ -1018,6 +1039,8 @@ class ManifestCostSource:
         claim_timeout = positive_float("claim_timeout", claim_timeout)
         wait_timeout = optional_non_negative_float("wait_timeout", wait_timeout)
         poll_interval = positive_float("poll_interval", poll_interval)
+        if busy_policy not in {"wait", "compute"}:
+            raise ValueError("busy_policy must be 'wait' or 'compute'.")
         self.manifest = manifest
         self.cost_fn = cost_fn
         self.sample_id = sample_id
@@ -1026,6 +1049,7 @@ class ManifestCostSource:
         self.claim_timeout = claim_timeout
         self.wait_timeout = wait_timeout
         self.poll_interval = poll_interval
+        self.busy_policy = busy_policy
 
     @property
     def prefetch_enabled(self) -> bool:
@@ -1040,9 +1064,22 @@ class ManifestCostSource:
             None if self.wait_timeout is None else time.monotonic() + self.wait_timeout
         )
         while True:
-            published = self._try_compute(sample_id, row)
+            try:
+                published = self._try_compute(sample_id, row)
+            except _CostManifestBusy:
+                if self.busy_policy != "compute":
+                    raise
+                # A producer may be updating the shared manifest on a slow
+                # filesystem. Return an exact value without taking its lock;
+                # the owner can still publish the durable value later.
+                return self._compute_direct(row)
             if published is not None:
                 return published
+            if self.busy_policy == "compute":
+                # The miss is owned by another producer. Do not wait for an
+                # arbitrarily slow cost function while every DDP rank is
+                # waiting to enter the plan-count collective.
+                return self._compute_direct(row)
             # An active owner or a lost lease requires another foreground
             # attempt; never return an uncommitted value from a stale owner.
             self._wait_for_claim(sample_id, deadline=deadline)
@@ -1050,23 +1087,33 @@ class ManifestCostSource:
     def _try_compute(self, sample_id: str, row: Any) -> int | None:
         """Compute and publish one miss without waiting for another owner."""
 
-        cached = self.manifest.lookup(sample_id)
+        cached = _manifest_call(lambda: self.manifest.lookup(sample_id))
         if cached is not None:
             return cached
-        claim = self.manifest._try_claim(
-            sample_id,
-            lease_seconds=self.claim_timeout,
+        claim = _manifest_call(
+            lambda: self.manifest._try_claim(
+                sample_id,
+                lease_seconds=self.claim_timeout,
+            )
         )
         if claim is None:
             # A concurrent publisher may have completed between the first
             # lookup and the claim transition. Re-read once so that race is
             # reported as a cache hit rather than as a busy sample.
-            return self.manifest.lookup(sample_id)
+            return _manifest_call(lambda: self.manifest.lookup(sample_id))
         try:
             cost = _positive_int(self.cost_fn(row), "cost")
-            return self.manifest._publish_claim(claim, cost)
+            return _manifest_call(lambda: self.manifest._publish_claim(claim, cost))
+        except _CostManifestBusy:
+            # Publication can lose the lock after an expensive calculation.
+            # The lease may remain visible until it expires; do not turn this
+            # normal contention into a producer-fatal error.
+            _release_claim_best_effort(self.manifest, claim)
+            raise
         except BaseException:
-            self.manifest._release_claim(claim)
+            # Keep the original cost-function failure if the best-effort
+            # cleanup races with another manifest writer.
+            _release_claim_best_effort(self.manifest, claim)
             raise
 
     def try_compute_if_missing(self, index: int, row: Any) -> int | None:
@@ -1080,7 +1127,15 @@ class ManifestCostSource:
 
         resolved_index = _non_negative_int(index, "index")
         sample_id = _nonempty_string(self.sample_id(resolved_index), "sample_id")
-        return self._try_compute(sample_id, row)
+        try:
+            return self._try_compute(sample_id, row)
+        except _CostManifestBusy:
+            # Lock contention is normal for a best-effort background worker;
+            # leave the candidate for a later planner lookup or retry.
+            return None
+
+    def _compute_direct(self, row: Any) -> int:
+        return _positive_int(self.cost_fn(row), "cost")
 
     def _wait_for_claim(
         self,
@@ -1113,19 +1168,24 @@ class ManifestCostSource:
                 break
             resolved = _non_negative_int(index, "index")
             sample_id = _nonempty_string(self.sample_id(resolved), "sample_id")
-            if (
-                self.manifest.lookup(sample_id) is None
-                and not self.manifest._has_active_claim(sample_id)
-                and self._prefetch_submit(resolved)
-            ):
+            try:
+                cached = _manifest_call(lambda: self.manifest.lookup(sample_id))
+                active = _manifest_call(
+                    lambda: self.manifest._has_active_claim(sample_id)
+                )
+            except _CostManifestBusy:
+                continue
+            if cached is None and not active and self._prefetch_submit(resolved):
                 accepted += 1
         return accepted
 
     def compute_if_missing(self, index: int, row: Any) -> int:
-        """Compute a producer miss through the blocking indexed operation.
+        """Compute a producer miss through the configured indexed operation.
 
-        This compatibility entry point retains the historical wait-for-owner
-        behavior. Producers that can move on to another sample should call
+        With the default ``busy_policy="compute"`` this returns an exact
+        lock-free fallback when another owner is active. Callers that require
+        historical wait-for-owner behavior can pass ``busy_policy="wait"``;
+        producers that can move on to another sample should call
         :meth:`try_compute_if_missing` instead.
         """
 
@@ -1135,6 +1195,32 @@ class ManifestCostSource:
         raise TypeError(
             "ManifestCostSource needs the sample index; pass it to LoadingPlan.costs()."
         )
+
+
+def _manifest_call(operation: Callable[[], Any]) -> Any:
+    """Convert bounded lock contention into a source-local busy signal."""
+
+    try:
+        return operation()
+    except (FileLockError, TimeoutError) as error:
+        raise _CostManifestBusy("cost manifest is busy") from error
+    except sqlite3.OperationalError as error:
+        if "locked" in str(error).lower():
+            raise _CostManifestBusy("cost manifest index is busy") from error
+        raise
+
+
+def _release_claim_best_effort(manifest: CostManifest, claim: _CostClaim) -> None:
+    """Release a claim without masking the operation that owns cleanup."""
+
+    try:
+        manifest._release_claim(claim)
+    except (FileLockError, TimeoutError):
+        return
+    except sqlite3.OperationalError as error:
+        if "locked" in str(error).lower():
+            return
+        raise
 
 
 def _file_state(path: Path) -> StatFingerprint | None:

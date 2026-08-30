@@ -59,6 +59,7 @@ def test_top_level_public_api_boundary() -> None:
             "TranslationBranch",
             "TranslationSource",
             "__version__",
+            "anydataset_cost_home",
             "anydataset_home",
             "audit_collate",
             "audit_dataset",

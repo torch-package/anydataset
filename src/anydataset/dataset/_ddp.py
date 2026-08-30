@@ -161,10 +161,26 @@ def _synchronized_windows(
                 f"chunk={chunk} window={window}"
             )
         started = perf_counter()
-        local = list(islice(source, window))
+        local_error: Exception | None = None
+        try:
+            local = list(islice(source, window))
+        except Exception as error:
+            # Every rank must still enter the count collective when one rank
+            # fails during cost lookup. Otherwise healthy ranks remain blocked
+            # in all_gather forever while the failing rank has already exited.
+            local_error = error
+            local = []
         elapsed = perf_counter() - started
-        counts = plan_counts(len(local), world_size)
-        if any(count < 0 or count > window for count in counts):
+        counts = plan_counts(-1 if local_error is not None else len(local), world_size)
+        if any(count < 0 for count in counts):
+            if local_error is not None:
+                raise local_error
+            raise RuntimeError(
+                "dataloader detected a remote planning failure: "
+                f"rank={_rank_id()} chunk={chunk} window={window} counts={counts}. "
+                f"Enable {PLAN_DEBUG_ENV}=1 and inspect dataset planning errors."
+            )
+        if any(count > window for count in counts):
             raise RuntimeError(
                 "dataloader received invalid rank-local plan counts: "
                 f"rank={_rank_id()} chunk={chunk} window={window} "

@@ -1558,6 +1558,38 @@ def test_distributed_planning_propagates_remote_failure_before_yield() -> None:
     assert consumed == list(range(8))
 
 
+def test_window_distributed_planning_syncs_local_failure_before_reraising() -> None:
+    consumed: list[int] = []
+
+    def plans():
+        consumed.append(0)
+        raise TimeoutError("cost manifest busy")
+        yield  # pragma: no cover
+
+    with (
+        mock.patch("anydataset.dataset._ddp.dist.is_available", return_value=True),
+        mock.patch("anydataset.dataset._ddp.dist.is_initialized", return_value=True),
+        mock.patch("anydataset.dataset._ddp.dist.get_world_size", return_value=2),
+        mock.patch("anydataset.dataset._ddp.dist.get_rank", return_value=0),
+        mock.patch(
+            "anydataset.dataset._ddp.plan_counts",
+            return_value=(-1, 8),
+        ) as collective,
+        pytest.raises(TimeoutError, match="cost manifest busy"),
+    ):
+        list(
+            synchronized_plans(
+                plans(),
+                drop_tail=True,
+                mode="window",
+                plan_window=8,
+            )
+        )
+
+    assert consumed == [0]
+    collective.assert_called_once_with(-1, 2)
+
+
 def test_distributed_planning_rejects_invalid_negative_counts() -> None:
     consumed: list[int] = []
 

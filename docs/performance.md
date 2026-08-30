@@ -91,7 +91,10 @@
   消费完整 plan。只有显式 `materialize_callable_costs=True` 才会按全局 index 顺序一次物化，
   以顺序 manifest 扫描替代 shuffle 后的随机 row-group 读取，并明确承担 `O(N)` 首批延迟
   和 cost 存储。持久化的 `CostManifest` / `ManifestCostSource` 可由多个任务共享，后台
-  producer 可并行填充未命中的 cost；这不改变当前窗口 miss 的同步正确性。batch budget 默认按 cost 求和，
+  producer 可并行填充未命中的 cost。foreground planner 默认使用
+  `busy_policy="compute"`，这样 active claim 或有界 manifest 锁竞争不会把
+  DDP window collective 卡住；极少数重叠 miss 可能重复计算，但仍由 producer
+  负责持久化。batch budget 默认按 cost 求和，
   也可显式按 `count * max(cost)` 约束 padded tensor 的硬上限。单样本超过 budget 时默认
   报错；普通 DataLoader 可通过 `CostBatching(drop_oversized=True)` 选择告警并丢弃，
   materializer 仍要求严格模式。DDP loader 默认使用

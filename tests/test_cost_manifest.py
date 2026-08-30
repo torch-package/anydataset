@@ -43,6 +43,7 @@ def _single_flight_cost_worker(
         claim_timeout=5.0,
         wait_timeout=10.0,
         poll_interval=0.01,
+        busy_policy="wait",
     )
     try:
         result = source.cost_for(0, 23)
@@ -510,6 +511,56 @@ def test_manifest_cost_source_try_skips_busy_sample_and_computes_next(
     assert source.try_compute_if_missing(1, 7) == 14
     assert calls == [7]
     manifest._release_claim(claim)
+
+
+def test_manifest_cost_source_compute_policy_does_not_wait_for_busy_claim(
+    tmp_path: Path,
+) -> None:
+    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
+    claim = manifest._try_claim("sample", lease_seconds=30.0)
+    assert claim is not None
+    started = time.monotonic()
+    source = ManifestCostSource(
+        manifest,
+        lambda row: int(row) * 2,
+        lambda _index: "sample",
+        busy_policy="compute",
+    )
+
+    assert source.cost_for(0, 7) == 14
+    assert time.monotonic() - started < 1.0
+    manifest._release_claim(claim)
+
+
+def test_manifest_cost_source_compute_policy_falls_back_on_lock_timeout(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "costs"
+    manifest = CostManifest(
+        path,
+        CostContext("v1"),
+        rank=0,
+        lock_wait_timeout=0.01,
+    )
+    source = ManifestCostSource(
+        manifest,
+        lambda row: int(row) + 1,
+        lambda _index: "sample",
+        busy_policy="compute",
+    )
+    with FileLock(path / ".costs.lock"):
+        assert source.cost_for(0, 8) == 9
+
+
+def test_manifest_cost_source_rejects_unknown_busy_policy(tmp_path: Path) -> None:
+    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
+    with pytest.raises(ValueError, match="busy_policy"):
+        ManifestCostSource(
+            manifest,
+            lambda row: int(row),
+            lambda _index: "sample",
+            busy_policy="retry",
+        )
 
 
 def test_manifest_cost_source_try_returns_cached_cost_without_computing(

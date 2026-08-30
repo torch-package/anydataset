@@ -1,5 +1,5 @@
 from ._version import __version__
-from .cache import anydataset_home
+from .cache import anydataset_cost_home, anydataset_home
 from .dataset.abc import AnyDataset, IterableAnyDataset
 from .dataset.audit import (
     AuditedCollate,
@@ -54,6 +54,7 @@ __all__ = [
     "TranslationBranch",
     "TranslationSource",
     "__version__",
+    "anydataset_cost_home",
     "anydataset_home",
     "audit_collate",
     "audit_dataset",
