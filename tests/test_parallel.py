@@ -268,6 +268,26 @@ class ParallelRuntimeTest(unittest.TestCase):
         self.assertEqual(first, tuple(range(4096)))
         self.assertEqual(reads, 4096)
 
+    def test_source_index_sampler_does_not_eagerly_allocate_large_selection(self):
+        # A lazy range can be much larger than the source prefix currently
+        # requested.  Taking its first group must not allocate a bitmap for
+        # every selected position up front.
+        count = 10**12
+
+        class Dataset(_TrackedDataset):
+            def _shuffle(self, **_options) -> Iterator[Sequence[int]]:
+                yield (0,)
+
+        sampler = SourceIndexSampler(
+            Dataset(count),
+            range(count),
+            sample_count=count,
+            num_shards=1,
+            shard_id=0,
+        )
+
+        self.assertEqual(next(sampler.index_groups()), (0,))
+
     def test_source_index_sampler_requires_complete_selected_coverage(self):
         dataset = _IncompleteSourceShuffledDataset(6)
 

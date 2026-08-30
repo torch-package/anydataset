@@ -63,6 +63,11 @@ _CUDA_WORKER_VISIBILITY_LOCK = RLock()
 
 _DEFAULT_LOADER_PREFETCH_FACTOR = 2
 _MAX_SOURCE_GROUP_INTERSECTION_SAMPLES = 4096
+# Keep duplicate tracking exact while avoiding an eager O(selected-count)
+# zero-fill when a lazy selection contains billions of indexes.  Pages are
+# allocated only for positions observed from the source shuffle.
+_SEEN_SELECTED_PAGE_BITS = 4096
+_SEEN_SELECTED_PAGE_BYTES = _SEEN_SELECTED_PAGE_BITS // 8
 
 
 @dataclass(frozen=True)
@@ -546,9 +551,12 @@ def _selected_source_groups(
         return
     matched = 0
     selected_position = 0
+    selected_count = len(selected)
     # One bit per selected position gives exact duplicate detection without
-    # expanding a lazy ComplementIndexes into Python integer objects.
-    seen_selected = bytearray((len(selected) + 7) // 8)
+    # expanding a lazy ComplementIndexes into Python integer objects.  Keep
+    # the bitmap sparse: source groups are consumed in bounded chunks, so an
+    # initial request does not have to allocate/zero-fill the whole selection.
+    seen_pages: dict[int, bytearray] = {}
     for group in groups:
         # A custom source may expose one dataset-sized locality group without
         # routing it through ``shuffle_index_groups``.  Intersect that group in
@@ -570,16 +578,21 @@ def _selected_source_groups(
                 position = _selected_index_position(selected, index)
                 if position is None:
                     continue
-                offset, bit = divmod(position, 8)
+                page, local_position = divmod(position, _SEEN_SELECTED_PAGE_BITS)
+                page_bits = seen_pages.get(page)
+                if page_bits is None:
+                    page_bits = bytearray(_SEEN_SELECTED_PAGE_BYTES)
+                    seen_pages[page] = page_bits
+                offset, bit = divmod(local_position, 8)
                 mask = 1 << bit
-                if seen_selected[offset] & mask:
+                if page_bits[offset] & mask:
                     raise ValueError(
                         "source shuffle returned a duplicate selected index: "
                         f"{index}."
                     )
-                seen_selected[offset] |= mask
+                page_bits[offset] |= mask
                 matched += 1
-                if matched > len(selected):
+                if matched > selected_count:
                     raise ValueError("source shuffle returned excess selected indexes.")
                 selected_group.append(index)
             if not selected_group:
@@ -588,7 +601,7 @@ def _selected_source_groups(
             selected_position += len(selected_group)
             if offset < len(selected_group):
                 yield tuple(selected_group[offset::num_shards])
-    if matched != len(selected):
+    if matched != selected_count:
         raise RuntimeError(
             "source shuffle did not cover every selected materialization index."
         )
