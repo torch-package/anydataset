@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import operator
 import random
+import time
 import warnings
 from bisect import bisect_left
 from collections import OrderedDict, deque
@@ -23,12 +24,18 @@ from typing import (
     overload,
     runtime_checkable,
 )
-
 from torch.utils.data import Dataset, Sampler
 
-from ._ddp import debug_plans_enabled, log_debug_plan, rank, synchronized_plans
+from .._runtime.logging import write_info, write_warning
+from ._ddp import (
+    debug_plans_enabled,
+    log_debug_plan,
+    rank,
+    synchronized_flag,
+    synchronized_plans,
+)
 from ._map_style import _BatchDataset
-from .audit import AuditSink, AuditedDataLoader, BatchReporter
+from .audit import AuditSink, AuditedDataLoader, BatchReporter, audit_event, audit_flush
 
 
 _CostFn = Callable[[Any], int]
@@ -43,6 +50,21 @@ _MAX_CALLABLE_COST_CACHE = 4096
 # iterable.  Callers that need unrestricted random access should provide a
 # ``Sequence`` (or a callable/indexed ``CostSource``) instead.
 _MAX_ITERABLE_COST_CATCH_UP = 4096
+
+
+def _write_cost_diagnostic(
+    writer: Callable[..., None],
+    message: str,
+    *,
+    event: str,
+    fields: dict[str, object],
+) -> None:
+    """Write warmup diagnostics without interrupting batch planning."""
+
+    try:
+        writer("cost", message, event=event, fields=fields)
+    except Exception:
+        return
 
 
 @runtime_checkable
@@ -141,6 +163,11 @@ class _CallableCosts(Sequence[int]):
         self._cache: OrderedDict[int, int] = OrderedDict()
         self._materialized: tuple[int, ...] | None = None
         self._lock = RLock()
+        if isinstance(cost_fn, _IndexedCostSource):
+            bind = getattr(cost_fn, "bind", None)
+            if callable(bind):
+                typed_bind = cast(Callable[[Callable[[int], Any]], None], bind)
+                typed_bind(dataset.cost_row)
 
     def __len__(self) -> int:
         return self._sample_count
@@ -175,6 +202,24 @@ class _CallableCosts(Sequence[int]):
         typed_prefetch = cast(Callable[[Iterable[int]], SupportsIndex], prefetch)
         return operator.index(typed_prefetch(indexes))
 
+    @property
+    def readiness_supported(self) -> bool:
+        """Return whether the indexed source exposes durable completeness."""
+
+        return callable(getattr(self.cost_fn, "ready", None))
+
+    def ready(self, sample_count: int) -> bool:
+        """Return one source's durable readiness for the current dataset."""
+
+        ready = getattr(self.cost_fn, "ready", None)
+        if not callable(ready):
+            return True
+        typed_ready = cast(Callable[[int], bool], ready)
+        value = typed_ready(sample_count)
+        if not isinstance(value, bool):
+            raise TypeError("indexed cost source ready() must return a bool.")
+        return value
+
     @overload
     def __getitem__(self, index: int) -> int: ...
 
@@ -196,10 +241,15 @@ class _CallableCosts(Sequence[int]):
                 return self._materialized[resolved]
             cached = self._cache.get(resolved)
             if cached is None:
-                row = self.dataset.cost_row(resolved)
                 if isinstance(self.cost_fn, _IndexedCostSource):
+                    row = (
+                        self.dataset.cost_row(resolved)
+                        if bool(getattr(self.cost_fn, "cost_row_required", True))
+                        else None
+                    )
                     cached = operator.index(self.cost_fn.cost_for(resolved, row))
                 else:
+                    row = self.dataset.cost_row(resolved)
                     cached = operator.index(self.cost_fn(row))
                 self._cache[resolved] = cached
                 if len(self._cache) > _MAX_CALLABLE_COST_CACHE:
@@ -212,7 +262,11 @@ class _CallableCosts(Sequence[int]):
         with self._lock:
             if self._materialized is not None:
                 return self._materialized
-            materialized = tuple(self._compute(index) for index in range(len(self)))
+            try:
+                materialized = self._materialize_range(0, len(self))
+            except BaseException:
+                self._cache.clear()
+                raise
             self._cache.clear()
             self._materialized = materialized
             return materialized
@@ -229,11 +283,29 @@ class _CallableCosts(Sequence[int]):
             if current == self._sample_count:
                 return
             if self._materialized is not None:
-                suffix = tuple(
-                    self._compute(index) for index in range(self._sample_count, current)
-                )
-                self._materialized += suffix
+                previous_count = self._sample_count
+                prefix = self._materialized
+                self._sample_count = current
+                self._materialized = None
+                try:
+                    suffix = self._materialize_range(previous_count, current)
+                except BaseException:
+                    self._cache.clear()
+                    self._sample_count = previous_count
+                    self._materialized = prefix
+                    raise
+                self._cache.clear()
+                self._materialized = prefix + suffix
+                return
             self._sample_count = current
+
+    def _materialize_range(self, start: int, stop: int) -> tuple[int, ...]:
+        records = _records(
+            self,
+            range(start, stop),
+            planning_window=max(1, self.prefetch_window),
+        )
+        return tuple(record.cost for record in records)
 
     def _compute(self, index: int) -> int:
         row = self.dataset.cost_row(index)
@@ -439,6 +511,8 @@ class _BatchSampler(Sampler[list[int]]):
         drop_distributed_tail: bool = True,
         plan_observer: Callable[[Sequence[int], Sequence[int], int, int], None]
         | None = None,
+        audit_name: str | None = None,
+        audit_sink: AuditSink | None = None,
     ) -> None:
         if not isinstance(dataset, _BatchDataset):
             raise TypeError("dataset must be a MapStyleABC.")
@@ -494,44 +568,122 @@ class _BatchSampler(Sampler[list[int]]):
             raise TypeError("plan_observer must be callable or None.")
         self.drop_distributed_tail = drop_distributed_tail
         self.plan_observer = plan_observer
+        self.audit_name = audit_name
+        self.audit_sink = audit_sink
         self._cost_materialization_warning_emitted = False
+        self._cost_warmup_active = False
         self.sampler: Sampler[int] = (
             sampler if sampler is not None else _DatasetSampler(self)
         )
 
     def __iter__(self) -> Iterator[list[int]]:
-        previous_length = len(self.dataset)
-        growth = self.dataset.refresh()
-        sample_count = len(self.dataset)
-        if growth is not None and (
-            growth.previous_length != previous_length
-            or growth.current_length != sample_count
-        ):
-            raise RuntimeError("dataset refresh returned inconsistent growth lengths.")
-        self._advance_costs(sample_count)
-        plans = self._iter_plans()
-        for plan in synchronized_plans(
-            plans,
-            drop_tail=self.drop_distributed_tail,
-            mode=self.distributed_plan_sync,
-            plan_window=self.distributed_plan_window,
-            balance_key=(
-                _padded_plan_cost if self.cost_aggregation == "padded_max" else None
-            ),
-        ):
-            indexes = tuple(record.index for record in plan.records)
-            if self.plan_observer is not None:
-                self.plan_observer(
-                    indexes,
-                    tuple(record.cost for record in plan.records),
-                    (
-                        plan.cost
-                        if self.cost_aggregation == "sum"
-                        else _padded_plan_cost(plan)
-                    ),
-                    self.max_batch_memory,
-                )
-            yield list(indexes)
+        planner_started = time.perf_counter_ns()
+        planner_operation_id = (
+            f"{self.audit_name or type(self.dataset).__qualname__}:epoch:{self.epoch}"
+        )
+        audit_event(
+            "planner_start",
+            sink=self.audit_sink,
+            dataloader=self.audit_name,
+            planner="cost_batching",
+            operation_id=planner_operation_id,
+            planner_operation_id=planner_operation_id,
+            epoch=self.epoch,
+            cost_aggregation=self.cost_aggregation,
+            max_batch_memory=self.max_batch_memory,
+            planning_window=self.planning_window,
+            distributed_plan_window=self.distributed_plan_window,
+            distributed_plan_sync=self.distributed_plan_sync,
+            shuffle=self.shuffle,
+            ordered=self.ordered,
+            execution_scope="foreground",
+            blocks_train_loop=True,
+        )
+        planned_batches = 0
+        planned_samples = 0
+        try:
+            previous_length = len(self.dataset)
+            growth = self.dataset.refresh()
+            sample_count = len(self.dataset)
+            if growth is not None and (
+                growth.previous_length != previous_length
+                or growth.current_length != sample_count
+            ):
+                raise RuntimeError("dataset refresh returned inconsistent growth lengths.")
+            self._advance_costs(sample_count)
+            cost_warmup = self._cost_warmup(sample_count)
+            plans = self._iter_plans(cost_warmup=cost_warmup)
+            for plan in synchronized_plans(
+                plans,
+                drop_tail=self.drop_distributed_tail,
+                mode=self.distributed_plan_sync,
+                plan_window=self.distributed_plan_window,
+                balance_key=(
+                    _padded_plan_cost if self.cost_aggregation == "padded_max" else None
+                ),
+                audit_name=self.audit_name,
+                audit_sink=self.audit_sink,
+                audit_operation_id=planner_operation_id,
+                audit_fields={
+                    "epoch": self.epoch,
+                    "sample_count": sample_count,
+                    "cost_aggregation": self.cost_aggregation,
+                    "planning_window": self.planning_window,
+                    "distributed_plan_window": self.distributed_plan_window,
+                    "distributed_plan_sync": self.distributed_plan_sync,
+                },
+            ):
+                indexes = tuple(record.index for record in plan.records)
+                if self.plan_observer is not None:
+                    self.plan_observer(
+                        indexes,
+                        tuple(record.cost for record in plan.records),
+                        (
+                            plan.cost
+                            if self.cost_aggregation == "sum"
+                            else _padded_plan_cost(plan)
+                        ),
+                        self.max_batch_memory,
+                    )
+                planned_batches += 1
+                planned_samples += len(indexes)
+                yield list(indexes)
+        except GeneratorExit:
+            raise
+        except BaseException as error:
+            audit_event(
+                "planner_error",
+                sink=self.audit_sink,
+                dataloader=self.audit_name,
+                planner="cost_batching",
+                operation_id=planner_operation_id,
+                planner_operation_id=planner_operation_id,
+                epoch=self.epoch,
+                planned_batches=planned_batches,
+                planned_samples=planned_samples,
+                latency_ms=(time.perf_counter_ns() - planner_started) / 1_000_000.0,
+                error_type=type(error).__name__,
+                error=str(error)[:1000],
+                execution_scope="foreground",
+                blocks_train_loop=True,
+            )
+            audit_flush(sink=self.audit_sink)
+            raise
+        else:
+            audit_event(
+                "planner_done",
+                sink=self.audit_sink,
+                dataloader=self.audit_name,
+                planner="cost_batching",
+                operation_id=planner_operation_id,
+                planner_operation_id=planner_operation_id,
+                epoch=self.epoch,
+                planned_batches=planned_batches,
+                planned_samples=planned_samples,
+                latency_ms=(time.perf_counter_ns() - planner_started) / 1_000_000.0,
+                execution_scope="foreground",
+                blocks_train_loop=True,
+            )
 
     def _advance_costs(self, sample_count: int) -> None:
         if isinstance(self.costs, _CallableCosts):
@@ -543,7 +695,57 @@ class _BatchSampler(Sampler[list[int]]):
                 "use callable costs or an appendable sequence."
             )
 
-    def _iter_plans(self) -> Iterator[_Plan]:
+    def _cost_warmup(self, sample_count: int) -> bool:
+        costs = self.costs
+        if (
+            not self.shuffle
+            or self._source_sampler is not None
+            or not isinstance(costs, _CallableCosts)
+            or not costs.readiness_supported
+        ):
+            return False
+        ready = synchronized_flag(
+            lambda: costs.ready(sample_count),
+            context="cost readiness",
+        )
+        if ready:
+            if self._cost_warmup_active:
+                _write_cost_diagnostic(
+                    write_info,
+                    "durable costs are complete; restored requested shuffle",
+                    event="cost_shuffle_restored",
+                    fields={
+                        "epoch": self.epoch,
+                        "sample_count": sample_count,
+                        "requested_shuffle": True,
+                        "effective_shuffle": True,
+                    },
+                )
+            self._cost_warmup_active = False
+            return False
+        message = (
+            "cost manifest is incomplete; shuffle=True is disabled and ordered "
+            "batching is forced for this epoch while the producer fills costs"
+        )
+        if not self._cost_warmup_active:
+            warnings.warn(message, RuntimeWarning, stacklevel=3)
+        _write_cost_diagnostic(
+            write_warning,
+            message,
+            event="cost_ordered_warmup",
+            fields={
+                "epoch": self.epoch,
+                "sample_count": sample_count,
+                "requested_shuffle": True,
+                "effective_shuffle": False,
+                "requested_ordered": self.ordered,
+                "effective_ordered": True,
+            },
+        )
+        self._cost_warmup_active = True
+        return True
+
+    def _iter_plans(self, *, cost_warmup: bool = False) -> Iterator[_Plan]:
         costs = self.costs
         if self.materialize_callable_costs and isinstance(costs, _CallableCosts):
             if not self._cost_materialization_warning_emitted:
@@ -556,12 +758,12 @@ class _BatchSampler(Sampler[list[int]]):
                 )
                 self._cost_materialization_warning_emitted = True
             costs = costs.materialize()
-        for indexes in self._index_groups():
+        for indexes in self._index_groups(cost_warmup=cost_warmup):
             for local_indexes in _locality_index_groups(
                 indexes,
                 self.locality_window,
             ):
-                if self.length_bucket is None:
+                if self.length_bucket is None or cost_warmup:
                     records = _records(
                         costs,
                         local_indexes,
@@ -582,7 +784,7 @@ class _BatchSampler(Sampler[list[int]]):
                     planning_window=self.planning_window,
                     max_batch_samples=self.max_batch_samples,
                     max_padding_ratio=self.max_padding_ratio,
-                    ordered=self.ordered,
+                    ordered=self.ordered or cost_warmup,
                     drop_oversized=self.drop_oversized,
                 )
         if isinstance(costs, _IterableCosts):
@@ -600,19 +802,26 @@ class _BatchSampler(Sampler[list[int]]):
         if callable(set_epoch):
             set_epoch(epoch)
 
-    def _index_groups(self) -> Iterator[Iterable[int]]:
+    def _index_groups(self, *, cost_warmup: bool = False) -> Iterator[Iterable[int]]:
         if self._source_sampler is not None:
             if isinstance(self._source_sampler, _IndexGroupSampler):
                 yield from self._source_sampler.index_groups()
             else:
                 yield self._source_sampler
             return
-        yield from self._dataset_index_groups()
+        yield from self._dataset_index_groups(shuffle=not cost_warmup)
 
-    def _dataset_index_groups(self) -> Iterator[Sequence[int]]:
+    def _dataset_index_groups(
+        self,
+        *,
+        shuffle: bool | None = None,
+    ) -> Iterator[Sequence[int]]:
         num_replicas, rank_id = rank()
+        effective_shuffle = (
+            self.shuffle if shuffle is None else self.shuffle and shuffle
+        )
         groups = self.dataset._shuffle(
-            shuffle=self.shuffle,
+            shuffle=effective_shuffle,
             seed=self.seed,
             epoch=self.epoch,
             num_replicas=num_replicas,
@@ -623,6 +832,7 @@ class _BatchSampler(Sampler[list[int]]):
                 groups,
                 num_replicas=num_replicas,
                 rank_id=rank_id,
+                shuffle=effective_shuffle,
             )
             return
         yield from groups
@@ -633,11 +843,12 @@ class _BatchSampler(Sampler[list[int]]):
         *,
         num_replicas: int,
         rank_id: int,
+        shuffle: bool,
     ) -> Iterator[Sequence[int]]:
         log_debug_plan(
             "rank-local dataset index groups "
             f"rank={rank_id} world_size={num_replicas} "
-            f"dataset_length={len(self.dataset)} shuffle={self.shuffle} "
+            f"dataset_length={len(self.dataset)} shuffle={shuffle} "
             f"seed={self.seed} epoch={self.epoch}"
         )
         count = 0
@@ -672,19 +883,17 @@ def _records(
         yield from (_record(costs, index) for index in indexes)
         return
 
-    # Keep the producer strictly ahead of the planner's pending window. The
-    # indexes are already in the rank-local shuffled order, so this avoids
-    # guessing from raw dataset indexes and prevents overlapping windows from
-    # multiplying background work. Give a busy/declined candidate a bounded
-    # replacement opportunity while retaining every consumed index in order.
+    # Prime the producer with the actual head before the first cost read, then
+    # keep the bounded queue full in planner order. This is also what makes a
+    # cold ordered warmup safe: the foreground never has to execute cost_fn.
     source = iter(indexes)
     buffered: deque[int] = deque(
         islice(source, planning_window + costs.prefetch_window)
     )
     max_buffered = planning_window + 2 * costs.prefetch_window
 
-    if len(buffered) > planning_window:
-        accepted = costs.prefetch_indexes(islice(buffered, planning_window, None))
+    if buffered:
+        accepted = costs.prefetch_indexes(iter(buffered))
         replacements = 0
         while (
             accepted < costs.prefetch_window
@@ -700,6 +909,7 @@ def _records(
             accepted += int(costs.prefetch_indexes((future,)) > 0)
     while buffered:
         index = buffered.popleft()
+        yield _record(costs, index)
         try:
             future = next(source)
         except StopIteration:
@@ -715,7 +925,6 @@ def _records(
                         break
                     buffered.append(replacement)
                     accepted = costs.prefetch_indexes((replacement,))
-        yield _record(costs, index)
 
 
 def _length_bucket_records(
@@ -825,6 +1034,7 @@ class _DataLoader(AuditedDataLoader):
             raise ValueError(f"dataloader owns loader kwargs: {names}.")
         if sampler is not None and shuffle:
             raise ValueError("sampler and shuffle define overlapping sample order.")
+        effective_audit_name = audit_name or type(dataset).__qualname__
         batch_sampler = _BatchSampler(
             dataset,
             costs=costs,
@@ -846,12 +1056,16 @@ class _DataLoader(AuditedDataLoader):
             drop_oversized=drop_oversized,
             drop_distributed_tail=drop_distributed_tail,
             plan_observer=plan_observer,
+            audit_name=effective_audit_name,
+            audit_sink=audit_sink,
         )
         self._batch_sampler = batch_sampler
+        self.audit_name = effective_audit_name
+        self.audit_sink = audit_sink
         super().__init__(
             dataset=cast(Dataset[Any], dataset),
             batch_sampler=batch_sampler,
-            audit_name=audit_name,
+            audit_name=effective_audit_name,
             audit_sink=audit_sink,
             batch_report=batch_report,
             wait_recorder=wait_recorder,

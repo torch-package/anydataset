@@ -50,18 +50,23 @@ The following names are no longer emitted or exposed: `MissingSampleIdsError.mis
 (use `sample_ids`), and the generic worker field `samples_per_second`
 (use the stage-specific `*_service_samples_per_second` or
 `wall_clock_samples_per_second` fields).
+`ManifestCostSource.busy_policy` and the public `CostFallbackStats` counters are
+removed. Delete the `busy_policy` argument rather than translating its value.
+`cost_for(index, row)` is now a consumer-only operation: it performs bounded
+point-lookup polling until the producer durably publishes the cost, and it
+never invokes `cost_fn` as a foreground fallback. A loader-bound source owns an
+automatic bounded in-memory producer; an incomplete manifest with requested
+shuffle runs an ordered, non-shuffled warmup epoch and restores the requested
+ordering at a later epoch boundary after coverage is complete.
+
 `ManifestCostSource.compute_if_missing(index, row)` remains the synchronous
-compatibility boundary. With the new default `busy_policy="compute"`, it has
-the same bounded, direct-fallback behavior as `cost_for(index, row)`: an active
-producer claim or a bounded lock/index contention never causes an unbounded
-wait or a whole-manifest replay. Callers that require historical single-flight
-wait-for-owner semantics must construct the source with
-`busy_policy="wait"` and an explicit `wait_timeout`. Background producers that
-can move on to independent work should use `try_compute_if_missing(index,
-row)` instead. It returns `None` without polling when another process owns the
-sample, when a bounded lock/index operation is busy, or when the caller loses
-its lease before publication; an integer means the cost is durable or was
-published concurrently.
+producer boundary. Background producers that can move on to independent work
+should use `try_compute_if_missing(index, row)` instead. It returns `None`
+without polling when another process owns the sample, when a bounded lock/index
+operation is busy, or when the caller loses its lease before publication; an
+integer means the cost is durable or was published concurrently. Operational
+wait durations are in persistent run logs rather than a public fallback-stats
+object.
 
 Compatibility that protects an external or persisted contract stays at its
 boundary: scalar `sample_id(index)` implementations are expanded only by

@@ -33,8 +33,8 @@ Use these paths for application code:
   planner configuration, index selection, explicit-order `OrderedIndexView`,
   ordered lineage lookup through `select_sample_ids(...)` /
   `MissingSampleIdsError`, `CostContext`, `CostManifest`,
-  `ManifestCostSource`, and `CostFallbackStats` direct-fallback counters;
-  generic collate helpers, fixed `SelectionView`, and morphology
+  and the consumer/producer `ManifestCostSource` contract; generic collate
+  helpers, fixed `SelectionView`, and morphology
   collate/view contracts, plus `SegmentedDataset` / `DatasetSegment` for
   composing immutable dense segment prefixes. Focused universe and selection
   extension contracts are listed below.
@@ -83,16 +83,24 @@ manifest = CostManifest(
 )
 ```
 
-`CostFallbackStats` is available from both `anydataset` and
-`anydataset.dataset`. `anydataset_cost_home()` reads `ANYDATASET_COST_HOME`
-when set and otherwise uses the cost subdirectory under `ANYDATASET_HOME`;
-all DDP ranks sharing a manifest must use the same override. The foreground
-`ManifestCostSource.cost_for()` path uses bounded lock/index waits and lazy
-point lookups by default. Direct `CostManifest.lookup()`, `refresh()`, and
-`len()` calls are blocking maintenance/read APIs and may replay an unindexed
-suffix; keep them off a latency-sensitive training path. Explicit
-legacy-log migration may also opt into a full replay with `allow_scan=True`;
-do not use that mode on a foreground training path.
+`anydataset_cost_home()` reads `ANYDATASET_COST_HOME` when set and otherwise
+uses the cost subdirectory under `ANYDATASET_HOME`; all DDP ranks sharing a
+manifest must use the same override. A loader-bound `ManifestCostSource`
+automatically owns a bounded in-memory producer queue. `cost_for()` is a
+consumer-only point lookup: on a miss it waits up to `wait_timeout` for a
+durable producer publication and never computes in the planner thread. The
+queue is run-scoped intermediate state, while the manifest is reusable across
+runs and wait/warmup diagnostics remain in the persistent run logs under
+`$ANYDATASET_HOME/logs`.
+
+When shuffle is requested before manifest coverage is complete, the loader
+warns and runs an ordered, non-shuffled warmup epoch. It restores the requested
+shuffle and ordered settings only at a later epoch boundary after coverage is
+complete. Direct `CostManifest.lookup()`, `refresh()`, and `len()` calls remain
+blocking maintenance/read APIs and may replay an unindexed suffix; keep them
+off a latency-sensitive training path. Explicit legacy-log migration may also
+opt into a full replay with `allow_scan=True`; do not use that mode on a
+foreground training path.
 
 Inspect a published canonical store without opening its sample payloads:
 

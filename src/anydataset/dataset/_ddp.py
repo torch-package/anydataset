@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import logging
 import os
+import time
 import warnings
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from itertools import islice
 from time import perf_counter
 from typing import Literal, TypeVar
@@ -14,6 +15,7 @@ import torch
 import torch.distributed as dist
 
 from .._runtime.sharding import runtime_rank
+from .audit import AuditSink, audit_event
 
 
 _DEFAULT_PLAN_WINDOW = 32
@@ -31,6 +33,10 @@ def synchronized_plans(
     mode: Literal["epoch", "window"] = "epoch",
     plan_window: int = _DEFAULT_PLAN_WINDOW,
     balance_key: Callable[[_T], int] | None = None,
+    audit_name: str | None = None,
+    audit_sink: AuditSink | None = None,
+    audit_operation_id: str | None = None,
+    audit_fields: dict[str, object] | None = None,
 ) -> Iterator[_T]:
     if not dist.is_available() or not dist.is_initialized():
         yield from plans
@@ -48,6 +54,10 @@ def synchronized_plans(
             drop_tail=drop_tail,
             world_size=world_size,
             balance_key=balance_key,
+            audit_name=audit_name,
+            audit_sink=audit_sink,
+            audit_operation_id=audit_operation_id,
+            audit_fields=audit_fields,
         )
         return
 
@@ -57,6 +67,10 @@ def synchronized_plans(
         world_size=world_size,
         window=window,
         balance_key=balance_key,
+        audit_name=audit_name,
+        audit_sink=audit_sink,
+        audit_operation_id=audit_operation_id,
+        audit_fields=audit_fields,
     )
 
 
@@ -66,11 +80,31 @@ def _synchronized_epoch(
     drop_tail: bool,
     world_size: int,
     balance_key: Callable[[_T], int] | None = None,
+    audit_name: str | None = None,
+    audit_sink: AuditSink | None = None,
+    audit_operation_id: str | None = None,
+    audit_fields: dict[str, object] | None = None,
 ) -> Iterator[_T]:
     rank_id = _rank_id()
     if debug_plans_enabled():
         log_debug_plan(f"epoch planning start rank={rank_id}")
 
+    audit_started_ns = time.perf_counter_ns()
+    operation_id = _plan_operation_id(audit_operation_id, 0)
+    _emit_plan_event(
+        "plan_sync_start",
+        sink=audit_sink,
+        audit_name=audit_name,
+        operation_id=operation_id,
+        planner_operation_id=audit_operation_id,
+        chunk=0,
+        window_id="epoch",
+        mode="epoch",
+        window=None,
+        rank=rank_id,
+        world_size=world_size,
+        audit_fields=audit_fields,
+    )
     started = perf_counter()
     local: list[_T] = []
     local_error: Exception | None = None
@@ -91,9 +125,52 @@ def _synchronized_epoch(
 
     local_count = -1 if local_error is not None else len(local)
     sync_started = perf_counter()
-    counts = plan_counts(local_count, world_size)
+    try:
+        counts = plan_counts(local_count, world_size)
+    except BaseException as error:
+        _emit_plan_event(
+            "plan_sync_error",
+            sink=audit_sink,
+            audit_name=audit_name,
+            operation_id=operation_id,
+            planner_operation_id=audit_operation_id,
+            chunk=0,
+            window_id="epoch",
+            mode="epoch",
+            window=None,
+            rank=rank_id,
+            world_size=world_size,
+            planning_ms=planning_elapsed * 1000.0,
+            plan_sync_ms=(perf_counter() - sync_started) * 1000.0,
+            latency_ms=(time.perf_counter_ns() - audit_started_ns) / 1_000_000.0,
+            error_type=type(error).__name__,
+            error=str(error)[:1000],
+            audit_fields=audit_fields,
+        )
+        raise
     sync_elapsed = perf_counter() - sync_started
     kept = None if any(count < 0 for count in counts) else min(counts)
+    _emit_plan_event(
+        "plan_sync_done",
+        sink=audit_sink,
+        audit_name=audit_name,
+        operation_id=operation_id,
+        planner_operation_id=audit_operation_id,
+        chunk=0,
+        window_id="epoch",
+        mode="epoch",
+        window=None,
+        rank=rank_id,
+        world_size=world_size,
+        local_count=local_count,
+        counts=counts,
+        kept_count=kept,
+        count_skew=(max(counts) - min(counts)) if counts else 0,
+        planning_ms=planning_elapsed * 1000.0,
+        plan_sync_ms=sync_elapsed * 1000.0,
+        latency_ms=(time.perf_counter_ns() - audit_started_ns) / 1_000_000.0,
+        audit_fields=audit_fields,
+    )
     if debug_plans_enabled():
         log_debug_plan(
             "epoch planning completion "
@@ -151,6 +228,10 @@ def _synchronized_windows(
     world_size: int,
     window: int,
     balance_key: Callable[[_T], int] | None = None,
+    audit_name: str | None = None,
+    audit_sink: AuditSink | None = None,
+    audit_operation_id: str | None = None,
+    audit_fields: dict[str, object] | None = None,
 ) -> Iterator[_T]:
     source = iter(plans)
     chunk = 0
@@ -160,6 +241,22 @@ def _synchronized_windows(
                 f"collecting rank-local plans rank={_rank_id()} "
                 f"chunk={chunk} window={window}"
             )
+        audit_started_ns = time.perf_counter_ns()
+        operation_id = _plan_operation_id(audit_operation_id, chunk)
+        _emit_plan_event(
+            "plan_sync_start",
+            sink=audit_sink,
+            audit_name=audit_name,
+            operation_id=operation_id,
+            planner_operation_id=audit_operation_id,
+            chunk=chunk,
+            window_id=chunk,
+            mode="window",
+            window=window,
+            rank=_rank_id(),
+            world_size=world_size,
+            audit_fields=audit_fields,
+        )
         started = perf_counter()
         local_error: Exception | None = None
         try:
@@ -171,7 +268,53 @@ def _synchronized_windows(
             local_error = error
             local = []
         elapsed = perf_counter() - started
-        counts = plan_counts(-1 if local_error is not None else len(local), world_size)
+        sync_started = perf_counter()
+        try:
+            counts = plan_counts(-1 if local_error is not None else len(local), world_size)
+        except BaseException as error:
+            _emit_plan_event(
+                "plan_sync_error",
+                sink=audit_sink,
+                audit_name=audit_name,
+                operation_id=operation_id,
+                planner_operation_id=audit_operation_id,
+                chunk=chunk,
+                window_id=chunk,
+                mode="window",
+                window=window,
+                rank=_rank_id(),
+                world_size=world_size,
+                planning_ms=elapsed * 1000.0,
+                plan_sync_ms=(perf_counter() - sync_started) * 1000.0,
+                latency_ms=(time.perf_counter_ns() - audit_started_ns) / 1_000_000.0,
+                error_type=type(error).__name__,
+                error=str(error)[:1000],
+                audit_fields=audit_fields,
+            )
+            raise
+        sync_elapsed = perf_counter() - sync_started
+        kept = None if any(count < 0 for count in counts) else min(counts)
+        _emit_plan_event(
+            "plan_sync_done",
+            sink=audit_sink,
+            audit_name=audit_name,
+            operation_id=operation_id,
+            planner_operation_id=audit_operation_id,
+            chunk=chunk,
+            window_id=chunk,
+            mode="window",
+            window=window,
+            rank=_rank_id(),
+            world_size=world_size,
+            local_count=-1 if local_error is not None else len(local),
+            counts=counts,
+            kept_count=kept,
+            count_skew=(max(counts) - min(counts)) if counts else 0,
+            planning_ms=elapsed * 1000.0,
+            plan_sync_ms=sync_elapsed * 1000.0,
+            latency_ms=(time.perf_counter_ns() - audit_started_ns) / 1_000_000.0,
+            audit_fields=audit_fields,
+        )
         if any(count < 0 for count in counts):
             if local_error is not None:
                 raise local_error
@@ -223,6 +366,33 @@ def _synchronized_windows(
         chunk += 1
 
 
+def _plan_operation_id(base: str | None, chunk: int) -> str:
+    prefix = "planner" if base is None else base
+    return f"{prefix}:chunk:{chunk}"
+
+
+def _emit_plan_event(
+    event: str,
+    *,
+    sink: AuditSink | None,
+    audit_name: str | None,
+    audit_fields: Mapping[str, object] | None = None,
+    **fields: object,
+) -> None:
+    merged = dict(audit_fields or {})
+    merged.update(fields)
+    if audit_name is not None:
+        merged.setdefault("dataloader", audit_name)
+        merged.setdefault("planner", "cost_batching")
+    audit_event(
+        event,
+        sink=sink,
+        execution_scope="foreground",
+        blocks_train_loop=True,
+        **merged,
+    )
+
+
 def _plan_sync_mode(value: str) -> Literal["epoch", "window"]:
     if value == "epoch":
         return "epoch"
@@ -256,7 +426,7 @@ def log_debug_plan(message: str) -> None:
 def _rank_id() -> int:
     try:
         return dist.get_rank()
-    except RuntimeError:
+    except (RuntimeError, ValueError):
         return int(os.environ.get("RANK", "0"))
 
 
@@ -289,6 +459,44 @@ def minimum_rank_length(local_length: int) -> int:
     )
     dist.all_reduce(value, op=dist.ReduceOp.MIN)
     return int(value.item())
+
+
+def synchronized_flag(operation: Callable[[], bool], *, context: str) -> bool:
+    """Evaluate one setup flag without stranding peers after a local error."""
+
+    if not callable(operation):
+        raise TypeError("operation must be callable.")
+    if not isinstance(context, str) or not context:
+        raise TypeError("context must be a non-empty string.")
+    if not dist.is_available() or not dist.is_initialized():
+        value = operation()
+        if not isinstance(value, bool):
+            raise TypeError(f"{context} operation must return a bool.")
+        return value
+    world_size = dist.get_world_size()
+    if world_size == 1:
+        value = operation()
+        if not isinstance(value, bool):
+            raise TypeError(f"{context} operation must return a bool.")
+        return value
+
+    local_error: Exception | None = None
+    try:
+        value = operation()
+        if not isinstance(value, bool):
+            raise TypeError(f"{context} operation must return a bool.")
+        local = int(value)
+    except Exception as error:
+        local_error = error
+        local = -1
+    states = plan_counts(local, world_size)
+    if local_error is not None:
+        raise local_error
+    if any(state < 0 for state in states):
+        raise RuntimeError(
+            f"dataloader detected a remote {context} failure: states={states}."
+        )
+    return all(state == 1 for state in states)
 
 
 def broadcast_rank_length(local_length: int, *, source: int = 0) -> int:

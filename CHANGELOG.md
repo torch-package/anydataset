@@ -6,14 +6,19 @@
   setup lock. Concurrent first openers poll the committed schema or take over
   initialization within the existing bounded runtime lock budget.
 - Add `ANYDATASET_COST_HOME` for placing lock-heavy cost manifests on a
-  dedicated volume, bound manifest/SQLite lock waits, and make foreground
-  cost lookups compute exact values outside active producer claims by default.
-  Single-flight waiting remains available through `busy_policy="wait"`.
+  dedicated volume, bound manifest/SQLite and consumer cost waits, and make
+  `ManifestCostSource.cost_for()` consume only durable point-index rows instead
+  of running `cost_fn` as a foreground fallback.
+- Bind `ManifestCostSource` loaders to an automatic bounded in-memory producer.
+  A requested shuffled epoch warns and uses non-shuffled ordered warmup while
+  manifest coverage is incomplete, then restores the requested ordering at a
+  later epoch boundary. Producer queues remain ephemeral, cost manifests remain
+  reusable across runs, and wait/warmup timing is written to persistent run
+  logs.
 - Split cost-manifest coordination into a metadata lock, one claim-log lock,
   and one append/refresh lock per rank shard. The legacy `.costs.lock` writer
-  protocol must not be mixed concurrently with the split-lock protocol. Expose
-  `CostFallbackStats` and rate-limited INFO summaries so direct-compute
-  overhead can be measured when duplicate work is chosen to avoid waiting.
+  protocol must not be mixed concurrently with the split-lock protocol. Remove
+  the obsolete `busy_policy` option and `CostFallbackStats` public counters.
 - Synchronize windowed DDP planning errors before re-raising so a rank-local
   cost failure cannot strand healthy ranks in a collective.
 - Make the `locality_aware` loading preset keep callable costs lazy and use

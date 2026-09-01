@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import logging
 import os
 import sqlite3
 import threading
@@ -43,13 +42,17 @@ def _single_flight_cost_worker(
         manifest,
         cost_fn,
         lambda _index: "shared-sample",
+        prefetch=(lambda _index: True) if role == "waiter" else None,
         claim_timeout=5.0,
         wait_timeout=10.0,
         poll_interval=0.01,
-        busy_policy="wait",
     )
     try:
-        result = source.cost_for(0, 23)
+        result = (
+            source.compute_if_missing(0, 23)
+            if role == "owner"
+            else source.cost_for(0, 23)
+        )
     except BaseException as error:
         output.put(("error", type(error).__name__, str(error)))
     else:
@@ -254,9 +257,8 @@ def test_manifest_constructor_and_probe_do_not_scan_active_claim_table(
             reopened,
             lambda row: int(row),
             lambda _index: "pending",
-            busy_policy="compute",
         )
-        assert source.cost_for(0, 17) == 17
+        assert source.try_compute_if_missing(0, 17) is None
 
     owner._release_claim(claim)
 
@@ -332,15 +334,15 @@ def test_manifest_same_rank_nonblocking_writer_declines_unindexed_suffix(
         raise AssertionError("a nonblocking writer must not replay a stale suffix")
 
     monkeypatch.setattr(manifest, "_read_shard", fail_scan)
+    calls: list[int] = []
     source = ManifestCostSource(
         manifest,
-        lambda row: int(row),
+        lambda row: calls.append(int(row)) or int(row),
         lambda _index: "new",
-        busy_policy="compute",
     )
 
-    assert source.cost_for(0, 17) == 17
-    assert source.fallback_stats.lock_contention == 1
+    assert source.try_compute_if_missing(0, 17) is None
+    assert calls == []
     assert manifest._lookup("orphan", blocking=False) is None
 
 
@@ -369,11 +371,9 @@ def test_manifest_nonblocking_claim_declines_other_rank_unindexed_shard(
     source = ManifestCostSource(
         manifest,
         lambda row: int(row) + 1,
-        lambda _index: "fallback-claim",
-        busy_policy="compute",
+        lambda _index: "pending-claim",
     )
-    assert source.cost_for(0, 16) == 17
-    assert source.fallback_stats.lock_contention == 1
+    assert source.try_compute_if_missing(0, 16) is None
 
     claims_path = path / "claims.jsonl"
     assert not claims_path.exists()
@@ -381,7 +381,7 @@ def test_manifest_nonblocking_claim_declines_other_rank_unindexed_shard(
         assert (
             index.execute(
                 "SELECT 1 FROM active_claims WHERE sample_id IN (?, ?)",
-                ("direct-claim", "fallback-claim"),
+                ("direct-claim", "pending-claim"),
             ).fetchone()
             is None
         )
@@ -756,6 +756,32 @@ def test_manifest_refresh_rebuilds_after_shard_truncation(tmp_path: Path) -> Non
     assert manifest.lookup("sample-c") == 17
 
 
+def test_manifest_refresh_rebuilds_after_in_place_growing_rewrite(
+    tmp_path: Path,
+) -> None:
+    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
+    manifest.put("sample-a", 11)
+    manifest.put("sample-b", 13)
+    assert len(manifest) == 2
+
+    # Keep the same inode but move the old cursor into the middle of the new
+    # first row. A stat-only append check would parse the rewrite suffix as a
+    # third row and leave the stale sample-b index behind.
+    rewritten = (
+        json.dumps({"sample_id": "rewritten-sample-a", "cost": 17})
+        + "\n"
+        + json.dumps({"sample_id": "rewritten-sample-b", "cost": 19})
+        + "\n"
+    )
+    assert len(rewritten.encode("utf-8")) > manifest.shard_path.stat().st_size
+    manifest.shard_path.write_text(rewritten, encoding="utf-8")
+
+    assert manifest.lookup("sample-a") is None
+    assert manifest.lookup("sample-b") is None
+    assert manifest.lookup("rewritten-sample-a") == 17
+    assert manifest.lookup("rewritten-sample-b") == 19
+
+
 def test_manifest_context_is_a_cache_namespace(tmp_path: Path) -> None:
     path = tmp_path / "costs"
     CostManifest(path, CostContext("v1"), rank=0).put("sample", 3)
@@ -763,7 +789,7 @@ def test_manifest_context_is_a_cache_namespace(tmp_path: Path) -> None:
         CostManifest(path, CostContext("v2"), rank=0)
 
 
-def test_manifest_cost_source_computes_once_and_planner_can_use_index(
+def test_manifest_cost_source_producer_computes_once_and_consumer_uses_index(
     tmp_path: Path,
 ) -> None:
     manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
@@ -774,7 +800,7 @@ def test_manifest_cost_source_computes_once_and_planner_can_use_index(
         lambda index: f"sample-{index}",
     )
 
-    assert source.cost_for(2, 5) == 10
+    assert source.compute_if_missing(2, 5) == 10
     assert source.cost_for(2, 999) == 10
     assert calls == [5]
 
@@ -785,7 +811,7 @@ def test_manifest_cost_source_computes_once_and_planner_can_use_index(
 
 
 def test_manifest_cost_source_try_skips_busy_sample_and_computes_next(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
 ) -> None:
     manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
     claim = manifest._try_claim("sample-0", lease_seconds=5.0)
@@ -798,10 +824,6 @@ def test_manifest_cost_source_try_skips_busy_sample_and_computes_next(
         lambda index: f"sample-{index}",
     )
 
-    def fail_wait(*_args: Any, **_kwargs: Any) -> None:
-        pytest.fail("try_compute_if_missing must not wait for an active claim")
-
-    monkeypatch.setattr(source, "_wait_for_claim", fail_wait)
     assert source.try_compute_if_missing(0, 5) is None
     assert calls == []
     assert source.try_compute_if_missing(1, 7) == 14
@@ -809,217 +831,282 @@ def test_manifest_cost_source_try_skips_busy_sample_and_computes_next(
     manifest._release_claim(claim)
 
 
-def test_manifest_cost_source_compute_policy_does_not_wait_for_busy_claim(
+def test_manifest_cost_source_ready_rejects_stale_row_with_matching_count(
     tmp_path: Path,
 ) -> None:
     manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
-    claim = manifest._try_claim("sample", lease_seconds=30.0)
-    assert claim is not None
-    started = time.monotonic()
+    manifest.put("sample-0", 11)
+    manifest.put("stale", 13)
     source = ManifestCostSource(
         manifest,
-        lambda row: int(row) * 2,
-        lambda _index: "sample",
-        busy_policy="compute",
+        lambda row: int(row),
+        lambda index: f"sample-{index}",
     )
 
-    assert source.cost_for(0, 7) == 14
-    assert time.monotonic() - started < 1.0
-    stats = source.fallback_stats
-    assert stats.count == 1
-    assert stats.active_claims == 1
-    assert stats.lock_contention == 0
-    assert stats.lost_claims == 0
-    assert stats.total_seconds >= 0.0
-    assert stats.average_seconds == stats.total_seconds
-    manifest._release_claim(claim)
+    assert not source.ready(2)
+    manifest.put("sample-1", 17)
+    assert source.ready(2)
 
 
-def test_manifest_cost_source_compute_policy_falls_back_on_lock_timeout(
+def test_manifest_cost_source_ready_requires_dense_prefix_and_reopens(
     tmp_path: Path,
-) -> None:
-    path = tmp_path / "costs"
-    manifest = CostManifest(
-        path,
-        CostContext("v1"),
-        rank=0,
-        lock_wait_timeout=0.01,
-    )
-    source = ManifestCostSource(
-        manifest,
-        lambda row: int(row) + 1,
-        lambda _index: "sample",
-        busy_policy="compute",
-    )
-    with FileLock(manifest.shard_lock_path):
-        assert source.cost_for(0, 8) == 9
-    stats = source.fallback_stats
-    assert stats.count == 1
-    assert stats.active_claims == 0
-    assert stats.lock_contention == 1
-    assert stats.lost_claims == 0
-
-
-def test_manifest_cost_source_compute_policy_does_not_wait_for_sqlite_writer(
-    tmp_path: Path,
-) -> None:
-    path = tmp_path / "costs"
-    manifest = CostManifest(
-        path,
-        CostContext("v1"),
-        rank=0,
-        lock_wait_timeout=1.0,
-    )
-    source = ManifestCostSource(
-        manifest,
-        lambda row: int(row) + 1,
-        lambda _index: "sample",
-        busy_policy="compute",
-    )
-    blocker = sqlite3.connect(path / "costs.index.sqlite3")
-    blocker.execute("BEGIN EXCLUSIVE")
-    blocker.execute(
-        "UPDATE manifest_stats SET cost_count = cost_count WHERE singleton = 1"
-    )
-    started = time.monotonic()
-    try:
-        assert source.cost_for(0, 8) == 9
-    finally:
-        blocker.rollback()
-        blocker.close()
-
-    assert time.monotonic() - started < 0.2
-    assert source.fallback_stats.lock_contention == 1
-
-
-def test_manifest_cost_source_fallback_stats_classify_lost_claim(
-    tmp_path: Path,
-) -> None:
-    path = tmp_path / "costs"
-    owner = CostManifest(path, CostContext("v1"), rank=0)
-    replacement = CostManifest(path, CostContext("v1"), rank=1)
-    replacement_claims: list[Any] = []
-    calls = 0
-
-    def cost_fn(row: object) -> int:
-        nonlocal calls
-        calls += 1
-        if calls == 1:
-            # Let the first lease expire, then replace it before publication.
-            time.sleep(0.03)
-            claim = replacement._try_claim("sample", lease_seconds=1.0)
-            assert claim is not None
-            replacement_claims.append(claim)
-        return int(row) + 1
-
-    source = ManifestCostSource(
-        owner,
-        cost_fn,
-        lambda _index: "sample",
-        claim_timeout=0.01,
-        busy_policy="compute",
-    )
-
-    try:
-        assert source.cost_for(0, 7) == 8
-        assert calls == 2, "lost publication should trigger one direct retry"
-        stats = source.fallback_stats
-        assert stats.count == 1
-        assert stats.active_claims == 0
-        assert stats.lock_contention == 0
-        assert stats.lost_claims == 1
-    finally:
-        if replacement_claims:
-            replacement._release_claim(replacement_claims[0])
-
-
-def test_manifest_cost_source_fallback_log_is_rate_limited(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     path = tmp_path / "costs"
     manifest = CostManifest(path, CostContext("v1"), rank=0)
-    claims: list[Any] = []
-    for index in range(33):
-        claim = manifest._try_claim(f"sample-{index}", lease_seconds=30.0)
-        assert claim is not None
-        claims.append(claim)
-
+    manifest.put("sample-1", 13)
     source = ManifestCostSource(
         manifest,
         lambda row: int(row),
         lambda index: f"sample-{index}",
-        busy_policy="compute",
     )
-    caplog.set_level(logging.INFO, logger=cost_module.__name__)
-    try:
-        assert [source.cost_for(index, index + 1) for index in range(33)] == list(
-            range(1, 34)
-        )
-        records = [
-            record
-            for record in caplog.records
-            if record.name == cost_module.__name__
-            and record.getMessage().startswith("cost.direct_fallback")
-        ]
-        assert len(records) == 2
-        assert "count=1" in records[0].getMessage()
-        assert "count=32" in records[1].getMessage()
-        assert "active_claims=1" in records[0].getMessage()
-        assert "active_claims=32" in records[1].getMessage()
-        assert source.fallback_stats.count == 33
-    finally:
-        for claim in claims:
-            manifest._release_claim(claim)
+
+    assert not source.ready(2)
+    manifest.put("sample-0", 11)
+    assert source.ready(2)
+
+    reopened_manifest = CostManifest(path, CostContext("v1"), rank=1)
+    reopened = ManifestCostSource(
+        reopened_manifest,
+        lambda row: int(row),
+        lambda index: f"sample-{index}",
+    )
+    assert reopened.ready(2)
 
 
-def test_manifest_cost_source_fallback_stats_are_thread_safe(
+def test_manifest_cost_source_ready_invalidates_frontier_after_shard_replacement(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "costs"
+    manifest = CostManifest(path, CostContext("v1"), rank=0)
+    manifest.put("sample-0", 11)
+    manifest.put("sample-1", 13)
+    source = ManifestCostSource(
+        manifest,
+        lambda row: int(row),
+        lambda index: f"sample-{index}",
+    )
+    assert source.ready(2)
+
+    replacement = path / "replacement.jsonl"
+    replacement.write_text(
+        json.dumps({"sample_id": "sample-0", "cost": 11})
+        + "\n"
+        + json.dumps({"sample_id": "stale", "cost": 13})
+        + "\n",
+        encoding="utf-8",
+    )
+    os.replace(replacement, manifest.shard_path)
+    assert not source.ready(2)
+
+
+def test_manifest_cost_source_unbound_miss_requires_a_producer(
     tmp_path: Path,
 ) -> None:
     manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
-    claims: list[Any] = []
-    count = 40
-    for index in range(count):
-        claim = manifest._try_claim(f"sample-{index}", lease_seconds=30.0)
-        assert claim is not None
-        claims.append(claim)
+    calls: list[object] = []
+    source = ManifestCostSource(
+        manifest,
+        lambda row: calls.append(row) or 7,
+        lambda _index: "sample",
+    )
+
+    with pytest.raises(RuntimeError, match="miss has no producer"):
+        source.cost_for(0, object())
+
+    assert calls == []
+    assert manifest.lookup("sample") is None
+
+
+def test_manifest_cost_source_waits_for_concurrent_publication_without_computing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = tmp_path / "costs"
+    producer = CostManifest(path, CostContext("v1"), rank=0)
+    consumer = CostManifest(path, CostContext("v1"), rank=1)
+    claim = producer._try_claim("sample", lease_seconds=30.0)
+    assert claim is not None
+    calls: list[object] = []
+    source = ManifestCostSource(
+        consumer,
+        lambda row: calls.append(row) or 99,
+        lambda _index: "sample",
+        prefetch=lambda _index: True,
+        prefetch_window=1,
+        wait_timeout=1.0,
+        poll_interval=0.001,
+    )
+    waiting = threading.Event()
+    wait_for_cost = source._wait_for_cost
+
+    def observe_wait(
+        index: int,
+        sample_id: str,
+        *,
+        deadline: float,
+        started: float,
+    ) -> None:
+        waiting.set()
+        wait_for_cost(
+            index,
+            sample_id,
+            deadline=deadline,
+            started=started,
+        )
+
+    monkeypatch.setattr(source, "_wait_for_cost", observe_wait)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        result = executor.submit(source.cost_for, 0, object())
+        assert waiting.wait(timeout=1.0)
+        assert not result.done()
+        assert producer._publish_claim(claim, 17) == 17
+        assert result.result(timeout=1.0) == 17
+
+    assert calls == []
+
+
+def test_manifest_cost_source_persists_cost_wait_timing(tmp_path: Path) -> None:
+    path = tmp_path / "costs"
+    consumer = CostManifest(path, CostContext("v1"), rank=0)
+    producer = CostManifest(path, CostContext("v1"), rank=1)
+
+    def publish(index: int) -> bool:
+        assert index == 0
+        producer.put("sample", 23)
+        return True
+
+    source = ManifestCostSource(
+        consumer,
+        lambda _row: 99,
+        lambda _index: "sample",
+        prefetch=publish,
+        prefetch_window=1,
+        wait_timeout=1.0,
+        poll_interval=0.001,
+    )
+
+    assert source.cost_for(0, object()) == 23
+
+    event_paths = list(
+        (tmp_path / "anydataset-home" / "logs").glob("*/events.jsonl")
+    )
+    assert len(event_paths) == 1
+    events = [
+        json.loads(line)
+        for line in event_paths[0].read_text(encoding="utf-8").splitlines()
+    ]
+    waits = [event for event in events if event["event"] == "cost_wait"]
+    assert len(waits) == 1
+    fields = waits[0]["fields"]
+    assert fields["index"] == 0
+    assert fields["last_wait_seconds"] > 0.0
+    assert fields["total_wait_seconds"] == fields["last_wait_seconds"]
+    assert fields["average_wait_seconds"] == fields["last_wait_seconds"]
+    assert fields["wait_count"] == 1
+    assert fields["manifest_path"] == str(path)
+    assert fields["rank"] == 0
+    assert not (path / "events.jsonl").exists()
+
+
+def test_manifest_cost_source_wait_log_failure_does_not_mask_cost(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "costs"
+    consumer = CostManifest(path, CostContext("v1"), rank=0)
+    producer = CostManifest(path, CostContext("v1"), rank=1)
+
+    def publish(_index: int) -> bool:
+        producer.put("sample", 23)
+        return True
+
+    source = ManifestCostSource(
+        consumer,
+        lambda _row: 99,
+        lambda _index: "sample",
+        prefetch=publish,
+        prefetch_window=1,
+        wait_timeout=1.0,
+        poll_interval=0.001,
+    )
+
+    def fail_log(*_args: Any, **_kwargs: Any) -> None:
+        raise OSError("run log is not writable")
+
+    monkeypatch.setattr(cost_module, "write_info", fail_log)
+    assert source.cost_for(0, object()) == 23
+
+
+def test_manifest_cost_source_times_out_without_a_publication(tmp_path: Path) -> None:
+    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
+    calls: list[object] = []
+    source = ManifestCostSource(
+        manifest,
+        lambda row: calls.append(row) or 7,
+        lambda _index: "sample",
+        prefetch=lambda _index: True,
+        prefetch_window=1,
+        wait_timeout=0.01,
+        poll_interval=0.001,
+    )
+
+    with pytest.raises(TimeoutError, match="producer-published cost"):
+        source.cost_for(0, object())
+
+    assert calls == []
+    assert manifest.lookup("sample") is None
+
+
+def test_manifest_cost_source_timeout_log_failure_preserves_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
+    source = ManifestCostSource(
+        manifest,
+        lambda _row: 7,
+        lambda _index: "sample",
+        prefetch=lambda _index: True,
+        prefetch_window=1,
+        wait_timeout=0.01,
+        poll_interval=0.001,
+    )
+
+    def fail_log(*_args: Any, **_kwargs: Any) -> None:
+        raise OSError("run log is not writable")
+
+    monkeypatch.setattr(cost_module, "write_warning", fail_log)
+    with pytest.raises(TimeoutError, match="producer-published cost"):
+        source.cost_for(0, object())
+
+
+def test_manifest_cost_source_surfaces_background_producer_error(
+    tmp_path: Path,
+) -> None:
+    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
+    producer_threads: list[str] = []
+
+    def fail(_row: object) -> int:
+        producer_threads.append(threading.current_thread().name)
+        raise ValueError("cost failed")
 
     source = ManifestCostSource(
         manifest,
-        lambda row: int(row),
-        lambda index: f"sample-{index}",
-        busy_policy="compute",
+        fail,
+        lambda _index: "sample",
+        prefetch_window=1,
+        wait_timeout=1.0,
+        poll_interval=0.001,
     )
+    source.bind(lambda _index: object())
+
     try:
-        with ThreadPoolExecutor(max_workers=8) as executor:
-            values = list(
-                executor.map(
-                    lambda index: source.cost_for(index, index + 1),
-                    range(count),
-                )
-            )
-        assert values == list(range(1, count + 1))
-        stats = source.fallback_stats
-        assert stats.count == count
-        # Nonblocking calls may observe either the active claim or a local/
-        # manifest lock held by a sibling thread. Every fallback must land in
-        # exactly one diagnosed category.
-        assert stats.active_claims + stats.lock_contention + stats.lost_claims == count
-        assert stats.lost_claims == 0
-        assert stats.total_seconds >= 0.0
+        with pytest.raises(RuntimeError, match="background cost producer failed") as exc:
+            source.cost_for(0, object())
     finally:
-        for claim in claims:
-            manifest._release_claim(claim)
+        source.close()
 
-
-def test_manifest_cost_source_rejects_unknown_busy_policy(tmp_path: Path) -> None:
-    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
-    with pytest.raises(ValueError, match="busy_policy"):
-        ManifestCostSource(
-            manifest,
-            lambda row: int(row),
-            lambda _index: "sample",
-            busy_policy="retry",
-        )
+    assert isinstance(exc.value.__cause__, ValueError)
+    assert producer_threads == ["anydataset-cost-producer"]
+    assert manifest.lookup("sample") is None
 
 
 def test_manifest_cost_source_try_returns_cached_cost_without_computing(
@@ -1124,7 +1211,7 @@ def test_manifest_claim_takeover_rejects_stale_owner(tmp_path: Path) -> None:
     assert first.lookup("sample") == 5
 
 
-def test_manifest_cost_source_releases_failed_claim(tmp_path: Path) -> None:
+def test_manifest_cost_source_compute_releases_failed_claim(tmp_path: Path) -> None:
     path = tmp_path / "costs"
     manifest = CostManifest(path, CostContext("v1"), rank=0)
 
@@ -1133,7 +1220,7 @@ def test_manifest_cost_source_releases_failed_claim(tmp_path: Path) -> None:
 
     failing = ManifestCostSource(manifest, fail, lambda _index: "sample")
     with pytest.raises(RuntimeError, match="cost failed"):
-        failing.cost_for(0, object())
+        failing.compute_if_missing(0, object())
     assert not manifest._has_active_claim("sample")
 
     succeeding = ManifestCostSource(
@@ -1141,7 +1228,7 @@ def test_manifest_cost_source_releases_failed_claim(tmp_path: Path) -> None:
         lambda _row: 7,
         lambda _index: "sample",
     )
-    assert succeeding.cost_for(0, object()) == 7
+    assert succeeding.compute_if_missing(0, object()) == 7
 
 
 def test_manifest_cost_source_try_releases_failed_claim(tmp_path: Path) -> None:

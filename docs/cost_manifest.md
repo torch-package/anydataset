@@ -5,26 +5,36 @@ dataset revision and an explicit cost-function version. CostManifest stores
 rows by stable sample id, and ManifestCostSource exposes those rows to the
 existing lazy LoadingPlan without changing batch-budget semantics.
 
-Ranks write independent costs.rank-N.jsonl shards under one manifest
-directory. A rank-local producer receives the planner's actual rank-local
-index order, and only a bounded suffix after the current planning window is
-submitted. `cost_for()` is synchronous in its return value, but with the
-default `busy_policy="compute"` it never waits behind a producer or performs
-an unbounded manifest refresh: an uncontended caller claims, computes, and
-persists the row, while a caller that encounters a busy owner or bounded
-lock/index contention computes the exact value directly and lets the owner
-persist it later. A full queue or a stopped producer therefore cannot change
-the planned cost. This is important for shuffled datasets: prefetching index+1
-from each lookup would create overlapping windows and overproduce metadata.
-Changing the context signature requires a new manifest namespace and is
+Ranks write independent `costs.rank-N.jsonl` shards under one manifest
+directory. When a `ManifestCostSource` is bound to a loader, the loader starts
+an automatic producer backed by a bounded in-memory work queue. The producer
+claims, computes, and publishes missing rows; the planner-facing `cost_for()`
+is consumer-only and performs random-access manifest lookups. A miss waits for
+the producer's durable publication within `wait_timeout`; it never runs
+`cost_fn` in the planner thread. A stopped producer, an exhausted timeout, or
+persistent manifest/index contention is therefore visible as an explicit
+error. Changing the context signature requires a new manifest namespace and is
 rejected when opening an existing directory.
 
-The source and cost roots are separate deployment concerns. `anydataset_home()`
-continues to own source, store, filter, and runtime caches. `anydataset_cost_home()`
-uses `ANYDATASET_COST_HOME` when set and otherwise resolves to
-`<ANYDATASET_HOME>/cache/costs`. Every DDP rank must receive the same override
-when sharing a manifest; a rank-local NVMe override is an intentional isolated
-cache and will recompute missing rows independently.
+Cost state has three distinct lifetimes:
+
+- The `CostManifest` directory is persistent and reusable across loaders,
+  epochs, and training runs. `anydataset_cost_home()` uses
+  `ANYDATASET_COST_HOME` when set and otherwise resolves to
+  `<ANYDATASET_HOME>/cache/costs`.
+- The loader-bound producer queue is bounded, process-local intermediate state.
+  It is not written into the manifest, is discarded when its source is closed,
+  when the producer goes idle, or when the process exits, and need not remain
+  available after training. Published cost rows remain available because they
+  live in the manifest.
+- Producer waits, timeouts, warmup decisions, and elapsed wait time are written
+  to the persistent run logs under
+  `<ANYDATASET_HOME>/logs/<timestamp>-<pid>/`, independently of both the
+  manifest and the in-memory queue.
+
+Every DDP rank sharing a manifest must receive the same cost-root override. A
+rank-local NVMe override is an intentional isolated manifest and recomputes
+missing rows independently.
 
 The JSONL shards and `claims.jsonl` are append-only recovery logs.
 `costs.index.sqlite3` is a persistent random-access index over those logs. It
@@ -35,9 +45,10 @@ sidecar must be opened with `allow_scan=True` in an explicit migration or
 maintenance process; the default constructor fails fast instead of replaying
 every historical row on a foreground request. If the sidecar exists but a
 writer has an unindexed suffix, normal opens still succeed and leave that
-suffix for a later maintenance refresh; foreground misses may recompute the
-exact value. Later opens reuse the index. Appends import only the suffix after
-the durable cursor. Replacing or
+suffix for a later maintenance refresh; a consumer miss waits for indexed
+publication and eventually times out instead of recomputing the value. Later
+opens reuse the index. Appends import only the suffix after the durable cursor.
+Replacing or
 truncating a cost shard invalidates that shard's rows and rebuilds only that
 shard from offset zero.
 
@@ -59,54 +70,43 @@ manifest object itself is not a process-shared handle; for a process-backed
 producer, construct the manifest inside the worker (or pass only its path,
 context, and rank).
 
-`ManifestCostSource` also coordinates misses across processes. It records a
-short-lived ownership claim in `claims.jsonl` under `.claims.lock`, then
-runs `cost_fn` after releasing the lock and publishes the cost with the claim's
-random token. A foreground `cost_for()` computes an exact fallback outside the
-manifest lock when an active owner is present; it does not silently skip a
-planner index. The `compute_if_missing(index, row)` entry point follows the
-same policy. Background workers that can move on to independent work should
-instead call `try_compute_if_missing(index, row)`: it returns
-`None` immediately when another process owns an active claim, so the worker can
-continue with the next sample. It also returns `None` on bounded
-local/file/SQLite contention or if the worker loses its lease before durable
-publication; cached, newly published, and concurrently published costs are
-returned as integers. Cost-function, validation, and non-contention I/O failures
-still propagate after the worker releases any claim it owns.
+`ManifestCostSource` coordinates producer misses across processes. A producer
+records a short-lived ownership claim in `claims.jsonl` under `.claims.lock`,
+runs `cost_fn` after releasing the lock, and publishes the cost with the
+claim's random token. `compute_if_missing(index, row)` is the synchronous
+producer entrance. Producers that can move on to independent work use
+`try_compute_if_missing(index, row)`: it returns `None` immediately when
+another process owns an active claim, on bounded local/file/SQLite contention,
+or when the caller loses its lease before publication. Cached, newly
+published, and concurrently published costs are returned as integers.
+Cost-function, validation, and non-contention I/O failures propagate after the
+producer releases any claim it owns.
 
-Foreground callers default to `busy_policy="compute"`, so they never wait behind
-an asynchronous warm. On an active claim or a bounded lock/index contention,
-`cost_for()` computes the exact row outside the manifest lock and returns it
-immediately; the background owner may still publish the durable value later.
-This can duplicate a cost calculation, but it prevents a single slow producer
-from holding every DDP rank outside the window collective. Set
-`busy_policy="wait"` only for callers that require single-flight computation
-and explicitly accept the wait. Manifest lock and SQLite busy waits
-are bounded by `CostManifest(lock_wait_timeout=...)` (one second by default).
+`cost_for(index, row)` never claims a miss and never invokes `cost_fn`. It polls
+the persistent point index without holding a manifest lock between probes, and
+`wait_timeout` bounds the complete consumer wait. Successful waits and timeout
+failures record elapsed wait time in the persistent run log. Manifest lock and
+SQLite busy waits remain separately bounded by
+`CostManifest(lock_wait_timeout=...)`.
+
+If shuffle was requested while the manifest is incomplete, a loader-bound
+source emits a warning and runs that epoch as an ordered, non-shuffled warmup:
+effective `shuffle=False` and `ordered=True`. The automatic producer advances
+in stable dataset-index order while the consumer waits only when it catches up.
+The loader does not change ordering in the middle of an epoch. At the next
+epoch boundary, complete manifest coverage restores the caller's requested
+shuffle and ordered settings; an interrupted or still-incomplete warmup stays
+in warmup mode.
 
 A crashed or overdue owner can be replaced after `claim_timeout` seconds, and a
 late owner cannot publish over the replacement because its token is no longer
-current. `wait_timeout` bounds foreground waiting (`None` waits through the
-lease), and `poll_interval` controls the lock-free polling interval. Prefetch
-submission filters currently cached or actively claimed samples as a
-best-effort queue optimization. It scans the supplied candidates until it fills
-`prefetch_window` accepted submissions or exhausts the iterator, allowing busy
-samples to be replaced by later independent work. The worker still claims each
-sample atomically when it calls `try_compute_if_missing(index, row)`. Claim and
-release transitions use `.claims.lock`; publication takes the rank-local shard
-and claims locks for the short ownership/append transition, then releases the
-claim. The nonblocking path does not hold any lock while computing a cost.
-
-`ManifestCostSource.fallback_stats` exposes cumulative direct-fallback
-observations (`count`, `total_seconds`, and `average_seconds`) plus the
-`active_claims`, `lock_contention`, and `lost_claims` categories. These
-categories are reasons for bypassing a wait, not a proof that every fallback
-duplicated another completed calculation: lock contention can occur before an
-owner is visible, and a direct value is not necessarily persisted. The source
-emits an INFO summary through the standard Python logger on the first fallback
-and every 32nd fallback, so callers must configure logging for that record to
-appear in a production log. The summary exposes the same cumulative counters
-without emitting one record per sample.
+current. `poll_interval` controls consumer point-lookup polling. Queue
+submission filters cached or actively claimed samples and stays within the
+configured prefetch bound. The worker still claims each sample atomically when
+it calls `try_compute_if_missing(index, row)`. Claim and release transitions
+use `.claims.lock`; publication takes the rank-local shard and claims locks for
+the short ownership/append transition, then releases the claim. The producer
+does not hold either lock while computing a cost.
 
 The split-lock layout is a single protocol for one manifest. Do not run a
 writer using the legacy `.costs.lock` protocol concurrently with a writer using

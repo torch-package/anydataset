@@ -1,18 +1,15 @@
 """Persistent, signature-scoped cost metadata for lazy batch planning.
 
-The manifest is deliberately independent from the planner. A planner can use
-ManifestCostSource as a normal cost source, while a training runtime may
-submit indexed misses to a background producer. Foreground ``cost_for`` calls
-use lock-free fallback by default, so an in-flight owner cannot stall a
-planner; callers that require single-flight waiting can opt into
-``busy_policy="wait"``. ``try_compute_if_missing`` lets a producer skip a busy
-sample. A synchronous miss remains correct when no producer is running.
+The manifest is deliberately independent from the planner. A planner consumes
+durable values through :class:`ManifestCostSource`, while a bounded background
+producer computes indexed misses ahead of the planner. Foreground reads never
+run ``cost_fn`` as a contention fallback: they wait for a producer publication
+and record observable wait time in the persistent run log.
 """
 
 from __future__ import annotations
 
 import json
-import logging
 import os
 import sqlite3
 import threading
@@ -21,8 +18,10 @@ import uuid
 from collections.abc import Callable, Iterable, Mapping
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
+from itertools import islice
 from math import isfinite
 from pathlib import Path
+from queue import Empty, Full, Queue
 from typing import Any, Iterator, Protocol, runtime_checkable
 
 import torch.distributed as dist
@@ -30,15 +29,18 @@ import torch.distributed as dist
 from .._io.files import StatFingerprint, atomic_write_text, stat_fingerprint
 from .._io.locking import FileLock, FileLockError
 from .._io.permissions import make_directory
-from .._validation import optional_non_negative_float, positive_float
+from .._runtime.logging import write_info, write_warning
+from .._validation import positive_float
 
 
-_LOGGER = logging.getLogger(__name__)
 _NONBLOCKING_LOCK_TIMEOUT = 1e-6
 _NONBLOCKING_LOCAL_TIMEOUT = 0.01
 _NONBLOCKING_SQLITE_TIMEOUT_MS = 1
 _INDEX_BATCH_ROWS = 256
 _MAX_TAIL_REPAIR_BYTES = 64 * 1024
+_DEFAULT_PREFETCH_WINDOW = 256
+_DEFAULT_WAIT_TIMEOUT = 300.0
+_PRODUCER_QUEUE_POLL_SECONDS = 0.1
 
 
 @dataclass(frozen=True)
@@ -110,23 +112,6 @@ class _CostClaim:
     sample_id: str
     token: str
     expires_at: float
-
-
-@dataclass(frozen=True)
-class CostFallbackStats:
-    """Cumulative direct-compute fallbacks caused by concurrent warm work."""
-
-    count: int
-    total_seconds: float
-    active_claims: int
-    lock_contention: int
-    lost_claims: int
-
-    @property
-    def average_seconds(self) -> float:
-        """Return the mean time spent in direct fallback computations."""
-
-        return self.total_seconds / self.count if self.count else 0.0
 
 
 @dataclass
@@ -211,6 +196,7 @@ class CostManifest:
         self._sqlite_timeout_ms = sqlite_timeout_ms
         self._index.execute(f"PRAGMA busy_timeout={sqlite_timeout_ms}")
         self._shard_state: dict[Path, _ShardState] = {}
+        self._revision = 0
         # Shards can become visible before their durable SQLite cursor is
         # committed (for example while another DDP rank is appending).  Keep
         # those paths quarantined so a nonblocking planner never publishes a
@@ -492,6 +478,53 @@ class CostManifest:
                 "SELECT cost_count FROM manifest_stats WHERE singleton = 1"
             ).fetchone()
             return 0 if row is None else int(row[0])
+
+    def _covered_prefix(self, sample_ids: Iterable[str]) -> int:
+        """Return the contiguous prefix already present in the durable index."""
+
+        source = iter(sample_ids)
+        covered = 0
+        seen: set[str] = set()
+        with self._local_lock():
+            self._refresh_unlocked(blocking=True)
+            while True:
+                chunk = tuple(islice(source, _INDEX_BATCH_ROWS))
+                if not chunk:
+                    return covered
+                normalized = tuple(
+                    _nonempty_string(sample_id, "sample_id") for sample_id in chunk
+                )
+                for sample_id in normalized:
+                    if sample_id in seen:
+                        raise ValueError(
+                            "cost readiness requires unique sample IDs; "
+                            f"duplicate sample_id={sample_id!r}."
+                        )
+                    seen.add(sample_id)
+                placeholders = ",".join("?" for _ in normalized)
+                rows = self._index.execute(
+                    f"""
+                    SELECT sample_id, cost
+                    FROM cost_rows
+                    WHERE sample_id IN ({placeholders})
+                    """,
+                    normalized,
+                )
+                costs_by_id: dict[str, int] = {}
+                for row in rows:
+                    sample_id = str(row[0])
+                    cost = int(row[1])
+                    previous = costs_by_id.get(sample_id)
+                    if previous is not None and previous != cost:
+                        raise ValueError(
+                            "manifest contains conflicting costs for "
+                            f"sample_id={sample_id!r}."
+                        )
+                    costs_by_id[sample_id] = cost
+                for sample_id in normalized:
+                    if sample_id not in costs_by_id:
+                        return covered
+                    covered += 1
 
     def _prepare_schema(self) -> None:
         """Initialize a missing schema without serializing ready openers."""
@@ -1074,7 +1107,11 @@ class CostManifest:
             return
         if not blocking:
             raise _CostManifestBusy("cost shard has an unindexed suffix")
-        if previous is not None and _requires_shard_reload(previous, fingerprint):
+        if previous is not None and _requires_shard_reload(
+            previous,
+            fingerprint,
+            path=self._shard_path,
+        ):
             self._delete_shard_index(self._shard_path)
             self._index.commit()
             previous = None
@@ -1124,7 +1161,11 @@ class CostManifest:
             return
         if not blocking:
             raise _CostManifestBusy("cost claim log has an unindexed suffix")
-        if previous is not None and _requires_shard_reload(previous, fingerprint):
+        if previous is not None and _requires_shard_reload(
+            previous,
+            fingerprint,
+            path=self._claims_path,
+        ):
             self._clear_claim_index()
             self._index.commit()
             previous = None
@@ -1179,6 +1220,7 @@ class CostManifest:
                 raise
             if cursor_current:
                 self._shard_state[self._shard_path] = state
+            self._revision += 1
 
     def _append_claim_event_unlocked(self, event: Mapping[str, object]) -> None:
         payload = json.dumps(event, ensure_ascii=False, separators=(",", ":"))
@@ -1330,7 +1372,9 @@ class CostManifest:
                 fingerprint = current_fingerprint
                 previous = self._shard_state.get(shard)
                 if previous is not None and _requires_shard_reload(
-                    previous, fingerprint
+                    previous,
+                    fingerprint,
+                    path=shard,
                 ):
                     self._delete_shard_index(shard)
                     self._shard_state.pop(shard, None)
@@ -1370,6 +1414,7 @@ class CostManifest:
         self._unindexed_shards.update(
             shard for shard in current_by_shard if shard not in self._shard_state
         )
+        self._revision += 1
         return bool(self._unindexed_shards)
 
     def _refresh_claims_unlocked(
@@ -1424,7 +1469,11 @@ class CostManifest:
                 previous.fingerprint, fingerprint
             ):
                 return
-            if _requires_shard_reload(previous, fingerprint):
+            if _requires_shard_reload(
+                previous,
+                fingerprint,
+                path=self._claims_path,
+            ):
                 self._clear_claim_index()
                 self._index.commit()
                 previous = None
@@ -1654,7 +1703,9 @@ class CostSource(Protocol):
 
 
 class ManifestCostSource:
-    """Compute costs on manifest misses and persist the result."""
+    """Consume durable costs while a bounded producer fills manifest misses."""
+
+    cost_row_required = False
 
     def __init__(
         self,
@@ -1662,15 +1713,11 @@ class ManifestCostSource:
         cost_fn: Callable[[Any], int],
         sample_id: Callable[[int], str],
         prefetch: Callable[[int], bool] | None = None,
-        prefetch_window: int = 0,
+        prefetch_window: int = _DEFAULT_PREFETCH_WINDOW,
         *,
         claim_timeout: float = 300.0,
-        wait_timeout: float | None = None,
+        wait_timeout: float = _DEFAULT_WAIT_TIMEOUT,
         poll_interval: float = 0.05,
-        # Never let a slow producer stall a foreground planner by default.
-        # Callers that require historical single-flight behavior can opt into
-        # ``busy_policy="wait"`` explicitly.
-        busy_policy: str = "compute",
     ) -> None:
         if not isinstance(manifest, CostManifest):
             raise TypeError("manifest must be a CostManifest.")
@@ -1685,10 +1732,8 @@ class ManifestCostSource:
         if prefetch_window < 0:
             raise ValueError("prefetch_window must be non-negative.")
         claim_timeout = positive_float("claim_timeout", claim_timeout)
-        wait_timeout = optional_non_negative_float("wait_timeout", wait_timeout)
+        wait_timeout = positive_float("wait_timeout", wait_timeout)
         poll_interval = positive_float("poll_interval", poll_interval)
-        if busy_policy not in {"wait", "compute"}:
-            raise ValueError("busy_policy must be 'wait' or 'compute'.")
         self.manifest = manifest
         self.cost_fn = cost_fn
         self.sample_id = sample_id
@@ -1697,65 +1742,129 @@ class ManifestCostSource:
         self.claim_timeout = claim_timeout
         self.wait_timeout = wait_timeout
         self.poll_interval = poll_interval
-        self.busy_policy = busy_policy
-        self._fallback_stats_lock = threading.Lock()
-        self._fallback_count = 0
-        self._fallback_total_seconds = 0.0
-        self._fallback_active_claims = 0
-        self._fallback_lock_contention = 0
-        self._fallback_lost_claims = 0
-        self._attempt_state = threading.local()
+        self._producer_lock = threading.Lock()
+        self._producer_queue: Queue[int] = Queue(maxsize=max(1, prefetch_window))
+        self._producer_pending: set[int] = set()
+        self._producer_errors: dict[int, BaseException] = {}
+        self._producer_thread: threading.Thread | None = None
+        self._producer_closed = threading.Event()
+        self._cost_row: Callable[[int], Any] | None = None
+        self._wait_stats_lock = threading.Lock()
+        self._wait_count = 0
+        self._wait_total_seconds = 0.0
+        self._ready_lock = threading.Lock()
+        self._ready_frontier = 0
+        self._ready_manifest_revision: int | None = None
+
+    def bind(self, cost_row: Callable[[int], Any]) -> None:
+        """Bind the dataset row accessor used by the built-in producer.
+
+        Loading plans call this automatically. The queue and worker thread are
+        process-local training work; only published manifest rows are durable.
+        """
+
+        if not callable(cost_row):
+            raise TypeError("cost_row must be callable.")
+        with self._producer_lock:
+            if self._producer_closed.is_set():
+                raise RuntimeError("ManifestCostSource is closed.")
+            if self._cost_row is not None and self._cost_row != cost_row:
+                raise RuntimeError(
+                    "ManifestCostSource is already bound to another dataset."
+                )
+            self._cost_row = cost_row
 
     @property
     def prefetch_enabled(self) -> bool:
-        """Whether this source has a producer callback for prefetching."""
+        """Whether this source can submit work to a cost producer."""
 
-        return self._prefetch_submit is not None
+        return not self._producer_closed.is_set() and self.prefetch_window > 0 and (
+            self._prefetch_submit is not None or self._cost_row is not None
+        )
 
-    @property
-    def fallback_stats(self) -> CostFallbackStats:
-        """Return cumulative direct-compute fallback observations."""
+    def ready(self, sample_count: int) -> bool:
+        """Return whether the durable manifest covers this dataset revision.
 
-        with self._fallback_stats_lock:
-            return CostFallbackStats(
-                count=self._fallback_count,
-                total_seconds=self._fallback_total_seconds,
-                active_claims=self._fallback_active_claims,
-                lock_contention=self._fallback_lock_contention,
-                lost_claims=self._fallback_lost_claims,
-            )
+        Row count is only a cheap negative gate: stale or unrelated rows cannot
+        substitute for a missing expected sample ID. The source verifies the
+        current dataset's IDs against the durable random-access index and keeps
+        a process-local dense frontier so incomplete warmup epochs only revisit
+        the first previously missing suffix.
+        """
+
+        expected = _non_negative_int(sample_count, "sample_count")
+        with self._ready_lock:
+            while True:
+                actual = len(self.manifest)
+                if actual < expected:
+                    return False
+                revision = self.manifest._revision
+                if self._ready_manifest_revision != revision:
+                    self._ready_frontier = 0
+                    self._ready_manifest_revision = revision
+                if self._ready_frontier > expected:
+                    raise RuntimeError(
+                        "cost readiness sample_count decreased after coverage was verified."
+                    )
+                if self._ready_frontier == expected:
+                    return True
+                start = self._ready_frontier
+                covered = self.manifest._covered_prefix(
+                    self.sample_id(index) for index in range(start, expected)
+                )
+                self._ready_frontier += covered
+                if self.manifest._revision != revision:
+                    self._ready_frontier = 0
+                    continue
+                return self._ready_frontier == expected
 
     def cost_for(self, index: int, row: Any) -> int:
+        """Wait for and return a producer-published cost.
+
+        ``row`` is accepted for the public ``CostSource`` protocol but is never
+        passed to ``cost_fn`` on this foreground consumer path.
+        """
+
+        del row
         resolved_index = _non_negative_int(index, "index")
         sample_id = _nonempty_string(self.sample_id(resolved_index), "sample_id")
-        deadline = (
-            None if self.wait_timeout is None else time.monotonic() + self.wait_timeout
-        )
+        started: float | None = None
+        deadline = time.monotonic() + self.wait_timeout
         while True:
             try:
-                published = self._try_compute(
-                    sample_id,
-                    row,
-                    blocking=self.busy_policy == "wait",
+                cached = _manifest_call(
+                    lambda: _call_manifest_method(
+                        self.manifest._lookup,
+                        sample_id,
+                        blocking=False,
+                    )
                 )
             except _CostManifestBusy:
-                if self.busy_policy != "compute":
-                    raise
-                # A producer may be updating the shared manifest on a slow
-                # filesystem. Return an exact value without taking its lock;
-                # the owner can still publish the durable value later.
-                return self._compute_direct(row, reason="lock_contention")
-            if published is not None:
-                return published
-            if self.busy_policy == "compute":
-                # The miss is owned by another producer. Do not wait for an
-                # arbitrarily slow cost function while every DDP rank is
-                # waiting to enter the plan-count collective.
-                reason = getattr(self._attempt_state, "reason", None) or "active_claim"
-                return self._compute_direct(row, reason=reason)
-            # An active owner or a lost lease requires another foreground
-            # attempt; never return an uncommitted value from a stale owner.
-            self._wait_for_claim(sample_id, deadline=deadline)
+                cached = None
+            if cached is not None:
+                # A producer error is process-local. Another rank may have
+                # published the durable row after this rank's worker failed;
+                # the durable value is authoritative in that case.
+                self._clear_producer_error(resolved_index)
+                if started is not None:
+                    self._record_wait(resolved_index, time.monotonic() - started)
+                return cached
+            self._raise_producer_error(resolved_index)
+            if not self.prefetch_enabled:
+                raise RuntimeError(
+                    "cost manifest miss has no producer; pass ManifestCostSource "
+                    "to LoadingPlan.costs() so it can bind the dataset producer, "
+                    "or configure an explicit prefetch callback."
+                )
+            if started is None:
+                started = time.monotonic()
+            self.prefetch_indexes((resolved_index,))
+            self._wait_for_cost(
+                resolved_index,
+                sample_id,
+                deadline=deadline,
+                started=started,
+            )
 
     def _try_compute(
         self,
@@ -1766,7 +1875,6 @@ class ManifestCostSource:
     ) -> int | None:
         """Compute and publish one miss without waiting for another owner."""
 
-        self._attempt_state.reason = None
         if type(blocking) is not bool:
             raise TypeError("blocking must be a boolean.")
         cached = _manifest_call(
@@ -1790,7 +1898,6 @@ class ManifestCostSource:
             # A concurrent publisher may have completed between the first
             # lookup and the claim transition. Re-read once so that race is
             # reported as a cache hit rather than as a busy sample.
-            self._attempt_state.reason = "active_claim"
             return _manifest_call(
                 lambda: _call_manifest_method(
                     self.manifest._lookup,
@@ -1808,8 +1915,6 @@ class ManifestCostSource:
                     blocking=blocking,
                 )
             )
-            if published is None:
-                self._attempt_state.reason = "lost_claim"
             return published
         except _CostManifestBusy:
             # Publication can lose the lock after an expensive calculation.
@@ -1840,60 +1945,31 @@ class ManifestCostSource:
         on to an independent sample.
         """
 
+        return self._try_compute_index(index, row, blocking=False)
+
+    def _try_compute_index(
+        self,
+        index: int,
+        row: Any,
+        *,
+        blocking: bool,
+    ) -> int | None:
         resolved_index = _non_negative_int(index, "index")
         sample_id = _nonempty_string(self.sample_id(resolved_index), "sample_id")
         try:
-            return self._try_compute(sample_id, row, blocking=False)
+            return self._try_compute(sample_id, row, blocking=blocking)
         except _CostManifestBusy:
-            # Lock contention is normal for a best-effort background worker;
-            # leave the candidate for a later planner lookup or retry.
             return None
 
-    def _compute_direct(self, row: Any, *, reason: str) -> int:
-        started = time.monotonic()
-        cost = _positive_int(self.cost_fn(row), "cost")
-        elapsed = time.monotonic() - started
-        with self._fallback_stats_lock:
-            self._fallback_count += 1
-            self._fallback_total_seconds += elapsed
-            if reason == "active_claim":
-                self._fallback_active_claims += 1
-            elif reason == "lock_contention":
-                self._fallback_lock_contention += 1
-            elif reason == "lost_claim":
-                self._fallback_lost_claims += 1
-            count = self._fallback_count
-            total = self._fallback_total_seconds
-            active_claims = self._fallback_active_claims
-            lock_contention = self._fallback_lock_contention
-            lost_claims = self._fallback_lost_claims
-        if count == 1 or count % 32 == 0:
-            _LOGGER.info(
-                "cost.direct_fallback path=%s rank=%d count=%d "
-                "total_seconds=%.3f average_seconds=%.6f "
-                "active_claims=%d lock_contention=%d lost_claims=%d",
-                self.manifest.path,
-                self.manifest.rank,
-                count,
-                total,
-                total / count,
-                active_claims,
-                lock_contention,
-                lost_claims,
-            )
-        return cost
-
-    def _wait_for_claim(
+    def _wait_for_cost(
         self,
+        index: int,
         sample_id: str,
         *,
-        deadline: float | None,
+        deadline: float,
+        started: float,
     ) -> None:
-        if deadline is not None and time.monotonic() >= deadline:
-            # A zero-length wait can race with the owner publishing just
-            # before this check. Re-read once before reporting a timeout, but
-            # keep that final probe nonblocking as well; a stale JSONL suffix
-            # must never turn a timeout boundary into a full replay.
+        if time.monotonic() >= deadline:
             try:
                 cached = _manifest_call(
                     lambda: _call_manifest_method(
@@ -1905,20 +1981,36 @@ class ManifestCostSource:
             except _CostManifestBusy:
                 cached = None
             if cached is not None:
+                self._clear_producer_error(index)
                 return
+            self._raise_producer_error(index)
+            elapsed = time.monotonic() - started
+            _write_cost_diagnostic(
+                write_warning,
+                "timed out waiting for a producer-published cost",
+                event="cost_wait_timeout",
+                fields={
+                    "index": index,
+                    "wait_seconds": elapsed,
+                    "wait_timeout_seconds": self.wait_timeout,
+                    "manifest_path": self.manifest.path,
+                    "rank": self.manifest.rank,
+                },
+            )
             raise TimeoutError(
-                f"timed out waiting for cost claim for sample_id={sample_id!r}."
+                "timed out waiting for a producer-published cost: "
+                f"index={index}, sample_id={sample_id!r}, "
+                f"wait_seconds={elapsed:.3f}."
             )
         delay = self.poll_interval
-        if deadline is not None:
-            delay = min(delay, max(0.0, deadline - time.monotonic()))
+        delay = min(delay, max(0.0, deadline - time.monotonic()))
         if delay > 0.0:
             time.sleep(delay)
 
     def prefetch_indexes(self, indexes: Iterable[int]) -> int:
         """Submit up to ``prefetch_window`` available planner indexes."""
 
-        if self._prefetch_submit is None or self.prefetch_window == 0:
+        if not self.prefetch_enabled:
             return 0
         accepted = 0
         for index in indexes:
@@ -1943,26 +2035,216 @@ class ManifestCostSource:
                 )
             except _CostManifestBusy:
                 continue
-            if cached is None and not active and self._prefetch_submit(resolved):
-                accepted += 1
+            if cached is not None or active:
+                continue
+            if self._prefetch_submit is not None:
+                accepted += int(self._prefetch_submit(resolved))
+                continue
+            accepted += int(self._submit_internal(resolved))
         return accepted
 
     def compute_if_missing(self, index: int, row: Any) -> int:
-        """Compute a producer miss through the configured indexed operation.
+        """Synchronously compute a miss, or wait for the active producer."""
 
-        With the default ``busy_policy="compute"`` this returns an exact
-        lock-free fallback when another owner is active. Callers that require
-        historical wait-for-owner behavior can pass ``busy_policy="wait"``;
-        producers that can move on to another sample should call
-        :meth:`try_compute_if_missing` instead.
-        """
+        resolved_index = _non_negative_int(index, "index")
+        sample_id = _nonempty_string(self.sample_id(resolved_index), "sample_id")
+        deadline = time.monotonic() + self.wait_timeout
+        started = time.monotonic()
+        waited = False
+        while True:
+            try:
+                published = self._try_compute(sample_id, row, blocking=True)
+            except _CostManifestBusy:
+                published = None
+                waited = True
+            if published is not None:
+                if waited:
+                    self._record_wait(resolved_index, time.monotonic() - started)
+                return published
+            if time.monotonic() >= deadline:
+                elapsed = time.monotonic() - started
+                _write_cost_diagnostic(
+                    write_warning,
+                    "timed out waiting to compute or observe a durable cost",
+                    event="cost_producer_wait_timeout",
+                    fields={
+                        "index": resolved_index,
+                        "wait_seconds": elapsed,
+                        "wait_timeout_seconds": self.wait_timeout,
+                        "manifest_path": self.manifest.path,
+                        "rank": self.manifest.rank,
+                    },
+                )
+                raise TimeoutError(
+                    "timed out waiting to compute or observe a durable cost: "
+                    f"index={resolved_index}, sample_id={sample_id!r}, "
+                    f"wait_seconds={elapsed:.3f}."
+                )
+            waited = True
+            time.sleep(
+                min(self.poll_interval, max(0.0, deadline - time.monotonic()))
+            )
 
-        return self.cost_for(index, row)
+    def close(self) -> None:
+        """Stop the process-local producer without touching durable costs."""
+
+        self._producer_closed.set()
+        with self._producer_lock:
+            thread = self._producer_thread
+        if thread is not None and thread is not threading.current_thread():
+            # A cost function may be in the middle of an expensive call. Wait
+            # for it to leave before draining the queue so close() guarantees
+            # no background publication can occur after it returns.
+            thread.join()
+        if thread is not threading.current_thread():
+            self._discard_pending_work()
+
+    def _submit_internal(self, index: int) -> bool:
+        with self._producer_lock:
+            if self._producer_closed.is_set():
+                return False
+            if index in self._producer_errors or index in self._producer_pending:
+                return False
+            if self._cost_row is None:
+                return False
+            if self._producer_thread is None or not self._producer_thread.is_alive():
+                self._producer_thread = threading.Thread(
+                    target=self._produce,
+                    name="anydataset-cost-producer",
+                    daemon=True,
+                )
+                self._producer_thread.start()
+            self._producer_pending.add(index)
+            try:
+                self._producer_queue.put_nowait(index)
+            except Full:
+                self._producer_pending.remove(index)
+                return False
+            return True
+
+    def _produce(self) -> None:
+        try:
+            while not self._producer_closed.is_set():
+                try:
+                    index = self._producer_queue.get(
+                        timeout=_PRODUCER_QUEUE_POLL_SECONDS
+                    )
+                except Empty:
+                    with self._producer_lock:
+                        if self._producer_queue.empty():
+                            return
+                    continue
+                try:
+                    if self._producer_closed.is_set():
+                        continue
+                    cost_row = self._cost_row
+                    if cost_row is None:
+                        raise RuntimeError("cost producer lost its dataset binding.")
+                    row = cost_row(index)
+                    # The built-in worker waits for a concurrent owner rather
+                    # than dropping a busy task. Public try_compute remains a
+                    # nonblocking best-effort producer hook.
+                    self.compute_if_missing(index, row)
+                except BaseException as error:
+                    with self._producer_lock:
+                        self._producer_errors.setdefault(index, error)
+                    try:
+                        write_warning(
+                            "cost",
+                            "background cost producer failed",
+                            event="cost_producer_error",
+                            fields={
+                                "index": index,
+                                "error_type": type(error).__name__,
+                                "error": str(error)[:500],
+                                "manifest_path": self.manifest.path,
+                                "rank": self.manifest.rank,
+                            },
+                        )
+                    except BaseException:
+                        # Logging is diagnostic and must not leave the worker
+                        # thread dead with its queue item marked unfinished.
+                        pass
+                finally:
+                    with self._producer_lock:
+                        self._producer_pending.discard(index)
+                    self._producer_queue.task_done()
+        finally:
+            with self._producer_lock:
+                if self._producer_thread is threading.current_thread():
+                    self._producer_thread = None
+
+    def _discard_pending_work(self) -> None:
+        """Drop queued process-local work after the worker has stopped."""
+
+        with self._producer_lock:
+            self._producer_pending.clear()
+            while True:
+                try:
+                    self._producer_queue.get_nowait()
+                except Empty:
+                    break
+                else:
+                    self._producer_queue.task_done()
+
+    def _raise_producer_error(self, index: int) -> None:
+        with self._producer_lock:
+            error = self._producer_errors.get(index)
+        if error is not None:
+            raise RuntimeError(
+                f"background cost producer failed for index={index}."
+            ) from error
+
+    def _clear_producer_error(self, index: int) -> None:
+        with self._producer_lock:
+            self._producer_errors.pop(index, None)
+
+    def _record_wait(self, index: int, elapsed: float) -> None:
+        with self._wait_stats_lock:
+            self._wait_count += 1
+            self._wait_total_seconds += elapsed
+            count = self._wait_count
+            total = self._wait_total_seconds
+        _write_cost_diagnostic(
+            write_info,
+            "waited for producer-published costs",
+            event="cost_wait",
+            fields={
+                "index": index,
+                "last_wait_seconds": elapsed,
+                "total_wait_seconds": total,
+                "average_wait_seconds": total / count,
+                "wait_count": count,
+                "manifest_path": self.manifest.path,
+                "rank": self.manifest.rank,
+            },
+        )
 
     def __call__(self, row: Any) -> int:
         raise TypeError(
             "ManifestCostSource needs the sample index; pass it to LoadingPlan.costs()."
         )
+
+
+def _write_cost_diagnostic(
+    writer: Callable[..., None],
+    message: str,
+    *,
+    event: str,
+    fields: Mapping[str, object],
+) -> None:
+    """Write cost diagnostics without changing the operation's outcome.
+
+    Cost planning remains correct when the persistent run-log sink is
+    unavailable (for example, a read-only ``ANYDATASET_HOME``). Diagnostics
+    are useful but must not replace a successful cost or a deliberate timeout
+    with a filesystem error.
+    """
+
+    try:
+        writer("cost", message, event=event, fields=fields)
+    except Exception:
+        return
 
 
 def _manifest_call(operation: Callable[[], Any]) -> Any:
@@ -2075,8 +2357,16 @@ def _repair_incomplete_tail(path: Path) -> None:
 def _requires_shard_reload(
     previous: _ShardState | _ClaimState,
     fingerprint: StatFingerprint,
+    *,
+    path: Path,
 ) -> bool:
-    """Return whether an append-only cursor can no longer be trusted."""
+    """Return whether an append-only cursor can no longer be trusted.
+
+    A file rewritten in place can grow beyond the old cursor, which is
+    indistinguishable from an append using stat metadata alone.  Verify that
+    the cursor still lands between complete JSONL records before accepting a
+    growing file as an append; otherwise rebuild the shard index from zero.
+    """
 
     _device, inode, size, mtime_ns, ctime_ns = fingerprint
     (
@@ -2086,14 +2376,36 @@ def _requires_shard_reload(
         previous_mtime_ns,
         previous_ctime_ns,
     ) = previous.fingerprint
-    return (
-        inode != previous_inode
-        or size < previous.offset
-        or (
-            size <= previous_size
-            and (mtime_ns, ctime_ns) != (previous_mtime_ns, previous_ctime_ns)
-        )
+    if inode != previous_inode or size < previous.offset:
+        return True
+    metadata_changed = (mtime_ns, ctime_ns) != (
+        previous_mtime_ns,
+        previous_ctime_ns,
     )
+    if not metadata_changed:
+        return False
+    if size <= previous_size:
+        return True
+    return not _jsonl_cursor_boundary(path, previous.offset, size)
+
+
+def _jsonl_cursor_boundary(path: Path, offset: int, size: int) -> bool:
+    """Return whether ``offset`` is a complete JSONL record boundary."""
+
+    if offset < 0 or offset > size:
+        return False
+    if offset == 0:
+        return True
+    try:
+        with path.open("rb") as handle:
+            handle.seek(offset - 1)
+            if handle.read(1) != b"\n":
+                return False
+            if offset == size:
+                return True
+            return handle.read(1) == b"{"
+    except (FileNotFoundError, OSError):
+        return False
 
 
 def _same_file_version(
@@ -2167,7 +2479,6 @@ def _finite_positive_float(value: object, name: str) -> float:
 
 __all__ = [
     "CostContext",
-    "CostFallbackStats",
     "CostManifest",
     "CostManifestMismatch",
     "CostSource",

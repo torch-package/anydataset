@@ -90,11 +90,13 @@
   `locality_aware` 也保持该默认，并以 `distributed_plan_sync="window"` 避免多卡首 batch
   消费完整 plan。只有显式 `materialize_callable_costs=True` 才会按全局 index 顺序一次物化，
   以顺序 manifest 扫描替代 shuffle 后的随机 row-group 读取，并明确承担 `O(N)` 首批延迟
-  和 cost 存储。持久化的 `CostManifest` / `ManifestCostSource` 可由多个任务共享，后台
-  producer 可并行填充未命中的 cost。foreground planner 默认使用
-  `busy_policy="compute"`，这样 active claim 或有界 manifest 锁竞争不会把
-  DDP window collective 卡住；极少数重叠 miss 可能重复计算，但仍由 producer
-  负责持久化。batch budget 默认按 cost 求和，
+  和 cost 存储。持久化的 `CostManifest` 可由多个任务共享；loader 绑定
+  `ManifestCostSource` 后自动启动有界内存 producer，planner 只随机读取已发布 cost，miss
+  时执行有界等待，不在 foreground 重复运行 `cost_fn`。producer queue 是训练期临时状态，
+  manifest 是跨运行持久状态，等待耗时和 warmup 决策进入独立的持久运行日志。请求 shuffle
+  但 manifest coverage 不完整时，整轮强制 `shuffle=False`、`ordered=True`，只在后续 epoch
+  边界确认完整后恢复请求的顺序策略，避免随机消费先于 producer 或在 epoch 中途改变顺序。
+  batch budget 默认按 cost 求和，
   也可显式按 `count * max(cost)` 约束 padded tensor 的硬上限。单样本超过 budget 时默认
   报错；普通 DataLoader 可通过 `CostBatching(drop_oversized=True)` 选择告警并丢弃，
   materializer 仍要求严格模式。DDP loader 默认使用

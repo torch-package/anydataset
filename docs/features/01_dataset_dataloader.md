@@ -213,12 +213,14 @@ AnyDataset 不会把不同 `Spec` 的 source 下载混入全局 datasets cache�
 ## Cost-aware dataloader
 
 Map-style `AnyDataset` 可以从轻量 index-level cost 规划动态 batch，不需要解析完整训练
-样本。cost 有三种来源：
+样本。cost 有四种来源：
 
 - `None`：单位 cost，固定大小 batch。
 - 稳定整数 iterable：与全局 dataset index 对齐，惰性读取。
 - callable：把 `parse_fn` 使用的轻量 row 映射成整数 cost（标量 int 不接受，因为常量
   cost 不携带额外信息）。
+- `ManifestCostSource`：按稳定 sample ID 把昂贵 callable cost 持久化为可随机访问的
+  manifest；planner 只消费已发布值，loader 自动在有界内存队列中生产缺失值。
 
 ```python
 dataset = AnyDataset(spec, parse_fn=parse)
@@ -269,8 +271,21 @@ dataloader = plan.build()
 cost 惰性读取；首批只读取当前 bounded planning window。多卡时该 preset 默认使用
 `distributed_plan_sync="window"`，避免在首 batch 前消费完整 rank-local plan。需要复用跨任务
 cost 时，可把相同 `CostManifest` / `CostContext` 的 `ManifestCostSource` 传给多个 loader，
-并通过 producer 异步填充后续窗口。小数据集且明确接受首批延迟时，仍可显式设置
+loader 会为绑定后的 source 自动启动 producer，并用有界、进程内的 work queue 异步填充
+缺失值。小数据集且明确接受首批延迟时，仍可显式设置
 `materialize_callable_costs=True`。
+
+`CostManifest` 是跨 epoch、loader 和训练运行复用的持久随机访问层；loader 的 work queue
+只是训练期中间状态，source 关闭、producer 空闲或进程退出后可以消失。producer 发布成功的 cost 已进入
+manifest，不依赖该 queue 继续存在。等待时长、超时和 warmup 决策写入
+`$ANYDATASET_HOME/logs/<run>/` 的持久运行日志，不混入 manifest 或中间队列。
+
+`ManifestCostSource.cost_for()` 是 consumer-only：cache miss 时等待 producer 发布，等待受
+`wait_timeout` 限制，不在 planner 线程调用 `cost_fn`。如果调用方请求 `shuffle=True` 但
+manifest coverage 尚未完整，loader 会发出 warning，并把该 epoch 的有效配置改为
+`shuffle=False`、`ordered=True`。producer 按稳定 dataset index 顺序向前填充；即使本轮中途
+完成，也不会在 epoch 内改变顺序。下一个 epoch 边界确认 coverage 完整后，loader 恢复调用方
+请求的 shuffle 和 ordered 配置；未完成或中断的 warmup 则继续使用顺序模式。
 
 ### Planner 语义
 
@@ -308,6 +323,8 @@ cost 时，可把相同 `CostManifest` / `CostContext` 的 `ManifestCostSource` 
   复用。训练 payload 顺序仍遵循 sampler/shuffle plan，只有 metadata cost lookup 是顺序
   的。它只适合 cost row 很轻、数据集会复用多个 epoch 且调用方能接受首批延迟的场景；一次性
   物化或超大数据集应保持默认惰性模式。代价是 `O(N)` cost 存储和更高的首个 batch 延迟。
+  昂贵、需要跨运行复用的 cost 使用 `ManifestCostSource`，由持久 manifest 和顺序 warmup
+  承担覆盖，不依赖这个进程内 tuple。
 
 长度分桶适合原顺序中长短样本交错、`padded_max` 无法把 padding 压进 budget 而频繁产生
 singleton 的场景：

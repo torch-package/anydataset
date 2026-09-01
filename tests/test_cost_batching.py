@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import inspect
+import json
 import random
 from collections.abc import Sequence
 from pathlib import Path
@@ -9,6 +10,7 @@ from unittest import mock
 import anydataset
 import anydataset.dataset
 import anydataset.dataset._ddp as dataset_ddp
+import anydataset.dataset.batching as batching_module
 import pytest
 import torch
 
@@ -332,7 +334,7 @@ def test_cost_does_not_parse_sample() -> None:
     assert batches == [[40, 30], [10, 20]]
 
 
-def test_indexed_cost_prefetch_follows_planner_order_and_stays_bounded() -> None:
+def test_indexed_cost_prefetch_primes_head_and_follows_planner_order() -> None:
     class Source:
         prefetch_window = 2
 
@@ -354,10 +356,10 @@ def test_indexed_cost_prefetch_follows_planner_order_and_stays_bounded() -> None
     records = list(_records(costs, [4, 1, 3, 0, 2], planning_window=2))
 
     assert [record.index for record in records] == [4, 1, 3, 0, 2]
-    assert source.prefetched == [3, 0, 2]
+    assert source.prefetched == [4, 1, 3, 0, 2]
 
 
-def test_indexed_cost_prefetch_replaces_busy_candidates_without_reordering() -> None:
+def test_indexed_cost_prefetch_primes_head_and_replaces_busy_candidates() -> None:
     class Source:
         prefetch_window = 2
 
@@ -385,32 +387,173 @@ def test_indexed_cost_prefetch_replaces_busy_candidates_without_reordering() -> 
     records = list(_records(costs, indexes, planning_window=2))
 
     assert [record.index for record in records] == indexes
-    assert source.prefetched == [3, 0, 2, 5, 6]
+    assert source.prefetched == [4, 1, 2, 5, 6]
 
 
-def test_manifest_without_prefetch_callback_stays_lazy(tmp_path: Path) -> None:
+def test_manifest_without_prefetch_callback_uses_bounded_internal_producer(
+    tmp_path: Path,
+) -> None:
     manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
     source = ManifestCostSource(
         manifest,
         lambda row: row + 1,
         lambda index: f"sample-{index}",
         prefetch_window=2,
+        wait_timeout=1.0,
+        poll_interval=0.001,
     )
-    costs = _CallableCosts(_dataset([10, 20, 30, 40]), source)
+    costs = _CallableCosts(_dataset(list(range(100))), source)
     consumed: list[int] = []
 
     def indexes():
-        for index in range(4):
+        for index in range(100):
             consumed.append(index)
             yield index
 
     records = _records(costs, indexes(), planning_window=2)
 
-    first = next(records)
+    try:
+        first = next(records)
+    finally:
+        source.close()
 
     assert first.index == 0
-    assert first.cost == 11
-    assert consumed == [0]
+    assert first.cost == 1
+    assert consumed == list(range(len(consumed)))
+    assert 4 <= len(consumed) <= 6
+    assert manifest.lookup("sample-0") == 1
+
+
+def test_manifest_shuffle_uses_ordered_warmup_then_restores_shuffle(
+    tmp_path: Path,
+) -> None:
+    class WarmupDataset(_CostRowDataset):
+        def __init__(self) -> None:
+            super().__init__([100, 1, 1, 1])
+            self.shuffle_calls: list[tuple[bool, int]] = []
+
+        def __getitem__(self, index: int) -> int:
+            return index
+
+        def _shuffle(
+            self,
+            *,
+            shuffle: bool,
+            seed: int,
+            epoch: int,
+            num_replicas: int,
+            rank: int,
+        ):
+            del seed, num_replicas, rank
+            self.shuffle_calls.append((shuffle, epoch))
+            yield [3, 2, 1, 0] if shuffle else [0, 1, 2, 3]
+
+    dataset = WarmupDataset()
+    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
+    measured: list[int] = []
+    source = ManifestCostSource(
+        manifest,
+        lambda row: measured.append(row["cost"]) or row["cost"],
+        lambda index: f"sample-{index}",
+        prefetch_window=4,
+        wait_timeout=1.0,
+        poll_interval=0.001,
+    )
+    loader = (
+        dataset.loading("cost_aware")
+        .costs(source, max_batch_memory=101)
+        .batching(
+            shuffle=True,
+            planning_window=4,
+            max_batch_samples=2,
+            max_padding_ratio=1.0,
+        )
+        .build()
+    )
+
+    try:
+        with pytest.warns(RuntimeWarning, match="shuffle=True is disabled"):
+            assert list(loader.batch_sampler) == [[0, 1], [2, 3]]
+        assert dataset.shuffle_calls == [(False, 0)]
+        assert measured == [100, 1, 1, 1]
+        assert len(manifest) == 4
+
+        loader.set_epoch(1)
+        assert list(loader.batch_sampler) == [[1, 0], [3, 2]]
+        assert dataset.shuffle_calls[-1] == (True, 1)
+    finally:
+        source.close()
+
+    event_paths = list(
+        (tmp_path / "anydataset-home" / "logs").glob("*/events.jsonl")
+    )
+    assert len(event_paths) == 1
+    events = [
+        json.loads(line)
+        for line in event_paths[0].read_text(encoding="utf-8").splitlines()
+    ]
+    warmup = next(event for event in events if event["event"] == "cost_ordered_warmup")
+    restored = next(
+        event for event in events if event["event"] == "cost_shuffle_restored"
+    )
+    assert warmup["fields"] == {
+        "effective_ordered": True,
+        "effective_shuffle": False,
+        "epoch": 0,
+        "message": warmup["fields"]["message"],
+        "requested_ordered": False,
+        "requested_shuffle": True,
+        "sample_count": 4,
+    }
+    assert restored["fields"] == {
+        "effective_shuffle": True,
+        "epoch": 1,
+        "message": restored["fields"]["message"],
+        "requested_shuffle": True,
+        "sample_count": 4,
+    }
+
+
+def test_manifest_shuffle_warmup_log_failure_does_not_abort_epoch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dataset = _CostRowDataset([100, 1, 1, 1])
+    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
+    source = ManifestCostSource(
+        manifest,
+        lambda row: row["cost"],
+        lambda index: f"sample-{index}",
+        prefetch_window=4,
+        wait_timeout=1.0,
+        poll_interval=0.001,
+    )
+    loader = (
+        dataset.loading("cost_aware")
+        .costs(source, max_batch_memory=101)
+        .batching(
+            shuffle=True,
+            planning_window=4,
+            max_batch_samples=2,
+            max_padding_ratio=1.0,
+        )
+        .build()
+    )
+
+    def fail_log(*_args: object, **_kwargs: object) -> None:
+        raise OSError("run log is not writable")
+
+    monkeypatch.setattr(batching_module, "write_info", fail_log)
+    monkeypatch.setattr(batching_module, "write_warning", fail_log)
+    try:
+        with pytest.warns(RuntimeWarning, match="shuffle=True is disabled"):
+            batches = list(loader.batch_sampler)
+        assert sum(len(batch) for batch in batches) == len(dataset)
+
+        loader.set_epoch(1)
+        batches = list(loader.batch_sampler)
+        assert sum(len(batch) for batch in batches) == len(dataset)
+    finally:
+        source.close()
 
 
 def test_each_loader_cycle_refreshes_growing_dataset_and_callable_costs() -> None:

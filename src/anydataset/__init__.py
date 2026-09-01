@@ -17,7 +17,6 @@ from .dataset.audit import (
 )
 from .dataset.cost import (
     CostContext,
-    CostFallbackStats,
     CostManifest,
     CostManifestMismatch,
     CostSource,
@@ -39,7 +38,6 @@ __all__ = [
     "AuditedCollate",
     "AuditedMapDataset",
     "CostContext",
-    "CostFallbackStats",
     "CostManifest",
     "CostManifestMismatch",
     "CostSource",
