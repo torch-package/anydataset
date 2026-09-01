@@ -670,12 +670,13 @@ class AuditedDataLoader(DataLoader[Any]):
         **kwargs: Any,
     ) -> None:
         auditing = audit_enabled() or audit_sink is not None
+        effective_name = audit_name or ("dataloader" if auditing else None)
         if auditing:
             dataset = args[0] if args else kwargs.get("dataset")
             if dataset is not None:
                 audited = audit_dataset(
                     dataset,
-                    name=audit_name or "dataloader",
+                    name=effective_name or "dataloader",
                     sink=audit_sink,
                 )
                 if args:
@@ -686,7 +687,7 @@ class AuditedDataLoader(DataLoader[Any]):
             if callable(collate):
                 kwargs["collate_fn"] = audit_collate(
                     collate,
-                    name=audit_name or "dataloader",
+                    name=effective_name or "dataloader",
                     sink=audit_sink,
                 )
         if (
@@ -707,7 +708,7 @@ class AuditedDataLoader(DataLoader[Any]):
                     worker_init, sink=audit_sink
                 )
         self.audit_name, self.audit_sink, self.batch_report, self.wait_recorder = (
-            audit_name,
+            effective_name,
             audit_sink,
             batch_report,
             wait_recorder,
