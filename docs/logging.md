@@ -20,6 +20,33 @@ store sample-level audit metrics. Per-sample filter decisions and metrics remain
 part of filter cache artifacts; store provenance remains part of store
 manifests.
 
+## Training Stall Audit
+
+For long-running training, opt in to the task-agnostic JSONL audit stream with
+the same run id and directory used by `anytrain`:
+
+```bash
+export ANY_AUDIT_RUN_ID="${JOB_ID}"
+export ANYDATASET_AUDIT_DIR="${RUN_DIR}/audit"
+export ANYDATASET_AUDIT_KEEP_STEPS=128
+```
+
+The stream is bounded and flushed asynchronously. When auditing is enabled,
+`AuditedDataLoader` automatically wraps map-style datasets and explicit
+`collate_fn` callables; explicit `audit_dataset`/`audit_collate` wrappers remain
+available for custom names or sinks. `batch_fetch_start`/`done` measure
+foreground waits for the next batch; `dataset_read_*` and `collate_*` measure
+worker-side work; `planner_*` measures cost-aware batch planning; and
+`plan_sync_*` records per-rank planning counts, skew, and collective time. Every
+record includes `schema_version`, `run_id`, host/rank/worker identity, process
+id, step hint, operation id, execution scope, and `blocks_train_loop`.
+
+Use `anytrain/scripts/summarize_audit.py` on the shared directory to pair spans
+and identify the longest foreground blocker. A missing terminal event is kept as
+an open span, which is useful when a worker or rank exits during a stall. Task
+specific fields such as token counts, decode mode, or sample metadata should be
+added by the caller through `batch_report` or `audit_event`.
+
 ## Event Boundaries
 
 - Source prepare events record cache hit/build state, source count, row count,

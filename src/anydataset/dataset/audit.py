@@ -10,14 +10,17 @@ from __future__ import annotations
 import atexit
 import contextlib
 import fcntl
+import itertools
 import json
 import math
 import os
+import socket
 import tempfile
 import threading
 import time
+from uuid import uuid4
 from collections import deque
-from collections.abc import Callable, Iterable, Mapping, Sequence, Sized
+from collections.abc import Callable, Iterable, Mapping, Reversible, Sequence, Sized
 from pathlib import Path
 from typing import Any, TypeVar, cast
 
@@ -33,10 +36,12 @@ _AUDIT_DIR_ENV = "ANYDATASET_AUDIT_DIR"
 _AUDIT_STEP_ENV = "ANY_AUDIT_STEP"
 _AUDIT_KEEP_STEPS_ENV = "ANYDATASET_AUDIT_KEEP_STEPS"
 _AUDIT_FLUSH_INTERVAL_ENV = "ANYDATASET_AUDIT_FLUSH_INTERVAL"
-_DEFAULT_KEEP_STEPS = 8
+_DEFAULT_KEEP_STEPS = 128
 _DEFAULT_FLUSH_INTERVAL = 1.0
 _MAX_EVENTS_PER_SINK = 8192
 _audit_step: int | None = None
+_fetch_sequence = itertools.count()
+_hostname = socket.gethostname()
 _T = TypeVar("_T")
 AuditFields = Mapping[str, object]
 BatchReporter = Callable[[object], AuditFields]
@@ -122,6 +127,8 @@ class JsonlAuditSink(AuditSink):
         rank = fields.get("rank", context["rank"])
         world_size = fields.get("world_size", context["world_size"])
         record: dict[str, object] = {
+            "schema_version": 1,
+            "component": "anydataset",
             "event": event,
             "time_ns": time.time_ns(),
             "monotonic_ns": time.monotonic_ns(),
@@ -266,13 +273,8 @@ class JsonlAuditSink(AuditSink):
             self._thread.start()
 
     def _prune(self) -> None:
-        steps = [
-            step
-            for step in (_record_step(record) for record in self._records)
-            if step is not None
-        ]
-        if steps:
-            recent_steps = set(steps[-self.keep_steps :])
+        recent_steps = _recent_steps(self._records, self.keep_steps)
+        if recent_steps:
             records = (
                 record
                 for record in self._records
@@ -370,6 +372,7 @@ class AuditedMapDataset(Dataset[Any]):
         if not isinstance(name, str) or not name:
             raise ValueError("audited dataset name must be a non-empty string.")
         self.dataset, self.name, self.sink = dataset, name, sink
+        self._read_sequence = itertools.count()
 
     def __len__(self) -> int:
         return len(cast(Sized, self.dataset))
@@ -455,9 +458,16 @@ class AuditedMapDataset(Dataset[Any]):
         self, operation: str, indexes: Sequence[int], reader: Callable[[], _T]
     ) -> _T:
         values = tuple(int(index) for index in indexes)
+        operation_id = f"dataset-read-{next(self._read_sequence)}"
         started = time.perf_counter_ns()
         self._emit(
-            "dataset_read_start", dataset=self.name, operation=operation, indexes=values
+            "dataset_read_start",
+            dataset=self.name,
+            operation=operation,
+            indexes=values,
+            operation_id=operation_id,
+            execution_scope="worker" if get_worker_info() is not None else "foreground",
+            blocks_train_loop=get_worker_info() is None,
         )
         sample_ids = _sample_ids(self, values, self.sink)
         global_indexes = _global_indexes(self, values, self.sink)
@@ -471,6 +481,9 @@ class AuditedMapDataset(Dataset[Any]):
                 indexes=values,
                 global_indexes=global_indexes,
                 sample_ids=sample_ids,
+                operation_id=operation_id,
+                execution_scope="worker" if get_worker_info() is not None else "foreground",
+                blocks_train_loop=get_worker_info() is None,
                 latency_ms=(time.perf_counter_ns() - started) / 1_000_000.0,
                 error_type=type(error).__name__,
                 error=str(error)[:500],
@@ -483,6 +496,9 @@ class AuditedMapDataset(Dataset[Any]):
             indexes=values,
             global_indexes=global_indexes,
             sample_ids=sample_ids,
+            operation_id=operation_id,
+            execution_scope="worker" if get_worker_info() is not None else "foreground",
+            blocks_train_loop=get_worker_info() is None,
             latency_ms=(time.perf_counter_ns() - started) / 1_000_000.0,
             result_count=_result_count(result),
         )
@@ -513,6 +529,7 @@ class AuditedCollate:
         )
 
     def __call__(self, samples: Any) -> Any:
+        operation_id = uuid4().hex
         started = time.perf_counter_ns()
         input_count = len(samples) if isinstance(samples, Sequence) else None
         audit_event(
@@ -520,6 +537,9 @@ class AuditedCollate:
             sink=self.sink,
             dataloader=self.name,
             input_count=input_count,
+            operation_id=operation_id,
+            execution_scope="worker",
+            blocks_train_loop=False,
         )
         try:
             batch = self.collate(samples)
@@ -529,6 +549,9 @@ class AuditedCollate:
                 sink=self.sink,
                 dataloader=self.name,
                 input_count=input_count,
+                operation_id=operation_id,
+                execution_scope="worker",
+                blocks_train_loop=False,
                 latency_ms=(time.perf_counter_ns() - started) / 1_000_000.0,
                 error_type=type(error).__name__,
                 error=str(error)[:500],
@@ -540,6 +563,9 @@ class AuditedCollate:
             sink=self.sink,
             dataloader=self.name,
             input_count=input_count,
+            operation_id=operation_id,
+            execution_scope="worker",
+            blocks_train_loop=False,
             latency_ms=(time.perf_counter_ns() - started) / 1_000_000.0,
             **fields,
         )
@@ -563,13 +589,27 @@ class _TimedIterator:
             batch_report,
             wait_recorder,
         )
+        self.fetch_sequence = 0
 
     def __iter__(self) -> _TimedIterator:
         return self
 
     def __next__(self) -> Any:
+        sequence = self.fetch_sequence
+        self.fetch_sequence += 1
+        operation_id = (
+            f"batch-fetch-{self.name or 'loader'}-{sequence}"
+        )
         started = time.perf_counter()
-        audit_event("batch_fetch_start", sink=self.sink, dataloader=self.name)
+        audit_event(
+            "batch_fetch_start",
+            sink=self.sink,
+            dataloader=self.name,
+            fetch_sequence=sequence,
+            operation_id=operation_id,
+            execution_scope="foreground",
+            blocks_train_loop=True,
+        )
         try:
             batch = next(self.iterator)
         except StopIteration:
@@ -577,7 +617,11 @@ class _TimedIterator:
                 "batch_fetch_exhausted",
                 sink=self.sink,
                 dataloader=self.name,
-                latency_ms=0.0,
+                fetch_sequence=sequence,
+                operation_id=operation_id,
+                execution_scope="foreground",
+                blocks_train_loop=True,
+                latency_ms=(time.perf_counter() - started) * 1000.0,
             )
             raise
         except BaseException as error:
@@ -585,6 +629,10 @@ class _TimedIterator:
                 "batch_fetch_error",
                 sink=self.sink,
                 dataloader=self.name,
+                fetch_sequence=sequence,
+                operation_id=operation_id,
+                execution_scope="foreground",
+                blocks_train_loop=True,
                 latency_ms=(time.perf_counter() - started) * 1000.0,
                 error_type=type(error).__name__,
                 error=str(error)[:500],
@@ -599,6 +647,10 @@ class _TimedIterator:
             "batch_fetch_done",
             sink=self.sink,
             dataloader=self.name,
+            fetch_sequence=sequence,
+            operation_id=operation_id,
+            execution_scope="foreground",
+            blocks_train_loop=True,
             latency_ms=elapsed * 1000.0,
             **fields,
         )
@@ -617,12 +669,43 @@ class AuditedDataLoader(DataLoader[Any]):
         wait_recorder: Callable[[object, float], None] | None = None,
         **kwargs: Any,
     ) -> None:
+        auditing = audit_enabled() or audit_sink is not None
+        if auditing:
+            dataset = args[0] if args else kwargs.get("dataset")
+            if dataset is not None:
+                audited = audit_dataset(
+                    dataset,
+                    name=audit_name or "dataloader",
+                    sink=audit_sink,
+                )
+                if args:
+                    args = (audited, *args[1:])
+                else:
+                    kwargs["dataset"] = audited
+            collate = kwargs.get("collate_fn")
+            if callable(collate):
+                kwargs["collate_fn"] = audit_collate(
+                    collate,
+                    name=audit_name or "dataloader",
+                    sink=audit_sink,
+                )
         if (
-            (audit_enabled() or audit_sink is not None)
+            auditing
             and kwargs.get("num_workers", 0) > 0
-            and kwargs.get("worker_init_fn") is None
         ):
-            kwargs["worker_init_fn"] = audit_worker_init
+            worker_init = kwargs.get("worker_init_fn")
+            if worker_init is None:
+                kwargs["worker_init_fn"] = (
+                    audit_worker_init
+                    if audit_sink is None
+                    else _AuditWorkerInit(audit_sink)
+                )
+            elif worker_init is audit_worker_init and audit_sink is not None:
+                kwargs["worker_init_fn"] = _AuditWorkerInit(audit_sink)
+            elif worker_init is not audit_worker_init:
+                kwargs["worker_init_fn"] = _ChainedWorkerInit(
+                    worker_init, sink=audit_sink
+                )
         self.audit_name, self.audit_sink, self.batch_report, self.wait_recorder = (
             audit_name,
             audit_sink,
@@ -674,8 +757,31 @@ def audit_collate(
     return AuditedCollate(collate, name=name, sink=sink, batch_report=batch_report)
 
 
-def audit_worker_init(worker_id: int) -> None:
-    audit_event("worker_init", worker_id=worker_id)
+def audit_worker_init(worker_id: int, *, sink: AuditSink | None = None) -> None:
+    audit_event("worker_init", sink=sink, worker_id=worker_id)
+
+
+class _AuditWorkerInit:
+    """Picklable worker hook that preserves an explicitly supplied sink."""
+
+    def __init__(self, sink: AuditSink) -> None:
+        self.sink = sink
+
+    def __call__(self, worker_id: int) -> None:
+        audit_worker_init(worker_id, sink=self.sink)
+
+
+class _ChainedWorkerInit:
+    """Keep the audit marker when callers provide their own worker hook."""
+
+    def __init__(
+        self, user_init: Callable[[int], None], *, sink: AuditSink | None = None
+    ) -> None:
+        self.user_init, self.sink = user_init, sink
+
+    def __call__(self, worker_id: int) -> None:
+        audit_worker_init(worker_id, sink=self.sink)
+        self.user_init(worker_id)
 
 
 def _sample_ids(
@@ -756,9 +862,21 @@ def _process_context() -> dict[str, object]:
                 world_size = dist.get_world_size() if world_size is None else world_size
         except (RuntimeError, ValueError):
             pass
+    local_rank = _env_int("LOCAL_RANK")
+    local_world_size = _env_int("LOCAL_WORLD_SIZE")
+    node_rank = _first_env_int(("NODE_RANK", "GROUP_RANK", "SLURM_NODEID"), 0)
     return {
+        "hostname": _hostname,
+        "run_id": _first_env(
+            ("ANY_AUDIT_RUN_ID", "TORCHELASTIC_RUN_ID", "SLURM_JOB_ID", "JOB_ID")
+        ),
         "rank": 0 if rank is None else rank,
         "world_size": 1 if world_size is None else world_size,
+        "node_rank": node_rank,
+        "local_rank": 0 if local_rank is None else local_rank,
+        "local_world_size": 1 if local_world_size is None else local_world_size,
+        "device": None,
+        "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES"),
         "worker": "main" if worker is None else worker.id,
         "worker_count": 1 if worker is None else worker.num_workers,
         "pid": os.getpid(),
@@ -783,6 +901,24 @@ def _env_int(name: str) -> int | None:
         return None if os.environ.get(name) is None else int(os.environ[name])
     except ValueError:
         return None
+
+
+def _first_env(names: Sequence[str]) -> str | None:
+    for name in names:
+        value = os.environ.get(name)
+        if value is not None and value.strip():
+            return value.strip()
+    return None
+
+
+def _first_env_int(names: Sequence[str], default: int) -> int:
+    value = _first_env(names)
+    if value is None:
+        return default
+    try:
+        return int(value)
+    except ValueError:
+        return default
 
 
 def _json_value(value: object) -> object:
@@ -830,25 +966,35 @@ def _bounded_records(
     ordered = sorted(
         unique.values(),
         key=lambda record: (
+            record.get("time_ns") if isinstance(record.get("time_ns"), int) else 0,
             record.get("monotonic_ns")
             if isinstance(record.get("monotonic_ns"), int)
             else 0,
-            record.get("time_ns") if isinstance(record.get("time_ns"), int) else 0,
         ),
     )
-    steps = [
-        step
-        for step in (_record_step(record) for record in ordered)
-        if step is not None
-    ]
-    if steps:
-        recent_steps = set(steps[-keep_steps:])
+    recent_steps = _recent_steps(ordered, keep_steps)
+    if recent_steps:
         ordered = [
             record
             for record in ordered
             if (step := _record_step(record)) is None or step in recent_steps
         ]
     return ordered[-max_events:]
+
+
+def _recent_steps(
+    records: Reversible[Mapping[str, object]],
+    keep_steps: int,
+) -> set[int]:
+    recent: set[int] = set()
+    for record in reversed(records):
+        step = _record_step(record)
+        if step is None or step in recent:
+            continue
+        recent.add(step)
+        if len(recent) >= keep_steps:
+            break
+    return recent
 
 
 def _positive_int(value: int | None, env_name: str | None, default: int) -> int:
