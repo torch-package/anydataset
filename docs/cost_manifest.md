@@ -114,7 +114,8 @@ late owner cannot publish over the replacement because its token is no longer
 current. `poll_interval` controls consumer point-lookup polling. Queue
 submission filters cached or actively claimed samples and stays within the
 configured prefetch bound. The worker still claims each sample atomically when
-it calls `try_compute_if_missing(index, row)`. Claim and release transitions
+it calls `compute_if_missing(index, row)` and waits for an active owner to
+finish or release the claim. Claim and release transitions
 use `.claims.lock`; publication takes the rank-local shard and claims locks for
 the short ownership/append transition, then releases the claim. The producer
 does not hold either lock while computing a cost.

@@ -3,8 +3,10 @@ from __future__ import annotations
 import inspect
 import json
 import random
+from concurrent.futures import ThreadPoolExecutor
 from collections.abc import Sequence
 from pathlib import Path
+from threading import Event
 from typing import Literal
 from unittest import mock
 
@@ -432,6 +434,59 @@ def test_manifest_without_prefetch_callback_uses_bounded_internal_producer(
     assert consumed == list(range(len(consumed)))
     assert 4 <= len(consumed) <= 6
     assert manifest.lookup("sample-0") == 1
+
+
+def test_internal_producer_retries_after_active_claim_is_released(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = tmp_path / "costs"
+    consumer = CostManifest(path, CostContext("v1"), rank=0)
+    owner = CostManifest(path, CostContext("v1"), rank=1)
+    claim = owner._try_claim("sample-0", lease_seconds=5.0)
+    assert claim is not None
+
+    source = ManifestCostSource(
+        consumer,
+        lambda row: int(row) + 1,
+        lambda index: f"sample-{index}",
+        prefetch_window=1,
+        wait_timeout=1.0,
+        poll_interval=0.001,
+    )
+    attempted = Event()
+    original_try_compute = source._try_compute
+
+    def observe_try_compute(
+        sample_id: str,
+        row: object,
+        *,
+        blocking: bool,
+        deadline: float | None = None,
+    ) -> int | None:
+        attempted.set()
+        return original_try_compute(
+            sample_id,
+            row,
+            blocking=blocking,
+            deadline=deadline,
+        )
+
+    monkeypatch.setattr(source, "_try_compute", observe_try_compute)
+    costs = _CallableCosts(_dataset([41]), source)
+    assert source._submit_internal(0)
+
+    try:
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            result = executor.submit(costs.__getitem__, 0)
+            assert attempted.wait(timeout=1.0)
+            owner._release_claim(claim)
+            assert result.result(timeout=1.0) == 42
+    finally:
+        source.close()
+        owner.close()
+
+    assert consumer.lookup("sample-0") == 42
 
 
 def test_manifest_shuffle_uses_ordered_warmup_then_restores_shuffle(
