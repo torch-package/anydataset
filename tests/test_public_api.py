@@ -6,6 +6,7 @@ import sys
 
 import anydataset
 import anydataset.dataset as dataset
+import anydataset.dataset.audit as dataset_audit
 import anydataset.dataset.source as source
 import anydataset.filter as filter_api
 import anydataset.provider as provider
@@ -62,6 +63,7 @@ def test_top_level_public_api_boundary() -> None:
             "anydataset_cost_home",
             "anydataset_home",
             "audit_collate",
+            "audit_collective",
             "audit_dataset",
             "audit_directory",
             "audit_enabled",
@@ -88,6 +90,10 @@ def test_top_level_public_api_boundary() -> None:
             "resolve_dataset",
         ],
     )
+
+
+def test_internal_audited_loader_is_not_in_audit_module_all() -> None:
+    assert "AuditedDataLoader" not in dataset_audit.__all__
 
 
 def test_source_public_api_boundary() -> None:
@@ -252,6 +258,7 @@ def test_dataset_public_api_boundary() -> None:
             "JsonlAuditSink",
             "audit_close",
             "audit_collate",
+            "audit_collective",
             "audit_dataset",
             "audit_directory",
             "audit_enabled",

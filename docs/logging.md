@@ -32,14 +32,57 @@ export ANYDATASET_AUDIT_KEEP_STEPS=128
 ```
 
 The stream is bounded and flushed asynchronously. When auditing is enabled,
-`AuditedDataLoader` automatically wraps map-style datasets and explicit
-`collate_fn` callables; explicit `audit_dataset`/`audit_collate` wrappers remain
-available for custom names or sinks. `batch_fetch_start`/`done` measure
+the DataLoader built by `dataset.loading(...).build()` automatically wraps
+map-style datasets and explicit `collate_fn` callables. `LoadingPlan` remains
+the only public DataLoader configuration entrance. Explicit
+`audit_dataset`/`audit_collate` wrappers remain available for custom names or
+sinks; an explicit sink is also active during nested raw-read, parse, collate,
+`batch_report`, and wait-recorder work, so hook events stay in the same audit
+stream.
+`batch_fetch_start`/`done` measure
 foreground waits for the next batch; `dataset_read_*` and `collate_*` measure
-worker-side work; `planner_*` measures cost-aware batch planning; and
-`plan_sync_*` records per-rank planning counts, skew, and collective time. Every
-record includes `schema_version`, `run_id`, host/rank/worker identity, process
-id, step hint, operation id, execution scope, and `blocks_train_loop`.
+worker-side work; `raw_read_*` covers only physical item access and `parse_*`
+covers only parsing plus transforms. `dataloader_iterator_*` measures worker startup/reset and
+initial prefetch submission before the first fetch; `planner_batch_*` measures
+one cost-aware planning operation; and `plan_sync_*` records per-rank planning
+counts, skew, and collective time. Every paired span record includes
+`schema_version`, `run_id`, host/rank/worker identity, process id, step hint,
+operation id, execution scope, and `blocks_train_loop`; unpaired lifecycle and
+failure markers carry the applicable subset.
+
+If a `batch_report` or wait recorder fails after a batch was produced, the
+corresponding collate/fetch span closes with `stage=batch_report` or
+`stage=wait_recorder` before the exception is re-raised. A reporting bug
+therefore cannot masquerade as an open DataLoader stall.
+
+`dataloader_iterator_*` includes `num_workers`, `persistent_workers`,
+`prefetch_factor`, multiprocessing start method, and
+`worker_restart_expected`. A recurring epoch-boundary span with
+`worker_restart_expected=true` identifies worker recreation or initial prefetch
+rather than a slow batch fetch. `planner_iterator_opened` and
+`planner_iterator_closed` are lifecycle metadata; the blocking spans are the
+paired `planner_batch_start` and `planner_batch_done`/`error` records, which
+close before the batch is yielded to the consumer.
+
+`plan_sync_start` is emitted after rank-local planning and immediately before
+the count collective. Its `planning_ms` field reports the preceding local work;
+terminal `latency_ms` equals `plan_sync_ms` and therefore measures only the
+collective wait. `plan_sync_done` is emitted only after count validation passes.
+`plan_sync_error.stage` locates the failure as `local_planning`,
+`count_collective`, `remote_planning`, `count_validation`, or `rank_balance`;
+the same record includes `counts`, `local_count`, `error_type`, and `error`.
+
+Dataset setup collectives use the same `collective_start`/`collective_done`/
+`collective_error` schema as anytrain. The helper events are named
+`anydataset.minimum_rank_length`, `anydataset.broadcast_rank_length`, and
+`anydataset.synchronized_flag`; they include a stable `source`, operation id,
+rank/world-size context, and `latency_ms`. This covers append-only length
+reconciliation, live-source prefix broadcast, and cost-readiness agreement,
+so a long setup wait is visible even when no planner window has yielded yet.
+Single-rank and uninitialized-process-group calls use the same paired schema
+with `distributed=false`, `world_size=1`, and `collective_op="local"`; this keeps
+one-card probes comparable to multi-rank runs without pretending a local call
+was a communication collective.
 
 Use `anytrain/scripts/summarize_audit.py` on the shared directory to pair spans
 and identify the longest foreground blocker. A missing terminal event is kept as

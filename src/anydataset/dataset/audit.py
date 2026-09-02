@@ -13,16 +13,28 @@ import fcntl
 import itertools
 import json
 import math
+import multiprocessing
 import os
 import socket
+import sys
 import tempfile
 import threading
 import time
-from uuid import uuid4
 from collections import deque
-from collections.abc import Callable, Iterable, Mapping, Reversible, Sequence, Sized
+from collections.abc import (
+    Callable,
+    Iterable,
+    Iterator,
+    Mapping,
+    Reversible,
+    Sequence,
+    Sized,
+)
+from contextvars import ContextVar
+from multiprocessing.util import Finalize
 from pathlib import Path
 from typing import Any, TypeVar, cast
+from uuid import uuid4
 
 from torch.utils.data import (
     DataLoader,
@@ -39,16 +51,51 @@ _AUDIT_FLUSH_INTERVAL_ENV = "ANYDATASET_AUDIT_FLUSH_INTERVAL"
 _DEFAULT_KEEP_STEPS = 128
 _DEFAULT_FLUSH_INTERVAL = 1.0
 _MAX_EVENTS_PER_SINK = 8192
+_SINK_OWNED_FIELDS = frozenset(
+    {
+        "schema_version",
+        "component",
+        "event",
+        "time_ns",
+        "monotonic_ns",
+    }
+)
+_PROCESS_CONTEXT_FIELDS = frozenset(
+    {
+        "hostname",
+        "run_id",
+        "rank",
+        "world_size",
+        "node_rank",
+        "local_rank",
+        "local_world_size",
+        "device",
+        "cuda_visible_devices",
+        "worker",
+        "worker_count",
+        "pid",
+    }
+)
+_CONTEXT_FIELDS = _SINK_OWNED_FIELDS | _PROCESS_CONTEXT_FIELDS | {"step_hint"}
 _audit_step: int | None = None
+_dataset_read_sequence = itertools.count()
+_dataloader_iterator_sequence = itertools.count()
 _fetch_sequence = itertools.count()
+_collective_occurrences: dict[tuple[str | None, str, str], tuple[object, int]] = {}
+_collective_occurrence_lock = threading.Lock()
+_worker_sink_finalizers: dict[tuple[int, int], Finalize] = {}
 _hostname = socket.gethostname()
 _T = TypeVar("_T")
 AuditFields = Mapping[str, object]
 BatchReporter = Callable[[object], AuditFields]
+_audit_context_override: ContextVar[Mapping[str, object] | None] = ContextVar(
+    "anydataset_audit_context_override",
+    default=None,
+)
 
 
 def audit_enabled() -> bool:
-    return audit_directory() is not None
+    return audit_directory() is not None or _active_sink.get() is not None
 
 
 def audit_directory() -> Path | None:
@@ -79,6 +126,12 @@ class AuditSink:
         self.flush()
 
 
+_active_sink: ContextVar[AuditSink | None] = ContextVar(
+    "anydataset_active_audit_sink",
+    default=None,
+)
+
+
 class JsonlAuditSink(AuditSink):
     """Buffer a bounded recent-step snapshot and flush it asynchronously."""
 
@@ -101,7 +154,7 @@ class JsonlAuditSink(AuditSink):
         )
         self.max_events = _positive_int(max_events, None, _MAX_EVENTS_PER_SINK)
         self._pid = os.getpid()
-        self._records: deque[dict[str, object]] = deque()
+        self._records: deque[dict[str, object]] = deque(maxlen=self.max_events)
         self._lock = threading.RLock()
         self._flush_lock = threading.Lock()
         self._stop = threading.Event()
@@ -124,29 +177,36 @@ class JsonlAuditSink(AuditSink):
         if not isinstance(event, str) or not event:
             raise ValueError("audit event must be a non-empty string.")
         context = _process_context()
-        rank = fields.get("rank", context["rank"])
-        world_size = fields.get("world_size", context["world_size"])
+        trusted_context = _audit_context_override.get()
+        if trusted_context:
+            context.update(
+                {
+                    name: value
+                    for name, value in trusted_context.items()
+                    if name in _PROCESS_CONTEXT_FIELDS and value is not None
+                }
+            )
+        step_context = _step_context()
         record: dict[str, object] = {
             "schema_version": 1,
             "component": "anydataset",
             "event": event,
             "time_ns": time.time_ns(),
             "monotonic_ns": time.monotonic_ns(),
-            **{**context, "rank": rank, "world_size": world_size},
-            **_step_context(),
+            **context,
+            **step_context,
         }
         record.update(
             {
                 name: _json_value(value)
                 for name, value in fields.items()
-                if value is not None
+                if value is not None and name not in _CONTEXT_FIELDS
             }
         )
         with self._lock:
             if self._closed:
                 return
             self._records.append(record)
-            self._prune()
             self._generation += 1
             self._dirty = True
 
@@ -256,7 +316,7 @@ class JsonlAuditSink(AuditSink):
 
     def _after_fork(self) -> None:
         self._pid = os.getpid()
-        self._records = deque()
+        self._records = deque(maxlen=self.max_events)
         self._lock = threading.RLock()
         self._flush_lock = threading.Lock()
         self._stop = threading.Event()
@@ -272,20 +332,6 @@ class JsonlAuditSink(AuditSink):
             )
             self._thread.start()
 
-    def _prune(self) -> None:
-        recent_steps = _recent_steps(self._records, self.keep_steps)
-        if recent_steps:
-            records = (
-                record
-                for record in self._records
-                if (step := _record_step(record)) is None or step in recent_steps
-            )
-            self._records = deque(records, maxlen=self.max_events)
-        elif len(self._records) > self.max_events:
-            self._records = deque(
-                list(self._records)[-self.max_events :], maxlen=self.max_events
-            )
-
     def _path(self, records: Sequence[Mapping[str, object]]) -> Path:
         record = records[-1]
         return (
@@ -297,47 +343,240 @@ class JsonlAuditSink(AuditSink):
 _cached_sink: JsonlAuditSink | None = None
 _cached_signature: tuple[object, ...] | None = None
 _cached_pid: int | None = None
+_cached_sink_lock = threading.Lock()
+
+
+def _after_fork_env_sink() -> None:
+    global _cached_pid, _cached_sink_lock
+    global _collective_occurrences, _collective_occurrence_lock
+    global _worker_sink_finalizers
+    _cached_sink_lock = threading.Lock()
+    _cached_pid = None if _cached_sink is None else os.getpid()
+    # A fork can inherit a lock held by the parent's audit caller.  Reset the
+    # occurrence tracker as well so worker-side call sites cannot deadlock or
+    # reuse parent occurrence numbers.
+    _collective_occurrence_lock = threading.Lock()
+    _collective_occurrences = {}
+    _worker_sink_finalizers = {}
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_after_fork_env_sink)
 
 
 def _env_sink() -> AuditSink | None:
     global _cached_sink, _cached_signature, _cached_pid
-    directory = audit_directory()
-    pid = os.getpid()
-    if directory is None:
+    with _cached_sink_lock:
+        directory = audit_directory()
+        pid = os.getpid()
+        if directory is None:
+            if _cached_sink is not None and _cached_pid == pid:
+                _cached_sink.discard()
+            _cached_sink = None
+            _cached_signature = None
+            _cached_pid = None
+            return None
+        signature = (str(directory), audit_keep_steps(), audit_flush_interval())
+        if (
+            _cached_sink is not None
+            and _cached_pid == pid
+            and _cached_signature == signature
+        ):
+            return _cached_sink
         if _cached_sink is not None and _cached_pid == pid:
-            _cached_sink.discard()
-        _cached_sink = None
-        _cached_signature = None
-        _cached_pid = None
-        return None
-    signature = (str(directory), audit_keep_steps(), audit_flush_interval())
-    if (
-        _cached_sink is not None
-        and _cached_pid == pid
-        and _cached_signature == signature
-    ):
+            _cached_sink.close()
+        _cached_sink = JsonlAuditSink(
+            directory,
+            keep_steps=signature[1],
+            flush_interval=signature[2],
+        )
+        _cached_signature, _cached_pid = signature, pid
         return _cached_sink
-    if _cached_sink is not None and _cached_pid == pid:
-        _cached_sink.close()
-    _cached_sink = JsonlAuditSink(
-        directory,
-        keep_steps=signature[1],
-        flush_interval=signature[2],
-    )
-    _cached_signature, _cached_pid = signature, pid
-    return _cached_sink
 
 
 def audit_event(event: str, *, sink: AuditSink | None = None, **fields: object) -> None:
-    actual = sink if sink is not None else _env_sink()
+    actual = sink if sink is not None else _active_sink.get()
+    if actual is None:
+        actual = _env_sink()
     if actual is not None:
         actual.emit(event, **fields)
 
 
 def audit_flush(*, sink: AuditSink | None = None) -> None:
-    actual = sink if sink is not None else _env_sink()
+    actual = sink if sink is not None else _active_sink.get()
+    if actual is None:
+        actual = _env_sink()
     if actual is not None:
         actual.flush()
+
+
+def audit_collective(
+    name: str,
+    operation: Callable[[], _T],
+    *,
+    sink: AuditSink | None = None,
+    **fields: object,
+) -> _T:
+    """Trace a foreground distributed operation with paired JSONL events.
+
+    The operation is deliberately opaque to this module.  Callers provide a
+    stable ``name`` (and, when a surrounding span exists, an ``operation_id``)
+    while this helper records one ``collective_start`` and terminal
+    ``collective_done``/``collective_error`` pair.  When auditing is disabled
+    it is a zero-overhead pass-through.
+    """
+
+    if not isinstance(name, str) or not name:
+        raise ValueError("collective name must be a non-empty string.")
+    if not callable(operation):
+        raise TypeError("collective operation must be callable.")
+    if not audit_enabled() and sink is None:
+        return operation()
+
+    # Keep wrapper-owned event fields authoritative and avoid duplicate
+    # keyword arguments when a generic caller forwards a broad field mapping.
+    fields.pop("event", None)
+    fields.pop("sink", None)
+    fields.pop("collective", None)
+    fields.pop("execution_scope", None)
+    fields.pop("blocks_train_loop", None)
+    fields.pop("status", None)
+    fields.pop("latency_ms", None)
+    fields.pop("error_type", None)
+    fields.pop("error", None)
+
+    # ``source`` is intentionally explicit in the event schema.  A caller may
+    # override it to distinguish two uses of the same helper, while the
+    # default remains stable across ranks and processes.
+    source_value = fields.pop("source", None)
+    source = (
+        str(source_value)
+        if source_value is not None
+        else _collective_caller()
+    )
+    run_id_value = fields.get("run_id")
+    run_id = (
+        str(run_id_value)
+        if run_id_value is not None
+        else _first_env(
+            ("ANY_AUDIT_RUN_ID", "TORCHELASTIC_RUN_ID", "SLURM_JOB_ID", "JOB_ID")
+        )
+    )
+    step = fields.get("global_step", fields.get("step", _step_context()["step_hint"]))
+    collective_seq_value = fields.pop("collective_seq", None)
+    if isinstance(collective_seq_value, int) and not isinstance(
+        collective_seq_value, bool
+    ):
+        collective_seq = collective_seq_value
+    else:
+        collective_seq = _next_collective_occurrence(name, source, step, run_id)
+    operation_id_value = fields.pop("operation_id", None)
+    operation_id = (
+        str(operation_id_value)
+        if operation_id_value is not None
+        else (
+            f"collective:{name}:{source or 'unknown'}:run:{run_id or 'none'}:"
+            f"step:{step}:occurrence:{collective_seq}"
+        )
+    )
+    common = {
+        **fields,
+        "source": source or "anydataset",
+        "run_id": run_id,
+        "operation_id": operation_id,
+        "collective_seq": collective_seq,
+        "execution_scope": "foreground",
+        "blocks_train_loop": True,
+    }
+    started = time.perf_counter_ns()
+    trusted_context = {
+        key: common[key]
+        for key in _PROCESS_CONTEXT_FIELDS
+        if key in common and common[key] is not None
+    }
+    with _use_audit_context(trusted_context):
+        audit_event("collective_start", sink=sink, collective=name, **common)
+        try:
+            # Nested dataset instrumentation retains the explicit sink/process
+            # context while the collective is in flight.
+            with _use_audit_sink(sink):
+                result = operation()
+        except BaseException as error:
+            audit_event(
+                "collective_error",
+                sink=sink,
+                collective=name,
+                latency_ms=(time.perf_counter_ns() - started) / 1_000_000.0,
+                error_type=type(error).__name__,
+                error=str(error)[:500],
+                **common,
+            )
+            audit_flush(sink=sink)
+            raise
+        audit_event(
+            "collective_done",
+            sink=sink,
+            collective=name,
+            latency_ms=(time.perf_counter_ns() - started) / 1_000_000.0,
+            **common,
+        )
+    return result
+
+
+def _next_collective_occurrence(
+    name: str,
+    source: str | None,
+    step: object,
+    run_id: str | None,
+) -> int:
+    """Keep occurrence ids aligned for a given call site and step."""
+
+    key = (run_id, name, source or "anydataset")
+    with _collective_occurrence_lock:
+        previous_step, occurrence = _collective_occurrences.get(key, (step, 0))
+        if previous_step != step:
+            occurrence = 0
+        _collective_occurrences[key] = (step, occurrence + 1)
+    return occurrence
+
+
+def _collective_caller() -> str | None:
+    """Return a stable caller module/function for unlabelled call sites."""
+
+    try:
+        frame = sys._getframe(2)
+    except ValueError:
+        return None
+    while frame is not None:
+        module = frame.f_globals.get("__name__")
+        if isinstance(module, str) and module != __name__:
+            return f"{module}.{frame.f_code.co_name}"
+        frame = frame.f_back
+    return None
+
+
+@contextlib.contextmanager
+def _use_audit_context(fields: Mapping[str, object] | None) -> Iterator[None]:
+    if not fields:
+        yield
+        return
+    token = _audit_context_override.set(dict(fields))
+    try:
+        yield
+    finally:
+        _audit_context_override.reset(token)
+
+
+@contextlib.contextmanager
+def _use_audit_sink(sink: AuditSink | None) -> Iterator[None]:
+    if sink is None:
+        yield
+        return
+    token = _active_sink.set(sink)
+    try:
+        yield
+    finally:
+        _active_sink.reset(token)
 
 
 def audit_close(*, sink: AuditSink | None = None) -> None:
@@ -345,12 +584,13 @@ def audit_close(*, sink: AuditSink | None = None) -> None:
     if sink is not None:
         sink.close()
         return
-    actual = _env_sink()
-    if actual is not None:
-        actual.close()
-    _cached_sink = None
-    _cached_signature = None
-    _cached_pid = None
+    with _cached_sink_lock:
+        actual = _cached_sink if _cached_pid == os.getpid() else None
+        if actual is not None:
+            actual.close()
+        _cached_sink = None
+        _cached_signature = None
+        _cached_pid = None
 
 
 def audit_keep_steps() -> int:
@@ -372,7 +612,6 @@ class AuditedMapDataset(Dataset[Any]):
         if not isinstance(name, str) or not name:
             raise ValueError("audited dataset name must be a non-empty string.")
         self.dataset, self.name, self.sink = dataset, name, sink
-        self._read_sequence = itertools.count()
 
     def __len__(self) -> int:
         return len(cast(Sized, self.dataset))
@@ -458,7 +697,7 @@ class AuditedMapDataset(Dataset[Any]):
         self, operation: str, indexes: Sequence[int], reader: Callable[[], _T]
     ) -> _T:
         values = tuple(int(index) for index in indexes)
-        operation_id = f"dataset-read-{next(self._read_sequence)}"
+        operation_id = f"dataset-read-{next(_dataset_read_sequence)}"
         started = time.perf_counter_ns()
         self._emit(
             "dataset_read_start",
@@ -469,10 +708,13 @@ class AuditedMapDataset(Dataset[Any]):
             execution_scope="worker" if get_worker_info() is not None else "foreground",
             blocks_train_loop=get_worker_info() is None,
         )
-        sample_ids = _sample_ids(self, values, self.sink)
-        global_indexes = _global_indexes(self, values, self.sink)
+        sample_ids: tuple[str, ...] | None = None
+        global_indexes: tuple[int, ...] | None = None
         try:
-            result = reader()
+            with _use_audit_sink(self.sink):
+                sample_ids = _sample_ids(self, values, self.sink)
+                global_indexes = _global_indexes(self, values, self.sink)
+                result = reader()
         except BaseException as error:
             self._emit(
                 "dataset_read_error",
@@ -532,43 +774,72 @@ class AuditedCollate:
         operation_id = uuid4().hex
         started = time.perf_counter_ns()
         input_count = len(samples) if isinstance(samples, Sequence) else None
+        execution_scope = "worker" if get_worker_info() is not None else "foreground"
         audit_event(
             "collate_start",
             sink=self.sink,
             dataloader=self.name,
             input_count=input_count,
             operation_id=operation_id,
-            execution_scope="worker",
-            blocks_train_loop=False,
+            execution_scope=execution_scope,
+            blocks_train_loop=execution_scope == "foreground",
         )
         try:
-            batch = self.collate(samples)
+            # Keep an explicitly supplied sink active while user code runs.
+            # A collate function may emit its own audit events or trigger
+            # nested dataset work that does not know about this wrapper.
+            with _use_audit_sink(self.sink):
+                batch = self.collate(samples)
         except BaseException as error:
+            _mark_audit_stage(error, "collate")
             audit_event(
                 "collate_error",
                 sink=self.sink,
                 dataloader=self.name,
                 input_count=input_count,
                 operation_id=operation_id,
-                execution_scope="worker",
-                blocks_train_loop=False,
+                execution_scope=execution_scope,
+                blocks_train_loop=execution_scope == "foreground",
                 latency_ms=(time.perf_counter_ns() - started) / 1_000_000.0,
+                stage="collate",
                 error_type=type(error).__name__,
                 error=str(error)[:500],
             )
             raise
-        fields = {} if self.batch_report is None else dict(self.batch_report(batch))
-        audit_event(
-            "collate_done",
-            sink=self.sink,
-            dataloader=self.name,
-            input_count=input_count,
-            operation_id=operation_id,
-            execution_scope="worker",
-            blocks_train_loop=False,
-            latency_ms=(time.perf_counter_ns() - started) / 1_000_000.0,
-            **fields,
-        )
+        try:
+            with _use_audit_sink(self.sink):
+                fields = (
+                    {}
+                    if self.batch_report is None
+                    else dict(self.batch_report(batch))
+                )
+            done_fields = _reported_fields(
+                fields,
+                dataloader=self.name,
+                input_count=input_count,
+                operation_id=operation_id,
+                execution_scope=execution_scope,
+                blocks_train_loop=execution_scope == "foreground",
+                latency_ms=(time.perf_counter_ns() - started) / 1_000_000.0,
+            )
+            audit_event("collate_done", sink=self.sink, **done_fields)
+        except BaseException as error:
+            _mark_audit_stage(error, "batch_report")
+            audit_event(
+                "collate_error",
+                sink=self.sink,
+                dataloader=self.name,
+                input_count=input_count,
+                operation_id=operation_id,
+                execution_scope=execution_scope,
+                blocks_train_loop=execution_scope == "foreground",
+                latency_ms=(time.perf_counter_ns() - started) / 1_000_000.0,
+                stage="batch_report",
+                error_type=type(error).__name__,
+                error=str(error)[:500],
+            )
+            audit_flush(sink=self.sink)
+            raise
         return batch
 
 
@@ -597,9 +868,7 @@ class _TimedIterator:
     def __next__(self) -> Any:
         sequence = self.fetch_sequence
         self.fetch_sequence += 1
-        operation_id = (
-            f"batch-fetch-{self.name or 'loader'}-{sequence}"
-        )
+        operation_id = f"batch-fetch-{self.name or 'loader'}-{next(_fetch_sequence)}"
         started = time.perf_counter()
         audit_event(
             "batch_fetch_start",
@@ -611,7 +880,13 @@ class _TimedIterator:
             blocks_train_loop=True,
         )
         try:
-            batch = next(self.iterator)
+            # DataLoader may ask its sampler for ``len(dataset)`` before the
+            # fetcher invokes the wrapped dataset.  That probe can lazily
+            # prepare an AnyDataset, so keep the explicit sink active across
+            # the entire producer-side ``next`` rather than only around the
+            # dataset wrapper's item reader.
+            with _use_audit_sink(self.sink):
+                batch = next(self.iterator)
         except StopIteration:
             audit_event(
                 "batch_fetch_exhausted",
@@ -625,6 +900,9 @@ class _TimedIterator:
             )
             raise
         except BaseException as error:
+            stage = getattr(error, "_anydataset_audit_stage", None)
+            if not isinstance(stage, str):
+                stage = None
             audit_event(
                 "batch_fetch_error",
                 sink=self.sink,
@@ -634,26 +912,66 @@ class _TimedIterator:
                 execution_scope="foreground",
                 blocks_train_loop=True,
                 latency_ms=(time.perf_counter() - started) * 1000.0,
+                stage=stage,
                 error_type=type(error).__name__,
                 error=str(error)[:500],
             )
             raise
         finished = time.perf_counter()
         elapsed = finished - started
-        if self.wait_recorder is not None:
-            self.wait_recorder(batch, elapsed)
-        fields = {} if self.batch_report is None else dict(self.batch_report(batch))
-        audit_event(
-            "batch_fetch_done",
-            sink=self.sink,
-            dataloader=self.name,
-            fetch_sequence=sequence,
-            operation_id=operation_id,
-            execution_scope="foreground",
-            blocks_train_loop=True,
-            latency_ms=elapsed * 1000.0,
-            **fields,
-        )
+        try:
+            if self.wait_recorder is not None:
+                with _use_audit_sink(self.sink):
+                    self.wait_recorder(batch, elapsed)
+        except BaseException as error:
+            audit_event(
+                "batch_fetch_error",
+                sink=self.sink,
+                dataloader=self.name,
+                fetch_sequence=sequence,
+                operation_id=operation_id,
+                execution_scope="foreground",
+                blocks_train_loop=True,
+                latency_ms=(time.perf_counter() - started) * 1000.0,
+                stage="wait_recorder",
+                error_type=type(error).__name__,
+                error=str(error)[:500],
+            )
+            audit_flush(sink=self.sink)
+            raise
+        try:
+            with _use_audit_sink(self.sink):
+                fields = (
+                    {}
+                    if self.batch_report is None
+                    else dict(self.batch_report(batch))
+                )
+            done_fields = _reported_fields(
+                fields,
+                dataloader=self.name,
+                fetch_sequence=sequence,
+                operation_id=operation_id,
+                execution_scope="foreground",
+                blocks_train_loop=True,
+                latency_ms=elapsed * 1000.0,
+            )
+            audit_event("batch_fetch_done", sink=self.sink, **done_fields)
+        except BaseException as error:
+            audit_event(
+                "batch_fetch_error",
+                sink=self.sink,
+                dataloader=self.name,
+                fetch_sequence=sequence,
+                operation_id=operation_id,
+                execution_scope="foreground",
+                blocks_train_loop=True,
+                latency_ms=(time.perf_counter() - started) * 1000.0,
+                stage="batch_report",
+                error_type=type(error).__name__,
+                error=str(error)[:500],
+            )
+            audit_flush(sink=self.sink)
+            raise
         return batch
 
 
@@ -713,7 +1031,18 @@ class AuditedDataLoader(DataLoader[Any]):
             batch_report,
             wait_recorder,
         )
-        super().__init__(*args, **kwargs)
+        with _use_audit_sink(audit_sink):
+            super().__init__(*args, **kwargs)
+        if auditing:
+            # DataLoader resolves ``collate_fn=None`` to either
+            # ``default_collate`` or ``default_convert`` inside its
+            # constructor. Wrap the resolved callable as well, so omitted
+            # collate functions do not create an uninstrumented CPU gap.
+            self.collate_fn = audit_collate(
+                self.collate_fn,
+                name=effective_name or "dataloader",
+                sink=audit_sink,
+            )
 
     def __iter__(self) -> Any:
         if (
@@ -723,13 +1052,72 @@ class AuditedDataLoader(DataLoader[Any]):
             and self.wait_recorder is None
         ):
             return super().__iter__()
+        sequence = next(_dataloader_iterator_sequence)
+        operation_id = f"dataloader-iterator-{self.audit_name or 'loader'}-{sequence}"
+        worker_start_method = (
+            None
+            if self.num_workers == 0
+            else (
+                multiprocessing.get_context().get_start_method()
+                if self.multiprocessing_context is None
+                else self.multiprocessing_context.get_start_method()
+            )
+        )
+        fields = {
+            "dataloader": self.audit_name,
+            "iterator_sequence": sequence,
+            "operation_id": operation_id,
+            "num_workers": self.num_workers,
+            "persistent_workers": self.persistent_workers,
+            "prefetch_factor": self.prefetch_factor,
+            "pin_memory": self.pin_memory,
+            "timeout_seconds": self.timeout,
+            "worker_start_method": worker_start_method,
+            "worker_restart_expected": (
+                self.num_workers > 0 and not self.persistent_workers
+            ),
+            "execution_scope": "foreground",
+            "blocks_train_loop": True,
+        }
+        started = time.perf_counter()
+        audit_event("dataloader_iterator_start", sink=self.audit_sink, **fields)
+        try:
+            with _use_audit_sink(self.audit_sink):
+                iterator = super().__iter__()
+        except BaseException as error:
+            audit_event(
+                "dataloader_iterator_error",
+                sink=self.audit_sink,
+                latency_ms=(time.perf_counter() - started) * 1000.0,
+                error_type=type(error).__name__,
+                error=str(error)[:500],
+                status="error",
+                **fields,
+            )
+            audit_flush(sink=self.audit_sink)
+            raise
+        audit_event(
+            "dataloader_iterator_done",
+            sink=self.audit_sink,
+            latency_ms=(time.perf_counter() - started) * 1000.0,
+            status="ready",
+            **fields,
+        )
         return _TimedIterator(
-            super().__iter__(),
+            iterator,
             name=self.audit_name,
             sink=self.audit_sink,
             batch_report=self.batch_report,
             wait_recorder=self.wait_recorder,
         )
+
+    def __len__(self) -> int:
+        # ``list(loader)`` and a few consumers call the loader's length hint
+        # outside ``__iter__``.  For lazy AnyDataset instances that probe can
+        # trigger source preparation, so preserve the explicit sink while the
+        # wrapped sampler resolves its length.
+        with _use_audit_sink(self.audit_sink):
+            return super().__len__()
 
 
 def audit_dataset(
@@ -760,6 +1148,20 @@ def audit_collate(
 
 def audit_worker_init(worker_id: int, *, sink: AuditSink | None = None) -> None:
     audit_event("worker_init", sink=sink, worker_id=worker_id)
+    actual = sink if sink is not None else _active_sink.get()
+    if actual is None:
+        actual = _env_sink()
+    if actual is not None and get_worker_info() is not None:
+        _register_worker_sink_finalizer(actual)
+
+
+def _register_worker_sink_finalizer(sink: AuditSink) -> None:
+    """Flush worker records before multiprocessing exits with ``os._exit``."""
+
+    key = (os.getpid(), id(sink))
+    if key in _worker_sink_finalizers:
+        return
+    _worker_sink_finalizers[key] = Finalize(None, sink.close, exitpriority=10)
 
 
 class _AuditWorkerInit:
@@ -794,7 +1196,7 @@ def _sample_ids(
         return dataset.sample_ids(indexes)
     except BaseException as error:
         audit_event(
-            "dataset_identity_error",
+            "dataset_identity_failure",
             sink=sink,
             dataset=dataset.name,
             indexes=tuple(indexes),
@@ -813,7 +1215,7 @@ def _global_indexes(
         return tuple(dataset.global_index(index) for index in indexes)
     except BaseException as error:
         audit_event(
-            "dataset_identity_error",
+            "dataset_identity_failure",
             sink=sink,
             dataset=dataset.name,
             indexes=tuple(indexes),
@@ -849,6 +1251,33 @@ def _result_count(result: object) -> int:
         and not isinstance(result, (str, bytes, bytearray))
         else 1
     )
+
+
+def _reported_fields(
+    fields: Mapping[str, object],
+    **owned: object,
+) -> dict[str, object]:
+    merged = dict(fields)
+    # These names belong to the audit call itself and cannot be forwarded via
+    # ``**kwargs``. All remaining wrapper-owned fields win over reporter data.
+    merged.pop("event", None)
+    merged.pop("sink", None)
+    merged.update(owned)
+    return merged
+
+
+def _mark_audit_stage(error: BaseException, stage: str) -> None:
+    """Attach the failing wrapper stage for the enclosing fetch span.
+
+    A few exception implementations use slots or otherwise reject arbitrary
+    attributes. The original exception must still propagate, so the marker is
+    best-effort and intentionally never masks the real failure.
+    """
+
+    try:
+        setattr(error, "_anydataset_audit_stage", stage)
+    except (AttributeError, TypeError):
+        pass
 
 
 def _process_context() -> dict[str, object]:
@@ -1031,12 +1460,12 @@ __all__ = [
     "AuditFields",
     "AuditSink",
     "AuditedCollate",
-    "AuditedDataLoader",
     "AuditedMapDataset",
     "BatchReporter",
     "JsonlAuditSink",
     "audit_close",
     "audit_collate",
+    "audit_collective",
     "audit_dataset",
     "audit_directory",
     "audit_enabled",

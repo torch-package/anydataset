@@ -35,7 +35,14 @@ from ._ddp import (
     synchronized_plans,
 )
 from ._map_style import _BatchDataset
-from .audit import AuditSink, AuditedDataLoader, BatchReporter, audit_event, audit_flush
+from .audit import (
+    AuditSink,
+    AuditedDataLoader,
+    BatchReporter,
+    _use_audit_sink,
+    audit_event,
+    audit_flush,
+)
 
 
 _CostFn = Callable[[Any], int]
@@ -572,118 +579,224 @@ class _BatchSampler(Sampler[list[int]]):
         self.audit_sink = audit_sink
         self._cost_materialization_warning_emitted = False
         self._cost_warmup_active = False
+        self._audit_iteration = 0
         self.sampler: Sampler[int] = (
             sampler if sampler is not None else _DatasetSampler(self)
         )
 
     def __iter__(self) -> Iterator[list[int]]:
-        planner_started = time.perf_counter_ns()
+        iteration = self._audit_iteration
+        self._audit_iteration += 1
         planner_operation_id = (
             f"{self.audit_name or type(self.dataset).__qualname__}:epoch:{self.epoch}"
+            f":iteration:{iteration}"
         )
+        common = {
+            "dataloader": self.audit_name,
+            "planner": "cost_batching",
+            "planner_operation_id": planner_operation_id,
+            "epoch": self.epoch,
+            "iteration": iteration,
+            "cost_aggregation": self.cost_aggregation,
+            "max_batch_memory": self.max_batch_memory,
+            "planning_window": self.planning_window,
+            "distributed_plan_window": self.distributed_plan_window,
+            "distributed_plan_sync": self.distributed_plan_sync,
+            "shuffle": self.shuffle,
+            "ordered": self.ordered,
+        }
         audit_event(
-            "planner_start",
+            "planner_iterator_opened",
             sink=self.audit_sink,
-            dataloader=self.audit_name,
-            planner="cost_batching",
             operation_id=planner_operation_id,
-            planner_operation_id=planner_operation_id,
-            epoch=self.epoch,
-            cost_aggregation=self.cost_aggregation,
-            max_batch_memory=self.max_batch_memory,
-            planning_window=self.planning_window,
-            distributed_plan_window=self.distributed_plan_window,
-            distributed_plan_sync=self.distributed_plan_sync,
-            shuffle=self.shuffle,
-            ordered=self.ordered,
-            execution_scope="foreground",
-            blocks_train_loop=True,
+            status="opened",
+            execution_scope="metadata",
+            blocks_train_loop=False,
+            **common,
         )
         planned_batches = 0
         planned_samples = 0
+        plan_sequence = 0
+        sample_count: int | None = None
+        synchronized: Iterator[_Plan] | None = None
         try:
-            previous_length = len(self.dataset)
-            growth = self.dataset.refresh()
-            sample_count = len(self.dataset)
-            if growth is not None and (
-                growth.previous_length != previous_length
-                or growth.current_length != sample_count
-            ):
-                raise RuntimeError("dataset refresh returned inconsistent growth lengths.")
-            self._advance_costs(sample_count)
-            cost_warmup = self._cost_warmup(sample_count)
-            plans = self._iter_plans(cost_warmup=cost_warmup)
-            for plan in synchronized_plans(
-                plans,
-                drop_tail=self.drop_distributed_tail,
-                mode=self.distributed_plan_sync,
-                plan_window=self.distributed_plan_window,
-                balance_key=(
-                    _padded_plan_cost if self.cost_aggregation == "padded_max" else None
-                ),
-                audit_name=self.audit_name,
-                audit_sink=self.audit_sink,
-                audit_operation_id=planner_operation_id,
-                audit_fields={
-                    "epoch": self.epoch,
-                    "sample_count": sample_count,
-                    "cost_aggregation": self.cost_aggregation,
-                    "planning_window": self.planning_window,
-                    "distributed_plan_window": self.distributed_plan_window,
-                    "distributed_plan_sync": self.distributed_plan_sync,
-                },
-            ):
-                indexes = tuple(record.index for record in plan.records)
-                if self.plan_observer is not None:
-                    self.plan_observer(
-                        indexes,
-                        tuple(record.cost for record in plan.records),
-                        (
-                            plan.cost
-                            if self.cost_aggregation == "sum"
-                            else _padded_plan_cost(plan)
-                        ),
-                        self.max_batch_memory,
+            while True:
+                operation_id = f"{planner_operation_id}:batch:{plan_sequence}"
+                planner_started = time.perf_counter_ns()
+                audit_event(
+                    "planner_batch_start",
+                    sink=self.audit_sink,
+                    operation_id=operation_id,
+                    plan_sequence=plan_sequence,
+                    execution_scope="foreground",
+                    blocks_train_loop=True,
+                    **common,
+                )
+                try:
+                    if synchronized is None:
+                        with _use_audit_sink(self.audit_sink):
+                            previous_length = len(self.dataset)
+                            growth = self.dataset.refresh()
+                            sample_count = len(self.dataset)
+                        if growth is not None and (
+                            growth.previous_length != previous_length
+                            or growth.current_length != sample_count
+                        ):
+                            raise RuntimeError(
+                                "dataset refresh returned inconsistent growth lengths."
+                            )
+                        self._advance_costs(sample_count)
+                        cost_warmup = self._cost_warmup(sample_count)
+                        plans = self._iter_plans(cost_warmup=cost_warmup)
+                        synchronized = iter(
+                            synchronized_plans(
+                                plans,
+                                drop_tail=self.drop_distributed_tail,
+                                mode=self.distributed_plan_sync,
+                                plan_window=self.distributed_plan_window,
+                                balance_key=(
+                                    _padded_plan_cost
+                                    if self.cost_aggregation == "padded_max"
+                                    else None
+                                ),
+                                audit_name=self.audit_name,
+                                audit_sink=self.audit_sink,
+                                audit_operation_id=planner_operation_id,
+                                audit_fields={
+                                    "epoch": self.epoch,
+                                    "iteration": iteration,
+                                    "sample_count": sample_count,
+                                    "cost_aggregation": self.cost_aggregation,
+                                    "planning_window": self.planning_window,
+                                    "distributed_plan_window": (
+                                        self.distributed_plan_window
+                                    ),
+                                    "distributed_plan_sync": (
+                                        self.distributed_plan_sync
+                                    ),
+                                },
+                            )
+                        )
+                    try:
+                        # Dataset-owned planning hooks (including append-only
+                        # DDP length collectives) do not accept loader kwargs;
+                        # carry the explicit sink through this producer call.
+                        with _use_audit_sink(self.audit_sink):
+                            plan = next(synchronized)
+                    except StopIteration:
+                        audit_event(
+                            "planner_batch_done",
+                            sink=self.audit_sink,
+                            operation_id=operation_id,
+                            plan_sequence=plan_sequence,
+                            sample_count=sample_count,
+                            planned_batches=planned_batches,
+                            planned_samples=planned_samples,
+                            status="exhausted",
+                            latency_ms=(time.perf_counter_ns() - planner_started)
+                            / 1_000_000.0,
+                            execution_scope="foreground",
+                            blocks_train_loop=True,
+                            **common,
+                        )
+                        audit_event(
+                            "planner_iterator_closed",
+                            sink=self.audit_sink,
+                            operation_id=planner_operation_id,
+                            sample_count=sample_count,
+                            planned_batches=planned_batches,
+                            planned_samples=planned_samples,
+                            status="exhausted",
+                            reason="source_exhausted",
+                            execution_scope="metadata",
+                            blocks_train_loop=False,
+                            **common,
+                        )
+                        return
+                    indexes = tuple(record.index for record in plan.records)
+                    if self.plan_observer is not None:
+                        self.plan_observer(
+                            indexes,
+                            tuple(record.cost for record in plan.records),
+                            (
+                                plan.cost
+                                if self.cost_aggregation == "sum"
+                                else _padded_plan_cost(plan)
+                            ),
+                            self.max_batch_memory,
+                        )
+                    batch = list(indexes)
+                    planned_batches += 1
+                    planned_samples += len(batch)
+                    audit_event(
+                        "planner_batch_done",
+                        sink=self.audit_sink,
+                        operation_id=operation_id,
+                        plan_sequence=plan_sequence,
+                        sample_count=sample_count,
+                        batch_samples=len(batch),
+                        planned_batches=planned_batches,
+                        planned_samples=planned_samples,
+                        status="ready",
+                        latency_ms=(time.perf_counter_ns() - planner_started)
+                        / 1_000_000.0,
+                        execution_scope="foreground",
+                        blocks_train_loop=True,
+                        **common,
                     )
-                planned_batches += 1
-                planned_samples += len(indexes)
-                yield list(indexes)
+                except BaseException as error:
+                    audit_event(
+                        "planner_batch_error",
+                        sink=self.audit_sink,
+                        operation_id=operation_id,
+                        plan_sequence=plan_sequence,
+                        sample_count=sample_count,
+                        planned_batches=planned_batches,
+                        planned_samples=planned_samples,
+                        status="error",
+                        latency_ms=(time.perf_counter_ns() - planner_started)
+                        / 1_000_000.0,
+                        error_type=type(error).__name__,
+                        error=str(error)[:1000],
+                        execution_scope="foreground",
+                        blocks_train_loop=True,
+                        **common,
+                    )
+                    audit_event(
+                        "planner_iterator_closed",
+                        sink=self.audit_sink,
+                        operation_id=planner_operation_id,
+                        sample_count=sample_count,
+                        planned_batches=planned_batches,
+                        planned_samples=planned_samples,
+                        status="error",
+                        reason="planning_error",
+                        error_type=type(error).__name__,
+                        error=str(error)[:1000],
+                        execution_scope="metadata",
+                        blocks_train_loop=False,
+                        **common,
+                    )
+                    audit_flush(sink=self.audit_sink)
+                    raise
+                plan_sequence += 1
+                yield batch
         except GeneratorExit:
-            raise
-        except BaseException as error:
             audit_event(
-                "planner_error",
+                "planner_iterator_closed",
                 sink=self.audit_sink,
-                dataloader=self.audit_name,
-                planner="cost_batching",
                 operation_id=planner_operation_id,
-                planner_operation_id=planner_operation_id,
-                epoch=self.epoch,
+                sample_count=sample_count,
                 planned_batches=planned_batches,
                 planned_samples=planned_samples,
-                latency_ms=(time.perf_counter_ns() - planner_started) / 1_000_000.0,
-                error_type=type(error).__name__,
-                error=str(error)[:1000],
-                execution_scope="foreground",
-                blocks_train_loop=True,
+                status="cancelled",
+                reason="consumer_closed",
+                execution_scope="metadata",
+                blocks_train_loop=False,
+                **common,
             )
             audit_flush(sink=self.audit_sink)
             raise
-        else:
-            audit_event(
-                "planner_done",
-                sink=self.audit_sink,
-                dataloader=self.audit_name,
-                planner="cost_batching",
-                operation_id=planner_operation_id,
-                planner_operation_id=planner_operation_id,
-                epoch=self.epoch,
-                planned_batches=planned_batches,
-                planned_samples=planned_samples,
-                latency_ms=(time.perf_counter_ns() - planner_started) / 1_000_000.0,
-                execution_scope="foreground",
-                blocks_train_loop=True,
-            )
 
     def _advance_costs(self, sample_count: int) -> None:
         if isinstance(self.costs, _CallableCosts):
@@ -707,6 +820,17 @@ class _BatchSampler(Sampler[list[int]]):
         ready = synchronized_flag(
             lambda: costs.ready(sample_count),
             context="cost readiness",
+            audit_name=self.audit_name,
+            audit_sink=self.audit_sink,
+            audit_operation_id=(
+                f"{self.audit_name or type(self.dataset).__qualname__}:"
+                f"epoch:{self.epoch}:cost-readiness"
+            ),
+            audit_fields={
+                "epoch": self.epoch,
+                "sample_count": sample_count,
+                "shuffle": self.shuffle,
+            },
         )
         if ready:
             if self._cost_warmup_active:

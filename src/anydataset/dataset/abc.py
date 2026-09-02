@@ -8,8 +8,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast, runtime_checkable
+from uuid import uuid4
 
-from torch.utils.data import Dataset, IterableDataset
+from torch.utils.data import Dataset, IterableDataset, get_worker_info
 
 from .._runtime.sharding import (
     Shard,
@@ -27,7 +28,7 @@ from ..types._sample import select as select_sample
 from ..types.item import Modality, Role, View
 from ..resolver import resolve_spec, split_name_and_split
 from ._ddp import broadcast_rank_length, minimum_rank_length
-from .audit import audit_event
+from .audit import audit_enabled, audit_event
 from ._identity import SampleIdentity, resolve_sample_ids
 from ._shuffle import (
     active_shuffle_prefix,
@@ -134,12 +135,24 @@ class _Base(_DatasetOperations, ABC):
         if self._dataset is not None:
             return self._dataset
 
+        operation_id = f"dataset-prepare-{uuid4().hex}"
+        source_name = source_key(self.spec.source)
+        execution_scope = "worker" if get_worker_info() is not None else "foreground"
+        blocks_train_loop = execution_scope == "foreground"
         started = time.perf_counter_ns()
         audit_event(
-            "prepare_start", dataset=self.spec.id, source=source_key(self.spec.source)
+            "prepare_start",
+            dataset=self.spec.id,
+            source=source_name,
+            operation_id=operation_id,
+            execution_scope=execution_scope,
+            blocks_train_loop=blocks_train_loop,
         )
-        source = self.source
         try:
+            # Source resolution can import a backend or validate its factory.
+            # Keep it inside the span so registry/import failures have a
+            # terminal prepare_error record just like cache/open failures.
+            source = self.source
             with use_permissions(self.cache_permissions):
                 from .source.protocol import DirectDatasetSource
 
@@ -152,7 +165,10 @@ class _Base(_DatasetOperations, ABC):
             audit_event(
                 "prepare_error",
                 dataset=self.spec.id,
-                source=source_key(self.spec.source),
+                source=source_name,
+                operation_id=operation_id,
+                execution_scope=execution_scope,
+                blocks_train_loop=blocks_train_loop,
                 latency_ms=(time.perf_counter_ns() - started) / 1_000_000.0,
                 error_type=type(error).__name__,
                 error=str(error)[:500],
@@ -161,7 +177,10 @@ class _Base(_DatasetOperations, ABC):
         audit_event(
             "prepare_done",
             dataset=self.spec.id,
-            source=source_key(self.spec.source),
+            source=source_name,
+            operation_id=operation_id,
+            execution_scope=execution_scope,
+            blocks_train_loop=blocks_train_loop,
             latency_ms=(time.perf_counter_ns() - started) / 1_000_000.0,
         )
         return self._dataset
@@ -720,52 +739,84 @@ class AnyDataset(_Base, MapStyleABC):
         )
 
     def __getitem__(self, index: int) -> Sample:
-        started = time.perf_counter_ns()
+        if not audit_enabled():
+            self.global_index(index)
+            raw = self.dataset[index]
+            return self.transform_sample(self.parse_fn(raw))
+
+        global_index = self.global_index(index)
+        dataset_access_id = uuid4().hex
+        raw_operation_id = f"{dataset_access_id}:raw"
+        parse_operation_id = f"{dataset_access_id}:parse"
+        execution_scope = "worker" if get_worker_info() is not None else "foreground"
+        blocks_train_loop = execution_scope == "foreground"
+        raw_started = time.perf_counter_ns()
+        audit_event(
+            "raw_read_start",
+            dataset=self.spec.id,
+            source=source_key(self.spec.source),
+            index=index,
+            global_index=global_index,
+            dataset_access_id=dataset_access_id,
+            operation_id=raw_operation_id,
+            execution_scope=execution_scope,
+            blocks_train_loop=blocks_train_loop,
+        )
+        try:
+            raw = self.dataset[index]
+        except BaseException as error:
+            audit_event(
+                "raw_read_error",
+                dataset=self.spec.id,
+                source=source_key(self.spec.source),
+                index=index,
+                global_index=global_index,
+                dataset_access_id=dataset_access_id,
+                operation_id=raw_operation_id,
+                execution_scope=execution_scope,
+                blocks_train_loop=blocks_train_loop,
+                latency_ms=(time.perf_counter_ns() - raw_started) / 1_000_000.0,
+                error_type=type(error).__name__,
+                error=str(error)[:500],
+            )
+            raise
+        audit_event(
+            "raw_read_done",
+            dataset=self.spec.id,
+            source=source_key(self.spec.source),
+            index=index,
+            global_index=global_index,
+            dataset_access_id=dataset_access_id,
+            operation_id=raw_operation_id,
+            execution_scope=execution_scope,
+            blocks_train_loop=blocks_train_loop,
+            latency_ms=(time.perf_counter_ns() - raw_started) / 1_000_000.0,
+        )
+
+        parse_started = time.perf_counter_ns()
         audit_event(
             "parse_start",
             dataset=self.spec.id,
             index=index,
-            global_index=self.global_index(index),
+            global_index=global_index,
+            dataset_access_id=dataset_access_id,
+            operation_id=parse_operation_id,
+            execution_scope=execution_scope,
+            blocks_train_loop=blocks_train_loop,
         )
         try:
-            raw_started = time.perf_counter_ns()
-            audit_event(
-                "raw_read_start",
-                dataset=self.spec.id,
-                source=source_key(self.spec.source),
-                index=index,
-                global_index=self.global_index(index),
-            )
-            try:
-                raw = self.dataset[index]
-            except BaseException as error:
-                audit_event(
-                    "raw_read_error",
-                    dataset=self.spec.id,
-                    source=source_key(self.spec.source),
-                    index=index,
-                    global_index=self.global_index(index),
-                    latency_ms=(time.perf_counter_ns() - raw_started) / 1_000_000.0,
-                    error_type=type(error).__name__,
-                    error=str(error)[:500],
-                )
-                raise
-            audit_event(
-                "raw_read_done",
-                dataset=self.spec.id,
-                source=source_key(self.spec.source),
-                index=index,
-                global_index=self.global_index(index),
-                latency_ms=(time.perf_counter_ns() - raw_started) / 1_000_000.0,
-            )
             sample = self.transform_sample(self.parse_fn(raw))
         except BaseException as error:
             audit_event(
                 "parse_error",
                 dataset=self.spec.id,
                 index=index,
-                global_index=self.global_index(index),
-                latency_ms=(time.perf_counter_ns() - started) / 1_000_000.0,
+                global_index=global_index,
+                dataset_access_id=dataset_access_id,
+                operation_id=parse_operation_id,
+                execution_scope=execution_scope,
+                blocks_train_loop=blocks_train_loop,
+                latency_ms=(time.perf_counter_ns() - parse_started) / 1_000_000.0,
                 error_type=type(error).__name__,
                 error=str(error)[:500],
             )
@@ -774,8 +825,12 @@ class AnyDataset(_Base, MapStyleABC):
             "parse_done",
             dataset=self.spec.id,
             index=index,
-            global_index=self.global_index(index),
-            latency_ms=(time.perf_counter_ns() - started) / 1_000_000.0,
+            global_index=global_index,
+            dataset_access_id=dataset_access_id,
+            operation_id=parse_operation_id,
+            execution_scope=execution_scope,
+            blocks_train_loop=blocks_train_loop,
+            latency_ms=(time.perf_counter_ns() - parse_started) / 1_000_000.0,
         )
         return sample
 

@@ -5,6 +5,7 @@ import json
 import random
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Literal
 from unittest import mock
 
 import anydataset
@@ -17,6 +18,7 @@ import torch
 from anydataset import AnyDataset, Source, Spec
 from anydataset.dataset import (
     AppendOnlyMapStyleABC,
+    AuditSink,
     CostBatching,
     LengthBucketOrder,
     LoadingPlan,
@@ -34,6 +36,14 @@ from anydataset.dataset.batching import (
 )
 from anydataset.dataset._ddp import plan_counts, synchronized_plans
 from anydataset.dataset.cost import CostContext, CostManifest, ManifestCostSource
+
+
+class _RecordingAuditSink(AuditSink):
+    def __init__(self) -> None:
+        self.records: list[dict[str, object]] = []
+
+    def emit(self, event: str, **fields: object) -> None:
+        self.records.append({"event": event, **fields})
 
 
 def _dataset(rows, *, parse_fn=lambda row: row):
@@ -1386,6 +1396,464 @@ def test_length_bucket_validates_and_serializes_fields() -> None:
     }
     with pytest.raises(ValueError, match="length_bucket.pool_size"):
         LengthBucketOrder(pool_size=0)
+
+
+def test_plan_sync_audit_separates_local_planning_from_collective_wait() -> None:
+    sink = _RecordingAuditSink()
+
+    def plans():
+        assert sink.records == []
+        yield 1
+
+    with (
+        mock.patch("anydataset.dataset._ddp.dist.is_available", return_value=True),
+        mock.patch("anydataset.dataset._ddp.dist.is_initialized", return_value=True),
+        mock.patch("anydataset.dataset._ddp.dist.get_world_size", return_value=2),
+        mock.patch("anydataset.dataset._ddp.dist.get_rank", return_value=0),
+        mock.patch("anydataset.dataset._ddp.plan_counts", return_value=(1, 1)),
+        mock.patch(
+            "anydataset.dataset._ddp.perf_counter",
+            side_effect=(0.0, 0.4, 0.4, 0.6),
+        ),
+    ):
+        assert list(
+            synchronized_plans(
+                plans(),
+                drop_tail=True,
+                mode="window",
+                plan_window=8,
+                audit_name="train",
+                audit_sink=sink,
+                audit_operation_id="planner:0",
+            )
+        ) == [1]
+
+    assert [record["event"] for record in sink.records] == [
+        "plan_sync_start",
+        "plan_sync_done",
+    ]
+    start, done = sink.records
+    assert start["operation_id"] == done["operation_id"] == "planner:0:chunk:0"
+    assert start["planning_ms"] == pytest.approx(400.0)
+    assert done["planning_ms"] == pytest.approx(400.0)
+    assert done["plan_sync_ms"] == pytest.approx(200.0)
+    assert done["latency_ms"] == pytest.approx(200.0)
+    assert done["counts"] == (1, 1)
+    assert done["local_count"] == 1
+
+
+def test_plan_sync_audit_fields_cannot_override_span_context() -> None:
+    sink = _RecordingAuditSink()
+
+    with (
+        mock.patch("anydataset.dataset._ddp.dist.is_available", return_value=True),
+        mock.patch("anydataset.dataset._ddp.dist.is_initialized", return_value=True),
+        mock.patch("anydataset.dataset._ddp.dist.get_world_size", return_value=2),
+        mock.patch("anydataset.dataset._ddp.dist.get_rank", return_value=0),
+        mock.patch("anydataset.dataset._ddp.plan_counts", return_value=(1, 1)),
+    ):
+        assert list(
+            synchronized_plans(
+                (1,),
+                drop_tail=True,
+                mode="window",
+                plan_window=8,
+                audit_name="train",
+                audit_sink=sink,
+                audit_fields={
+                    "event": "caller-event",
+                    "sink": "caller-sink",
+                    "execution_scope": "caller-scope",
+                    "blocks_train_loop": False,
+                    "custom_field": "kept",
+                },
+            )
+        ) == [1]
+
+    assert [record["event"] for record in sink.records] == [
+        "plan_sync_start",
+        "plan_sync_done",
+    ]
+    assert all(record["execution_scope"] == "foreground" for record in sink.records)
+    assert all(record["blocks_train_loop"] is True for record in sink.records)
+    assert all(record["custom_field"] == "kept" for record in sink.records)
+
+
+@pytest.mark.parametrize(
+    ("counts", "drop_tail", "stage", "message"),
+    [
+        ((1, -1), True, "remote_planning", "remote planning failure"),
+        ((1, -2), True, "count_validation", "invalid rank-local plan counts"),
+        ((1, 9), True, "count_validation", "invalid rank-local plan counts"),
+        ((1, 0), True, "rank_balance", "produced zero batches"),
+        ((1, 2), False, "rank_balance", "equal rank-local batch counts"),
+    ],
+)
+def test_window_plan_sync_validation_failure_emits_only_error(
+    counts: tuple[int, int],
+    drop_tail: bool,
+    stage: str,
+    message: str,
+) -> None:
+    sink = _RecordingAuditSink()
+
+    with (
+        mock.patch("anydataset.dataset._ddp.dist.is_available", return_value=True),
+        mock.patch("anydataset.dataset._ddp.dist.is_initialized", return_value=True),
+        mock.patch("anydataset.dataset._ddp.dist.get_world_size", return_value=2),
+        mock.patch("anydataset.dataset._ddp.dist.get_rank", return_value=0),
+        mock.patch("anydataset.dataset._ddp.plan_counts", return_value=counts),
+        pytest.raises(RuntimeError, match=message),
+    ):
+        list(
+            synchronized_plans(
+                (1,),
+                drop_tail=drop_tail,
+                mode="window",
+                plan_window=8,
+                audit_name="train",
+                audit_sink=sink,
+                audit_operation_id="planner:0",
+            )
+        )
+
+    assert [record["event"] for record in sink.records] == [
+        "plan_sync_start",
+        "plan_sync_error",
+    ]
+    start, error = sink.records
+    assert start["operation_id"] == error["operation_id"]
+    assert error["stage"] == stage
+    assert error["error_type"] == "RuntimeError"
+    assert error["counts"] == counts
+    assert error["local_count"] == 1
+    assert error["latency_ms"] == error["plan_sync_ms"]
+    assert "planning_ms" in error
+
+
+@pytest.mark.parametrize("mode", ["epoch", "window"])
+def test_plan_sync_local_planning_failure_emits_only_error(
+    mode: Literal["epoch", "window"],
+) -> None:
+    sink = _RecordingAuditSink()
+
+    def plans():
+        raise TimeoutError("cost manifest busy")
+        yield  # pragma: no cover
+
+    with (
+        mock.patch("anydataset.dataset._ddp.dist.is_available", return_value=True),
+        mock.patch("anydataset.dataset._ddp.dist.is_initialized", return_value=True),
+        mock.patch("anydataset.dataset._ddp.dist.get_world_size", return_value=2),
+        mock.patch("anydataset.dataset._ddp.dist.get_rank", return_value=0),
+        mock.patch("anydataset.dataset._ddp.plan_counts", return_value=(-1, 1)),
+        pytest.raises(TimeoutError, match="cost manifest busy"),
+    ):
+        list(
+            synchronized_plans(
+                plans(),
+                drop_tail=True,
+                mode=mode,
+                plan_window=8,
+                audit_name="train",
+                audit_sink=sink,
+            )
+        )
+
+    assert [record["event"] for record in sink.records] == [
+        "plan_sync_start",
+        "plan_sync_error",
+    ]
+    error = sink.records[-1]
+    assert error["stage"] == "local_planning"
+    assert error["error_type"] == "TimeoutError"
+    assert error["error"] == "cost manifest busy"
+    assert error["local_count"] == -1
+    assert error["counts"] == (-1, 1)
+
+
+def test_plan_sync_collective_failure_emits_only_error() -> None:
+    sink = _RecordingAuditSink()
+
+    with (
+        mock.patch("anydataset.dataset._ddp.dist.is_available", return_value=True),
+        mock.patch("anydataset.dataset._ddp.dist.is_initialized", return_value=True),
+        mock.patch("anydataset.dataset._ddp.dist.get_world_size", return_value=2),
+        mock.patch("anydataset.dataset._ddp.dist.get_rank", return_value=0),
+        mock.patch(
+            "anydataset.dataset._ddp.plan_counts",
+            side_effect=OSError("collective connection closed"),
+        ),
+        pytest.raises(OSError, match="collective connection closed"),
+    ):
+        list(
+            synchronized_plans(
+                (1,),
+                drop_tail=True,
+                mode="window",
+                plan_window=8,
+                audit_name="train",
+                audit_sink=sink,
+            )
+        )
+
+    assert [record["event"] for record in sink.records] == [
+        "plan_sync_start",
+        "plan_sync_error",
+    ]
+    error = sink.records[-1]
+    assert error["stage"] == "count_collective"
+    assert error["error_type"] == "OSError"
+    assert error["counts"] == ()
+    assert error["local_count"] == 1
+
+
+@pytest.mark.parametrize(
+    "helper",
+    [dataset_ddp.minimum_rank_length, dataset_ddp.broadcast_rank_length],
+)
+def test_setup_collectives_emit_audited_spans(helper) -> None:
+    sink = _RecordingAuditSink()
+
+    with (
+        mock.patch("anydataset.dataset._ddp.dist.is_available", return_value=True),
+        mock.patch("anydataset.dataset._ddp.dist.is_initialized", return_value=True),
+        mock.patch("anydataset.dataset._ddp.dist.get_world_size", return_value=2),
+        mock.patch("anydataset.dataset._ddp.dist.get_rank", return_value=0),
+        mock.patch("anydataset.dataset._ddp.dist.get_backend", return_value="gloo"),
+    ):
+        if helper is dataset_ddp.minimum_rank_length:
+            def reduce_min(value: torch.Tensor, *, op: object) -> None:
+                assert op == dataset_ddp.dist.ReduceOp.MIN
+                value.fill_(3)
+
+            with mock.patch("anydataset.dataset._ddp.dist.all_reduce", side_effect=reduce_min):
+                result = helper(
+                    7,
+                    audit_name="live-loader",
+                    audit_sink=sink,
+                    audit_operation_id="setup:length",
+                )
+        else:
+            def broadcast(value: torch.Tensor, *, src: int) -> None:
+                assert src == 0
+                value.fill_(3)
+
+            with mock.patch("anydataset.dataset._ddp.dist.broadcast", side_effect=broadcast):
+                result = helper(
+                    7,
+                    audit_name="live-loader",
+                    audit_sink=sink,
+                    audit_operation_id="setup:length",
+                )
+
+    assert result == 3
+    assert [record["event"] for record in sink.records] == [
+        "collective_start",
+        "collective_done",
+    ]
+    start, done = sink.records
+    assert start["collective"] == done["collective"]
+    assert start["operation_id"] == done["operation_id"] == "setup:length"
+    assert start["source"].startswith("anydataset.dataset._ddp.")
+    assert done["execution_scope"] == "foreground"
+    assert done["blocks_train_loop"] is True
+
+
+@pytest.mark.parametrize("initialized", [False, True])
+@pytest.mark.parametrize(
+    ("helper", "collective"),
+    [
+        (dataset_ddp.minimum_rank_length, "anydataset.minimum_rank_length"),
+        (dataset_ddp.broadcast_rank_length, "anydataset.broadcast_rank_length"),
+    ],
+)
+def test_setup_length_helpers_audit_local_paths(
+    helper,
+    collective: str,
+    initialized: bool,
+) -> None:
+    sink = _RecordingAuditSink()
+
+    with (
+        mock.patch("anydataset.dataset._ddp.dist.is_available", return_value=True),
+        mock.patch(
+            "anydataset.dataset._ddp.dist.is_initialized",
+            return_value=initialized,
+        ),
+        mock.patch("anydataset.dataset._ddp.dist.get_world_size", return_value=1),
+        mock.patch("anydataset.dataset._ddp.dist.get_rank", return_value=0),
+    ):
+        result = helper(
+            7,
+            audit_name="probe-loader",
+            audit_sink=sink,
+            audit_operation_id="setup:local-length",
+        )
+
+    assert result == 7
+    assert [record["event"] for record in sink.records] == [
+        "collective_start",
+        "collective_done",
+    ]
+    start, done = sink.records
+    assert start["collective"] == done["collective"] == collective
+    assert start["operation_id"] == done["operation_id"] == "setup:local-length"
+    assert start["dataloader"] == done["dataloader"] == "probe-loader"
+    assert start["distributed"] is done["distributed"] is False
+    assert start["collective_op"] == done["collective_op"] == "local"
+    assert start["world_size"] == done["world_size"] == 1
+
+
+@pytest.mark.parametrize("initialized", [False, True])
+def test_synchronized_flag_audits_local_error(initialized: bool) -> None:
+    sink = _RecordingAuditSink()
+
+    with (
+        mock.patch("anydataset.dataset._ddp.dist.is_available", return_value=True),
+        mock.patch(
+            "anydataset.dataset._ddp.dist.is_initialized",
+            return_value=initialized,
+        ),
+        mock.patch("anydataset.dataset._ddp.dist.get_world_size", return_value=1),
+        mock.patch("anydataset.dataset._ddp.dist.get_rank", return_value=0),
+        pytest.raises(TimeoutError, match="probe timed out"),
+    ):
+        dataset_ddp.synchronized_flag(
+            lambda: (_ for _ in ()).throw(TimeoutError("probe timed out")),
+            context="cost readiness",
+            audit_name="probe-loader",
+            audit_sink=sink,
+            audit_operation_id="setup:local-ready",
+        )
+
+    assert [record["event"] for record in sink.records] == [
+        "collective_start",
+        "collective_error",
+    ]
+    start, error = sink.records
+    assert start["collective"] == error["collective"] == "anydataset.synchronized_flag"
+    assert start["operation_id"] == error["operation_id"] == "setup:local-ready"
+    assert start["distributed"] is error["distributed"] is False
+    assert error["error_type"] == "TimeoutError"
+    assert error["error"] == "probe timed out"
+
+
+def test_setup_collective_audit_fields_cannot_duplicate_owned_fields() -> None:
+    sink = _RecordingAuditSink()
+
+    with (
+        mock.patch("anydataset.dataset._ddp.dist.is_available", return_value=True),
+        mock.patch("anydataset.dataset._ddp.dist.is_initialized", return_value=True),
+        mock.patch("anydataset.dataset._ddp.dist.get_world_size", return_value=2),
+        mock.patch("anydataset.dataset._ddp.dist.get_rank", return_value=0),
+        mock.patch("anydataset.dataset._ddp.dist.get_backend", return_value="gloo"),
+    ):
+        def reduce_min(value: torch.Tensor, *, op: object) -> None:
+            assert op == dataset_ddp.dist.ReduceOp.MIN
+            value.fill_(3)
+
+        with mock.patch("anydataset.dataset._ddp.dist.all_reduce", side_effect=reduce_min):
+            assert (
+                dataset_ddp.minimum_rank_length(
+                    7,
+                    audit_name="loader",
+                    audit_sink=sink,
+                    audit_fields={
+                        "name": "caller-name",
+                        "operation": "caller-operation",
+                        "dataloader": "caller-loader",
+                        "local_length": 99,
+                        "world_size": 99,
+                        "reduce_op": "caller-op",
+                    },
+                )
+                == 3
+            )
+
+        with mock.patch(
+            "anydataset.dataset._ddp.plan_counts", return_value=(1, 1)
+        ):
+            assert dataset_ddp.synchronized_flag(
+                lambda: True,
+                context="cost readiness",
+                audit_name="loader",
+                audit_sink=sink,
+                audit_fields={
+                    "name": "caller-name",
+                    "operation": "caller-operation",
+                    "dataloader": "caller-loader",
+                    "context": "caller-context",
+                    "local_count": 99,
+                    "world_size": 99,
+                    "collective_op": "caller-op",
+                },
+            )
+
+    outer = [
+        record
+        for record in sink.records
+        if record["collective"] == "anydataset.synchronized_flag"
+    ]
+    inner = [
+        record
+        for record in sink.records
+        if record["collective"] == "anydataset.plan_counts"
+    ]
+    assert outer[0]["dataloader"] == outer[1]["dataloader"] == "loader"
+    assert outer[0]["context"] == outer[1]["context"] == "cost readiness"
+    assert inner[0]["local_count"] == inner[1]["local_count"] == 1
+    assert inner[0]["collective_op"] == inner[1]["collective_op"] == "all_gather"
+
+
+def test_synchronized_flag_collective_error_is_terminal() -> None:
+    sink = _RecordingAuditSink()
+
+    with (
+        mock.patch("anydataset.dataset._ddp.dist.is_available", return_value=True),
+        mock.patch("anydataset.dataset._ddp.dist.is_initialized", return_value=True),
+        mock.patch("anydataset.dataset._ddp.dist.get_world_size", return_value=2),
+        mock.patch("anydataset.dataset._ddp.plan_counts", return_value=(-1, 1)),
+        pytest.raises(TimeoutError, match="manifest busy"),
+    ):
+        dataset_ddp.synchronized_flag(
+            lambda: (_ for _ in ()).throw(TimeoutError("manifest busy")),
+            context="cost readiness",
+            audit_name="cost-loader",
+            audit_sink=sink,
+            audit_operation_id="setup:cost-ready",
+        )
+
+    # The outer readiness span contains a nested all-gather span.  The local
+    # readiness failure is terminal for the outer operation, while the inner
+    # collective still completes so healthy ranks cannot be stranded.
+    outer = [
+        record
+        for record in sink.records
+        if record["collective"] == "anydataset.synchronized_flag"
+    ]
+    inner = [
+        record
+        for record in sink.records
+        if record["collective"] == "anydataset.plan_counts"
+    ]
+    assert [record["event"] for record in outer] == [
+        "collective_start",
+        "collective_error",
+    ]
+    assert [record["event"] for record in inner] == [
+        "collective_start",
+        "collective_done",
+    ]
+    start, error = outer
+    assert start["collective"] == error["collective"] == "anydataset.synchronized_flag"
+    assert error["operation_id"] == "setup:cost-ready"
+    assert error["error_type"] == "TimeoutError"
+    assert error["error"] == "manifest busy"
+    assert error["execution_scope"] == "foreground"
+    assert error["blocks_train_loop"] is True
+    inner_start, inner_done = inner
+    assert inner_start["operation_id"] == inner_done["operation_id"] == "setup:cost-ready:counts"
 
 
 def test_distributed_planning_syncs_once_before_first_yield() -> None:
