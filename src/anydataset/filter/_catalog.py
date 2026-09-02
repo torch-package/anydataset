@@ -949,7 +949,7 @@ def _ensure_decision_lineage(
         _write_decision_lineage_ref(catalog, entry, path)
         return
     make_directory(path.parent, parents=True, exist_ok=True)
-    write_json(path, expected)
+    write_json(path, expected, default_mode=0o666)
     _write_decision_lineage_ref(catalog, entry, path)
     if sidecars is not None and path not in sidecars.get(entry.revision, ()):
         sidecars.setdefault(entry.revision, []).append(path)
@@ -1095,6 +1095,7 @@ def _write_decision_lineage_ref(
             "schema_version": _DECISION_LINEAGE_REF_SCHEMA_VERSION,
             "filename": target.name,
         },
+        default_mode=0o666,
     )
 
 
@@ -1264,7 +1265,6 @@ def _backfill_decision_lineages(
             root / _DECISION_CATALOG_LOCK_FILENAME,
             wait_timeout=_CATALOG_LOCK_TIMEOUT,
             poll_interval=_CATALOG_LOCK_POLL,
-            exact_permissions=True,
         ),
     ):
         _scan_decision_lineage_sidecars.cache_clear()
@@ -1279,7 +1279,7 @@ def _backfill_decision_lineages(
             for entry, sample_ids in pending:
                 if _decision_lineage_exists(catalog, entry, sidecars=sidecars):
                     continue
-                with use_permissions(permissions, exact=True):
+                with use_permissions(permissions):
                     _ensure_decision_lineage(
                         catalog,
                         entry,
@@ -1308,7 +1308,6 @@ def _publish_decision_entry(
             root / _DECISION_CATALOG_LOCK_FILENAME,
             wait_timeout=_CATALOG_LOCK_TIMEOUT,
             poll_interval=_CATALOG_LOCK_POLL,
-            exact_permissions=True,
         ),
     ):
         if catalog.path.is_file():
@@ -1332,7 +1331,7 @@ def _publish_decision_entry(
                 generation=entry.generation,
                 counts=entry.counts,
             ):
-                with use_permissions(permissions, exact=True):
+                with use_permissions(permissions):
                     _ensure_decision_lineage(catalog, existing, sample_ids)
                 return current
             raise ValueError("Decision catalog publication conflicts with its prefix.")
@@ -1351,7 +1350,7 @@ def _publish_decision_entry(
             generation=entry.generation,
             counts=entry.counts,
         )
-        with use_permissions(permissions, exact=True):
+        with use_permissions(permissions):
             _ensure_decision_lineage(catalog, published, sample_ids)
         retain_filter_generation(
             _generation_path(published),
@@ -1362,9 +1361,13 @@ def _publish_decision_entry(
             current.contract,
             current.entries + (published,),
         )
-        with use_permissions(permissions, exact=True):
+        with use_permissions(permissions):
             make_directory(root, parents=True, exist_ok=True)
-            write_json(updated.path, _decision_catalog_dict(updated))
+            write_json(
+                updated.path,
+                _decision_catalog_dict(updated),
+                default_mode=0o666,
+            )
         _sync_lineage_for_publish(
             lineage,
             updated,

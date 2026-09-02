@@ -13,9 +13,15 @@ def read_json(path: str | Path) -> Any:
         return json.load(file)
 
 
-def write_json(path: str | Path, data: Mapping[str, Any]) -> None:
+def write_json(
+    path: str | Path,
+    data: Mapping[str, Any],
+    *,
+    default_mode: int = 0o600,
+) -> None:
     target = Path(path)
     atomic_write_text(
         target,
         json.dumps(data, ensure_ascii=True, sort_keys=True, indent=2) + "\n",
+        default_mode=default_mode,
     )

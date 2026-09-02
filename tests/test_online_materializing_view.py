@@ -1477,6 +1477,39 @@ def test_second_producer_is_rejected_by_call_scoped_lease(tmp_path: Path) -> Non
             )
 
 
+def test_producer_lock_explicit_permissions_follow_umask(tmp_path: Path) -> None:
+    output = tmp_path / "output"
+    permissions = WritePermissions(file=0o664, directory=0o775)
+    materializer = ViewMaterializer(
+        output,
+        staging_dir=tmp_path / "staging",
+        split="train",
+        dataset_id="train",
+        input_id="source-v1",
+        provider_id="provider-v1",
+        output=AudioView.LONGCAT,
+        schema=_SCHEMA,
+        fragment_samples=1,
+        write_workers=0,
+        permissions=permissions,
+    )
+    umask = 0o027
+    previous_umask = os.umask(umask)
+    try:
+        materializer.produce(
+            dataset_factory=_SourceFactory(_SourceState(1)),
+            provider_factory=_ProviderFactory(_ProviderState()),
+            max_new_samples=1,
+        )
+    finally:
+        os.umask(previous_umask)
+
+    assert (
+        stat.S_IMODE(producer_lock_path(output).stat().st_mode)
+        == permissions.file & ~umask
+    )
+
+
 def test_growing_input_may_not_shrink(tmp_path: Path) -> None:
     state = _SourceState(3, sealed=False)
     source = _SourceFactory(state)

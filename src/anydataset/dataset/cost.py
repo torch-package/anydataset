@@ -622,6 +622,7 @@ class CostManifest:
         atomic_write_text(
             self._metadata_path,
             json.dumps(expected, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+            default_mode=0o666,
         )
 
     def _ensure_index(self) -> None:

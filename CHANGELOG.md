@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Make audit streams and persistent catalogs, manifests, lineage sidecars, and
+  their coordination locks use ordinary requested creation modes under the
+  process `umask`; remove the previous exact-mode catalog exception.
 - Let `CostManifest` constructors validate a ready schema without taking the
   setup lock. Concurrent first openers poll the committed schema or take over
   initialization within the existing bounded runtime lock budget.

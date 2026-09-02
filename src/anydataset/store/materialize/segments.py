@@ -38,7 +38,6 @@ from ...dataset._shuffle import (
 from ...dataset._ddp import broadcast_rank_length
 from ..._io.permissions import (
     active_permissions,
-    exact_permissions_active,
     make_directory,
     use_permissions,
     validate_permissions,
@@ -899,7 +898,6 @@ class SegmentPublisher:
         self._background_permissions = (
             self.permissions if self.permissions is not None else active_permissions()
         )
-        self._background_exact = exact_permissions_active()
         catalog = load_catalog(
             self.root,
             dataset_id=dataset_id,
@@ -1101,7 +1099,7 @@ class SegmentPublisher:
         if selected is None:
             yield
             return
-        with use_permissions(selected, exact=self._background_exact):
+        with use_permissions(selected):
             yield
 
     def _ensure_thread_locked(self) -> None:
@@ -1616,7 +1614,11 @@ def write_catalog(
     path = Path(root).expanduser()
     with _use_catalog_permissions(permissions):
         make_directory(path, parents=True, exist_ok=True)
-        write_json(path / CATALOG_FILENAME, _catalog_dict(catalog))
+        write_json(
+            path / CATALOG_FILENAME,
+            _catalog_dict(catalog),
+            default_mode=0o666,
+        )
     return path / CATALOG_FILENAME
 
 

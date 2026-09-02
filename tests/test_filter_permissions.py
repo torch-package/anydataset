@@ -184,6 +184,33 @@ def test_filter_permissions_reach_spawn_workers(
     _assert_tree_modes(home / "cache", permissions, umask=umask)
 
 
+def test_filter_catalog_default_modes_follow_umask(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home = tmp_path / "home"
+    monkeypatch.setenv("ANYDATASET_HOME", str(home))
+    umask = 0o002
+    previous_umask = os.umask(umask)
+    try:
+        FilterRule("permission-default", _parity_factory).bind(
+            dataset_factory=_RowsFactory((0, 1), "permission-default"),
+        ).produce(device="cpu", write_workers=0)
+    finally:
+        os.umask(previous_umask)
+
+    root = next((home / "cache" / "decisions").iterdir())
+    catalog_paths = (
+        root / ".catalog.lock",
+        root / "catalog.json",
+        *tuple((root / "lineage").iterdir()),
+    )
+    assert stat.S_IMODE(root.stat().st_mode) == 0o775
+    assert stat.S_IMODE((root / "lineage").stat().st_mode) == 0o775
+    for path in catalog_paths:
+        assert stat.S_IMODE(path.stat().st_mode) == 0o664, path
+
+
 def test_filter_resume_rejects_permission_changes(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -256,10 +283,5 @@ def _assert_tree_modes(
         if path.is_symlink():
             continue
         requested = permissions.directory if path.is_dir() else permissions.file
-        decisions = root / "decisions"
-        expected = (
-            requested
-            if path == decisions or decisions in path.parents
-            else requested & ~umask
-        )
+        expected = requested & ~umask
         assert stat.S_IMODE(path.stat().st_mode) == expected, path

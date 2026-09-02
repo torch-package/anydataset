@@ -172,7 +172,6 @@ class CatalogStore:
         return FileLock(
             self.output_dir / _LOCK_FILENAME,
             wait_timeout=30.0,
-            exact_permissions=True,
         )
 
     def _load(self, *, missing_ok: bool) -> SourceCatalog:
@@ -191,8 +190,12 @@ class CatalogStore:
         return catalog
 
     def _publish(self, catalog: SourceCatalog) -> None:
-        with use_permissions(self.permissions, exact=True):
-            write_json(self.output_dir / _FILENAME, _value(catalog))
+        with use_permissions(self.permissions):
+            write_json(
+                self.output_dir / _FILENAME,
+                _value(catalog),
+                default_mode=0o666,
+            )
 
 
 def _branch_is_registered(

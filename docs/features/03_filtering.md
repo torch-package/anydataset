@@ -214,9 +214,9 @@ cache path、metrics path 或基于路径的 generation cleanup。
 `FilterRule.apply(..., permissions=...)` 与 `FilterRule.bind(..., permissions=...)` 接受
 `WritePermissions(file=..., directory=...)`；绑定后的 `DecisionView` 在 `produce()`、多进程
 fragment 写入和 catalog 发布中复用该 requested 值。resume fragment、generation 等普通
-cache 文件仍受进程 `umask`、default ACL 和文件系统语义约束；decision catalog、lineage
-sidecar 和 catalog lock 对显式值执行 exact mode，不会被 `umask` 清除；`None` 使用各操作的默认
-requested mode。文件至少包含 owner `rw`（`0o600`）、目录至少包含 owner `rwx`（`0o700`）
+cache 文件、decision catalog、lineage sidecar 和 catalog lock 都受进程 `umask`、default
+ACL 和文件系统语义约束；`None` 使用各操作的默认 requested mode。文件至少包含 owner
+`rw`（`0o600`）、目录至少包含 owner `rwx`（`0o700`）
 的要求只校验 requested 值。resume metadata 会记录该值，续跑传入不同值时在复用 fragment
 前显式报错，但不记录或校验 `umask`；需要 effective mode 一致时应保持 launcher 的 `umask`
 稳定。它不 chmod 既有路径，只覆盖 anydataset 创建的 decision cache、resume、generation 和

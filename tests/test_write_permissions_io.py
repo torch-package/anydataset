@@ -13,10 +13,10 @@ from anydataset._io.files import atomic_write_bytes
 from anydataset._io.permissions import (
     create_file,
     make_directory,
-    open_file_descriptor,
     use_permissions,
 )
 from anydataset._translation.catalog import CatalogStore
+from anydataset.dataset.cost import CostContext, CostManifest
 from anydataset.permissions import WritePermissions
 from anydataset.store.materialize.segments import SegmentCatalog, write_catalog
 from anydataset.store.manifest.io import read_view_manifest
@@ -48,58 +48,57 @@ class WritePermissionsIOTest(unittest.TestCase):
                 permissions.file & ~umask,
             )
 
-    def test_translation_catalog_explicit_permissions_bypass_umask(self) -> None:
+    def test_translation_catalog_explicit_permissions_follow_umask(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             translation = Path(tmpdir) / "translation"
             permissions = WritePermissions(file=0o640, directory=0o750)
-            previous_umask = os.umask(0o777)
+            umask = 0o027
             try:
+                previous_umask = os.umask(umask)
                 CatalogStore(translation, "toy", permissions).add_source("source")
             finally:
                 os.umask(previous_umask)
 
-            self.assertEqual(_mode(translation), permissions.directory)
-            self.assertEqual(_mode(translation / ".sources.lock"), permissions.file)
-            self.assertEqual(_mode(translation / "sources.json"), permissions.file)
+            self.assertEqual(_mode(translation), permissions.directory & ~umask)
+            self.assertEqual(
+                _mode(translation / ".sources.lock"),
+                permissions.file & ~umask,
+            )
+            self.assertEqual(
+                _mode(translation / "sources.json"),
+                permissions.file & ~umask,
+            )
+
+    def test_cost_manifest_metadata_follows_umask(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir) / "costs"
+            umask = 0o002
+            previous_umask = os.umask(umask)
+            try:
+                manifest = CostManifest(root, CostContext("toy"), rank=0)
+                manifest.put("sample", 1)
+                manifest.close()
+            finally:
+                os.umask(previous_umask)
+
+            self.assertEqual(_mode(root / "metadata.json"), 0o666 & ~umask)
 
     def test_catalog_without_permissions_still_follows_umask(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir) / "materialized"
             translation = Path(tmpdir) / "translation"
-            previous_umask = os.umask(0o077)
+            previous_umask = os.umask(0o002)
             try:
                 write_catalog(root, SegmentCatalog("toy", None, {}))
                 CatalogStore(translation, "toy").add_source("source")
             finally:
                 os.umask(previous_umask)
 
-            self.assertEqual(_mode(root), 0o700)
-            self.assertEqual(_mode(root / "catalog.json"), 0o600)
-            self.assertEqual(_mode(translation), 0o700)
-            self.assertEqual(_mode(translation / ".sources.lock"), 0o600)
-            self.assertEqual(_mode(translation / "sources.json"), 0o600)
-
-    def test_exact_policy_does_not_chmod_existing_paths(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            root = Path(tmpdir)
-            directory = root / "directory"
-            value = root / "value"
-            directory.mkdir(mode=0o755)
-            value.write_text("value", encoding="utf-8")
-            directory.chmod(0o755)
-            value.chmod(0o644)
-            permissions = WritePermissions(file=0o600, directory=0o700)
-            previous_umask = os.umask(0o777)
-            try:
-                with use_permissions(permissions, exact=True):
-                    make_directory(directory, exist_ok=True)
-                    fd = open_file_descriptor(value)
-                    os.close(fd)
-            finally:
-                os.umask(previous_umask)
-
-            self.assertEqual(_mode(directory), 0o755)
-            self.assertEqual(_mode(value), 0o644)
+            self.assertEqual(_mode(root), 0o775)
+            self.assertEqual(_mode(root / "catalog.json"), 0o664)
+            self.assertEqual(_mode(translation), 0o775)
+            self.assertEqual(_mode(translation / ".sources.lock"), 0o664)
+            self.assertEqual(_mode(translation / "sources.json"), 0o664)
 
     def test_creation_modes_are_filtered_by_umask_without_chmod(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:

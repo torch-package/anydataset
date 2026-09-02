@@ -789,10 +789,7 @@ class ViewMaterializer:
         if len(devices) == 1 and self.runtime.uses_local_device:
             set_torch_device(devices[0])
         with use_permissions(self.permissions):
-            with FileLock(
-                producer_lock_path(self.output_dir),
-                exact_permissions=True,
-            ):
+            with FileLock(producer_lock_path(self.output_dir)):
                 return self._produce_locked(
                     dataset_factory=dataset_factory,
                     provider_factory=provider_factory,

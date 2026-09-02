@@ -208,9 +208,10 @@ extraction and its cache locks occur only when a caller selects
 `file_mode="path"`; the store default is in-memory `FileBytes`.
 Both values reach branch worker processes. `None` leaves creation modes to the
 operation's default requested modes and `umask` behavior. An explicit
-`WritePermissions` applies the exact mode to the collection/source catalogs and
-their locks; staging, fragments, segment catalogs, and published stores retain
-ordinary creation semantics under `umask`, default ACLs, and filesystem rules.
+`WritePermissions` supplies the requested mode to the collection/source
+catalogs and their locks; staging, fragments, segment catalogs, and published
+stores retain ordinary creation semantics under `umask`, default ACLs, and
+filesystem rules.
 Existing paths are not chmodded. Reusing a branch's materializer resume state
 requires the same requested `permissions` value that created it. Resume state
 does not track `umask`; keep the launcher `umask` stable when effective modes

@@ -567,9 +567,9 @@ def test_collection_and_branch_propagate_write_permissions(tmp_path: Path) -> No
 
         assert binding.call_args.kwargs["permissions"] is permissions
         assert binding.call_args.kwargs["cache_permissions"] is cache_permissions
-        assert stat.S_IMODE(output.stat().st_mode) == permissions.directory
+        assert stat.S_IMODE(output.stat().st_mode) == permissions.directory & ~umask
         for path in (output / ".sources.lock", output / "sources.json"):
-            assert stat.S_IMODE(path.stat().st_mode) == permissions.file
+            assert stat.S_IMODE(path.stat().st_mode) == permissions.file & ~umask
     finally:
         os.umask(previous_umask)
 

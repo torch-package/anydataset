@@ -17,13 +17,14 @@ def atomic_write_bytes(
     data: bytes,
     *,
     durable: bool = True,
+    default_mode: int = 0o600,
 ) -> None:
     target = Path(path)
     make_directory(target.parent, parents=True, exist_ok=True)
     tmp = target.parent / f".{target.name}.{uuid.uuid4().hex}.tmp"
     created = False
     try:
-        fd = create_file_descriptor(tmp, default_mode=0o600)
+        fd = create_file_descriptor(tmp, default_mode=default_mode)
         created = True
         with os.fdopen(fd, "wb") as file:
             file.write(data)
@@ -39,8 +40,13 @@ def atomic_write_bytes(
         raise
 
 
-def atomic_write_text(path: str | Path, text: str) -> None:
-    atomic_write_bytes(path, text.encode("utf-8"))
+def atomic_write_text(
+    path: str | Path,
+    text: str,
+    *,
+    default_mode: int = 0o600,
+) -> None:
+    atomic_write_bytes(path, text.encode("utf-8"), default_mode=default_mode)
 
 
 def stat_fingerprint(stat: os.stat_result) -> StatFingerprint:

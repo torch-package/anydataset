@@ -187,14 +187,10 @@ class FileLock:
         *,
         wait_timeout: float | None = None,
         poll_interval: float = 0.2,
-        exact_permissions: bool = False,
     ) -> None:
         self.path = path
         self.wait_timeout = optional_positive_float("wait_timeout", wait_timeout)
         self.poll_interval = positive_float("poll_interval", poll_interval)
-        if type(exact_permissions) is not bool:
-            raise TypeError("exact_permissions must be a boolean.")
-        self.exact_permissions = exact_permissions
         self.file: TextIO | None = None
 
     def __enter__(self) -> FileLock:
@@ -219,10 +215,7 @@ class FileLock:
         if not lock.acquire(blocking=False):
             raise FileLockError(f"File lock is already held: {self.path}")
         try:
-            with use_permissions(
-                active_permissions(),
-                exact=self.exact_permissions,
-            ):
+            with use_permissions(active_permissions()):
                 make_directory(self.path.parent, parents=True, exist_ok=True)
                 fd = open_file_descriptor(self.path)
             self.file = os.fdopen(fd, "a+", encoding="utf-8")

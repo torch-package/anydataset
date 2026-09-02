@@ -39,6 +39,9 @@ missing rows independently.
 The JSONL shards and `claims.jsonl` are append-only recovery logs.
 `costs.index.sqlite3` is a persistent random-access index over those logs. It
 stores costs, active claims, and durable byte cursors with file fingerprints.
+The manifest metadata, index, logs, and coordination locks use their requested
+creation modes and remain subject to the process `umask`; atomic replacement
+does not change this policy.
 Reopening a stable manifest uses that index for point lookups and does not
 parse either historical log. An older manifest directory without the SQLite
 sidecar must be opened with `allow_scan=True` in an explicit migration or
