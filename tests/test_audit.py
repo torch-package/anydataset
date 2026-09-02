@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import multiprocessing
 import os
+import stat
 from pathlib import Path
 from threading import Event, Thread
 from types import SimpleNamespace
@@ -79,6 +80,28 @@ def test_jsonl_sink_schema_and_unique_step_pruning(tmp_path: Path, monkeypatch) 
     assert all(record["run_id"] == "audit-test" for record in records)
     assert all(record["rank"] == 2 and record["world_size"] == 4 for record in records)
     assert len(_read_records(path)) == len(records)
+
+
+@pytest.mark.parametrize(
+    ("umask", "expected_mode"),
+    ((0o002, 0o664), (0o027, 0o640)),
+)
+def test_jsonl_sink_file_mode_respects_umask(
+    tmp_path: Path,
+    umask: int,
+    expected_mode: int,
+) -> None:
+    audit_dir = tmp_path / "audit"
+    previous_umask = os.umask(umask)
+    try:
+        sink = JsonlAuditSink(audit_dir, flush_interval=0)
+        sink.emit("permission_probe")
+        sink.close()
+    finally:
+        os.umask(previous_umask)
+
+    path = audit_dir / "rank-0-worker-main.jsonl"
+    assert stat.S_IMODE(path.stat().st_mode) == expected_mode
 
 
 def test_jsonl_sink_memory_buffer_is_bounded(tmp_path: Path) -> None:
@@ -175,10 +198,18 @@ def test_loader_reporter_runs_once_and_cannot_break_fetch_span(tmp_path: Path) -
     assert list(loader) == [[1]]
     sink.close()
     records = _records(tmp_path / "rank-0-worker-main.jsonl")
-    collate_start = next(record for record in records if record["event"] == "collate_start")
-    collate_done = next(record for record in records if record["event"] == "collate_done")
-    fetch_start = next(record for record in records if record["event"] == "batch_fetch_start")
-    fetch_done = next(record for record in records if record["event"] == "batch_fetch_done")
+    collate_start = next(
+        record for record in records if record["event"] == "collate_start"
+    )
+    collate_done = next(
+        record for record in records if record["event"] == "collate_done"
+    )
+    fetch_start = next(
+        record for record in records if record["event"] == "batch_fetch_start"
+    )
+    fetch_done = next(
+        record for record in records if record["event"] == "batch_fetch_done"
+    )
     assert collate_done["operation_id"] == collate_start["operation_id"]
     assert collate_done["dataloader"] == "reported-loader"
     assert collate_done["input_count"] == 1
@@ -325,7 +356,9 @@ def test_audited_loader_records_fetch_dataset_and_collate(tmp_path: Path) -> Non
     assert "dataset_read_done" in events
     assert "collate_start" in events
     assert "collate_done" in events
-    collate_start = next(record for record in records if record["event"] == "collate_start")
+    collate_start = next(
+        record for record in records if record["event"] == "collate_start"
+    )
     assert collate_start["execution_scope"] == "foreground"
     assert collate_start["blocks_train_loop"] is True
     starts = {
@@ -361,7 +394,9 @@ def test_audited_loader_records_default_collate(tmp_path: Path) -> None:
     assert batches[0].tolist() == [1, 2]
     sink.close()
     records = _records(tmp_path / "rank-0-worker-main.jsonl")
-    assert [record["event"] for record in records if "collate" in str(record["event"])] == [
+    assert [
+        record["event"] for record in records if "collate" in str(record["event"])
+    ] == [
         "collate_start",
         "collate_done",
     ]
@@ -425,7 +460,9 @@ def test_explicit_sink_captures_cold_prepare_during_identity_resolution(
 
     records = _records(tmp_path / "rank-0-worker-main.jsonl")
     prepare = [
-        record for record in records if record["event"] in {"prepare_start", "prepare_done"}
+        record
+        for record in records
+        if record["event"] in {"prepare_start", "prepare_done"}
     ]
     assert [record["event"] for record in prepare] == [
         "prepare_start",

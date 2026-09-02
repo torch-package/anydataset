@@ -17,7 +17,6 @@ import multiprocessing
 import os
 import socket
 import sys
-import tempfile
 import threading
 import time
 from collections import deque
@@ -232,23 +231,36 @@ class JsonlAuditSink(AuditSink):
                     )
                     temporary: str | None = None
                     try:
-                        with tempfile.NamedTemporaryFile(
-                            mode="wb",
-                            dir=self.directory,
-                            prefix=f".{path.name}.",
-                            suffix=".tmp",
-                            delete=False,
-                        ) as stream:
-                            temporary = stream.name
-                            for record in records:
-                                payload = (
-                                    json.dumps(
-                                        record, sort_keys=True, separators=(",", ":")
-                                    )
-                                    + "\n"
-                                ).encode("utf-8")
-                                stream.write(payload)
-                            stream.flush()
+                        for _ in range(10):
+                            candidate = self.directory / (
+                                f".{path.name}.{uuid4().hex}.tmp"
+                            )
+                            try:
+                                descriptor = os.open(
+                                    candidate,
+                                    os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                                    0o666,
+                                )
+                            except FileExistsError:
+                                continue
+                            temporary = str(candidate)
+                            with os.fdopen(descriptor, "wb") as stream:
+                                for record in records:
+                                    payload = (
+                                        json.dumps(
+                                            record,
+                                            sort_keys=True,
+                                            separators=(",", ":"),
+                                        )
+                                        + "\n"
+                                    ).encode("utf-8")
+                                    stream.write(payload)
+                                stream.flush()
+                            break
+                        else:
+                            raise FileExistsError(
+                                "could not allocate a unique audit temporary file"
+                            )
                         os.replace(temporary, path)
                         temporary = None
                     finally:
@@ -449,11 +461,7 @@ def audit_collective(
     # override it to distinguish two uses of the same helper, while the
     # default remains stable across ranks and processes.
     source_value = fields.pop("source", None)
-    source = (
-        str(source_value)
-        if source_value is not None
-        else _collective_caller()
-    )
+    source = str(source_value) if source_value is not None else _collective_caller()
     run_id_value = fields.get("run_id")
     run_id = (
         str(run_id_value)
@@ -724,7 +732,9 @@ class AuditedMapDataset(Dataset[Any]):
                 global_indexes=global_indexes,
                 sample_ids=sample_ids,
                 operation_id=operation_id,
-                execution_scope="worker" if get_worker_info() is not None else "foreground",
+                execution_scope="worker"
+                if get_worker_info() is not None
+                else "foreground",
                 blocks_train_loop=get_worker_info() is None,
                 latency_ms=(time.perf_counter_ns() - started) / 1_000_000.0,
                 error_type=type(error).__name__,
@@ -809,9 +819,7 @@ class AuditedCollate:
         try:
             with _use_audit_sink(self.sink):
                 fields = (
-                    {}
-                    if self.batch_report is None
-                    else dict(self.batch_report(batch))
+                    {} if self.batch_report is None else dict(self.batch_report(batch))
                 )
             done_fields = _reported_fields(
                 fields,
@@ -942,9 +950,7 @@ class _TimedIterator:
         try:
             with _use_audit_sink(self.sink):
                 fields = (
-                    {}
-                    if self.batch_report is None
-                    else dict(self.batch_report(batch))
+                    {} if self.batch_report is None else dict(self.batch_report(batch))
                 )
             done_fields = _reported_fields(
                 fields,
@@ -1008,10 +1014,7 @@ class AuditedDataLoader(DataLoader[Any]):
                     name=effective_name or "dataloader",
                     sink=audit_sink,
                 )
-        if (
-            auditing
-            and kwargs.get("num_workers", 0) > 0
-        ):
+        if auditing and kwargs.get("num_workers", 0) > 0:
             worker_init = kwargs.get("worker_init_fn")
             if worker_init is None:
                 kwargs["worker_init_fn"] = (
