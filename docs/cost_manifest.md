@@ -82,6 +82,14 @@ published, and concurrently published costs are returned as integers.
 Cost-function, validation, and non-contention I/O failures propagate after the
 producer releases any claim it owns.
 
+Within one process, claim and publication transitions for the same manifest
+path are serialized through a short-lived durable-write gate. This gate does
+not cover `cost_fn`: independent samples may still calculate concurrently. If
+publication meets bounded file/SQLite contention, a blocking producer retries
+the same claim and computed value instead of releasing the claim and running
+the expensive cost function a second time. The gate is process-local; the
+manifest file locks and SQLite transaction remain the cross-process protocol.
+
 `cost_for(index, row)` never claims a miss and never invokes `cost_fn`. It polls
 the persistent point index without holding a manifest lock between probes, and
 `wait_timeout` bounds the complete consumer wait. Successful waits and timeout

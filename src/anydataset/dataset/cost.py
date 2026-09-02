@@ -42,6 +42,14 @@ _DEFAULT_PREFETCH_WINDOW = 256
 _DEFAULT_WAIT_TIMEOUT = 300.0
 _PRODUCER_QUEUE_POLL_SECONDS = 0.1
 
+# Cost calculation is intentionally allowed to run concurrently, but claim
+# and publication are short SQLite/file-backed write transactions.  A single
+# process-local gate per manifest prevents a ThreadPool warm from stampeding
+# those transactions (separate processes still coordinate through the file
+# locks below).
+_DURABLE_WRITE_LOCKS: dict[str, threading.Lock] = {}
+_DURABLE_WRITE_LOCKS_GUARD = threading.Lock()
+
 
 @dataclass(frozen=True)
 class CostContext:
@@ -1872,6 +1880,7 @@ class ManifestCostSource:
         row: Any,
         *,
         blocking: bool,
+        deadline: float | None = None,
     ) -> int | None:
         """Compute and publish one miss without waiting for another owner."""
 
@@ -1886,14 +1895,19 @@ class ManifestCostSource:
         )
         if cached is not None:
             return cached
-        claim = _manifest_call(
-            lambda: _call_manifest_method(
-                self.manifest._try_claim,
-                sample_id,
-                lease_seconds=self.claim_timeout,
-                blocking=blocking,
+        with _durable_write_gate(
+            self.manifest,
+            blocking=blocking,
+            deadline=deadline,
+        ):
+            claim = _manifest_call(
+                lambda: _call_manifest_method(
+                    self.manifest._try_claim,
+                    sample_id,
+                    lease_seconds=self.claim_timeout,
+                    blocking=blocking,
+                )
             )
-        )
         if claim is None:
             # A concurrent publisher may have completed between the first
             # lookup and the claim transition. Re-read once so that race is
@@ -1907,13 +1921,11 @@ class ManifestCostSource:
             )
         try:
             cost = _positive_int(self.cost_fn(row), "cost")
-            published = _manifest_call(
-                lambda: _call_manifest_method(
-                    self.manifest._publish_claim,
-                    claim,
-                    cost,
-                    blocking=blocking,
-                )
+            published = self._publish_claim_with_retry(
+                claim,
+                cost,
+                blocking=blocking,
+                deadline=deadline,
             )
             return published
         except _CostManifestBusy:
@@ -1935,6 +1947,46 @@ class ManifestCostSource:
                 blocking=blocking,
             )
             raise
+
+    def _publish_claim_with_retry(
+        self,
+        claim: _CostClaim,
+        cost: int,
+        *,
+        blocking: bool,
+        deadline: float | None,
+    ) -> int | None:
+        """Publish one computed value without abandoning its ownership claim.
+
+        Durable publication is deliberately serialized by
+        :func:`_durable_write_gate`, while the expensive cost calculation stays
+        outside that gate.  A blocking producer keeps retrying the same claim
+        when SQLite or a file lock is busy, so contention cannot force a
+        second expensive computation (or leave an unreleased claim behind).
+        """
+
+        while True:
+            try:
+                with _durable_write_gate(
+                    self.manifest,
+                    blocking=blocking,
+                    deadline=deadline,
+                ):
+                    return _manifest_call(
+                        lambda: _call_manifest_method(
+                            self.manifest._publish_claim,
+                            claim,
+                            cost,
+                            blocking=blocking,
+                        )
+                    )
+            except _CostManifestBusy:
+                if not blocking or deadline is None:
+                    raise
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    raise
+                time.sleep(min(self.poll_interval, remaining))
 
     def try_compute_if_missing(self, index: int, row: Any) -> int | None:
         """Try one indexed miss without waiting for an active owner.
@@ -2053,7 +2105,12 @@ class ManifestCostSource:
         waited = False
         while True:
             try:
-                published = self._try_compute(sample_id, row, blocking=True)
+                published = self._try_compute(
+                    sample_id,
+                    row,
+                    blocking=True,
+                    deadline=deadline,
+                )
             except _CostManifestBusy:
                 published = None
                 waited = True
@@ -2247,6 +2304,36 @@ def _write_cost_diagnostic(
         return
 
 
+@contextmanager
+def _durable_write_gate(
+    manifest: CostManifest,
+    *,
+    blocking: bool,
+    deadline: float | None = None,
+) -> Iterator[None]:
+    """Serialize short durable writes for one manifest in this process."""
+
+    if type(blocking) is not bool:
+        raise TypeError("blocking must be a boolean.")
+    key = str(manifest.path.expanduser().resolve())
+    with _DURABLE_WRITE_LOCKS_GUARD:
+        gate = _DURABLE_WRITE_LOCKS.setdefault(key, threading.Lock())
+    if not blocking:
+        acquired = gate.acquire(blocking=False)
+    elif deadline is None:
+        gate.acquire()
+        acquired = True
+    else:
+        remaining = deadline - time.monotonic()
+        acquired = remaining > 0.0 and gate.acquire(timeout=remaining)
+    if not acquired:
+        raise _CostManifestBusy("cost manifest durable write gate is busy")
+    try:
+        yield
+    finally:
+        gate.release()
+
+
 def _manifest_call(operation: Callable[[], Any]) -> Any:
     """Convert bounded lock contention into a source-local busy signal."""
 
@@ -2289,11 +2376,12 @@ def _release_claim_best_effort(
     """Release a claim without masking the operation that owns cleanup."""
 
     try:
-        _call_manifest_method(
-            manifest._release_claim,
-            claim,
-            blocking=blocking,
-        )
+        with _durable_write_gate(manifest, blocking=blocking):
+            _call_manifest_method(
+                manifest._release_claim,
+                claim,
+                blocking=blocking,
+            )
     except BaseException:
         # This helper is called from an exception handler around the cost
         # function or publication.  Releasing a claim may need to replay a

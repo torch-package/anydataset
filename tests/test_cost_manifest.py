@@ -78,6 +78,50 @@ def _open_manifest_worker(
         output.put(("error", rank, type(error).__name__, str(error)))
 
 
+def _multi_rank_cost_worker(
+    path: str,
+    rank: int,
+    counts: Any,
+    start: Any,
+    output: Any,
+) -> None:
+    """Exercise rank-local shards and shared claims in one DDP-like process."""
+
+    os.environ["RANK"] = str(rank)
+    os.environ["WORLD_SIZE"] = "2"
+    try:
+        with CostManifest(
+            path,
+            CostContext("v1"),
+            lock_wait_timeout=5.0,
+        ) as manifest:
+            source = ManifestCostSource(
+                manifest,
+                lambda index: _count_and_cost(index, counts),
+                lambda index: f"sample-{index}",
+                claim_timeout=5.0,
+                wait_timeout=15.0,
+                poll_interval=0.01,
+            )
+            start.wait(timeout=20.0)
+            indexes = [0, 1, 2, 3, 4, 5] if rank == 0 else [0, 1, 2, 3, 6, 7]
+            try:
+                with ThreadPoolExecutor(max_workers=len(indexes)) as executor:
+                    values = list(executor.map(source.compute_if_missing, indexes, indexes))
+            finally:
+                source.close()
+            output.put(("ok", rank, manifest.rank, indexes, values))
+    except BaseException as error:
+        output.put(("error", rank, type(error).__name__, str(error)))
+
+
+def _count_and_cost(index: int, counts: Any) -> int:
+    with counts.get_lock():
+        counts[index] += 1
+    time.sleep(0.02)
+    return index * 10 + 1
+
+
 def test_manifest_round_trip_and_rank_refresh(tmp_path: Path) -> None:
     context = CostContext(
         signature="speech-v1",
@@ -810,6 +854,119 @@ def test_manifest_cost_source_producer_computes_once_and_consumer_uses_index(
     assert calls == [5, 7]
 
 
+def test_manifest_cost_source_parallel_compute_serializes_durable_writes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
+    source = ManifestCostSource(
+        manifest,
+        lambda row: row,
+        lambda index: f"sample-{index}",
+        wait_timeout=5.0,
+        poll_interval=0.001,
+    )
+    write_lock = threading.Lock()
+    cost_lock = threading.Lock()
+    writes_active = 0
+    max_writes_active = 0
+    costs_active = 0
+    max_costs_active = 0
+    all_costs_started = threading.Barrier(4)
+    original_claim = manifest._try_claim
+    original_publish = manifest._publish_claim
+
+    def observe_write(
+        operation: Any,
+        *args: Any,
+        **kwargs: Any,
+    ) -> Any:
+        nonlocal writes_active, max_writes_active
+        with write_lock:
+            writes_active += 1
+            max_writes_active = max(max_writes_active, writes_active)
+        try:
+            # Make overlapping callers visible if they are not serialized by
+            # the process-local durable write gate.
+            time.sleep(0.005)
+            return operation(*args, **kwargs)
+        finally:
+            with write_lock:
+                writes_active -= 1
+
+    def observed_claim(*args: Any, **kwargs: Any) -> Any:
+        return observe_write(original_claim, *args, **kwargs)
+
+    def observed_publish(*args: Any, **kwargs: Any) -> Any:
+        return observe_write(original_publish, *args, **kwargs)
+
+    monkeypatch.setattr(manifest, "_try_claim", observed_claim)
+    monkeypatch.setattr(manifest, "_publish_claim", observed_publish)
+
+    def cost(row: int) -> int:
+        nonlocal costs_active, max_costs_active
+        with cost_lock:
+            costs_active += 1
+            max_costs_active = max(max_costs_active, costs_active)
+        try:
+            all_costs_started.wait(timeout=5.0)
+            return row + 1
+        finally:
+            with cost_lock:
+                costs_active -= 1
+
+    source.cost_fn = cost
+    try:
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            results = list(
+                executor.map(
+                    lambda index: source.compute_if_missing(index, index),
+                    range(4),
+                )
+            )
+    finally:
+        source.close()
+
+    assert results == [1, 2, 3, 4]
+    assert max_writes_active == 1
+    assert max_costs_active >= 2
+    assert len(manifest) == 4
+
+
+def test_manifest_cost_source_retries_publish_without_recomputing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
+    calls: list[int] = []
+    source = ManifestCostSource(
+        manifest,
+        lambda row: calls.append(row) or row,
+        lambda _index: "sample",
+        wait_timeout=1.0,
+        poll_interval=0.001,
+    )
+    original_publish = manifest._publish_claim
+    attempts = 0
+
+    def fail_once(*args: Any, **kwargs: Any) -> Any:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise cost_module._CostManifestBusy("simulated publication contention")
+        return original_publish(*args, **kwargs)
+
+    monkeypatch.setattr(manifest, "_publish_claim", fail_once)
+    try:
+        assert source.compute_if_missing(0, 23) == 23
+    finally:
+        source.close()
+
+    assert attempts == 2
+    assert calls == [23]
+    assert manifest.lookup("sample") == 23
+
+
 def test_manifest_cost_source_try_skips_busy_sample_and_computes_next(
     tmp_path: Path,
 ) -> None:
@@ -1194,6 +1351,52 @@ def test_manifest_cost_source_single_flight_across_processes(tmp_path: Path) -> 
     assert waiter.exitcode == 0
     results = [output.get(timeout=5.0), output.get(timeout=5.0)]
     assert results.count(("ok", 23)) == 2
+
+
+def test_manifest_cost_source_multi_rank_warm_with_multiple_claims(
+    tmp_path: Path,
+) -> None:
+    """Simulate two torchrun ranks warming shared and rank-local samples."""
+
+    context = get_context("spawn")
+    counts = context.Array("i", [0] * 8)
+    start = context.Barrier(2)
+    output = context.Queue()
+    path = str(tmp_path / "costs")
+    processes = [
+        context.Process(
+            target=_multi_rank_cost_worker,
+            args=(path, rank, counts, start, output),
+        )
+        for rank in range(2)
+    ]
+    for process in processes:
+        process.start()
+    try:
+        results = [output.get(timeout=20.0) for _ in processes]
+        for process in processes:
+            process.join(timeout=20.0)
+            assert not process.is_alive()
+            assert process.exitcode == 0
+    finally:
+        for process in processes:
+            if process.is_alive():
+                process.terminate()
+            process.join(timeout=5.0)
+        output.close()
+        output.join_thread()
+
+    assert all(result[0] == "ok" for result in results), results
+    assert sorted(result[1] for result in results) == [0, 1]
+    assert sorted(result[2] for result in results) == [0, 1]
+    by_rank = {result[1]: result for result in results}
+    assert by_rank[0][4] == [index * 10 + 1 for index in [0, 1, 2, 3, 4, 5]]
+    assert by_rank[1][4] == [index * 10 + 1 for index in [0, 1, 2, 3, 6, 7]]
+    assert list(counts) == [1] * 8
+    with CostManifest(path, CostContext("v1"), rank=0) as reader:
+        assert [reader.lookup(f"sample-{index}") for index in range(8)] == [
+            index * 10 + 1 for index in range(8)
+        ]
 
 
 def test_manifest_claim_takeover_rejects_stale_owner(tmp_path: Path) -> None:
