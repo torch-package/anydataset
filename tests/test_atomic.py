@@ -87,6 +87,21 @@ class AtomicDirectoryTest(unittest.TestCase):
             self.assertEqual(tuple(target.iterdir()), ())
             self.assertEqual({path.name for path in root.iterdir()}, {"target"})
 
+    def test_replace_dir_cleans_temporary_directory_when_interrupted(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            target = root / "target"
+
+            def write(path: Path) -> None:
+                (path / "value.txt").write_text("partial", encoding="utf-8")
+                raise KeyboardInterrupt
+
+            with self.assertRaises(KeyboardInterrupt):
+                replace_dir(target, write)
+
+            self.assertFalse(target.exists())
+            self.assertEqual(tuple(root.iterdir()), ())
+
 
 if __name__ == "__main__":
     unittest.main()

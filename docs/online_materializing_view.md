@@ -42,6 +42,46 @@ The catalog plus its immutable segment stores is the canonical dataset format.
 No compact or merge step is required after full coverage; readers keep routing
 the fixed prefix across its segments.
 
+For workloads that perform high-volume random access, keep the segment count
+bounded. Explicitly configuring `fragment_samples < 1000` emits a
+`RuntimeWarning`; opening a catalog with more than 1000 committed segments also
+emits a warning because the segment-store LRU may churn. The warning is a
+performance signal, not a correctness failure.
+
+The repository provides an explicit pack operation:
+
+```bash
+python scripts/pack_materialization.py segments OLD_ROOT NEW_ROOT --group-size 8
+python scripts/pack_materialization.py fragments OLD_FRAGMENTS NEW_FRAGMENTS --group-size 8
+# One-shot task with explicit source cleanup:
+python scripts/pack_materialization.py segments OLD_ROOT NEW_ROOT --group-size 8 --cleanup-source
+```
+
+`--group-size K` merges at most K consecutive entries and writes a new immutable
+root. Segment packing takes the existing producer lock for its entire source
+snapshot, so it works for both sealed and growing catalogs; the new catalog
+inherits the source `sealed` state. Fragment packing preserves the resume
+metadata and sparse sample indexes, but requires a quiescent staging directory
+because a fragments path alone cannot identify the producer lock that owns it.
+Neither command modifies source catalog entries, segments, fragments, or
+payloads by default; locking a legacy/manual catalog may create its missing
+coordination file. For a one-shot task, `--cleanup-source` (or
+`cleanup_source=True`) deletes the source only after the new root is atomically
+published. Source cleanup is intentionally explicit and requires a quiescent
+source, especially for fragment staging. A cleanup error fails the task while
+leaving both roots in place so the cleanup can be retried. Readers can continue
+using the old segment root while packing runs; do not enable source cleanup
+until those readers and producer leases are gone.
+
+Packing always writes to a separate root. A live workflow can pack a snapshot,
+switch new epochs to that root, and reclaim the old root only after its readers
+and producer leases are gone. The returned root is a fork, not an automatic
+producer handoff: resuming both old and new roots intentionally creates two
+diverging catalogs. On the first producer resume of a packed segment root, its
+packed prefix is checked against physical manifest row counts before appending;
+packed staging fragments receive the same length check when materialization
+resume selects new work.
+
 Segmentation is a dataset property, not a filter feature. Other
 one-to-one operations may consume the same fixed segment sequence, while a
 non-empty plain map-style dataset is adapted as one logical segment. An empty

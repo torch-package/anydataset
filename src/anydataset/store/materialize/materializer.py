@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import sys
 import time
+import warnings
 from array import array
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -178,6 +179,7 @@ _COMMIT_PROGRESS_STAGES = (
     "publish-payloads",
 )
 DEFAULT_FRAGMENT_SAMPLES = 1024
+MIN_FRAGMENT_SAMPLES_WARNING = 1000
 
 
 def _default_materialization_cost_batching() -> CostBatching:
@@ -348,12 +350,25 @@ class ViewMaterializer:
                 "payload_integrity_level must be 'fast', 'normal', or 'full', "
                 f"got {self.payload_integrity_level!r}."
             )
+        explicit_fragment_samples = self.fragment_samples is not None
         if self.fragment_samples is None:
             self.fragment_samples = max(self.batch_size, DEFAULT_FRAGMENT_SAMPLES)
         else:
             self.fragment_samples = positive_int(
                 "fragment_samples",
                 self.fragment_samples,
+            )
+        if (
+            explicit_fragment_samples
+            and self.fragment_samples < MIN_FRAGMENT_SAMPLES_WARNING
+        ):
+            warnings.warn(
+                "fragment_samples is below 1000; the resulting materialization "
+                "may create many segments and degrade downstream random access. "
+                "Increase fragment_samples or pack the output while its producer "
+                "lock is free.",
+                RuntimeWarning,
+                stacklevel=2,
             )
         self.num_workers = non_negative_int("num_workers", self.num_workers)
         self.prefetch_factor = optional_positive_int(
@@ -874,6 +889,7 @@ class ViewMaterializer:
                 dataset_id=self._dataset_id,
                 split=self.split,
                 expected=expected,
+                validate_lengths=True,
             )
             completed = _include_catalog_prefix(
                 completed,
@@ -1190,6 +1206,7 @@ class ViewMaterializer:
                 dataset_id=self._dataset_id,
                 split=self.split,
                 expected=expected,
+                validate_lengths=True,
             )
             if not completed:
                 raise ValueError("No completed materialization samples to preview.")
@@ -1287,6 +1304,7 @@ class ViewMaterializer:
             dataset_id=self._dataset_id,
             split=self.split,
             expected=expected,
+            validate_lengths=True,
         )
         resumed = len(completed)
         missing = self._work_indexes(
@@ -1404,6 +1422,7 @@ class ViewMaterializer:
             dataset_id=self._dataset_id,
             split=self.split,
             expected=expected,
+            validate_lengths=True,
         )
         resumed = len(completed)
         missing = self._work_indexes(

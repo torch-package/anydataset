@@ -30,7 +30,7 @@ def replace_dir(target: str | Path, write: Callable[[Path], ValueT]) -> Path:
         os.replace(tmp, target)
         fsync_directory(target.parent)
         return target
-    except Exception:
+    except BaseException:
         cleanup_dir(tmp)
         raise
 

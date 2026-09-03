@@ -596,6 +596,46 @@ class StorePayloadIndexMaintenanceTest(unittest.TestCase):
             cache_permissions=cleanup_permissions,
         )
 
+        pack_permissions = WritePermissions(file=0o640, directory=0o750)
+        pack_cache_permissions = WritePermissions(file=0o600, directory=0o700)
+        with (
+            mock.patch(
+                "anydataset.store.maintenance.pack_materialization_segments",
+                return_value=Path("packed"),
+            ) as pack,
+            redirect_stdout(io.StringIO()),
+        ):
+            status = maintenance_main(
+                [
+                    "pack-materialization",
+                    "segments",
+                    "source",
+                    "output",
+                    "--group-size",
+                    "4",
+                    "--cleanup-source",
+                    "--file-mode",
+                    "640",
+                    "--directory-mode",
+                    "750",
+                    "--cache-file-mode",
+                    "600",
+                    "--cache-directory-mode",
+                    "700",
+                ]
+            )
+        self.assertEqual(status, 0)
+        pack.assert_called_once_with(
+            "source",
+            "output",
+            group_size=4,
+            max_shard_samples=None,
+            max_shard_bytes=None,
+            permissions=pack_permissions,
+            cache_permissions=pack_cache_permissions,
+            cleanup_source=True,
+        )
+
     def test_maintenance_commands_require_valid_permission_pairs(self):
         cases = (
             (

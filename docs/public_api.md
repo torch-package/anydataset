@@ -51,6 +51,15 @@ Use these paths for application code:
   explicit store migration; payload integrity checks; and retained-file leasing
   and cleanup. A selected input may return a `SelectionView` projected onto the
   committed prefix rather than the bare concatenated segment dataset.
+- `pack_materialization_segments()` and `pack_materializer_fragments()` create a
+  new packed root from materialization segments or private resume fragments.
+  Segment packing holds the source producer lock and preserves the catalog's
+  `sealed` state. Fragment packing requires quiescent staging; both operations
+  leave source data immutable and return an independent snapshot/fork by
+  default. Pass `cleanup_source=True` for a one-shot task that removes the
+  quiescent source only after atomic publication; cleanup failures are raised
+  with both roots retained for retry. The CLI exposes the same contract through
+  `--cleanup-source`.
 - `anydataset.runtime`: process/device runtime configuration, the
   `resolve_devices(...)` boundary for freezing `"auto"` to concrete visible
   device names before process or location-specific routing, and

@@ -7,6 +7,10 @@ from ..permissions import WritePermissions
 from .indexes import rebuild_store_payload_indexes
 from .payload.files import cleanup_store_files
 from .migration import migrate_store
+from .materialize.pack import (
+    pack_materialization_segments,
+    pack_materializer_fragments,
+)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -34,6 +38,37 @@ def main(argv: Sequence[str] | None = None) -> int:
     _add_permissions(reindex)
     _add_cache_permissions(reindex)
 
+    pack = commands.add_parser(
+        "pack-materialization",
+        help="merge materialization fragments or segments into a new root",
+        description=(
+            "Merge into a new root. Segment packing acquires the source producer "
+            "lock; fragment packing requires quiescent staging."
+        ),
+    )
+    pack.add_argument("kind", choices=("fragments", "segments"))
+    pack.add_argument("source")
+    pack.add_argument("output")
+    pack.add_argument(
+        "--cleanup-source",
+        action="store_true",
+        help=(
+            "remove the source after the packed root is atomically published; "
+            "cleanup failures are reported"
+        ),
+    )
+    pack.add_argument(
+        "-k",
+        "--group-size",
+        type=_positive_int,
+        default=8,
+        help="maximum consecutive source entries merged into one output (default: 8)",
+    )
+    pack.add_argument("--max-shard-samples", type=_positive_int, default=None)
+    pack.add_argument("--max-shard-bytes", type=_positive_int, default=None)
+    _add_permissions(pack)
+    _add_cache_permissions(pack)
+
     args = parser.parse_args(argv)
     if args.command == "migrate":
         permissions = _permissions(parser, args)
@@ -56,6 +91,33 @@ def main(argv: Sequence[str] | None = None) -> int:
             cache_permissions=cache_permissions,
         )
         print(len(indexes))
+        return 0
+    if args.command == "pack-materialization":
+        permissions = _permissions(parser, args)
+        cache_permissions = _cache_permissions(parser, args)
+        if args.kind == "fragments":
+            output = pack_materializer_fragments(
+                args.source,
+                args.output,
+                group_size=args.group_size,
+                max_shard_samples=args.max_shard_samples,
+                max_shard_bytes=args.max_shard_bytes,
+                permissions=permissions,
+                cache_permissions=cache_permissions,
+                cleanup_source=args.cleanup_source,
+            )
+        else:
+            output = pack_materialization_segments(
+                args.source,
+                args.output,
+                group_size=args.group_size,
+                max_shard_samples=args.max_shard_samples,
+                max_shard_bytes=args.max_shard_bytes,
+                permissions=permissions,
+                cache_permissions=cache_permissions,
+                cleanup_source=args.cleanup_source,
+            )
+        print(output)
         return 0
     cache_permissions = _cache_permissions(parser, args)
     removed = cleanup_store_files(
@@ -158,6 +220,16 @@ def _octal_mode(
             f"{name} must include owner permissions {required:#o}"
         )
     return mode
+
+
+def _positive_int(value: str) -> int:
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("value must be a positive integer") from exc
+    if parsed <= 0:
+        raise argparse.ArgumentTypeError("value must be a positive integer")
+    return parsed
 
 
 if __name__ == "__main__":

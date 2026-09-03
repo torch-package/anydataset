@@ -1,0 +1,602 @@
+from __future__ import annotations
+
+import json
+import os
+import stat
+from pathlib import Path
+
+import pytest
+
+from anydataset.store.materialize import segments as segment_module
+from anydataset.store.materialize import pack as pack_module
+from anydataset._io.atomic import replace_dir
+from anydataset._io.locking import FileLock, FileLockError
+from anydataset._io.permissions import touch
+from anydataset._runtime.resume import index_batch_id
+from anydataset.store.jsonio import read_json, write_json
+from anydataset.store.materialize.materializer import ViewMaterializer
+from anydataset.store.materialize.pack import (
+    pack_materialization_segments,
+    pack_materializer_fragments,
+)
+from anydataset.store.materialize.segments import (
+    SegmentCatalog,
+    SegmentEntry,
+    SegmentPublisher,
+    PACKED_PREFIX_VALIDATION_FILENAME,
+    write_catalog,
+    producer_lock_path,
+)
+from anydataset.store.part.commit import compact_completed_fragment_indexes
+from anydataset.store.part.writer import DatasetFragmentWriter, write_sample_records
+from anydataset.store.reader import read_store_dataset
+from anydataset.permissions import WritePermissions
+from anydataset.types import Modality, Role, TextItem, TextReq, TextView
+
+
+_TEXT_SCHEMA = {
+    (Role.DEFAULT, Modality.TEXT): TextReq(
+        views=frozenset({TextView.TEXT}),
+        meta=frozenset(),
+    )
+}
+
+
+def _sample(value: str):
+    return {
+        (Role.DEFAULT, Modality.TEXT): TextItem(
+            views={TextView.TEXT: value},
+        )
+    }
+
+
+def _write_store(path: Path, sample_id: str, value: str) -> None:
+    def write(root: Path) -> Path:
+        count, views = write_sample_records(
+            root,
+            [(0, sample_id, _sample(value))],
+            dataset_id="pack-test",
+            split="train",
+            views=None,
+            max_shard_samples=100_000,
+            max_shard_bytes=None,
+            provenance={},
+        )
+        assert count == 1
+        del views
+        touch(root / ".ready")
+        return root
+
+    replace_dir(path, write)
+
+
+def test_pack_materialization_segments_merges_consecutive_segments(tmp_path: Path):
+    source = tmp_path / "source"
+    segments = source / "segments"
+    segments.mkdir(parents=True)
+    entries = []
+    for index in range(4):
+        temporary = tmp_path / f"segment-{index}"
+        _write_store(temporary, f"sample-{index}", f"value-{index}")
+        relative = f"segments/{index:08d}-{index:012d}-{index + 1:012d}"
+        temporary.rename(source / relative)
+        entries.append(SegmentEntry(index, index, 1, relative))
+    write_catalog(
+        source,
+        SegmentCatalog("pack-test", "train", {}, tuple(entries), sealed=True),
+    )
+
+    packed = pack_materialization_segments(source, tmp_path / "packed", group_size=2)
+    with read_store_dataset(
+        packed / "segments/00000000-000000000000-000000000002"
+    ) as first:
+        assert len(first) == 2
+        assert first.sample_ids([0, 1]) == ("sample-0", "sample-1")
+    with read_store_dataset(
+        packed / "segments/00000001-000000000002-000000000004"
+    ) as second:
+        assert second.sample_ids([0, 1]) == ("sample-2", "sample-3")
+
+    catalog = json.loads((packed / "catalog.json").read_text())
+    assert len(catalog["entries"]) == 2
+    assert catalog["sealed"] is True
+    assert source.is_dir()
+
+
+def test_pack_materialization_segments_cleanup_source_after_publish(
+    tmp_path: Path,
+):
+    source = tmp_path / "source"
+    (source / "segments").mkdir(parents=True)
+    temporary = tmp_path / "segment"
+    _write_store(temporary, "sample-0", "value-0")
+    relative = "segments/00000000-000000000000-000000000001"
+    temporary.rename(source / relative)
+    write_catalog(
+        source,
+        SegmentCatalog(
+            "pack-test", "train", {}, (SegmentEntry(0, 0, 1, relative),), sealed=True
+        ),
+    )
+
+    packed = pack_materialization_segments(
+        source,
+        tmp_path / "packed",
+        cleanup_source=True,
+    )
+
+    assert packed.is_dir()
+    assert not source.exists()
+
+
+def test_pack_materialization_cleanup_failure_keeps_both_roots(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    source = tmp_path / "source"
+    (source / "segments").mkdir(parents=True)
+    temporary = tmp_path / "segment"
+    _write_store(temporary, "sample-0", "value-0")
+    relative = "segments/00000000-000000000000-000000000001"
+    temporary.rename(source / relative)
+    write_catalog(
+        source,
+        SegmentCatalog(
+            "pack-test", "train", {}, (SegmentEntry(0, 0, 1, relative),), sealed=True
+        ),
+    )
+
+    def fail_cleanup(_path: Path) -> None:
+        raise OSError("cleanup failed")
+
+    monkeypatch.setattr(pack_module, "cleanup_dir", fail_cleanup)
+    output = tmp_path / "packed"
+    with pytest.raises(RuntimeError, match="output was published"):
+        pack_materialization_segments(source, output, cleanup_source=True)
+
+    assert output.is_dir()
+    assert source.is_dir()
+
+
+def test_pack_materialization_generation_failure_keeps_source(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    source = tmp_path / "source"
+    (source / "segments").mkdir(parents=True)
+    temporary = tmp_path / "segment"
+    _write_store(temporary, "sample-0", "value-0")
+    relative = "segments/00000000-000000000000-000000000001"
+    temporary.rename(source / relative)
+    write_catalog(
+        source,
+        SegmentCatalog(
+            "pack-test", "train", {}, (SegmentEntry(0, 0, 1, relative),), sealed=True
+        ),
+    )
+
+    def fail_pack(*_args: object, **_kwargs: object) -> Path:
+        raise ValueError("generation failed")
+
+    monkeypatch.setattr(pack_module, "_pack_segments_to", fail_pack)
+    with pytest.raises(ValueError, match="generation failed"):
+        pack_materialization_segments(source, tmp_path / "packed", cleanup_source=True)
+
+    assert source.is_dir()
+    assert not (tmp_path / "packed").exists()
+
+
+def test_pack_materialization_segments_keeps_unsealed_catalog(tmp_path: Path):
+    source = tmp_path / "source"
+    (source / "segments").mkdir(parents=True)
+    temporary = tmp_path / "segment"
+    _write_store(temporary, "sample-0", "value-0")
+    relative = "segments/00000000-000000000000-000000000001"
+    temporary.rename(source / relative)
+    write_catalog(
+        source,
+        SegmentCatalog(
+            "pack-test",
+            "train",
+            {},
+            (SegmentEntry(0, 0, 1, relative),),
+            sealed=False,
+        ),
+    )
+
+    packed = pack_materialization_segments(source, tmp_path / "packed")
+    catalog = json.loads((packed / "catalog.json").read_text())
+    assert catalog["sealed"] is False
+
+
+def test_pack_materialization_segments_requires_free_producer_lock(tmp_path: Path):
+    source = tmp_path / "source"
+    (source / "segments").mkdir(parents=True)
+    temporary = tmp_path / "segment"
+    _write_store(temporary, "sample-0", "value-0")
+    relative = "segments/00000000-000000000000-000000000001"
+    temporary.rename(source / relative)
+    write_catalog(
+        source,
+        SegmentCatalog(
+            "pack-test",
+            "train",
+            {},
+            (SegmentEntry(0, 0, 1, relative),),
+            sealed=False,
+        ),
+    )
+
+    with FileLock(producer_lock_path(source)):
+        with pytest.raises(FileLockError, match="already held"):
+            pack_materialization_segments(source, tmp_path / "packed")
+
+
+def test_packed_unsealed_catalog_can_resume_publication(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    source = tmp_path / "source"
+    (source / "segments").mkdir(parents=True)
+    entries = []
+    for index in range(2):
+        temporary = tmp_path / f"segment-{index}"
+        _write_store(temporary, f"sample-{index}", f"value-{index}")
+        relative = f"segments/{index:08d}-{index:012d}-{index + 1:012d}"
+        temporary.rename(source / relative)
+        entries.append(SegmentEntry(index, index, 1, relative))
+    write_catalog(
+        source,
+        SegmentCatalog("pack-test", "train", {}, tuple(entries), sealed=False),
+    )
+    packed = pack_materialization_segments(
+        source,
+        tmp_path / "packed",
+        group_size=2,
+    )
+    marker = packed / PACKED_PREFIX_VALIDATION_FILENAME
+    assert marker.is_file()
+    length_checks = 0
+    sample_manifest_row_count = segment_module.sample_manifest_row_count
+
+    def count_length_check(path: str | Path) -> int:
+        nonlocal length_checks
+        length_checks += 1
+        return sample_manifest_row_count(path)
+
+    monkeypatch.setattr(
+        segment_module,
+        "sample_manifest_row_count",
+        count_length_check,
+    )
+
+    fragments = tmp_path / "fragments"
+    fragment_id = index_batch_id((2,))
+    DatasetFragmentWriter(
+        fragments / fragment_id,
+        dataset_id="pack-test",
+        split="train",
+        fragment_id=fragment_id,
+        provenance={},
+    ).write([(2, "sample-2", _sample("value-2"))])
+    publisher = SegmentPublisher(
+        packed,
+        fragments,
+        dataset_id="pack-test",
+        split="train",
+        provenance={},
+        schema=_TEXT_SCHEMA,
+        max_shard_samples=100_000,
+        max_shard_bytes=None,
+        completed=(2,),
+    )
+    assert not marker.exists()
+    assert length_checks == 1
+    try:
+        publisher.publish()
+        assert publisher.sample_count == 3
+        assert publisher.catalog.sealed is False
+    finally:
+        publisher.close()
+
+    catalog = json.loads((packed / "catalog.json").read_text())
+    assert [entry["sample_count"] for entry in catalog["entries"]] == [2, 1]
+    repeated = SegmentPublisher(
+        packed,
+        fragments,
+        dataset_id="pack-test",
+        split="train",
+        provenance={},
+        schema=_TEXT_SCHEMA,
+        max_shard_samples=100_000,
+        max_shard_bytes=None,
+        completed=(),
+    )
+    repeated.close()
+    assert length_checks == 1
+
+
+def test_publisher_resume_validates_packed_segment_length(tmp_path: Path):
+    source = tmp_path / "source"
+    (source / "segments").mkdir(parents=True)
+    entries = []
+    for index in range(2):
+        temporary = tmp_path / f"segment-{index}"
+        _write_store(temporary, f"sample-{index}", f"value-{index}")
+        relative = f"segments/{index:08d}-{index:012d}-{index + 1:012d}"
+        temporary.rename(source / relative)
+        entries.append(SegmentEntry(index, index, 1, relative))
+    write_catalog(
+        source,
+        SegmentCatalog("pack-test", "train", {}, tuple(entries), sealed=False),
+    )
+    packed = pack_materialization_segments(
+        source,
+        tmp_path / "packed",
+        group_size=2,
+    )
+    catalog = json.loads((packed / "catalog.json").read_text())
+    catalog["entries"][0]["sample_count"] = 3
+    write_json(packed / "catalog.json", catalog)
+    segment_manifest_path = (
+        packed / catalog["entries"][0]["store_path"] / "dataset.json"
+    )
+    segment_manifest = dict(read_json(segment_manifest_path))
+    segment_manifest["sample_count"] = 3
+    write_json(segment_manifest_path, segment_manifest)
+    marker = packed / PACKED_PREFIX_VALIDATION_FILENAME
+
+    with pytest.raises(ValueError, match="sample manifest row count"):
+        SegmentPublisher(
+            packed,
+            tmp_path / "fragments",
+            dataset_id="pack-test",
+            split="train",
+            provenance={},
+            schema=_TEXT_SCHEMA,
+            max_shard_samples=100_000,
+            max_shard_bytes=None,
+            completed=(),
+        )
+    assert marker.is_file()
+
+    catalog["entries"][0]["sample_count"] = 2
+    write_json(packed / "catalog.json", catalog)
+    segment_manifest["sample_count"] = 2
+    write_json(segment_manifest_path, segment_manifest)
+    publisher = SegmentPublisher(
+        packed,
+        tmp_path / "fragments",
+        dataset_id="pack-test",
+        split="train",
+        provenance={},
+        schema=_TEXT_SCHEMA,
+        max_shard_samples=100_000,
+        max_shard_bytes=None,
+        completed=(),
+    )
+    publisher.close()
+    assert not marker.exists()
+
+
+def test_pack_materializer_fragments_merges_indexes_and_keeps_resume(tmp_path: Path):
+    source = tmp_path / "fragments"
+    source.mkdir()
+    for fragment_index in range(4):
+        path = source / f"fragment-{fragment_index}"
+        indexes = (fragment_index * 2, fragment_index * 2 + 1)
+
+        def write(root: Path, indexes=indexes, fragment_index=fragment_index) -> Path:
+            records = [
+                (index, f"sample-{index}", _sample(f"value-{index}"))
+                for index in indexes
+            ]
+            write_sample_records(
+                root,
+                records,
+                dataset_id="pack-test",
+                split="train",
+                views=None,
+                max_shard_samples=100_000,
+                max_shard_bytes=None,
+                provenance={},
+            )
+            write_json(
+                root / "fragment.json",
+                {
+                    "dataset_id": "pack-test",
+                    "split": "train",
+                    "fragment_id": f"fragment-{fragment_index}",
+                    "sample_count": len(indexes),
+                    "sample_indexes": list(indexes),
+                },
+            )
+            touch(root / ".ready")
+            return root
+
+        replace_dir(path, write)
+    (source / "resume.json").write_text('{"input": "v1"}\n')
+
+    packed = pack_materializer_fragments(source, tmp_path / "packed", group_size=2)
+    fragments = sorted(path for path in packed.iterdir() if path.is_dir())
+    assert len(fragments) == 2
+    assert (packed / "resume.json").is_file()
+    completed = compact_completed_fragment_indexes(
+        packed,
+        dataset_id="pack-test",
+        split="train",
+        expected=8,
+    )
+    assert tuple(completed) == tuple(range(8))
+    assert source.is_dir()
+
+
+def test_pack_materializer_fragments_cleanup_source_after_publish(
+    tmp_path: Path,
+):
+    source = tmp_path / "fragments"
+    fragment_id = index_batch_id((0,))
+    DatasetFragmentWriter(
+        source / fragment_id,
+        dataset_id="pack-test",
+        split="train",
+        fragment_id=fragment_id,
+        provenance={},
+    ).write([(0, "sample-0", _sample("value-0"))])
+
+    packed = pack_materializer_fragments(
+        source,
+        tmp_path / "packed",
+        cleanup_source=True,
+    )
+
+    assert packed.is_dir()
+    assert not source.exists()
+
+
+def test_pack_materializer_fragments_allows_interleaved_sparse_indexes(
+    tmp_path: Path,
+):
+    source = tmp_path / "fragments"
+    for indexes in ((0, 3), (1, 2)):
+        fragment_id = index_batch_id(indexes)
+        DatasetFragmentWriter(
+            source / fragment_id,
+            dataset_id="pack-test",
+            split="train",
+            fragment_id=fragment_id,
+            provenance={},
+        ).write(
+            [(index, f"sample-{index}", _sample(f"value-{index}")) for index in indexes]
+        )
+    (source / "resume.json").write_text('{"input": "v1"}\n')
+
+    packed = pack_materializer_fragments(
+        source,
+        tmp_path / "packed",
+        group_size=2,
+    )
+    completed = compact_completed_fragment_indexes(
+        packed,
+        dataset_id="pack-test",
+        split="train",
+        expected=4,
+        validate_lengths=True,
+    )
+    assert tuple(completed) == (0, 1, 2, 3)
+
+
+def test_pack_materializer_fragments_applies_output_permissions(tmp_path: Path):
+    source = tmp_path / "fragments"
+    source.mkdir()
+    fragment = source / "fragment-0"
+
+    def write(root: Path) -> Path:
+        write_sample_records(
+            root,
+            [(0, "sample-0", _sample("value-0"))],
+            dataset_id="pack-test",
+            split="train",
+            views=None,
+            max_shard_samples=100_000,
+            max_shard_bytes=None,
+            provenance={},
+        )
+        write_json(
+            root / "fragment.json",
+            {
+                "dataset_id": "pack-test",
+                "split": "train",
+                "fragment_id": "fragment-0",
+                "sample_count": 1,
+                "sample_indexes": [0],
+            },
+        )
+        touch(root / ".ready")
+        return root
+
+    replace_dir(fragment, write)
+    resume = source / "resume.json"
+    resume.write_text('{"input": "v1"}\n')
+    os.chmod(resume, 0o666)
+
+    packed = pack_materializer_fragments(
+        source,
+        tmp_path / "packed",
+        permissions=WritePermissions(file=0o600, directory=0o700),
+    )
+    assert stat.S_IMODE((packed / "resume.json").stat().st_mode) == 0o600
+
+
+def test_pack_materializer_fragments_default_mode_follows_umask(tmp_path: Path):
+    source = tmp_path / "fragments"
+    indexes = (0,)
+    fragment_id = index_batch_id(indexes)
+    DatasetFragmentWriter(
+        source / fragment_id,
+        dataset_id="pack-test",
+        split="train",
+        fragment_id=fragment_id,
+        provenance={},
+    ).write([(0, "sample-0", _sample("value-0"))])
+    resume = source / "resume.json"
+    resume.write_text('{"input": "v1"}\n')
+    os.chmod(resume, 0o666)
+
+    previous_umask = os.umask(0o077)
+    try:
+        packed = pack_materializer_fragments(source, tmp_path / "packed")
+    finally:
+        os.umask(previous_umask)
+    assert stat.S_IMODE((packed / "resume.json").stat().st_mode) == 0o600
+
+
+def test_resume_length_validation_rejects_inconsistent_packed_fragment(
+    tmp_path: Path,
+):
+    source = tmp_path / "fragments"
+    source.mkdir()
+    fragment = source / "fragment-0"
+
+    def write(root: Path) -> Path:
+        write_sample_records(
+            root,
+            [(0, "sample-0", _sample("value-0"))],
+            dataset_id="pack-test",
+            split="train",
+            views=None,
+            max_shard_samples=100_000,
+            max_shard_bytes=None,
+            provenance={},
+        )
+        write_json(
+            root / "fragment.json",
+            {
+                "dataset_id": "pack-test",
+                "split": "train",
+                "fragment_id": "fragment-0",
+                "sample_count": 2,
+                "sample_indexes": [0, 1],
+            },
+        )
+        touch(root / ".ready")
+        return root
+
+    replace_dir(fragment, write)
+    manifest_path = fragment / "dataset.json"
+    manifest = dict(read_json(manifest_path))
+    manifest["sample_count"] = 2
+    write_json(manifest_path, manifest)
+    with pytest.raises(ValueError, match="sample manifest row count"):
+        compact_completed_fragment_indexes(
+            source,
+            dataset_id="pack-test",
+            split="train",
+            expected=2,
+            validate_lengths=True,
+        )
+
+
+def test_small_fragment_samples_warn():
+    with pytest.warns(RuntimeWarning, match="below 1000"):
+        ViewMaterializer("unused", fragment_samples=999)

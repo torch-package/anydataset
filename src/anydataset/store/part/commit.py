@@ -206,6 +206,61 @@ def commit_store_parts(
         )
 
 
+def commit_store_roots(
+    output_dir: str | Path,
+    stores: Sequence[str | Path],
+    *,
+    dataset_id: str,
+    split: str | None = None,
+    provenance: Mapping[str, str] | None = None,
+    dense: bool = True,
+    expected_sample_count: int | None = None,
+    sample_start: int = 0,
+    max_shard_samples: int | None = None,
+    max_shard_bytes: int | None = None,
+    shard_prefix: str = "",
+    copy_payloads: bool = True,
+    progress: CommitProgress | None = None,
+) -> Path:
+    """Commit existing canonical roots into one new store.
+
+    This internal primitive is used by maintenance packers.  The input roots
+    are read-only; the output is atomically replaced after manifests and
+    payloads have been validated and repacked.
+    """
+
+    roots = tuple(Path(path).expanduser() for path in stores)
+    if not roots:
+        raise ValueError("At least one store root is required.")
+    commit_provenance = normalize_provenance(provenance)
+    with _bounded_store_roots(
+        output_dir,
+        roots,
+        dataset_id=dataset_id,
+        split=split,
+        provenance=commit_provenance,
+        progress=progress,
+    ) as bounded:
+        return replace_dir(
+            output_dir,
+            lambda tmp: _commit_roots_to_tmp(
+                tmp,
+                bounded,
+                dataset_id=dataset_id,
+                split=split,
+                provenance=commit_provenance,
+                expected_sample_count=expected_sample_count,
+                sample_start=sample_start,
+                dense=dense,
+                repack_max_shard_samples=max_shard_samples,
+                repack_max_shard_bytes=max_shard_bytes,
+                shard_prefix=shard_prefix,
+                progress=progress,
+                copy_payloads=copy_payloads,
+            ),
+        )
+
+
 def commit_store_fragments(
     output_dir: str | Path,
     fragments_dir: str | Path,
@@ -429,6 +484,7 @@ def compact_completed_fragment_indexes(
     expected: int,
     split: str | None = None,
     validate_manifests: bool = False,
+    validate_lengths: bool = False,
 ) -> CompactIndexes:
     root = Path(fragments_dir)
     if not root.is_dir():
@@ -449,6 +505,18 @@ def compact_completed_fragment_indexes(
                 yield path.name, indexes
 
         entries: Iterable[tuple[str, Sequence[int]]] = strict_entries()
+    elif validate_lengths:
+
+        def length_checked_entries() -> Iterator[tuple[str, Sequence[int]]]:
+            for path in paths:
+                indexes, _manifest = _read_length_checked_fragment(
+                    path,
+                    dataset_id=dataset_id,
+                    split=split,
+                )
+                yield path.name, indexes
+
+        entries = length_checked_entries()
     else:
         # Resume only needs the compact index in fragment.json.  In
         # particular, do not open store manifests or iterate samples.parquet
@@ -1449,6 +1517,33 @@ def _read_fragment_info(
     split: str | None,
     validate_manifest: bool = False,
 ) -> _FragmentInfo:
+    indexes, manifest = _read_length_checked_fragment(
+        path,
+        dataset_id=dataset_id,
+        split=split,
+    )
+
+    if validate_manifest:
+        _validate_fragment_sample_manifest(path, indexes)
+    return _FragmentInfo(
+        path=path,
+        dataset_id=manifest.dataset_id,
+        split=manifest.split,
+        sample_count=len(indexes),
+        minimum=min(indexes),
+        maximum=max(indexes),
+        provenance=manifest.provenance,
+        index_digest=_fragment_index_digest(indexes),
+        indexes=indexes,
+    )
+
+
+def _read_length_checked_fragment(
+    path: Path,
+    *,
+    dataset_id: str,
+    split: str | None,
+) -> tuple[tuple[int, ...], DatasetManifest]:
     indexes = read_fragment_indexes(
         path,
         dataset_id=dataset_id,
@@ -1466,19 +1561,7 @@ def _read_fragment_info(
     if manifest.sample_count != len(indexes):
         raise ValueError(f"Fragment {path} sample indexes do not match its metadata.")
     _validate_manifest_sample_count(path, manifest.sample_count, kind="Fragment")
-    if validate_manifest:
-        _validate_fragment_sample_manifest(path, indexes)
-    return _FragmentInfo(
-        path=path,
-        dataset_id=manifest.dataset_id,
-        split=manifest.split,
-        sample_count=len(indexes),
-        minimum=min(indexes),
-        maximum=max(indexes),
-        provenance=manifest.provenance,
-        index_digest=_fragment_index_digest(indexes),
-        indexes=indexes,
-    )
+    return indexes, manifest
 
 
 def _validated_fragment_info(

@@ -39,6 +39,7 @@ from ...dataset._ddp import broadcast_rank_length
 from ..._io.permissions import (
     active_permissions,
     make_directory,
+    touch,
     use_permissions,
     validate_permissions,
 )
@@ -56,6 +57,8 @@ from .._identity import (
 )
 from .._lifecycle import ResourceStack
 from ..jsonio import read_json, write_json
+from .._discovery import read_store_manifest
+from ..manifest.io import sample_manifest_row_count
 from ..manifest.schema import normalize_provenance
 from ..._runtime.resume import CompactIndexes, index_batch_id
 from ..._runtime.logging import write_warning
@@ -69,7 +72,9 @@ CATALOG_SCHEMA_VERSION = 2
 CATALOG_FILENAME = "catalog.json"
 SEGMENTS_DIRNAME = "segments"
 PRODUCER_LOCK_FILENAME = ".producer.lock"
+PACKED_PREFIX_VALIDATION_FILENAME = ".packed-prefix-validation-required"
 _MAX_OPEN_SEGMENT_STORES = 8
+_SEGMENT_COUNT_WARNING_THRESHOLD = 1000
 # Catalogs are append-only and replaced atomically.  Keep only a small number
 # of parsed snapshots so a live reader can refresh by ``stat`` without
 # repeatedly decoding every segment entry, while avoiding unbounded retention
@@ -378,6 +383,7 @@ class SegmentDataset(MapStyleABC):
         self._sample_count = 0
         self._sealed = False
         self._catalog_sealed = False
+        self._segment_count_warned = False
         self._closed = False
         self._resources = ResourceStack()
         self._pid = os.getpid()
@@ -489,6 +495,7 @@ class SegmentDataset(MapStyleABC):
         self._sample_count = 0
         self._sealed = False
         self._catalog_sealed = False
+        self._segment_count_warned = False
         self._closed = closed
         self._resources = resources
         self._pid = os.getpid()
@@ -566,6 +573,19 @@ class SegmentDataset(MapStyleABC):
                 self._segments.append(_dataset_segment(self._root, entry, self._pool))
                 self._stops.append(entry.stop)
                 self._sample_count = entry.stop
+            if (
+                not self._segment_count_warned
+                and len(catalog.entries) > _SEGMENT_COUNT_WARNING_THRESHOLD
+            ):
+                warnings.warn(
+                    "Materialization catalog contains "
+                    f"{len(catalog.entries)} segments; random access may incur "
+                    "segment-store churn. Pack the catalog while its producer "
+                    "lock is free with scripts/pack_materialization.py.",
+                    RuntimeWarning,
+                    stacklevel=3,
+                )
+                self._segment_count_warned = True
             self._catalog_sealed = catalog.sealed
             self._sealed = catalog.sealed or not self._follow
 
@@ -915,15 +935,7 @@ class SegmentPublisher:
                 _initialize_catalog_root(self.root)
                 write_catalog(self.root, catalog, permissions=self.permissions)
         else:
-            validated = open_segmented_dataset(
-                self.root,
-                dataset_id=dataset_id,
-                split=split,
-                provenance=self.provenance,
-                schema=schema,
-                cache_permissions=self.cache_permissions,
-            )
-            validated.close()
+            _validate_packed_catalog_prefix(self.root, catalog)
         self.catalog: SegmentCatalog = catalog
         self.commit_seconds = 0.0
         # ``compact_completed_fragment_indexes`` returns a packed sequence for
@@ -1728,6 +1740,47 @@ def _validate_segment_store(
     except BaseException:
         dataset.close()
         raise
+
+
+def mark_packed_prefix_for_validation(root: str | Path) -> Path:
+    """Require one length validation before appending to a packed catalog."""
+
+    return touch(Path(root).expanduser() / PACKED_PREFIX_VALIDATION_FILENAME)
+
+
+def _validate_packed_catalog_prefix(
+    root: Path,
+    catalog: SegmentCatalog,
+) -> None:
+    """Validate a packed durable prefix once before a producer appends."""
+
+    marker = root / PACKED_PREFIX_VALIDATION_FILENAME
+    if not marker.exists():
+        return
+    if not marker.is_file():
+        raise ValueError(f"Packed-prefix validation marker is not a file: {marker}")
+    for entry in catalog.entries:
+        path = _entry_path(root, entry)
+        manifest = read_store_manifest(path, legacy_policy="reject")
+        mismatches = materialized_identity_mismatches(
+            expected_dataset_id=catalog.dataset_id,
+            observed_dataset_id=manifest.dataset_id,
+            expected_split=catalog.split,
+            observed_split=manifest.split,
+            expected_provenance=normalize_provenance(catalog.provenance),
+            observed_provenance=manifest.provenance,
+        )
+        if mismatches:
+            raise ValueError(materialized_identity_error("Segment store", mismatches))
+        if manifest.sample_count != entry.sample_count:
+            raise ValueError("Segment store sample_count does not match its catalog.")
+        actual = sample_manifest_row_count(path)
+        if actual != manifest.sample_count:
+            raise ValueError(
+                "Segment store sample manifest row count does not match "
+                "dataset.json sample_count."
+            )
+    marker.unlink()
 
 
 def _dataset_segment(

@@ -319,6 +319,50 @@ class ViewMaterializerTest(unittest.TestCase):
                 0o600,
             )
 
+    def test_materializer_resume_validates_fragment_physical_length(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            output = root / "target"
+            staging = root / "staging"
+            samples = tuple(
+                _audio_sample(torch.tensor([[float(index)]])) for index in range(2)
+            )
+            materializer = ViewMaterializer(
+                output,
+                split="train",
+                staging_dir=staging,
+                fragment_samples=1,
+                write_workers=0,
+            )
+            materializer.write(
+                dataset_factory=_DatasetFactory(samples),
+                provider_factory=_ProviderFactory(),
+                devices="cpu",
+                max_new_samples=1,
+                finalize=False,
+            )
+            fragment = next(
+                path
+                for path in staging.iterdir()
+                if path.is_dir() and (path / "fragment.json").is_file()
+            )
+            fragment_metadata = dict(read_json(fragment / "fragment.json"))
+            fragment_metadata["sample_count"] = 2
+            fragment_metadata["sample_indexes"] = [0, 1]
+            write_json(fragment / "fragment.json", fragment_metadata)
+            store_metadata = dict(read_json(fragment / "dataset.json"))
+            store_metadata["sample_count"] = 2
+            write_json(fragment / "dataset.json", store_metadata)
+
+            with self.assertRaisesRegex(ValueError, "sample manifest row count"):
+                materializer.write(
+                    dataset_factory=_DatasetFactory(samples),
+                    provider_factory=_ProviderFactory(),
+                    devices="cpu",
+                    max_new_samples=1,
+                    finalize=False,
+                )
+
     def test_materialization_status_has_stable_json_representation(self):
         status = MaterializationStatus(
             output_dir=Path("target"),

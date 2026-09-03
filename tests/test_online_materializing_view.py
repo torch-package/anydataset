@@ -23,7 +23,11 @@ from anydataset.dataset.universe import DatasetUniverse
 from anydataset.dataset.view import DecisionSet, SelectionView
 from anydataset.provider_service import ProviderServer, RemoteProviderFactory
 from anydataset.runtime import Runtime
-from anydataset.store import DatasetWriter, MaterializationStatus
+from anydataset.store import (
+    DatasetWriter,
+    MaterializationStatus,
+    pack_materialization_segments,
+)
 from anydataset.permissions import WritePermissions
 from anydataset.store.materialize import materializer as materializer_module
 from anydataset.store.materialize.materializer import ViewMaterializer
@@ -445,6 +449,54 @@ def test_reopened_epoch_sees_new_prefix_while_old_epoch_is_fixed(
         epoch_one.close()
     assert provider_state.factories == 3
     assert provider_state.samples == [0, 1, 2, 3, 4]
+
+
+def test_packed_unsealed_root_resumes_through_materializer(tmp_path: Path) -> None:
+    source_state = _SourceState(4, sealed=False)
+    provider_state = _ProviderState()
+    source = _SourceFactory(source_state)
+    provider = _ProviderFactory(provider_state)
+    staging = tmp_path / "staging"
+    original = _materializer(tmp_path / "original", staging)
+
+    first = original.produce(
+        dataset_factory=source,
+        provider_factory=provider,
+        max_new_samples=2,
+    )
+    assert first.completed_samples == 2
+    assert not first.sealed
+
+    packed_root = pack_materialization_segments(
+        original.output_dir,
+        tmp_path / "packed",
+        group_size=2,
+    )
+    resumed = _materializer(packed_root, staging)
+    second = resumed.produce(
+        dataset_factory=source,
+        provider_factory=provider,
+        max_new_samples=2,
+    )
+    assert second.completed_samples == 4
+    assert not second.sealed
+    assert provider_state.samples == [0, 1, 2, 3]
+
+    source_state.sealed = True
+    final = resumed.produce(
+        dataset_factory=source,
+        provider_factory=provider,
+        max_new_samples=1,
+    )
+    assert final.completed_samples == 4
+    assert final.sealed
+    assert provider_state.samples == [0, 1, 2, 3]
+
+    dataset = resumed.open(dataset_factory=_fail_factory)
+    try:
+        assert [_codes(dataset[index]) for index in range(4)] == [10, 11, 12, 13]
+    finally:
+        dataset.close()
 
 
 def test_bounded_produce_does_not_close_external_provider_server(

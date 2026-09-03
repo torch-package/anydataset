@@ -32,6 +32,10 @@ from .metadata import (
     patch_item_metadata,
 )
 from .migration import migrate_store
+from .materialize.pack import (
+    pack_materialization_segments,
+    pack_materializer_fragments,
+)
 from .payload.files import StoreFilesInUseError, cleanup_store_files, lease_store_files
 from .payload.integrity import validate_store_payloads, validate_store_view_payloads
 from .writer import DatasetWriter
@@ -61,6 +65,8 @@ __all__ = [
     "inspect_store",
     "migrate_store",
     "patch_item_metadata",
+    "pack_materialization_segments",
+    "pack_materializer_fragments",
     "ModalityProvider",
     "ModalityTransform",
     "Provider",
