@@ -50,6 +50,65 @@ class PayloadCacheTest(unittest.TestCase):
 
         self.assertFalse(load.call_args.kwargs["weights_only"])
 
+    def test_payload_value_accepts_a_binary_stream(self):
+        view = (Role.DEFAULT, Modality.AUDIO, AudioView.WAVEFORM)
+        stream = BytesIO(b"payload")
+        with mock.patch(
+            "anydataset.store.payload.archive.torch.load", return_value="loaded"
+        ) as load:
+            self.assertEqual(payload_value(view, stream), "loaded")
+
+        self.assertIs(load.call_args.args[0], stream)
+
+    def test_payload_cache_read_value_deserializes_from_member_stream(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            view = (Role.DEFAULT, Modality.AUDIO, AudioView.WAVEFORM)
+            shard = "000000.tar"
+            path = view_shard_path(root, view, shard)
+            path.parent.mkdir(parents=True)
+            payload = BytesIO()
+            torch.save((torch.tensor([[1.0]]), 16_000), payload)
+            with tarfile.open(path, "w") as archive:
+                add_payload(archive, Payload("00000000.pt", payload.getvalue()))
+            entry = ViewManifestEntry(*view, 0, shard, "00000000.pt")
+            cache = PayloadCache()
+            try:
+                waveform, sample_rate = cache.read_value(root, view, entry)
+            finally:
+                cache.close()
+
+        self.assertTrue(torch.equal(waveform, torch.tensor([[1.0]])))
+        self.assertEqual(sample_rate, 16_000)
+
+    def test_store_dataset_reads_tensor_payload_from_member_stream(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            output = Path(tmpdir) / "store"
+            ref = (Role.DEFAULT, Modality.AUDIO)
+            DatasetWriter(output, dataset_id="streaming-read").write(
+                [
+                    {
+                        ref: AudioItem(
+                            views={
+                                AudioView.WAVEFORM: (
+                                    torch.tensor([[1.0]]),
+                                    16_000,
+                                )
+                            }
+                        )
+                    }
+                ]
+            )
+            dataset = read_store_dataset(output)
+
+            with mock.patch(
+                "anydataset.store.payload.archive.torch.load",
+                return_value=(torch.tensor([[1.0]]), 16_000),
+            ) as load:
+                dataset[0][ref]
+
+        self.assertIsInstance(load.call_args.args[0], tarfile.ExFileObject)
+
     def test_payload_cache_close_replaces_inherited_lock_after_fork(self):
         cache = PayloadCache()
         inherited_lock = cache._lock

@@ -62,7 +62,7 @@ from ._discovery import (
     validate_dataset_root as _validate_dataset_root,
 )
 from ._discovery import read_store_views as read_store_views
-from .payload.archive import PayloadCache, payload_value, read_payload_bytes
+from .payload.archive import PayloadCache, read_payload_bytes
 
 
 _VALIDATED_SAMPLE_INDEXES: set[tuple[str, int, _StatFingerprint]] = set()
@@ -909,10 +909,10 @@ def _view_value(
         )
         return item.FileBytes(data, Path(entry.key).suffix or ".bin")
 
-    data = read_payload_bytes(dataset.root, view.view, entry, cache=dataset._payloads)
-    return payload_value(
+    return dataset._payloads.read_value(
+        dataset.root,
         view.view,
-        data,
+        entry,
         unsafe_pickle=dataset._unsafe_pickle_payloads,
     )
 

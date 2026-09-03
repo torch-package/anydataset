@@ -5,10 +5,12 @@ import pickle
 import tarfile
 import threading
 from collections import OrderedDict
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from io import BytesIO
 from pathlib import Path
-from typing import Any, Callable, cast
+from typing import Any, BinaryIO, Callable, cast
 
 import torch
 
@@ -65,40 +67,21 @@ class PayloadCache:
         view: tuple[Role, Modality, View],
         entry: ViewManifestEntry,
     ) -> bytes:
-        shard_path = _payload_shard_path(root, view, entry)
-        self._reset_after_fork()
-        with self._lock:
-            opened = self._archive(shard_path)
-            member = opened.members.get(entry.key)
-            if member is None and not opened.members_complete:
-                # A sidecar is only a read optimization.  If it is incomplete
-                # or stale, fall back to the archive's authoritative member
-                # table rather than returning a false missing-payload error.
-                self._load_members(opened)
-                member = opened.members.get(entry.key)
-            elif (
-                member is not None
-                and not opened.members_complete
-                and entry.key not in opened.verified_members
-            ):
-                # Verify the indexed entry against its tar header before using
-                # it.  This keeps a damaged sidecar from silently returning a
-                # different member while retaining O(1) lookup for valid ones.
-                if not _indexed_member_matches(opened.archive, member, entry.key):
-                    self._load_members(opened)
-                    member = opened.members.get(entry.key)
-                else:
-                    opened.verified_members.add(entry.key)
-            if member is None:
-                raise KeyError(
-                    f"View shard {entry.shard!r} is missing payload {entry.key!r}."
-                )
-            payload = opened.archive.extractfile(member)
-            if payload is None:
-                raise KeyError(
-                    f"View shard {entry.shard!r} is missing payload {entry.key!r}."
-                )
+        with self._payload_stream(root, view, entry) as payload:
             return payload.read()
+
+    def read_value(
+        self,
+        root: str | Path,
+        view: tuple[Role, Modality, View],
+        entry: ViewManifestEntry,
+        *,
+        unsafe_pickle: bool = False,
+    ) -> Any:
+        """Deserialize one payload directly from its open tar member stream."""
+
+        with self._payload_stream(root, view, entry) as payload:
+            return payload_value(view, payload, unsafe_pickle=unsafe_pickle)
 
     def close(self) -> None:
         self._reset_after_fork()
@@ -158,6 +141,51 @@ class PayloadCache:
         self._evict()
         return opened
 
+    @contextmanager
+    def _payload_stream(
+        self,
+        root: str | Path,
+        view: tuple[Role, Modality, View],
+        entry: ViewManifestEntry,
+    ) -> Iterator[BinaryIO]:
+        shard_path = _payload_shard_path(root, view, entry)
+        self._reset_after_fork()
+        with self._lock:
+            opened = self._archive(shard_path)
+            member = opened.members.get(entry.key)
+            if member is None and not opened.members_complete:
+                # A sidecar is only a read optimization.  If it is incomplete
+                # or stale, fall back to the archive's authoritative member
+                # table rather than returning a false missing-payload error.
+                self._load_members(opened)
+                member = opened.members.get(entry.key)
+            elif (
+                member is not None
+                and not opened.members_complete
+                and entry.key not in opened.verified_members
+            ):
+                # Verify the indexed entry against its tar header before using
+                # it.  This keeps a damaged sidecar from silently returning a
+                # different member while retaining O(1) lookup for valid ones.
+                if not _indexed_member_matches(opened.archive, member, entry.key):
+                    self._load_members(opened)
+                    member = opened.members.get(entry.key)
+                else:
+                    opened.verified_members.add(entry.key)
+            if member is None:
+                raise KeyError(
+                    f"View shard {entry.shard!r} is missing payload {entry.key!r}."
+                )
+            payload = opened.archive.extractfile(member)
+            if payload is None:
+                raise KeyError(
+                    f"View shard {entry.shard!r} is missing payload {entry.key!r}."
+                )
+            try:
+                yield cast(BinaryIO, payload)
+            finally:
+                payload.close()
+
     @staticmethod
     def _load_members(opened: _OpenArchive) -> None:
         opened.members = _payload_members(opened.archive)
@@ -198,18 +226,22 @@ def payload_for_view(
 
 def payload_value(
     view: tuple[Role, Modality, View],
-    data: bytes,
+    data: bytes | BinaryIO,
     *,
     unsafe_pickle: bool = False,
 ) -> Any:
     _, modality, key = view
     if modality is Modality.AUDIO and key == AudioView.FILE:
-        return data
+        if isinstance(data, bytes):
+            return data
+        return data.read()
     if modality is Modality.TEXT and key == TextView.TEXT:
-        return data.decode("utf-8")
+        raw = data if isinstance(data, bytes) else data.read()
+        return raw.decode("utf-8")
+    source = BytesIO(data) if isinstance(data, bytes) else data
     try:
         return torch.load(
-            BytesIO(data),
+            source,
             map_location="cpu",
             weights_only=not unsafe_pickle,
         )
