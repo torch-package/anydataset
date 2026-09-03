@@ -366,9 +366,13 @@ tail-drop 所有权。
 ### DDP 分布式规划
 
 没有自定义 sampler 时，dataset 在单个 `shuffle` 标志后构建 rank-local read plan，
+`shuffle=False` 把 `N` 个样本按固定宽度 `ceil(N / W)` 分成连续块：rank `r` 读取
+`[r * ceil(N / W), min((r + 1) * ceil(N / W), N))`；当 `N` 较小时，尾部 rank
+可以为空。source-owned group 仍作为批读取边界保留，只在 rank 块的首尾裁剪。
+`shuffle=True` 则保留 shuffled group 内按扁平位置 stride 的 rank 分配。
 分布式规划从不把 planned batch 重新分配给其他 rank。`StoreDataset` 覆盖该私有 plan：
-先 shuffle payload shard group，再在 group 内 shuffle sample index。每个 group 跨 rank
-切分，所以单 payload shard 的 store 也能喂给每个 rank，同时 planned batch 保持
+`shuffle=True` 时先 shuffle payload shard group，再在 group 内 shuffle sample index；每个
+group 跨 rank 切分，所以单 payload shard 的 store 也能喂给每个 rank，同时 planned batch 保持
 shard-local。
 
 `distributed_plan_sync="window"` 是默认：每个 iterator 只在首个窗口准备有限的 rank-local

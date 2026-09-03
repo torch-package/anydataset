@@ -2,7 +2,83 @@ from __future__ import annotations
 
 from collections.abc import Iterator, Sequence
 
-from anydataset.dataset._shuffle import shuffle_index_groups
+from anydataset.dataset._shuffle import contiguous_rank_range, shuffle_index_groups
+from anydataset.dataset.abc import MapStyleABC
+
+
+class _MapDataset(MapStyleABC):
+    def __len__(self) -> int:
+        return 5
+
+    def __getitem__(self, index: int) -> int:
+        return index
+
+
+def test_contiguous_rank_range_uses_fixed_ceil_width() -> None:
+    assert [list(contiguous_rank_range(6, 4, rank)) for rank in range(4)] == [
+        [0, 1],
+        [2, 3],
+        [4, 5],
+        [],
+    ]
+    assert [list(contiguous_rank_range(5, 3, rank)) for rank in range(3)] == [
+        [0, 1],
+        [2, 3],
+        [4],
+    ]
+
+
+def test_map_style_non_shuffle_uses_contiguous_rank_blocks() -> None:
+    dataset = _MapDataset()
+    ranks = [
+        [
+            index
+            for group in dataset._shuffle(
+                shuffle=False,
+                seed=0,
+                epoch=0,
+                num_replicas=3,
+                rank=rank,
+            )
+            for index in group
+        ]
+        for rank in range(3)
+    ]
+    assert ranks == [[0, 1], [2, 3], [4]]
+
+
+def test_non_shuffle_groups_keep_source_boundaries_with_contiguous_ranks() -> None:
+    groups = (range(2), range(2, 4), range(4, 6))
+    ranks = [
+        [
+            index
+            for group in shuffle_index_groups(
+                groups,
+                shuffle=False,
+                seed=0,
+                epoch=0,
+                num_replicas=4,
+                rank=rank,
+                sample_count=6,
+            )
+            for index in group
+        ]
+        for rank in range(4)
+    ]
+    assert ranks == [[0, 1], [2, 3], [4, 5], []]
+
+
+def test_non_shuffle_groups_clip_a_long_source_group_to_the_planning_prefix() -> None:
+    groups = shuffle_index_groups(
+        (range(10),),
+        shuffle=False,
+        seed=0,
+        epoch=0,
+        num_replicas=1,
+        rank=0,
+        sample_count=5,
+    )
+    assert list(next(groups)) == [0, 1, 2, 3, 4]
 
 
 def test_large_shuffle_streams_without_consuming_all_groups() -> None:

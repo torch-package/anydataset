@@ -73,6 +73,65 @@ def active_shuffle_prefix() -> int | None:
     return None if state is None else state.sample_count
 
 
+def contiguous_rank_range(
+    sample_count: int,
+    num_replicas: int,
+    rank: int,
+) -> range:
+    """Return one rank's fixed-width contiguous prefix interval.
+
+    Every rank owns at most ``ceil(sample_count / num_replicas)`` samples and
+    rank order remains contiguous.  When the count is not divisible, the
+    trailing ranks may be empty because the interval width is fixed by ceil.
+    """
+
+    if isinstance(sample_count, bool) or not isinstance(sample_count, int):
+        raise TypeError("sample_count must be an integer.")
+    if sample_count < 0:
+        raise ValueError("sample_count must be non-negative.")
+    if isinstance(num_replicas, bool) or not isinstance(num_replicas, int):
+        raise TypeError("num_replicas must be an integer.")
+    if num_replicas <= 0:
+        raise ValueError("num_replicas must be positive.")
+    if isinstance(rank, bool) or not isinstance(rank, int):
+        raise TypeError("rank must be an integer.")
+    if rank < 0 or rank >= num_replicas:
+        raise ValueError("rank must satisfy 0 <= rank < num_replicas.")
+    width = (sample_count + num_replicas - 1) // num_replicas
+    start = rank * width
+    return range(start, min(start + width, sample_count))
+
+
+def contiguous_rank_groups(
+    groups: Iterable[Sequence[int]],
+    *,
+    sample_count: int,
+    num_replicas: int,
+    rank: int,
+) -> Iterator[Sequence[int]]:
+    """Apply one contiguous rank interval while preserving source groups."""
+
+    owned = contiguous_rank_range(sample_count, num_replicas, rank)
+    owned_start, owned_stop = owned.start, owned.stop
+    if owned_stop <= owned_start:
+        return
+    position = 0
+    for group in groups:
+        if position >= sample_count or position >= owned_stop:
+            return
+        size = min(len(group), sample_count - position)
+        if size <= 0:
+            continue
+        start = max(owned_start - position, 0)
+        stop = min(owned_stop - position, size)
+        if start < stop:
+            if start == 0 and stop == size and len(group) == size:
+                yield group
+            else:
+                yield group[start:stop]
+        position += size
+
+
 def index_groups(length: int, size: int) -> Iterator[range]:
     for start in range(0, length, size):
         yield range(start, min(start + size, length))
@@ -86,7 +145,22 @@ def shuffle_index_groups(
     epoch: int,
     num_replicas: int,
     rank: int,
+    sample_count: int | None = None,
 ) -> Iterator[Sequence[int]]:
+    if sample_count is not None and (
+        isinstance(sample_count, bool) or not isinstance(sample_count, int)
+    ):
+        raise TypeError("sample_count must be an integer or None.")
+    if sample_count is not None and sample_count < 0:
+        raise ValueError("sample_count must be non-negative.")
+    if not shuffle and sample_count is not None:
+        yield from contiguous_rank_groups(
+            groups,
+            sample_count=sample_count,
+            num_replicas=num_replicas,
+            rank=rank,
+        )
+        return
     if shuffle:
         rng = random.Random(seed + epoch)
         # Split oversized source groups before planning.  ``list(group)`` used

@@ -17,7 +17,11 @@ from .._io.locking import FileLock
 from .._io.permissions import use_permissions, validate_permissions
 from ..cache import anydataset_home
 from ..dataset.abc import MapStyleABC
-from ..dataset._shuffle import planned_shuffle_length, shuffle_index_groups
+from ..dataset._shuffle import (
+    contiguous_rank_groups,
+    planned_shuffle_length,
+    shuffle_index_groups,
+)
 from ..types import Source, Spec, item
 from ..types.language import remap_lang
 from ..permissions import WritePermissions
@@ -337,6 +341,14 @@ class StoreDataset(MapStyleABC):
                 indexes = (
                     group.indexes() for bucket in groups for group in bucket
                 )
+        if not shuffle:
+            yield from contiguous_rank_groups(
+                indexes,
+                sample_count=sample_count,
+                num_replicas=num_replicas,
+                rank=rank,
+            )
+            return
         yield from shuffle_index_groups(
             indexes,
             shuffle=shuffle,

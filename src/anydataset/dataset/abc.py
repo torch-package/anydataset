@@ -12,30 +12,31 @@ from uuid import uuid4
 
 from torch.utils.data import Dataset, IterableDataset, get_worker_info
 
+from .._io.permissions import use_permissions, validate_permissions
 from .._runtime.sharding import (
     Shard,
     iter_map_style_range,
     iter_map_style_shard,
     runtime_shard,
-    validated_range_rows,
     validate_range,
     validate_shard,
+    validated_range_rows,
 )
-from .._io.permissions import use_permissions, validate_permissions
 from ..permissions import WritePermissions
+from ..resolver import resolve_spec, split_name_and_split
 from ..types import Preset, Source, Spec, source_key
 from ..types._sample import select as select_sample
 from ..types.item import Modality, Role, View
-from ..resolver import resolve_spec, split_name_and_split
 from ._ddp import broadcast_rank_length, minimum_rank_length
-from .audit import audit_enabled, audit_event
 from ._identity import SampleIdentity, resolve_sample_ids
 from ._shuffle import (
     active_shuffle_prefix,
+    contiguous_rank_range,
     index_groups,
     planned_shuffle_length,
     shuffle_index_groups,
 )
+from .audit import audit_enabled, audit_event
 from .loading import LoadingPlan
 
 if TYPE_CHECKING:
@@ -418,7 +419,7 @@ class MapStyleABC(_DatasetOperations, Dataset, ABC):
             else planned_shuffle_length(len(self))
         )
         if not shuffle:
-            yield range(rank, sample_count, num_replicas)
+            yield contiguous_rank_range(sample_count, num_replicas, rank)
             return
         yield from shuffle_index_groups(
             index_groups(sample_count, _DEFAULT_SHUFFLE_GROUP_SAMPLES),
@@ -547,7 +548,7 @@ class LiveMapStyleABC(AppendOnlyMapStyleABC, ABC):
             current = len(self)
         sample_count = planned_shuffle_length(current)
         if not shuffle:
-            yield range(rank, sample_count, num_replicas)
+            yield contiguous_rank_range(sample_count, num_replicas, rank)
             return
         yield from shuffle_index_groups(
             index_groups(sample_count, _DEFAULT_SHUFFLE_GROUP_SAMPLES),
@@ -943,6 +944,14 @@ class AnyDataset(_Base, MapStyleABC):
             )
             return
         if isinstance(dataset, _IndexGrouped):
+            sample_count: int | None = None
+            if not shuffle:
+                prefix = active_shuffle_prefix()
+                sample_count = (
+                    self._planning_length()
+                    if prefix is None
+                    else planned_shuffle_length(len(self))
+                )
             yield from shuffle_index_groups(
                 dataset.iter_index_groups(),
                 shuffle=shuffle,
@@ -950,6 +959,7 @@ class AnyDataset(_Base, MapStyleABC):
                 epoch=epoch,
                 num_replicas=num_replicas,
                 rank=rank,
+                sample_count=sample_count,
             )
             return
         yield from super()._shuffle(

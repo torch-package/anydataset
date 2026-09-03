@@ -76,8 +76,9 @@
   缓存，后续打开不再重复扫描，同时仍会拒绝打开过程中发生变化的 manifest。
 - store view manifest 先加载 `sample_index` 轻量列建立查找索引，具体 shard/key 行按
   row group 懒加载；随机读单个样本不需要把整个 view manifest 转成对象。
-- store shuffle 按已选择 view 的 payload shard 组合分组，并在每个 group 内跨 rank 切分，
-  不再把完整 group 只交给一个 rank。group 扫描结果按 sample/view manifest fingerprint
+- store 的 shuffle 计划按已选择 view 的 payload shard 组合分组，并在每个 group 内跨 rank
+  切分，不再把完整 group 只交给一个 rank；非 shuffle 计划按固定 ceil 宽度分配连续 rank
+  块，同时保留 payload group 边界。group 扫描结果按 sample/view manifest fingerprint
   缓存在 reader 内；manifest 变化会失效，pickle 后不携带进程内缓存。
 - `sharded_csv` 保留 CSV 作为事实来源，prepare 阶段以 spawn process pool 并行生成
   每文件 Parquet part；manifest 原子提交并按源文件 size/mtime 增量复用。读取侧缓存

@@ -5,6 +5,8 @@ from collections.abc import Iterator, Sequence
 from itertools import islice
 from typing import TYPE_CHECKING
 
+from ._shuffle import contiguous_rank_range
+
 if TYPE_CHECKING:
     from .abc import MapStyleABC
 
@@ -41,6 +43,11 @@ def selected_index_groups(
     )
     index_count = len(indices) if indices_sorted else 0
     selected_position = 0
+    owned = None
+    if not shuffle:
+        owned = contiguous_rank_range(len(indices), num_replicas, rank)
+        if owned.stop <= owned.start:
+            return
     groups = dataset._shuffle(
         shuffle=shuffle,
         seed=seed,
@@ -64,10 +71,18 @@ def selected_index_groups(
                 selected = [positions[index] for index in chunk if index in positions]
             if not selected:
                 continue
-            offset = (rank - selected_position) % num_replicas
-            selected_position += len(selected)
-            if offset < len(selected):
-                yield selected[offset::num_replicas]
+            if shuffle:
+                offset = (rank - selected_position) % num_replicas
+                selected_position += len(selected)
+                if offset < len(selected):
+                    yield selected[offset::num_replicas]
+            else:
+                assert owned is not None
+                start = max(owned.start - selected_position, 0)
+                stop = min(owned.stop - selected_position, len(selected))
+                selected_position += len(selected)
+                if start < stop:
+                    yield selected[start:stop]
 
 
 __all__: list[str] = []

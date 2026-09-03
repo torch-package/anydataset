@@ -11,15 +11,16 @@ from types import TracebackType
 from typing import Any, Protocol, cast, overload, runtime_checkable
 
 from ..types.item import Sample
+from ._guards import require_prepared
 from ._identity import SampleIdentity, resolve_sample_ids
 from ._shuffle import (
     active_shuffle_prefix,
+    contiguous_rank_groups,
     planned_shuffle_length,
     shuffle_index_groups,
     shuffle_prefix,
 )
 from .abc import MapStyleABC
-from ._guards import require_prepared
 
 
 @dataclass(frozen=True)
@@ -299,6 +300,14 @@ def shuffle_segment_groups(
         seed=seed,
         epoch=epoch,
     )
+    if not shuffle:
+        yield from contiguous_rank_groups(
+            groups,
+            sample_count=sample_count,
+            num_replicas=num_replicas,
+            rank=rank,
+        )
+        return
     yield from shuffle_index_groups(
         groups,
         shuffle=shuffle,

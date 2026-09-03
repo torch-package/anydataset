@@ -274,7 +274,7 @@ def test_supports_plain_map_style_dataset() -> None:
             rank=0,
         )
         for index in group
-    ) == (0, 2)
+    ) == (0, 1)
 
 
 def test_pickle_round_trip() -> None:

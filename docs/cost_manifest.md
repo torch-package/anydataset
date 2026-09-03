@@ -104,10 +104,21 @@ If shuffle was requested while the manifest is incomplete, a loader-bound
 source emits a warning and runs that epoch as an ordered, non-shuffled warmup:
 effective `shuffle=False` and `ordered=True`. The automatic producer advances
 in stable dataset-index order while the consumer waits only when it catches up.
+Across `W` ranks, this path assigns rank `r` the contiguous interval
+`[r * ceil(N / W), min((r + 1) * ceil(N / W), N))`, so planning, prefetch, and
+warm cost reads share the same rank-local order. Shuffled epochs retain the
+group-local stride assignment.
 The loader does not change ordering in the middle of an epoch. At the next
 epoch boundary, complete manifest coverage restores the caller's requested
 shuffle and ordered settings; an interrupted or still-incomplete warmup stays
 in warmup mode.
+
+The built-in loader producer is a single FIFO worker, so it executes cost rows
+one at a time in rank-local stream order. `prefetch_window` controls lookahead,
+not worker count. An explicit `prefetch=` callback, or a caller that invokes
+`compute_if_missing()` from its own thread pool, owns its worker count and
+execution order; use a synchronous/FIFO callback or one worker when
+payload-group locality matters.
 
 A crashed or overdue owner can be replaced after `claim_timeout` seconds, and a
 late owner cannot publish over the replacement because its token is no longer

@@ -1440,7 +1440,7 @@ class StoreSourceTest(unittest.TestCase):
                 for rank in range(4)
             ]
 
-            self.assertEqual(ranks, [[0, 4], [1, 5], [2], [3]])
+            self.assertEqual(ranks, [[0, 1], [2, 3], [4, 5], []])
 
     def test_empty_store_has_an_empty_read_plan(self):
         with tempfile.TemporaryDirectory() as tmpdir:

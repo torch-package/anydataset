@@ -3,20 +3,21 @@ from __future__ import annotations
 import inspect
 import json
 import random
-from concurrent.futures import ThreadPoolExecutor
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from threading import Event
+from threading import Event, Lock
+from time import sleep
 from typing import Literal
 from unittest import mock
+
+import pytest
+import torch
 
 import anydataset
 import anydataset.dataset
 import anydataset.dataset._ddp as dataset_ddp
 import anydataset.dataset.batching as batching_module
-import pytest
-import torch
-
 from anydataset import AnyDataset, Source, Spec
 from anydataset.dataset import (
     AppendOnlyMapStyleABC,
@@ -26,17 +27,17 @@ from anydataset.dataset import (
     LoadingPlan,
     MapStyleABC,
 )
+from anydataset.dataset._ddp import plan_counts, synchronized_plans
 from anydataset.dataset.batching import (
     _MAX_CALLABLE_COST_CACHE,
     _MAX_ITERABLE_COST_CATCH_UP,
     _CallableCosts,
     _IterableCosts,
     _Plan,
+    _plans,
     _Record,
     _records,
-    _plans,
 )
-from anydataset.dataset._ddp import plan_counts, synchronized_plans
 from anydataset.dataset.cost import CostContext, CostManifest, ManifestCostSource
 
 
@@ -577,6 +578,109 @@ def test_manifest_shuffle_uses_ordered_warmup_then_restores_shuffle(
         "requested_shuffle": True,
         "sample_count": 4,
     }
+
+
+def test_manifest_warmup_prefetches_contiguous_rank_block_in_order(
+    tmp_path: Path,
+) -> None:
+    dataset = _CostRowDataset(list(range(10)))
+    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
+    submitted: list[int] = []
+
+    def publish(index: int) -> bool:
+        submitted.append(index)
+        manifest.put(f"sample-{index}", 1)
+        return True
+
+    source = ManifestCostSource(
+        manifest,
+        lambda row: row["cost"],
+        lambda index: f"sample-{index}",
+        prefetch=publish,
+        prefetch_window=2,
+        wait_timeout=1.0,
+        poll_interval=0.001,
+    )
+    loader = (
+        dataset.loading("cost_aware")
+        .costs(source, max_batch_memory=10)
+        .batching(
+            shuffle=True,
+            planning_window=2,
+            max_batch_samples=2,
+        )
+        .build()
+    )
+
+    try:
+        with (
+            mock.patch.object(batching_module, "rank", return_value=(3, 1)),
+            pytest.warns(RuntimeWarning, match="shuffle=True is disabled"),
+        ):
+            assert list(loader.batch_sampler) == [[4, 5], [6, 7]]
+    finally:
+        source.close()
+
+    assert submitted == [4, 5, 6, 7]
+
+
+def test_manifest_builtin_warm_executes_cost_rows_serially_in_rank_order(
+    tmp_path: Path,
+) -> None:
+    class ObservedDataset(_CostRowDataset):
+        def __init__(self) -> None:
+            super().__init__(list(range(10)))
+            self.active = 0
+            self.max_active = 0
+            self.execution_order: list[int] = []
+            self.lock = Lock()
+
+        def cost_row(self, index: int):
+            with self.lock:
+                self.active += 1
+                self.max_active = max(self.max_active, self.active)
+                self.execution_order.append(index)
+            try:
+                # Release the GIL long enough for a multi-worker regression to
+                # overlap row reads instead of passing this assertion by luck.
+                sleep(0.01)
+                return {"cost": 1}
+            finally:
+                with self.lock:
+                    self.active -= 1
+
+    dataset = ObservedDataset()
+    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
+    source = ManifestCostSource(
+        manifest,
+        lambda row: row["cost"],
+        lambda index: f"sample-{index}",
+        prefetch_window=2,
+        wait_timeout=1.0,
+        poll_interval=0.001,
+    )
+    loader = (
+        dataset.loading("cost_aware")
+        .costs(source, max_batch_memory=10)
+        .batching(
+            shuffle=True,
+            planning_window=2,
+            max_batch_samples=2,
+        )
+        .build()
+    )
+
+    try:
+        with (
+            mock.patch.object(batching_module, "rank", return_value=(3, 1)),
+            pytest.warns(RuntimeWarning, match="shuffle=True is disabled"),
+        ):
+            assert list(loader.batch_sampler) == [[4, 5], [6, 7]]
+    finally:
+        source.close()
+
+    assert dataset.execution_order == [4, 5, 6, 7]
+    assert dataset.max_active == 1
 
 
 def test_manifest_shuffle_warmup_log_failure_does_not_abort_epoch(

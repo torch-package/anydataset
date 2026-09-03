@@ -383,7 +383,7 @@ class ShardedCsvSourceTest(unittest.TestCase):
             self.assertEqual(sorted(len(group) for group in groups), [1, 2, 2])
             for group in groups:
                 self.assertEqual(min(group) // 2, max(group) // 2)
-            self.assertEqual(rank_indexes, [[0, 2, 4], [1, 3]])
+            self.assertEqual(rank_indexes, [[0, 1, 2], [3, 4]])
 
     def test_random_access_reuses_offsets_and_parquet_file(self):
         with tempfile.TemporaryDirectory() as tmpdir:
