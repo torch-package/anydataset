@@ -43,6 +43,9 @@ from torch.utils.data import (
     get_worker_info,
 )
 
+from .._io.files import atomic_write_bytes
+from .._io.permissions import make_directory, open_file_descriptor
+
 _AUDIT_DIR_ENV = "ANYDATASET_AUDIT_DIR"
 _AUDIT_STEP_ENV = "ANY_AUDIT_STEP"
 _AUDIT_KEEP_STEPS_ENV = "ANYDATASET_AUDIT_KEEP_STEPS"
@@ -219,54 +222,33 @@ class JsonlAuditSink(AuditSink):
             generation = self._generation
         try:
             with self._flush_lock:
-                self.directory.mkdir(parents=True, exist_ok=True)
+                make_directory(self.directory, parents=True, exist_ok=True)
                 path = self._path(snapshot)
-                lock_descriptor = os.open(
-                    path.with_suffix(".lock"), os.O_RDWR | os.O_CREAT, 0o644
+                lock_descriptor = open_file_descriptor(
+                    path.with_suffix(".lock"), default_mode=0o644
                 )
                 try:
                     fcntl.flock(lock_descriptor, fcntl.LOCK_EX)
                     records = _bounded_records(
                         _read_records(path) + snapshot, self.keep_steps, self.max_events
                     )
-                    temporary: str | None = None
-                    try:
-                        for _ in range(10):
-                            candidate = self.directory / (
-                                f".{path.name}.{uuid4().hex}.tmp"
+                    payload = b"".join(
+                        (
+                            json.dumps(
+                                record,
+                                sort_keys=True,
+                                separators=(",", ":"),
                             )
-                            try:
-                                descriptor = os.open(
-                                    candidate,
-                                    os.O_WRONLY | os.O_CREAT | os.O_EXCL,
-                                    0o666,
-                                )
-                            except FileExistsError:
-                                continue
-                            temporary = str(candidate)
-                            with os.fdopen(descriptor, "wb") as stream:
-                                for record in records:
-                                    payload = (
-                                        json.dumps(
-                                            record,
-                                            sort_keys=True,
-                                            separators=(",", ":"),
-                                        )
-                                        + "\n"
-                                    ).encode("utf-8")
-                                    stream.write(payload)
-                                stream.flush()
-                            break
-                        else:
-                            raise FileExistsError(
-                                "could not allocate a unique audit temporary file"
-                            )
-                        os.replace(temporary, path)
-                        temporary = None
-                    finally:
-                        if temporary is not None:
-                            with contextlib.suppress(OSError):
-                                os.unlink(temporary)
+                            + "\n"
+                        ).encode("utf-8")
+                        for record in records
+                    )
+                    atomic_write_bytes(
+                        path,
+                        payload,
+                        durable=False,
+                        default_mode=0o666,
+                    )
                 finally:
                     with contextlib.suppress(OSError):
                         fcntl.flock(lock_descriptor, fcntl.LOCK_UN)
