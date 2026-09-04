@@ -88,10 +88,12 @@ producer releases any claim it owns.
 Within one process, claim and publication transitions for the same manifest
 path are serialized through a short-lived durable-write gate. This gate does
 not cover `cost_fn`: independent samples may still calculate concurrently. If
-publication meets bounded file/SQLite contention, a blocking producer retries
-the same claim and computed value instead of releasing the claim and running
-the expensive cost function a second time. The gate is process-local; the
-manifest file locks and SQLite transaction remain the cross-process protocol.
+the built-in FIFO producer has several ready entries, it appends their cost
+rows and release events in one short shard/claims transaction. If publication
+meets bounded file/SQLite contention, a blocking producer retries the same
+claims and computed values instead of releasing them and running the expensive
+cost function a second time. The gate is process-local; the manifest file locks
+and SQLite transaction remain the cross-process protocol.
 
 `cost_for(index, row)` never claims a miss and never invokes `cost_fn`. It polls
 the persistent point index without holding a manifest lock between probes, and
@@ -114,8 +116,9 @@ shuffle and ordered settings; an interrupted or still-incomplete warmup stays
 in warmup mode.
 
 The built-in loader producer is a single FIFO worker, so it executes cost rows
-one at a time in rank-local stream order. `prefetch_window` controls lookahead,
-not worker count. An explicit `prefetch=` callback, or a caller that invokes
+one at a time in rank-local stream order while batching their durable
+publication. `prefetch_window` controls lookahead and queue size, not worker
+count. An explicit `prefetch=` callback, or a caller that invokes
 `compute_if_missing()` from its own thread pool, owns its worker count and
 execution order; use a synchronous/FIFO callback or one worker when
 payload-group locality matters.

@@ -854,6 +854,78 @@ def test_manifest_cost_source_producer_computes_once_and_consumer_uses_index(
     assert calls == [5, 7]
 
 
+def test_manifest_cost_source_batches_fifo_publication_and_reopens(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "costs"
+    manifest = CostManifest(path, CostContext("v1"), rank=0)
+    source = ManifestCostSource(
+        manifest,
+        lambda row: int(row) + 1,
+        lambda index: f"sample-{index}",
+        prefetch_window=4,
+    )
+    source.bind(lambda index: index)
+
+    try:
+        assert source._produce_batch([0, 1, 2, 3]) == {}
+        assert len(manifest) == 4
+        assert [manifest.lookup(f"sample-{index}") for index in range(4)] == [
+            1,
+            2,
+            3,
+            4,
+        ]
+        assert not any(
+            manifest._has_active_claim(f"sample-{index}") for index in range(4)
+        )
+    finally:
+        source.close()
+        manifest.close()
+
+    with CostManifest(path, CostContext("v1"), rank=1) as reopened:
+        assert [reopened.lookup(f"sample-{index}") for index in range(4)] == [
+            1,
+            2,
+            3,
+            4,
+        ]
+
+
+def test_manifest_cost_source_batch_failure_keeps_successful_rows(
+    tmp_path: Path,
+) -> None:
+    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
+
+    def cost(row: int) -> int:
+        if row == 2:
+            raise ValueError("bad cost")
+        return row + 1
+
+    source = ManifestCostSource(
+        manifest,
+        cost,
+        lambda index: f"sample-{index}",
+        prefetch_window=4,
+    )
+    source.bind(lambda index: index)
+
+    try:
+        errors = source._produce_batch([0, 1, 2, 3])
+        assert list(errors) == [2]
+        assert isinstance(errors[2], ValueError)
+        assert [manifest.lookup(f"sample-{index}") for index in (0, 1, 3)] == [
+            1,
+            2,
+            4,
+        ]
+        assert manifest.lookup("sample-2") is None
+        assert not manifest._has_active_claim("sample-2")
+    finally:
+        source.close()
+        manifest.close()
+
+
 def test_manifest_cost_source_parallel_compute_serializes_durable_writes(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

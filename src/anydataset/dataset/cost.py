@@ -41,6 +41,7 @@ _MAX_TAIL_REPAIR_BYTES = 64 * 1024
 _DEFAULT_PREFETCH_WINDOW = 256
 _DEFAULT_WAIT_TIMEOUT = 300.0
 _PRODUCER_QUEUE_POLL_SECONDS = 0.1
+_PRODUCER_BATCH_SIZE = 32
 
 # Cost calculation is intentionally allowed to run concurrently, but claim
 # and publication are short SQLite/file-backed write transactions.  A single
@@ -373,6 +374,58 @@ class CostManifest:
                 )
                 return claim
 
+    def _try_claim_many(
+        self,
+        sample_ids: Iterable[str],
+        *,
+        lease_seconds: float,
+        blocking: bool = True,
+    ) -> dict[str, _CostClaim]:
+        """Claim several missing samples with one claims-log transaction."""
+
+        normalized = tuple(
+            _nonempty_string(sample_id, "sample_id") for sample_id in sample_ids
+        )
+        if len(set(normalized)) != len(normalized):
+            raise ValueError("cost claim batch requires unique sample IDs.")
+        lease_seconds = positive_float("lease_seconds", lease_seconds)
+        if type(blocking) is not bool:
+            raise TypeError("blocking must be a boolean.")
+        if not normalized:
+            return {}
+        with self._local_lock(blocking=blocking):
+            dirty_shards = self._refresh_unlocked(blocking=blocking)
+            with self._claims_lock(blocking=blocking):
+                self._refresh_claims_for_append(blocking=blocking)
+                if not blocking and dirty_shards:
+                    raise _CostManifestBusy("cost manifest has an unindexed shard")
+                now = time.time()
+                claims: dict[str, _CostClaim] = {}
+                events: list[dict[str, object]] = []
+                for sample_id in normalized:
+                    if self._lookup_index(sample_id) is not None:
+                        continue
+                    current = self._load_active_claim(sample_id)
+                    if current is not None and current.expires_at > now:
+                        continue
+                    claim = _CostClaim(
+                        sample_id=sample_id,
+                        token=uuid.uuid4().hex,
+                        expires_at=now + lease_seconds,
+                    )
+                    claims[sample_id] = claim
+                    events.append(
+                        {
+                            "op": "claim",
+                            "sample_id": claim.sample_id,
+                            "token": claim.token,
+                            "expires_at": claim.expires_at,
+                        }
+                    )
+                if events:
+                    self._append_claim_events_unlocked(events)
+                return claims
+
     def _has_active_claim(self, sample_id: str, *, blocking: bool = True) -> bool:
         """Return whether another owner currently holds a sample claim."""
 
@@ -457,6 +510,199 @@ class CostManifest:
                         self._append_cost_unlocked(claim.sample_id, cost)
                     self._release_claim_unlocked(claim)
                     return cost
+
+    def _publish_claims(
+        self,
+        claim_costs: Iterable[tuple[_CostClaim, int]],
+        *,
+        blocking: bool = True,
+    ) -> dict[str, int | None]:
+        """Publish several claimed costs in one shard/claims transaction.
+
+        The append-only cost and claim logs are written before the SQLite
+        transaction. If the transaction fails, the logs remain the recovery
+        source of truth and the existing refresh path replays them later.
+        """
+
+        entries = tuple(claim_costs)
+        if type(blocking) is not bool:
+            raise TypeError("blocking must be a boolean.")
+        if not entries:
+            return {}
+        seen: set[str] = set()
+        normalized: list[tuple[_CostClaim, int]] = []
+        for claim, cost in entries:
+            if not isinstance(claim, _CostClaim):
+                raise TypeError("claim batch entries must contain CostManifest claims.")
+            if claim.sample_id in seen:
+                raise ValueError("cost publish batch requires unique sample IDs.")
+            seen.add(claim.sample_id)
+            normalized.append((claim, _positive_int(cost, "cost")))
+
+        with self._local_lock(blocking=blocking):
+            dirty_shards = self._refresh_unlocked(blocking=blocking)
+            if not blocking and dirty_shards:
+                raise _CostManifestBusy("cost manifest has an unindexed shard")
+            with self._shard_lock(blocking=blocking):
+                self._refresh_owned_shard_for_append(blocking=blocking)
+                with self._claims_lock(blocking=blocking):
+                    self._refresh_claims_for_append(blocking=blocking)
+                    now = time.time()
+                    results: dict[str, int | None] = {}
+                    to_append: list[tuple[_CostClaim, int]] = []
+                    release_events: list[dict[str, object]] = []
+                    for claim, cost in normalized:
+                        existing = self._lookup_index(claim.sample_id)
+                        current = self._load_active_claim(claim.sample_id)
+                        owns_claim = (
+                            current is not None
+                            and current.token == claim.token
+                            and current.expires_at > now
+                        )
+                        if not owns_claim:
+                            if existing is None:
+                                results[claim.sample_id] = None
+                                continue
+                            if existing != cost:
+                                raise ValueError(
+                                    "manifest cost conflict for sample_id="
+                                    f"{claim.sample_id!r}: existing={existing}, new={cost}."
+                                )
+                            results[claim.sample_id] = existing
+                            continue
+                        if existing is not None and existing != cost:
+                            raise ValueError(
+                                "manifest cost conflict for sample_id="
+                                f"{claim.sample_id!r}: existing={existing}, new={cost}."
+                            )
+                        if existing is None:
+                            to_append.append((claim, cost))
+                        release_events.append(
+                            {
+                                "op": "release",
+                                "sample_id": claim.sample_id,
+                                "token": claim.token,
+                            }
+                        )
+                        results[claim.sample_id] = cost
+
+                    if not to_append and not release_events:
+                        return results
+
+                    _repair_incomplete_tail(self._shard_path)
+                    shard_previous = self._shard_state.get(self._shard_path)
+                    shard_before = _file_state(self._shard_path)
+                    shard_cursor_current = _cursor_matches(
+                        shard_previous, shard_before
+                    )
+                    if to_append:
+                        with self._shard_path.open("a", encoding="utf-8") as handle:
+                            for claim, cost in to_append:
+                                handle.write(
+                                    json.dumps(
+                                        {"sample_id": claim.sample_id, "cost": cost},
+                                        ensure_ascii=False,
+                                        separators=(",", ":"),
+                                    )
+                                    + "\n"
+                                )
+                            handle.flush()
+                    shard_fingerprint = _file_state(self._shard_path)
+
+                    _repair_incomplete_tail(self._claims_path)
+                    claims_previous = self._claims_state
+                    claims_before = _file_state(self._claims_path)
+                    claims_cursor_current = _cursor_matches(
+                        claims_previous, claims_before
+                    )
+                    if release_events:
+                        with self._claims_path.open("a", encoding="utf-8") as handle:
+                            for event in release_events:
+                                handle.write(
+                                    json.dumps(
+                                        event,
+                                        ensure_ascii=False,
+                                        separators=(",", ":"),
+                                    )
+                                    + "\n"
+                                )
+                            handle.flush()
+                    claims_fingerprint = _file_state(self._claims_path)
+
+                    affected = {claim.sample_id for claim, _ in normalized}
+                    try:
+                        self._index.execute("BEGIN")
+                        if to_append and shard_fingerprint is not None:
+                            for claim, cost in to_append:
+                                self._index_row(claim.sample_id, self._shard_path, cost)
+                            if shard_cursor_current:
+                                self._save_shard_state(
+                                    self._shard_path,
+                                    _ShardState(
+                                        fingerprint=shard_fingerprint,
+                                        offset=shard_fingerprint[2],
+                                        line_number=(
+                                            0
+                                            if shard_previous is None
+                                            else shard_previous.line_number
+                                        )
+                                        + len(to_append),
+                                    ),
+                                )
+                        if release_events and claims_fingerprint is not None:
+                            for offset, event in enumerate(release_events, start=1):
+                                self._apply_claim_event(
+                                    event,
+                                    line_number=(
+                                        (0 if claims_previous is None else claims_previous.line_number)
+                                        + offset
+                                    ),
+                                )
+                            if claims_cursor_current:
+                                self._save_claim_state(
+                                    _ClaimState(
+                                        fingerprint=claims_fingerprint,
+                                        offset=claims_fingerprint[2],
+                                        line_number=(
+                                            0
+                                            if claims_previous is None
+                                            else claims_previous.line_number
+                                        )
+                                        + len(release_events),
+                                    )
+                                )
+                        self._index.commit()
+                    except BaseException:
+                        try:
+                            self._index.rollback()
+                        except BaseException:
+                            pass
+                        for sample_id in affected:
+                            try:
+                                self._load_active_claim(sample_id)
+                            except BaseException:
+                                pass
+                        raise
+                    if to_append and shard_fingerprint is not None and shard_cursor_current:
+                        self._shard_state[self._shard_path] = _ShardState(
+                            fingerprint=shard_fingerprint,
+                            offset=shard_fingerprint[2],
+                            line_number=(
+                                0 if shard_previous is None else shard_previous.line_number
+                            )
+                            + len(to_append),
+                        )
+                    if release_events and claims_fingerprint is not None and claims_cursor_current:
+                        self._claims_state = _ClaimState(
+                            fingerprint=claims_fingerprint,
+                            offset=claims_fingerprint[2],
+                            line_number=(
+                                0 if claims_previous is None else claims_previous.line_number
+                            )
+                            + len(release_events),
+                        )
+                    self._revision += 1
+                    return results
 
     def _release_claim(self, claim: _CostClaim, *, blocking: bool = True) -> None:
         """Release an owned claim after a failed calculation."""
@@ -1232,7 +1478,21 @@ class CostManifest:
             self._revision += 1
 
     def _append_claim_event_unlocked(self, event: Mapping[str, object]) -> None:
-        payload = json.dumps(event, ensure_ascii=False, separators=(",", ":"))
+        self._append_claim_events_unlocked((event,))
+
+    def _append_claim_events_unlocked(
+        self,
+        events: Iterable[Mapping[str, object]],
+    ) -> None:
+        """Append claim events and advance the claim cursor in one commit."""
+
+        normalized = tuple(events)
+        if not normalized:
+            return
+        payloads = tuple(
+            json.dumps(event, ensure_ascii=False, separators=(",", ":"))
+            for event in normalized
+        )
         _repair_incomplete_tail(self._claims_path)
         # As with cost shards, do not let a stale claim cursor jump over an
         # event appended by another process.  The active-claim row can still
@@ -1243,7 +1503,8 @@ class CostManifest:
         before = _file_state(self._claims_path)
         cursor_current = _cursor_matches(previous, before)
         with self._claims_path.open("a", encoding="utf-8") as handle:
-            handle.write(payload + "\n")
+            for payload in payloads:
+                handle.write(payload + "\n")
             handle.flush()
         fingerprint = _file_state(self._claims_path)
         if fingerprint is None:
@@ -1252,11 +1513,18 @@ class CostManifest:
         state = _ClaimState(
             fingerprint=fingerprint,
             offset=fingerprint[2],
-            line_number=1 if previous is None else previous.line_number + 1,
+            line_number=(0 if previous is None else previous.line_number)
+            + len(normalized),
         )
         try:
             self._index.execute("BEGIN")
-            self._apply_claim_event(event, line_number=state.line_number)
+            for offset, event in enumerate(normalized, start=1):
+                self._apply_claim_event(
+                    event,
+                    line_number=(
+                        (0 if previous is None else previous.line_number) + offset
+                    ),
+                )
             if cursor_current:
                 self._save_claim_state(state)
             self._index.commit()
@@ -1273,10 +1541,15 @@ class CostManifest:
                 self._claims_state = self._load_claim_cursor()
             except BaseException:
                 pass
-            sample_id = event.get("sample_id")
-            if isinstance(sample_id, str) and sample_id:
+            sample_ids = {
+                event.get("sample_id")
+                for event in normalized
+                if isinstance(event.get("sample_id"), str)
+                and bool(event.get("sample_id"))
+            }
+            for sample_id in sample_ids:
                 try:
-                    self._load_active_claim(sample_id)
+                    self._load_active_claim(str(sample_id))
                 except BaseException:
                     pass
             raise
@@ -1989,6 +2262,37 @@ class ManifestCostSource:
                     raise
                 time.sleep(min(self.poll_interval, remaining))
 
+    def _publish_claims_with_retry(
+        self,
+        claim_costs: Iterable[tuple[_CostClaim, int]],
+        *,
+        blocking: bool,
+        deadline: float | None,
+    ) -> dict[str, int | None]:
+        """Retry one batch publication without recomputing its costs."""
+
+        while True:
+            try:
+                with _durable_write_gate(
+                    self.manifest,
+                    blocking=blocking,
+                    deadline=deadline,
+                ):
+                    return _manifest_call(
+                        lambda: _call_manifest_method(
+                            self.manifest._publish_claims,
+                            claim_costs,
+                            blocking=blocking,
+                        )
+                    )
+            except _CostManifestBusy:
+                if not blocking or deadline is None:
+                    raise
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    raise
+                time.sleep(min(self.poll_interval, remaining))
+
     def try_compute_if_missing(self, index: int, row: Any) -> int | None:
         """Try one indexed miss without waiting for an active owner.
 
@@ -2180,6 +2484,132 @@ class ManifestCostSource:
                 return False
             return True
 
+    def _produce_batch(self, indexes: list[int]) -> dict[int, BaseException]:
+        """Compute a FIFO group and publish owned results together."""
+
+        cost_row = self._cost_row
+        if cost_row is None:
+            raise RuntimeError("cost producer lost its dataset binding.")
+
+        def finish_unclaimed(index: int, sample_id: str) -> BaseException | None:
+            """Finish a row that became cached/claimed during batch setup."""
+
+            try:
+                cached = _manifest_call(
+                    lambda: _call_manifest_method(
+                        self.manifest._lookup,
+                        sample_id,
+                        blocking=True,
+                    )
+                )
+                if cached is not None:
+                    return None
+                active = _manifest_call(
+                    lambda: _call_manifest_method(
+                        self.manifest._has_active_claim,
+                        sample_id,
+                        blocking=True,
+                    )
+                )
+                if active:
+                    self.compute_if_missing(index, cost_row(index))
+                    return None
+                self.compute_if_missing(index, cost_row(index))
+                return None
+            except BaseException as error:
+                return error
+
+        if len(indexes) == 1:
+            index = indexes[0]
+            sample_id = _nonempty_string(self.sample_id(index), "sample_id")
+            error = finish_unclaimed(index, sample_id)
+            return {} if error is None else {index: error}
+
+        errors: dict[int, BaseException] = {}
+        sample_ids = tuple(
+            _nonempty_string(self.sample_id(index), "sample_id") for index in indexes
+        )
+        if len(set(sample_ids)) != len(sample_ids):
+            # A duplicated sample ID cannot be claimed twice in one batch. Keep
+            # the established single-item semantics for this unusual mapping.
+            for index in indexes:
+                try:
+                    self.compute_if_missing(index, cost_row(index))
+                except BaseException as error:
+                    errors[index] = error
+            return errors
+
+        deadline = time.monotonic() + self.wait_timeout
+        try:
+            with _durable_write_gate(
+                self.manifest,
+                blocking=True,
+                deadline=deadline,
+            ):
+                claims = _manifest_call(
+                    lambda: _call_manifest_method(
+                        self.manifest._try_claim_many,
+                        sample_ids,
+                        lease_seconds=self.claim_timeout,
+                        blocking=True,
+                    )
+                )
+        except _CostManifestBusy:
+            for index in indexes:
+                try:
+                    self.compute_if_missing(index, cost_row(index))
+                except BaseException as error:
+                    errors[index] = error
+            return errors
+
+        claimed_costs: list[tuple[_CostClaim, int]] = []
+        claimed_rows: dict[str, Any] = {}
+        for index, sample_id in zip(indexes, sample_ids, strict=True):
+            claim = claims.get(sample_id)
+            if claim is None:
+                error = finish_unclaimed(index, sample_id)
+                if error is not None:
+                    errors[index] = error
+                continue
+            try:
+                row = cost_row(index)
+                claimed_rows[sample_id] = row
+                claimed_costs.append((claim, _positive_int(self.cost_fn(row), "cost")))
+            except BaseException as error:
+                errors[index] = error
+                _release_claim_best_effort(self.manifest, claim, blocking=True)
+
+        if not claimed_costs:
+            return errors
+        claimed_sample_ids = {claim.sample_id for claim, _cost in claimed_costs}
+        try:
+            published = self._publish_claims_with_retry(
+                claimed_costs,
+                blocking=True,
+                deadline=deadline,
+            )
+        except BaseException as error:
+            for claim, _cost in claimed_costs:
+                _release_claim_best_effort(self.manifest, claim, blocking=True)
+            for index, sample_id in zip(indexes, sample_ids, strict=True):
+                if sample_id in claimed_sample_ids:
+                    errors.setdefault(index, error)
+            return errors
+
+        for index, sample_id in zip(indexes, sample_ids, strict=True):
+            if sample_id not in claimed_sample_ids:
+                continue
+            result = published.get(sample_id)
+            if result is not None:
+                continue
+            # The lease was replaced while the cost was being calculated. Use
+            # the normal single-flight path to observe or reacquire ownership.
+            try:
+                self.compute_if_missing(index, claimed_rows[sample_id])
+            except BaseException as error:
+                errors[index] = error
+        return errors
+
     def _produce(self) -> None:
         try:
             while not self._producer_closed.is_set():
@@ -2192,40 +2622,46 @@ class ManifestCostSource:
                         if self._producer_queue.empty():
                             return
                     continue
+                batch = [index]
+                while len(batch) < _PRODUCER_BATCH_SIZE:
+                    try:
+                        batch.append(self._producer_queue.get_nowait())
+                    except Empty:
+                        break
+                errors: dict[int, BaseException]
                 try:
                     if self._producer_closed.is_set():
-                        continue
-                    cost_row = self._cost_row
-                    if cost_row is None:
-                        raise RuntimeError("cost producer lost its dataset binding.")
-                    row = cost_row(index)
-                    # The built-in worker waits for a concurrent owner rather
-                    # than dropping a busy task. Public try_compute remains a
-                    # nonblocking best-effort producer hook.
-                    self.compute_if_missing(index, row)
+                        errors = {}
+                    else:
+                        errors = self._produce_batch(batch)
                 except BaseException as error:
-                    with self._producer_lock:
-                        self._producer_errors.setdefault(index, error)
-                    try:
-                        write_warning(
-                            "cost",
-                            "background cost producer failed",
-                            event="cost_producer_error",
-                            fields={
-                                "index": index,
-                                "error_type": type(error).__name__,
-                                "error": str(error)[:500],
-                                "manifest_path": self.manifest.path,
-                                "rank": self.manifest.rank,
-                            },
-                        )
-                    except BaseException:
-                        # Logging is diagnostic and must not leave the worker
-                        # thread dead with its queue item marked unfinished.
-                        pass
-                finally:
-                    with self._producer_lock:
-                        self._producer_pending.discard(index)
+                    errors = {item: error for item in batch}
+                for item in batch:
+                    error = errors.get(item)
+                    if error is not None:
+                        with self._producer_lock:
+                            self._producer_errors.setdefault(item, error)
+                        try:
+                            write_warning(
+                                "cost",
+                                "background cost producer failed",
+                                event="cost_producer_error",
+                                fields={
+                                    "index": item,
+                                    "error_type": type(error).__name__,
+                                    "error": str(error)[:500],
+                                    "manifest_path": self.manifest.path,
+                                    "rank": self.manifest.rank,
+                                },
+                            )
+                        except BaseException:
+                            # Logging is diagnostic and must not leave the worker
+                            # thread dead with its queue item marked unfinished.
+                            pass
+                with self._producer_lock:
+                    for item in batch:
+                        self._producer_pending.discard(item)
+                for _item in batch:
                     self._producer_queue.task_done()
         finally:
             with self._producer_lock:
