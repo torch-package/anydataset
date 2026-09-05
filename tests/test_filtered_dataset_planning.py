@@ -91,13 +91,18 @@ def _filtered(dataset: AnyDataset):
     )
 
 
-def _groups(dataset, *, rank: int) -> tuple[tuple[int, ...], ...]:
+def _groups(
+    dataset,
+    *,
+    rank: int,
+    epoch: int = 0,
+) -> tuple[tuple[int, ...], ...]:
     return tuple(
         tuple(group)
         for group in dataset._shuffle(
             shuffle=True,
             seed=0,
-            epoch=0,
+            epoch=epoch,
             num_replicas=2,
             rank=rank,
         )
@@ -133,15 +138,23 @@ def test_shuffle_preserves_groups_and_balances_selected_positions(
     first = _groups(filtered, rank=0)
     second = _groups(filtered, rank=1)
 
-    assert first == ((3, 5), (1,))
-    assert second == ((4,), (0, 2))
-    assert sum(map(len, first)) == sum(map(len, second)) == 3
-    assert {index for group in first for index in group}.isdisjoint(
-        index for group in second for index in group
-    )
+    first_indexes = {index for group in first for index in group}
+    second_indexes = {index for group in second for index in group}
+
+    # The selected view owns a fixed canonical logical interval per rank;
+    # epoch-local shuffling only changes order within that interval.
+    assert first_indexes == {0, 1, 2}
+    assert second_indexes == {3, 4, 5}
+    assert len(first_indexes) == len(second_indexes) == 3
+    assert first_indexes.isdisjoint(second_indexes)
     assert {
         index for groups in (first, second) for group in groups for index in group
     } == set(range(len(filtered)))
+
+    next_first = _groups(filtered, rank=0, epoch=1)
+    next_second = _groups(filtered, rank=1, epoch=1)
+    assert {index for group in next_first for index in group} == first_indexes
+    assert {index for group in next_second for index in group} == second_indexes
 
 
 def test_chained_filter_shuffle_uses_physical_index_space(
@@ -172,8 +185,14 @@ def test_chained_filter_shuffle_uses_physical_index_space(
     second = _groups(filtered, rank=1)
 
     assert filtered.indices == (0, 3, 4, 7)
-    assert first == ((2,), (0,))
-    assert second == ((3,), (1,))
+    first_indexes = {index for group in first for index in group}
+    second_indexes = {index for group in second for index in group}
+
+    # Rank ownership is defined over the filtered view's logical positions,
+    # while payload lookup still resolves those positions in physical space.
+    assert first_indexes == {0, 1}
+    assert second_indexes == {2, 3}
+    assert first_indexes.isdisjoint(second_indexes)
     assert {
         index for groups in (first, second) for group in groups for index in group
     } == {
@@ -182,3 +201,10 @@ def test_chained_filter_shuffle_uses_physical_index_space(
         2,
         3,
     }
+    assert {filtered.indices[index] for index in first_indexes} == {0, 3}
+    assert {filtered.indices[index] for index in second_indexes} == {4, 7}
+
+    next_first = _groups(filtered, rank=0, epoch=1)
+    next_second = _groups(filtered, rank=1, epoch=1)
+    assert {index for group in next_first for index in group} == first_indexes
+    assert {index for group in next_second for index in group} == second_indexes

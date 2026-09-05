@@ -663,8 +663,7 @@ audio collation, or worker behavior. Its actual policy is generic:
 
 - require explicit costs;
 - use larger planning and locality windows;
-- keep callable metadata costs lazy by default (dense materialization is an
-  explicit opt-in);
+- keep callable metadata costs bounded by the planning window;
 - keep the ordinary padding-ratio bound.
 
 The same access pattern applies to images, video, large arrays, and any

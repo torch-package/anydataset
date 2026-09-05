@@ -1,10 +1,10 @@
 """Persistent, signature-scoped cost metadata for lazy batch planning.
 
-The manifest is deliberately independent from the planner. A planner consumes
-durable values through :class:`ManifestCostSource`, while a bounded background
-producer computes indexed misses ahead of the planner. Foreground reads never
-run ``cost_fn`` as a contention fallback: they wait for a producer publication
-and record observable wait time in the persistent run log.
+The manifest is deliberately independent from the planner. An explicit
+whole-shard :class:`CostProducer` advances independently, while readers only
+wait for and consume durable publications. Reader misses never run ``cost_fn``
+as a contention fallback; waits and producer stages remain observable through
+structured diagnostics.
 """
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ import threading
 import time
 import uuid
 from bisect import bisect_left
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import FrozenInstanceError, dataclass, field
 from enum import Enum
@@ -26,12 +26,12 @@ from math import isfinite
 from pathlib import Path
 from queue import Empty, Full, Queue
 from types import MappingProxyType
-from typing import Any, Iterator, Literal, Protocol, runtime_checkable
+from typing import Any, Iterator, Literal, NoReturn, Protocol, runtime_checkable
 
 import torch.distributed as dist
 
 from .._io.files import StatFingerprint, atomic_write_text, stat_fingerprint
-from .._io.locking import FileLock, FileLockError
+from .._io.locking import FileLease, FileLock, FileLockError
 from .._io.permissions import make_directory
 from .._immutable import Immutable
 from .._runtime.logging import write_info, write_warning
@@ -45,8 +45,17 @@ _INDEX_BATCH_ROWS = 256
 _MAX_TAIL_REPAIR_BYTES = 64 * 1024
 _DEFAULT_PREFETCH_WINDOW = 256
 _DEFAULT_WAIT_TIMEOUT = 300.0
+_DEFAULT_CLAIM_TIMEOUT = 300.0
+_GROUP_IDENTITY_SCHEMA_VERSION = 1
+_PRODUCER_SESSION_SCHEMA_VERSION = 1
 _PRODUCER_QUEUE_POLL_SECONDS = 0.1
 _PRODUCER_BATCH_SIZE = 32
+_SCOPE_DIGEST_INDEX_CHUNK = 4096
+# A caller-owned cancellation Event cannot notify the producer condition
+# directly.  Bound condition waits while a cancel hook is present so bucket
+# shutdown is not delayed by a large producer/read poll interval.
+_READER_CANCEL_POLL_SECONDS = 0.05
+_UNSET = object()
 
 # These fields describe the local shard/session and must not be written into
 # the manifest-wide ``metadata.json`` context.  The manifest root is shared by
@@ -69,6 +78,48 @@ _ROOT_OPTIONAL_IDENTITY_FIELDS = frozenset(
 )
 
 
+def _local_shard_scope_digest(
+    indexes: Sequence[int],
+    *,
+    dataset_revision: str,
+    rank_id: int,
+    world_size: int,
+    sharding_version: str,
+    metadata: Mapping[str, str],
+) -> str:
+    """Hash the canonical JSON identity without materializing its index list."""
+
+    digest = hashlib.sha256()
+    digest.update(b'{"dataset_revision":')
+    digest.update(json.dumps(dataset_revision).encode("utf-8"))
+    digest.update(b',"indexes":[')
+    for start in range(0, len(indexes), _SCOPE_DIGEST_INDEX_CHUNK):
+        if start:
+            digest.update(b",")
+        digest.update(
+            ",".join(
+                str(index)
+                for index in indexes[start : start + _SCOPE_DIGEST_INDEX_CHUNK]
+            ).encode("ascii")
+        )
+    digest.update(b'],"metadata":')
+    digest.update(
+        json.dumps(
+            dict(metadata),
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    )
+    digest.update(b',"rank_id":')
+    digest.update(str(rank_id).encode("ascii"))
+    digest.update(b',"sharding_version":')
+    digest.update(json.dumps(sharding_version).encode("utf-8"))
+    digest.update(b',"world_size":')
+    digest.update(str(world_size).encode("ascii"))
+    digest.update(b"}")
+    return digest.hexdigest()
+
+
 class CostProducerPhase(str, Enum):
     """Lifecycle phase of an explicit whole-shard cost producer.
 
@@ -82,6 +133,17 @@ class CostProducerPhase(str, Enum):
     COMPLETED = "COMPLETED"
     CANCELLED = "CANCELLED"
     FAILED = "FAILED"
+
+
+_PRODUCER_SESSION_PHASES = frozenset(
+    {
+        CostProducerPhase.STARTING.value,
+        CostProducerPhase.RUNNING.value,
+        CostProducerPhase.COMPLETED.value,
+        CostProducerPhase.CANCELLED.value,
+        CostProducerPhase.FAILED.value,
+    }
+)
 
 
 class CostProducerError(RuntimeError):
@@ -124,12 +186,19 @@ class LocalShardScope:
     a producer can be restarted from the same declaration.
     """
 
-    indexes: tuple[int, ...]
+    indexes: Sequence[int]
     dataset_revision: str = "default"
     rank_id: int = 0
     world_size: int = 1
     sharding_version: str = "v1"
     metadata: Mapping[str, str] = field(default_factory=dict)
+    _digest: str = field(init=False, repr=False, compare=False)
+    _strictly_increasing: bool = field(init=False, repr=False, compare=False)
+    _index_lookup: frozenset[int] | None = field(
+        init=False,
+        repr=False,
+        compare=False,
+    )
 
     def __init__(
         self,
@@ -149,9 +218,12 @@ class LocalShardScope:
         selected = indexes if indexes is not None else indices
         if selected is None:
             raise TypeError("LocalShardScope requires indexes (or indices).")
-        # Snapshot the iterable before validation; ``__post_init__`` then
-        # narrows and normalizes each value to an integer tuple.
-        self.indexes = tuple(selected)
+        # ``range`` is already replayable and immutable, and keeps canonical
+        # whole-shard declarations O(1) in resident memory. Other iterables are
+        # snapshotted so later caller mutation cannot alter ownership.
+        self.indexes = (
+            selected if isinstance(selected, (range, tuple)) else tuple(selected)
+        )
         self.dataset_revision = dataset_revision
         self.rank_id = rank_id
         self.world_size = world_size
@@ -179,11 +251,22 @@ class LocalShardScope:
         super().__delattr__(name)
 
     def __post_init__(self) -> None:
-        indexes = tuple(
-            _non_negative_int(index, "local shard index") for index in self.indexes
-        )
-        if len(set(indexes)) != len(indexes):
-            raise ValueError("local shard scope indexes must be unique.")
+        indexes = self.indexes
+        strictly_increasing = True
+        previous = -1
+        for index in indexes:
+            _non_negative_int(index, "local shard index")
+            if index <= previous:
+                strictly_increasing = False
+            previous = index
+        # Canonical whole-shard scopes are increasing, so avoid an additional
+        # O(N) set in the common multi-million-row path. Arbitrary caller-owned
+        # order remains supported and receives the same strict uniqueness check.
+        index_lookup: frozenset[int] | None = None
+        if not strictly_increasing:
+            index_lookup = frozenset(indexes)
+            if len(index_lookup) != len(indexes):
+                raise ValueError("local shard scope indexes must be unique.")
         _nonempty_string(self.dataset_revision, "dataset_revision")
         _nonempty_string(self.sharding_version, "sharding_version")
         rank_id = _non_negative_int(self.rank_id, "rank_id")
@@ -207,9 +290,50 @@ class LocalShardScope:
         self.rank_id = rank_id
         self.world_size = world_size
         self.metadata = MappingProxyType(metadata)
+        self._strictly_increasing = strictly_increasing
+        self._index_lookup = index_lookup
+        self._digest = _local_shard_scope_digest(
+            indexes,
+            dataset_revision=self.dataset_revision,
+            rank_id=rank_id,
+            world_size=world_size,
+            sharding_version=self.sharding_version,
+            metadata=metadata,
+        )
+
+    @classmethod
+    def contiguous(
+        cls,
+        sample_count: int,
+        *,
+        rank_id: int = 0,
+        world_size: int = 1,
+        dataset_revision: str = "default",
+        sharding_version: str = "v1",
+        metadata: Mapping[str, str] | None = None,
+    ) -> LocalShardScope:
+        """Build the canonical contiguous scope for one DDP rank.
+
+        DataLoader ownership and cost production must use the same canonical
+        prefix partition.  Keeping the partitioning helper here gives callers
+        one public construction path instead of manually reproducing the
+        ``ceil(N / world_size)`` boundary rules.
+        """
+
+        sample_count = _non_negative_int(sample_count, "sample_count")
+        from ._shuffle import contiguous_rank_range
+
+        return cls(
+            contiguous_rank_range(sample_count, world_size, rank_id),
+            dataset_revision=dataset_revision,
+            rank_id=rank_id,
+            world_size=world_size,
+            sharding_version=sharding_version,
+            metadata=metadata,
+        )
 
     @property
-    def indices(self) -> tuple[int, ...]:
+    def indices(self) -> Sequence[int]:
         """Alias used by callers that spell the sequence ``indices``."""
 
         return self.indexes
@@ -218,10 +342,7 @@ class LocalShardScope:
     def digest(self) -> str:
         """Return a stable digest of the complete scope declaration."""
 
-        encoded = json.dumps(
-            self.to_dict(include_digest=False), sort_keys=True, separators=(",", ":")
-        ).encode("utf-8")
-        return hashlib.sha256(encoded).hexdigest()
+        return self._digest
 
     @property
     def scope_digest(self) -> str:
@@ -245,6 +366,15 @@ class LocalShardScope:
 
     def __iter__(self) -> Iterator[int]:
         return iter(self.indexes)
+
+    def __contains__(self, index: object) -> bool:
+        if isinstance(index, bool) or not isinstance(index, int):
+            return False
+        if self._strictly_increasing:
+            position = bisect_left(self.indexes, index)
+            return position < len(self.indexes) and self.indexes[position] == index
+        lookup = self._index_lookup
+        return lookup is not None and index in lookup
 
     def __reduce__(self) -> tuple[object, tuple[object, ...]]:
         """Rebuild through validation because ``mappingproxy`` is not picklable."""
@@ -837,6 +967,33 @@ class CostContext:
         )
 
 
+@dataclass(frozen=True)
+class _CostGroupIdentity:
+    """Rank-invariant identity committed once for one shared DDP root."""
+
+    signature: str
+    universe_id: str | None
+    world_size: int
+    dataset_revision: str
+    sharding_version: str
+    cost_row_version: str | None
+    cost_fn_version: str | None
+    metadata: tuple[tuple[str, str], ...] = ()
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "schema_version": _GROUP_IDENTITY_SCHEMA_VERSION,
+            "signature": self.signature,
+            "universe_id": self.universe_id,
+            "world_size": self.world_size,
+            "dataset_revision": self.dataset_revision,
+            "sharding_version": self.sharding_version,
+            "cost_row_version": self.cost_row_version,
+            "cost_fn_version": self.cost_fn_version,
+            "metadata": dict(self.metadata),
+        }
+
+
 @dataclass(init=False)
 class CostSpec(Immutable):
     """Explicit declaration of the input domain of a cost callback.
@@ -1017,6 +1174,10 @@ class _CostManifestBusy(TimeoutError, RuntimeError):
     """
 
 
+class _CostProducerLeaseBusy(RuntimeError):
+    """A rank-local exclusive producer owns the legacy writer boundary."""
+
+
 @dataclass
 class _ShardState:
     """Read cursor for one append-only JSONL shard."""
@@ -1099,6 +1260,11 @@ class CostManifest:
         self._allow_scan = allow_scan
         make_directory(self.path, parents=True, exist_ok=True)
         self._metadata_path = self.path / "metadata.json"
+        # ``metadata.json`` predates rank-local producers and may contain only
+        # a partial CostContext.  Keep the DDP-wide topology/version commitment
+        # in an additive, independently versioned header instead of silently
+        # changing that schema in place.
+        self._group_identity_path = self.path / "group-identity.json"
         self._identity_path = self.path / f"identity.rank-{self.rank}.json"
         self._identity_lock_path = self.path / f".identity.rank-{self.rank}.lock"
         self._index_path = self.path / "costs.index.sqlite3"
@@ -1107,6 +1273,18 @@ class CostManifest:
         self._manifest_lock_path = self.path / ".manifest.lock"
         self._claims_lock_path = self.path / ".claims.lock"
         self._shard_lock_path = self.path / f".costs.rank-{self.rank}.lock"
+        # A producer holds this lease for the lifetime of its live worker.
+        # The append lock above is intentionally short-lived and cannot stop
+        # two same-rank producers from computing the same local shard.
+        self._producer_lease_path = self.path / f".producer.rank-{self.rank}.lock"
+        # One atomic control-plane snapshot describes the current producer
+        # session for this rank.  It is deliberately separate from the
+        # append-only cost/failure logs so readers can distinguish a slow live
+        # owner from a producer that exited before publishing its terminal
+        # state.
+        self._producer_session_path = (
+            self.path / f"producer-session.rank-{self.rank}.json"
+        )
         # Rebuilding the SQLite sidecar from append-only logs is an
         # intentionally explicit maintenance operation.  Without this guard,
         # opening a legacy manifest on a hot foreground path would parse every
@@ -1143,8 +1321,18 @@ class CostManifest:
         self._local_claims: dict[tuple[str, str], _CostClaim] = {}
         self._claims_state: _ClaimState | None = None
         self._prepare_schema()
+        # A context-only opener remains read-only, but once a group header
+        # exists it must agree with the caller's root context and selected
+        # rank. The first producer creates the header in ``_ensure_identity``.
+        self._validate_group_context_if_present()
         with self._lock:
-            self._load_shard_states()
+            # Normal rank-local producers/readers only need this handle's
+            # cursor.  Loading every rank here makes opening W DDP manifests
+            # O(W^2) before any cost work starts.  Manifest-wide maintenance
+            # calls load the complete cursor table in ``_refresh_unlocked``.
+            local_state = self._load_shard_state(self._shard_path)
+            if local_state is not None:
+                self._shard_state[self._shard_path] = local_state
             # Loading every active claim is unnecessary for a foreground
             # opener.  Keep only the durable log cursor; claim probes below
             # fetch the requested sample by primary key.  An explicit
@@ -1161,15 +1349,26 @@ class CostManifest:
             # shard/claim log that is visible before its cursor transaction
             # commits is intentionally accepted here; its writer will finish
             # the cursor update, and a foreground miss may safely recompute.
-            self._refresh_unlocked(blocking=self._allow_scan)
             if self._allow_scan:
+                self._refresh_unlocked(blocking=True)
                 self._refresh_claims_unlocked(blocking=True)
         if supplied_identity is not None:
             # Root metadata is rank-invariant; validate the complete
             # rank-local declaration in its own file after the shared schema
             # is ready.  This lets all ranks open one root concurrently while
             # still rejecting a changed scope/identity on the same rank.
-            self._ensure_identity(supplied_identity)
+            if supplied_identity.dataset_revision is None:
+                # A legacy/partial CostIdentity is useful as an in-memory
+                # declaration, but it is not sufficient to commit a DDP group
+                # topology. Delay persistence until CostProducer.start adds a
+                # concrete LocalShardScope and dataset revision.
+                self._validate_identity_context(
+                    supplied_identity,
+                    label="requested cost identity",
+                )
+                self.identity = supplied_identity
+            else:
+                self._ensure_identity(supplied_identity)
         else:
             # A context-only opener may be followed by a producer start.  Do
             # not manufacture a partial identity here, but expose an already
@@ -1195,6 +1394,475 @@ class CostManifest:
         return self._shard_lock_path
 
     @property
+    def group_identity_path(self) -> Path:
+        """Return the rank-invariant DDP identity header path."""
+
+        return self._group_identity_path
+
+    def _read_group_identity(self) -> _CostGroupIdentity | None:
+        """Read and validate the additive root-wide identity header."""
+
+        path = self._group_identity_path
+        if not path.exists():
+            return None
+        try:
+            value = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError) as error:
+            raise CostManifestMismatch(
+                f"invalid cost group identity header: {path}"
+            ) from error
+        try:
+            return _parse_group_identity(value)
+        except (TypeError, ValueError) as error:
+            raise CostManifestMismatch(
+                f"invalid cost group identity header: {path}: {error}"
+            ) from error
+
+    def _validate_group_context_if_present(self) -> _CostGroupIdentity | None:
+        """Validate a context-only handle against an existing group header."""
+
+        group = self._read_group_identity()
+        if group is None:
+            return None
+        if self.rank >= group.world_size:
+            raise CostScopeError(
+                "cost manifest rank is outside the committed DDP world: "
+                f"rank={self.rank}, world_size={group.world_size}."
+            )
+        if not _contexts_compatible(
+            self.context.to_dict(),
+            _group_context(group).to_dict(),
+        ):
+            raise CostManifestMismatch(
+                "cost manifest context conflicts with the committed group identity: "
+                f"requested={self.context.to_dict()!r}, "
+                f"committed={_group_context(group).to_dict()!r}."
+            )
+        return group
+
+    def _ensure_group_identity(self, identity: CostIdentity) -> CostIdentity:
+        """Atomically create or validate the DDP-wide identity commitment."""
+
+        requested = _group_identity(identity)
+        with self._manifest_lock(blocking=True):
+            committed = self._read_group_identity()
+            if committed is None:
+                legacy = self._legacy_group_identity(requested)
+                if legacy is not None:
+                    committed = legacy
+                else:
+                    committed = requested
+                atomic_write_text(
+                    self._group_identity_path,
+                    json.dumps(
+                        committed.to_dict(),
+                        ensure_ascii=False,
+                        indent=2,
+                        sort_keys=True,
+                    )
+                    + "\n",
+                    default_mode=0o666,
+                )
+            _validate_group_identity(committed, requested)
+        return _identity_with_group(identity, committed)
+
+    def _legacy_group_identity(
+        self,
+        requested: _CostGroupIdentity,
+    ) -> _CostGroupIdentity | None:
+        """Validate an explicit migration from pre-header rank state.
+
+        This method is called while ``.manifest.lock`` is held. A normal
+        producer must never infer a shared topology from one rank's old state;
+        ``allow_scan=True`` authorizes the bounded identity/header migration
+        only when every rank in the declared world is represented and agrees.
+        """
+
+        identity_paths = tuple(sorted(self.path.glob("identity.rank-*.json")))
+        raw_shards = {
+            path.name
+            for path in self.path.glob("costs.rank-*.jsonl")
+            if (_file_state(path) or (0, 0, 0, 0, 0))[2] > 0
+        }
+        with self._local_lock(blocking=True):
+            indexed_shards = {
+                str(row[0])
+                for row in self._index.execute(
+                    """
+                    SELECT shard FROM cost_rows
+                    UNION SELECT shard FROM failure_rows
+                    UNION SELECT shard FROM local_failure_rows
+                    """
+                )
+            }
+        state_shards = raw_shards | indexed_shards
+        if not identity_paths and not state_shards:
+            return None
+        if not self._allow_scan:
+            raise CostManifestMismatch(
+                "cost manifest has legacy per-rank identity/rows but no "
+                "group-identity.json; reopen with allow_scan=True for an "
+                "explicit all-rank identity migration."
+            )
+
+        identities: dict[int, CostIdentity] = {}
+        for path in identity_paths:
+            rank_id = _rank_from_artifact_name(
+                path.name,
+                prefix="identity.rank-",
+                suffix=".json",
+                label="cost identity",
+            )
+            identity = self._read_identity_path(path)
+            if identity is None:  # pragma: no cover - path came from glob
+                raise CostManifestMismatch(f"cost identity disappeared: {path}")
+            if identity.rank_id != rank_id:
+                raise CostManifestMismatch(
+                    "legacy cost identity rank does not match its filename: "
+                    f"path={path}, identity_rank={identity.rank_id}."
+                )
+            identities[rank_id] = identity
+
+        expected_ranks = set(range(requested.world_size))
+        if set(identities) != expected_ranks:
+            raise CostManifestMismatch(
+                "cannot migrate cost group identity without every rank header: "
+                f"expected_ranks={sorted(expected_ranks)!r}, "
+                f"found_ranks={sorted(identities)!r}."
+            )
+        for shard_name in state_shards:
+            rank_id = _rank_from_artifact_name(
+                shard_name,
+                prefix="costs.rank-",
+                suffix=".jsonl",
+                label="cost shard",
+            )
+            if rank_id not in identities:
+                raise CostManifestMismatch(
+                    "cannot migrate an unowned cost shard without its rank "
+                    f"identity: shard={shard_name!r}."
+                )
+
+        return _merge_legacy_group_identities(
+            requested,
+            tuple(_group_identity(value) for value in identities.values()),
+        )
+
+    @property
+    def producer_lease_path(self) -> Path:
+        """Return the exclusive lease path for this rank's live producer."""
+
+        return self._producer_lease_path
+
+    @property
+    def producer_session_path(self) -> Path:
+        """Return the rank-local durable producer-session snapshot path."""
+
+        return self._producer_session_path
+
+    def _write_producer_session(self, snapshot: Mapping[str, Any]) -> None:
+        """Atomically publish one trusted producer-session snapshot."""
+
+        if not isinstance(snapshot, Mapping):
+            raise TypeError("producer session snapshot must be a mapping.")
+        atomic_write_text(
+            self._producer_session_path,
+            json.dumps(
+                dict(snapshot),
+                ensure_ascii=False,
+                indent=2,
+                sort_keys=True,
+            )
+            + "\n",
+            default_mode=0o666,
+        )
+
+    def _read_producer_session(
+        self,
+    ) -> tuple[dict[str, Any], CostIdentity] | None:
+        """Read and validate this rank's durable producer-session snapshot.
+
+        The parser intentionally returns the raw snapshot for diagnostics plus
+        a validated :class:`CostIdentity`.  Readers use the latter to check
+        that a marker cannot be transplanted between cost universes or local
+        shards.  Missing state is a normal pre-start condition; malformed or
+        inconsistent state is a manifest error and must never degrade into a
+        cache miss.
+        """
+
+        path = self._producer_session_path
+        if not path.exists():
+            return None
+        try:
+            value = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError) as error:
+            raise CostManifestMismatch(
+                f"invalid producer session marker: {path}"
+            ) from error
+        if not isinstance(value, Mapping):
+            raise CostManifestMismatch(f"invalid producer session marker: {path}")
+        actual = dict(value)
+        required_fields = {
+            "schema_version",
+            "session_id",
+            "phase",
+            "rank_id",
+            "world_size",
+            "scope_digest",
+            "identity",
+            "started_at",
+            "updated_at",
+            "completed_at",
+            "total_count",
+            "processed_count",
+            "published_count",
+            "failed_count",
+            "next_position",
+            "current_index",
+            "current_stage",
+            "error",
+        }
+        missing_fields = sorted(required_fields.difference(actual))
+        if missing_fields:
+            raise CostManifestMismatch(
+                "producer session marker is missing required fields: "
+                f"path={path}, fields={missing_fields!r}."
+            )
+
+        schema_version = actual.get("schema_version")
+        if (
+            type(schema_version) is not int
+            or schema_version != _PRODUCER_SESSION_SCHEMA_VERSION
+        ):
+            raise CostManifestMismatch(
+                "unsupported producer session marker schema: "
+                f"path={path}, schema_version={schema_version!r}."
+            )
+        session_id = actual.get("session_id")
+        if not isinstance(session_id, str) or not session_id:
+            raise CostManifestMismatch(
+                f"invalid producer session marker session_id: {path}"
+            )
+        phase_value = actual.get("phase")
+        if (
+            not isinstance(phase_value, str)
+            or phase_value not in _PRODUCER_SESSION_PHASES
+        ):
+            raise CostManifestMismatch(
+                "invalid producer session marker phase: "
+                f"path={path}, phase={phase_value!r}."
+            )
+        rank_id = actual.get("rank_id")
+        world_size = actual.get("world_size")
+        try:
+            rank_id = _non_negative_int(rank_id, "producer session rank_id")
+            world_size = _positive_int(world_size, "producer session world_size")
+        except (TypeError, ValueError) as error:
+            raise CostManifestMismatch(
+                f"invalid producer session marker rank/world_size: {path}"
+            ) from error
+        if rank_id != self.rank or rank_id >= world_size:
+            raise CostManifestMismatch(
+                "producer session marker rank/world_size does not match manifest: "
+                f"rank_id={rank_id}, world_size={world_size}, manifest_rank={self.rank}."
+            )
+        scope_digest = actual.get("scope_digest")
+        if not isinstance(scope_digest, str) or not scope_digest:
+            raise CostManifestMismatch(
+                f"invalid producer session marker scope_digest: {path}"
+            )
+
+        raw_identity = actual.get("identity")
+        if not isinstance(raw_identity, Mapping):
+            raise CostManifestMismatch(
+                f"invalid producer session marker identity: {path}"
+            )
+        try:
+            metadata = raw_identity.get("metadata", {})
+            if not isinstance(metadata, Mapping):
+                raise TypeError("identity metadata must be a mapping")
+            identity = CostIdentity(
+                signature=raw_identity.get("signature"),  # type: ignore[arg-type]
+                universe_id=raw_identity.get("universe_id"),  # type: ignore[arg-type]
+                rank_id=raw_identity.get("rank_id"),  # type: ignore[arg-type]
+                world_size=raw_identity.get("world_size"),  # type: ignore[arg-type]
+                dataset_revision=raw_identity.get("dataset_revision"),  # type: ignore[arg-type]
+                sharding_version=raw_identity.get("sharding_version", "v1"),  # type: ignore[arg-type]
+                scope_digest=raw_identity.get("scope_digest"),  # type: ignore[arg-type]
+                cost_row_version=raw_identity.get("cost_row_version"),  # type: ignore[arg-type]
+                cost_fn_version=raw_identity.get("cost_fn_version"),  # type: ignore[arg-type]
+                metadata=metadata,  # type: ignore[arg-type]
+            )
+        except (TypeError, ValueError) as error:
+            raise CostManifestMismatch(
+                f"invalid producer session marker identity: {path}"
+            ) from error
+        try:
+            self._validate_identity_context(identity, label="producer session identity")
+        except (CostManifestMismatch, CostScopeError) as error:
+            raise CostManifestMismatch(
+                f"producer session identity does not match manifest: {path}"
+            ) from error
+        if (
+            identity.rank_id != rank_id
+            or identity.world_size != world_size
+            or identity.scope_digest != scope_digest
+        ):
+            raise CostManifestMismatch(
+                "producer session marker identity does not match its local fields: "
+                f"path={path}."
+            )
+
+        # Counters are part of the terminal coverage contract.  Validate them
+        # even while a session is running so a torn/manual marker cannot make
+        # a detached reader trust impossible coverage.
+        for name in (
+            "published_count",
+            "failed_count",
+            "processed_count",
+            "next_position",
+            "total_count",
+        ):
+            try:
+                count = _non_negative_int(actual.get(name), f"producer session {name}")
+            except (TypeError, ValueError) as error:
+                raise CostManifestMismatch(
+                    f"invalid producer session marker {name}: {path}"
+                ) from error
+            actual[name] = count
+        if (
+            actual["processed_count"] > actual["total_count"]
+            or actual["next_position"] > actual["total_count"]
+            or actual["published_count"] + actual["failed_count"]
+            > actual["processed_count"]
+        ):
+            raise CostManifestMismatch(
+                f"producer session marker counters are inconsistent: {path}"
+            )
+        for name in ("started_at", "updated_at", "completed_at"):
+            timestamp = actual.get(name)
+            required = name in {"started_at", "updated_at"}
+            if (required and timestamp is None) or (
+                timestamp is not None
+                and (
+                    isinstance(timestamp, bool)
+                    or not isinstance(timestamp, (int, float))
+                    or not isfinite(float(timestamp))
+                )
+            ):
+                raise CostManifestMismatch(
+                    f"invalid producer session marker {name}: {path}"
+                )
+        phase = CostProducerPhase(phase_value)
+        if (
+            phase
+            in {
+                CostProducerPhase.STARTING,
+                CostProducerPhase.RUNNING,
+            }
+            and actual["completed_at"] is not None
+        ):
+            raise CostManifestMismatch(
+                f"non-terminal producer session marker has completed_at: {path}"
+            )
+        if (
+            phase
+            in {
+                CostProducerPhase.COMPLETED,
+                CostProducerPhase.CANCELLED,
+                CostProducerPhase.FAILED,
+            }
+            and actual["completed_at"] is None
+        ):
+            raise CostManifestMismatch(
+                f"terminal producer session marker is missing completed_at: {path}"
+            )
+        if phase in {
+            CostProducerPhase.COMPLETED,
+            CostProducerPhase.CANCELLED,
+            CostProducerPhase.FAILED,
+        } and (
+            actual["next_position"] != actual["processed_count"]
+            or actual["published_count"] + actual["failed_count"]
+            != actual["processed_count"]
+        ):
+            raise CostManifestMismatch(
+                f"terminal producer session marker has incomplete counters: path={path}"
+            )
+        if phase is CostProducerPhase.COMPLETED and (
+            actual["processed_count"] != actual["total_count"]
+        ):
+            raise CostManifestMismatch(
+                "completed producer session marker does not cover its whole scope: "
+                f"path={path}"
+            )
+        current_index = actual.get("current_index")
+        if current_index is not None:
+            try:
+                actual["current_index"] = _non_negative_int(
+                    current_index,
+                    "producer session current_index",
+                )
+            except (TypeError, ValueError) as error:
+                raise CostManifestMismatch(
+                    f"invalid producer session marker current_index: {path}"
+                ) from error
+        current_stage = actual.get("current_stage")
+        if current_stage is not None and (
+            not isinstance(current_stage, str) or not current_stage
+        ):
+            raise CostManifestMismatch(
+                f"invalid producer session marker current_stage: {path}"
+            )
+        raw_error = actual.get("error")
+        if raw_error is not None:
+            if not isinstance(raw_error, Mapping):
+                raise CostManifestMismatch(
+                    f"invalid producer session marker error: {path}"
+                )
+            for name in ("stage", "type", "message"):
+                if not isinstance(raw_error.get(name), str) or not raw_error.get(name):
+                    raise CostManifestMismatch(
+                        f"invalid producer session marker error: {path}"
+                    )
+            if raw_error.get("index") is not None:
+                try:
+                    _non_negative_int(
+                        raw_error.get("index"),
+                        "producer session error index",
+                    )
+                except (TypeError, ValueError) as error:
+                    raise CostManifestMismatch(
+                        f"invalid producer session marker error index: {path}"
+                    ) from error
+        if phase is CostProducerPhase.FAILED and raw_error is None:
+            raise CostManifestMismatch(
+                f"failed producer session marker is missing error: {path}"
+            )
+        actual["phase"] = phase_value
+        actual["rank_id"] = rank_id
+        actual["world_size"] = world_size
+        actual["scope_digest"] = scope_digest
+        actual["session_id"] = session_id
+        actual["identity"] = dict(raw_identity)
+        return actual, identity
+
+    def _producer_lease_active(self) -> bool:
+        """Probe the rank-local producer lease without taking ownership."""
+
+        if not self._producer_lease_path.exists():
+            return False
+        lease = FileLease(self._producer_lease_path, mode="exclusive")
+        try:
+            try:
+                lease.acquire()
+            except FileLockError:
+                return True
+            return False
+        finally:
+            lease.close()
+
+    @property
     def claims_lock_path(self) -> Path:
         """Return the lock protecting the shared claim event log."""
 
@@ -1205,6 +1873,14 @@ class CostManifest:
 
         with self._local_lock():
             self._index.close()
+
+    def __getstate__(self) -> NoReturn:
+        """Reject process transfer of a live SQLite manifest handle."""
+
+        raise TypeError(
+            "CostManifest is process-local and cannot be pickled; construct a "
+            "fresh handle from its path, context, and rank in the child process."
+        )
 
     def __enter__(self) -> CostManifest:
         return self
@@ -1247,7 +1923,10 @@ class CostManifest:
         if type(blocking) is not bool:
             raise TypeError("blocking must be a boolean.")
         with self._local_lock(blocking=blocking):
-            self._refresh_unlocked(blocking=blocking)
+            # Producer publication commits the JSONL cursor and this point
+            # index together.  A scoped reader must not stat/glob unrelated
+            # rank shards on every poll: an unindexed suffix on rank N cannot
+            # satisfy (or invalidate) a lookup in this rank's namespace.
             return self._lookup_index(sample_id, shard=self._shard_path)
 
     def lookup_failure(self, sample_id: str) -> CostFailure | None:
@@ -1312,6 +1991,22 @@ class CostManifest:
             raise TypeError("blocking must be a boolean.")
         with self._local_lock(blocking=blocking):
             try:
+                # A successful publication is the authoritative terminal
+                # result for this rank-local identity.  A producer that
+                # timed out waiting on a competing claim may have left a
+                # transient failure row behind; never let that stale row
+                # override (or make the answer depend on the order of) a
+                # durable cost lookup.
+                published = self._index.execute(
+                    """
+                    SELECT 1 FROM cost_rows
+                    WHERE shard = ? AND sample_id = ?
+                    LIMIT 1
+                    """,
+                    (self._shard_path.name, sample_id),
+                ).fetchone()
+                if published is not None:
+                    return None
                 row = self._index.execute(
                     """
                     SELECT sample_id, stage, error_type, message, attempts,
@@ -1338,6 +2033,116 @@ class CostManifest:
                 metadata=_decode_failure_metadata(row[7]),
             )
 
+    def _record_failure_if_unpublished(
+        self,
+        sample_id: str,
+        *,
+        stage: str,
+        error: BaseException | str,
+        attempts: int = 1,
+        index: int | None = None,
+        metadata: Mapping[str, str] | None = None,
+    ) -> CostFailure | None:
+        """Record a local failure unless another owner already published.
+
+        This is the producer-side race boundary for callback failures.  The
+        rank shard lock serializes it with publication, so a stale owner that
+        finishes after a replacement publisher cannot append a sticky failure
+        for an index that is already durably covered.  ``None`` means the
+        publication won the race and the caller should treat the index as
+        successful.
+        """
+
+        sample_id = _nonempty_string(sample_id, "sample_id")
+        stage = _nonempty_string(stage, "failure stage")
+        attempts = _positive_int(attempts, "attempts")
+        if index is not None:
+            index = _non_negative_int(index, "failure index")
+        if isinstance(error, BaseException):
+            error_type = type(error).__name__
+            message = str(error)
+        else:
+            error_type = "CostProducerError"
+            message = _nonempty_string(error, "failure message")
+        message = message[:16_384]
+        normalized_metadata = _normalize_string_metadata(metadata)
+        encoded_metadata = json.dumps(
+            normalized_metadata,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        shard_name = self._shard_path.name
+        # Publication takes local -> shard -> claims.  Keep the same prefix
+        # here so a callback failure cannot race a successful append.
+        with self._local_lock(blocking=True):
+            with self._shard_lock(blocking=True):
+                # Reconcile a suffix that may have been appended by another
+                # manifest handle before deciding whether this failure is
+                # still unpublished.  The shard lock makes the refresh and
+                # the terminal-state probe one serialized boundary.
+                self._refresh_owned_shard_for_append(blocking=True)
+                published = self._index.execute(
+                    """
+                    SELECT 1 FROM cost_rows
+                    WHERE shard = ? AND sample_id = ?
+                    LIMIT 1
+                    """,
+                    (shard_name, sample_id),
+                ).fetchone()
+                if published is not None:
+                    # Remove an older transient row opportunistically.  The
+                    # delete is committed below and is also performed by the
+                    # publication path for the normal winner-first order.
+                    self._index.execute(
+                        "DELETE FROM local_failure_rows WHERE shard = ? AND sample_id = ?",
+                        (shard_name, sample_id),
+                    )
+                    self._index.commit()
+                    return None
+                created_at = time.time()
+                self._index.execute(
+                    """
+                    INSERT OR IGNORE INTO local_failure_rows(
+                        shard, sample_id, local_index, stage, error_type, message,
+                        attempts, created_at, metadata
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        shard_name,
+                        sample_id,
+                        index,
+                        stage,
+                        error_type,
+                        message,
+                        attempts,
+                        created_at,
+                        encoded_metadata,
+                    ),
+                )
+                self._index.commit()
+                row = self._index.execute(
+                    """
+                    SELECT sample_id, stage, error_type, message, attempts,
+                           local_index, created_at, metadata
+                    FROM local_failure_rows
+                    WHERE shard = ? AND sample_id = ?
+                    """,
+                    (shard_name, sample_id),
+                ).fetchone()
+        if row is None:
+            raise RuntimeError("failed to persist cost producer failure")
+        return CostFailure(
+            sample_id=str(row[0]),
+            stage=str(row[1]),
+            error_type=str(row[2]),
+            message=str(row[3]),
+            attempts=int(row[4]),
+            index=None if row[5] is None else int(row[5]),
+            created_at=float(row[6]),
+            metadata=_decode_failure_metadata(row[7]),
+        )
+
     def record_failure(
         self,
         sample_id: str,
@@ -1360,6 +2165,21 @@ class CostManifest:
         sample_id = _nonempty_string(sample_id, "sample_id")
         if type(local) is not bool:
             raise TypeError("local must be a boolean.")
+        if local:
+            failure = self._record_failure_if_unpublished(
+                sample_id,
+                stage=stage,
+                error=error,
+                attempts=attempts,
+                index=index,
+                metadata=metadata,
+            )
+            if failure is None:
+                raise ValueError(
+                    "cannot record a rank-local failure after durable cost "
+                    f"publication for sample_id={sample_id!r}."
+                )
+            return failure
         stage = _nonempty_string(stage, "failure stage")
         attempts = _positive_int(attempts, "attempts")
         if index is not None:
@@ -1380,66 +2200,34 @@ class CostManifest:
             separators=(",", ":"),
         )
         with self._local_lock(blocking=True):
-            if local:
-                self._index.execute(
-                    """
-                    INSERT OR IGNORE INTO local_failure_rows(
-                        shard, sample_id, local_index, stage, error_type, message,
-                        attempts, created_at, metadata
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        self._shard_path.name,
-                        sample_id,
-                        index,
-                        stage,
-                        error_type,
-                        message,
-                        attempts,
-                        created_at,
-                        encoded_metadata,
-                    ),
-                )
-            else:
-                self._index.execute(
-                    """
-                    INSERT OR IGNORE INTO failure_rows(
-                        sample_id, shard, local_index, stage, error_type, message,
-                        attempts, created_at, metadata
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        sample_id,
-                        self._shard_path.name,
-                        index,
-                        stage,
-                        error_type,
-                        message,
-                        attempts,
-                        created_at,
-                        encoded_metadata,
-                    ),
-                )
+            self._index.execute(
+                """
+                INSERT OR IGNORE INTO failure_rows(
+                    sample_id, shard, local_index, stage, error_type, message,
+                    attempts, created_at, metadata
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    sample_id,
+                    self._shard_path.name,
+                    index,
+                    stage,
+                    error_type,
+                    message,
+                    attempts,
+                    created_at,
+                    encoded_metadata,
+                ),
+            )
             self._index.commit()
-            if local:
-                row = self._index.execute(
-                    """
-                    SELECT sample_id, stage, error_type, message, attempts,
-                           local_index, created_at, metadata
-                    FROM local_failure_rows
-                    WHERE shard = ? AND sample_id = ?
-                    """,
-                    (self._shard_path.name, sample_id),
-                ).fetchone()
-            else:
-                row = self._index.execute(
-                    """
-                    SELECT sample_id, stage, error_type, message, attempts,
-                           local_index, created_at, metadata
-                    FROM failure_rows WHERE sample_id = ?
-                    """,
-                    (sample_id,),
-                ).fetchone()
+            row = self._index.execute(
+                """
+                SELECT sample_id, stage, error_type, message, attempts,
+                       local_index, created_at, metadata
+                FROM failure_rows WHERE sample_id = ?
+                """,
+                (sample_id,),
+            ).fetchone()
         if row is None:
             raise RuntimeError("failed to persist cost producer failure")
         return CostFailure(
@@ -1506,6 +2294,48 @@ class CostManifest:
                     if current is not None:
                         self._release_claim_unlocked(current)
 
+    def _publish_local(
+        self,
+        sample_id: str,
+        cost: int,
+        *,
+        blocking: bool = True,
+    ) -> int:
+        """CAS-publish one row in this rank's producer-owned shard.
+
+        The explicit ``CostProducer`` holds ``producer_lease_path`` for its
+        complete lifetime, so it does not need a per-sample claim.  The short
+        shard lock remains the cross-process CAS boundary with legacy writers:
+        an equal row is reused, a conflicting row is rejected, and only this
+        rank's unindexed suffix is recovered before an append.
+        """
+
+        sample_id = _nonempty_string(sample_id, "sample_id")
+        cost = _positive_int(cost, "cost")
+        if type(blocking) is not bool:
+            raise TypeError("blocking must be a boolean.")
+        with self._local_lock(blocking=blocking):
+            with self._shard_lock(blocking=blocking):
+                self._refresh_owned_shard_for_append(blocking=blocking)
+                existing = self._lookup_index(sample_id, shard=self._shard_path)
+                if existing is not None:
+                    if existing != cost:
+                        raise ValueError(
+                            "manifest cost conflict for rank-local sample_id="
+                            f"{sample_id!r}: existing={existing}, new={cost}."
+                        )
+                    # A durable cost is authoritative over an earlier local
+                    # failure even when this call did not append a new row.
+                    self._index.execute(
+                        "DELETE FROM local_failure_rows "
+                        "WHERE shard = ? AND sample_id = ?",
+                        (self._shard_path.name, sample_id),
+                    )
+                    self._index.commit()
+                    return existing
+                self._append_cost_unlocked(sample_id, cost)
+                return cost
+
     def _try_claim(
         self,
         sample_id: str,
@@ -1563,6 +2393,70 @@ class CostManifest:
                     event["shard"] = shard_name
                 self._append_claim_event_unlocked(event)
                 return claim
+
+    def _renew_claim(
+        self,
+        claim: _CostClaim,
+        *,
+        lease_seconds: float,
+        blocking: bool = True,
+    ) -> _CostClaim | None:
+        """Extend an owned claim without changing its ownership token.
+
+        A producer may spend longer than its reader wait deadline inside a
+        user callback.  Renewal is accepted only while the original token is
+        still active, so a late heartbeat can never revive a claim that was
+        already taken over by another producer.
+        """
+
+        if not isinstance(claim, _CostClaim):
+            raise TypeError("claim must be a CostManifest claim.")
+        lease_seconds = positive_float("lease_seconds", lease_seconds)
+        if type(blocking) is not bool:
+            raise TypeError("blocking must be a boolean.")
+        local = claim.shard is not None
+        if local and claim.shard != self._shard_path.name:
+            raise CostScopeError(
+                "cost claim shard does not match manifest shard: "
+                f"claim_shard={claim.shard!r}, manifest_shard={self._shard_path.name!r}."
+            )
+        shard_name = claim.shard if local else None
+        with self._local_lock(blocking=blocking):
+            with self._claims_lock(blocking=blocking):
+                self._refresh_claims_for_append(
+                    blocking=blocking,
+                    sample_id=claim.sample_id,
+                    local=local,
+                    shard=shard_name,
+                )
+                current = self._load_active_claim(
+                    claim.sample_id,
+                    local=local,
+                    shard=shard_name,
+                )
+                now = time.time()
+                if (
+                    current is None
+                    or current.token != claim.token
+                    or current.expires_at <= now
+                ):
+                    return None
+                renewed = _CostClaim(
+                    sample_id=claim.sample_id,
+                    token=claim.token,
+                    expires_at=now + lease_seconds,
+                    shard=shard_name,
+                )
+                event: dict[str, object] = {
+                    "op": "renew",
+                    "sample_id": renewed.sample_id,
+                    "token": renewed.token,
+                    "expires_at": renewed.expires_at,
+                }
+                if shard_name is not None:
+                    event["shard"] = shard_name
+                self._append_claim_event_unlocked(event)
+                return renewed
 
     def _try_claim_many(
         self,
@@ -1716,6 +2610,16 @@ class CostManifest:
                                 "manifest cost conflict for sample_id="
                                 f"{claim.sample_id!r}: existing={existing}, new={cost}."
                             )
+                        if local:
+                            # A previous waiter may have recorded a transient
+                            # local failure before this publication became
+                            # visible.  The durable cost is authoritative.
+                            self._index.execute(
+                                "DELETE FROM local_failure_rows "
+                                "WHERE shard = ? AND sample_id = ?",
+                                (shard_name, claim.sample_id),
+                            )
+                            self._index.commit()
                         return existing
                     if existing is not None:
                         if existing != cost:
@@ -1726,6 +2630,16 @@ class CostManifest:
                     else:
                         self._append_cost_unlocked(claim.sample_id, cost)
                     self._release_claim_unlocked(claim)
+                    if local and existing is not None:
+                        # ``existing`` bypasses ``_index_row`` above, so make
+                        # the terminal cost/failure states mutually exclusive
+                        # after the claim release transaction commits.
+                        self._index.execute(
+                            "DELETE FROM local_failure_rows "
+                            "WHERE shard = ? AND sample_id = ?",
+                            (shard_name, claim.sample_id),
+                        )
+                        self._index.commit()
                     return cost
 
     def _publish_claims(
@@ -1773,6 +2687,7 @@ class CostManifest:
                     results: dict[str, int | None] = {}
                     to_append: list[tuple[_CostClaim, int]] = []
                     release_events: list[dict[str, object]] = []
+                    cleanup_failures: set[tuple[str, str]] = set()
                     for claim, cost in normalized:
                         local = claim.shard is not None
                         shard_name = claim.shard if local else None
@@ -1799,6 +2714,8 @@ class CostManifest:
                                     "manifest cost conflict for sample_id="
                                     f"{claim.sample_id!r}: existing={existing}, new={cost}."
                                 )
+                            if local and shard_name is not None:
+                                cleanup_failures.add((shard_name, claim.sample_id))
                             results[claim.sample_id] = existing
                             continue
                         if existing is not None and existing != cost:
@@ -1816,9 +2733,24 @@ class CostManifest:
                         if shard_name is not None:
                             event["shard"] = shard_name
                         release_events.append(event)
+                        if local and shard_name is not None and existing is not None:
+                            cleanup_failures.add((shard_name, claim.sample_id))
                         results[claim.sample_id] = cost
 
+                    if not to_append and not release_events and not cleanup_failures:
+                        return results
+
                     if not to_append and not release_events:
+                        # Existing durable rows do not pass through
+                        # ``_index_row``.  Persist cleanup even when this batch
+                        # has no append/release event to commit.
+                        for shard_name, sample_id in cleanup_failures:
+                            self._index.execute(
+                                "DELETE FROM local_failure_rows "
+                                "WHERE shard = ? AND sample_id = ?",
+                                (shard_name, sample_id),
+                            )
+                        self._index.commit()
                         return results
 
                     _repair_incomplete_tail(self._shard_path)
@@ -1864,6 +2796,12 @@ class CostManifest:
                     }
                     try:
                         self._index.execute("BEGIN")
+                        for shard_name, sample_id in cleanup_failures:
+                            self._index.execute(
+                                "DELETE FROM local_failure_rows "
+                                "WHERE shard = ? AND sample_id = ?",
+                                (shard_name, sample_id),
+                            )
                         if to_append and shard_fingerprint is not None:
                             for claim, cost in to_append:
                                 self._index_row(claim.sample_id, self._shard_path, cost)
@@ -2013,19 +2951,69 @@ class CostManifest:
         else:
             raise TypeError("cost shard must be a non-empty path or string.")
         with self._local_lock():
-            self._refresh_unlocked(blocking=True)
             if shard_name is None:
+                self._refresh_unlocked(blocking=True)
                 # Preserve the historical manifest-wide distinct-sample
                 # count (a sample may be present in several rank shards).
                 row = self._index.execute(
                     "SELECT cost_count FROM manifest_stats WHERE singleton = 1"
                 ).fetchone()
             else:
+                if shard_name == self._shard_path.name:
+                    with self._shard_lock(blocking=True):
+                        self._refresh_owned_shard_for_append(blocking=True)
+                else:
+                    # Explicit foreign-shard probes are maintenance-only and
+                    # retain the manifest-wide reconciliation semantics.
+                    self._refresh_unlocked(blocking=True)
                 row = self._index.execute(
                     "SELECT COUNT(*) FROM cost_rows WHERE shard = ?",
                     (shard_name,),
                 ).fetchone()
             return 0 if row is None else int(row[0])
+
+    def _missing_local_coverage(self, sample_ids: Iterable[str]) -> tuple[str, ...]:
+        """Return local sample IDs with neither a cost nor a sticky failure.
+
+        Explicit producers call this once at the whole-shard terminal boundary
+        as an integrity check.  It is intentionally separate from the normal
+        reader point-lookup path. Input IDs are already uniqueness-checked by
+        the producer; consume them in bounded chunks so completion does not
+        materialize additional whole-shard tuples/sets.
+        """
+
+        iterator = iter(sample_ids)
+        missing: list[str] = []
+        with self._local_lock(blocking=True):
+            # Refresh only this rank's shard.  Other ranks may be appending
+            # concurrently and cannot affect this producer's local coverage.
+            with self._shard_lock(self._shard_path, blocking=True):
+                self._refresh_owned_shard_for_append(blocking=True)
+            shard_name = self._shard_path.name
+            # Stay below SQLite's common 999-parameter limit.
+            chunk_size = 500
+            while raw_chunk := tuple(islice(iterator, chunk_size)):
+                chunk = tuple(
+                    _nonempty_string(sample_id, "sample_id") for sample_id in raw_chunk
+                )
+                placeholders = ",".join("?" for _ in chunk)
+                parameters = (shard_name, *chunk)
+                rows = self._index.execute(
+                    "SELECT sample_id FROM cost_rows "
+                    f"WHERE shard = ? AND sample_id IN ({placeholders})",
+                    parameters,
+                )
+                covered = {str(row[0]) for row in rows}
+                failure_rows = self._index.execute(
+                    "SELECT sample_id FROM local_failure_rows "
+                    f"WHERE shard = ? AND sample_id IN ({placeholders})",
+                    parameters,
+                )
+                covered.update(str(row[0]) for row in failure_rows)
+                missing.extend(
+                    sample_id for sample_id in chunk if sample_id not in covered
+                )
+        return tuple(missing)
 
     def _covered_prefix(
         self,
@@ -2062,7 +3050,11 @@ class CostManifest:
         covered = 0
         seen: set[str] = set()
         with self._local_lock():
-            self._refresh_unlocked(blocking=True)
+            if shard_name == self._shard_path.name:
+                with self._shard_lock(blocking=True):
+                    self._refresh_owned_shard_for_append(blocking=True)
+            else:
+                self._refresh_unlocked(blocking=True)
             while True:
                 chunk = tuple(islice(source, _INDEX_BATCH_ROWS))
                 if not chunk:
@@ -2218,18 +3210,21 @@ class CostManifest:
     def _read_identity_file(self) -> CostIdentity | None:
         """Read this rank's persisted identity without touching append logs."""
 
-        if not self._identity_path.exists():
+        return self._read_identity_path(self._identity_path)
+
+    def _read_identity_path(self, path: Path) -> CostIdentity | None:
+        """Read one validated per-rank identity artifact."""
+
+        if not path.exists():
             return None
         try:
-            actual = json.loads(self._identity_path.read_text(encoding="utf-8"))
-        except json.JSONDecodeError as error:
+            actual = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError) as error:
             raise CostManifestMismatch(
-                f"invalid cost manifest identity: {self._identity_path}"
+                f"invalid cost manifest identity: {path}"
             ) from error
         if not isinstance(actual, Mapping):
-            raise CostManifestMismatch(
-                f"invalid cost manifest identity: {self._identity_path}"
-            )
+            raise CostManifestMismatch(f"invalid cost manifest identity: {path}")
         try:
             metadata = actual.get("metadata", {})
             if not isinstance(metadata, Mapping):
@@ -2248,7 +3243,7 @@ class CostManifest:
             )
         except (TypeError, ValueError) as error:
             raise CostManifestMismatch(
-                f"invalid cost manifest identity: {self._identity_path}"
+                f"invalid cost manifest identity: {path}"
             ) from error
 
     def _ensure_identity(self, identity: CostIdentity) -> CostIdentity:
@@ -2261,6 +3256,11 @@ class CostManifest:
                 "cost identity rank does not match manifest rank: "
                 f"identity_rank={identity.rank_id}, rank={self.rank}."
             )
+        # Commit/validate the rank-invariant topology before touching this
+        # rank's identity file. Concurrent first producers therefore either
+        # agree on one atomic group header or fail without leaving a divergent
+        # per-rank declaration behind.
+        identity = self._ensure_group_identity(identity)
         if not _contexts_compatible(
             identity.to_context().to_dict(),
             self.context.to_dict(),
@@ -2272,13 +3272,11 @@ class CostManifest:
             )
         # A per-rank lock prevents two producer processes for the same rank
         # from racing an atomic identity initialization.  Other ranks use
-        # different lock files and remain independent.  Refresh this handle
-        # first: a context-only opener may have skipped an unindexed suffix,
-        # and creating a new identity while that suffix exists would make
-        # legacy rows look provenance-checked on the next read.
+        # different lock files and remain independent.  Reconcile only this
+        # rank first: a context-only opener may have skipped an unindexed
+        # suffix, but another rank's suffix cannot affect this identity.
         with FileLock(self._identity_lock_path, wait_timeout=self.lock_wait_timeout):
-            with self._local_lock(blocking=True):
-                self._refresh_unlocked(blocking=True)
+            self._reconcile_owned_shard(blocking=True)
             existing = self._read_identity_file()
             if existing is not None:
                 try:
@@ -2396,6 +3394,7 @@ class CostManifest:
         identity: CostIdentity | CostContext | None = None,
         *,
         require_persisted: bool = False,
+        persisted_identity: CostIdentity | None | object = _UNSET,
     ) -> CostIdentity | None:
         """Validate a reader declaration against this rank's identity file.
 
@@ -2432,6 +3431,17 @@ class CostManifest:
         else:
             requested = identity
 
+        group = self._read_group_identity()
+        if group is not None:
+            if scope.world_size != group.world_size:
+                raise CostScopeError(
+                    "cost reader scope world_size conflicts with the committed "
+                    f"group identity: scope={scope.world_size}, "
+                    f"committed={group.world_size}."
+                )
+            if requested is not None:
+                requested = _identity_with_group(requested, group)
+
         def validate_values(value: CostIdentity, *, label: str) -> None:
             self._validate_identity_context(value, label=label)
             if value.rank_id != scope.rank_id or value.world_size != scope.world_size:
@@ -2448,7 +3458,11 @@ class CostManifest:
 
         if requested is not None:
             validate_values(requested, label="requested cost identity")
-        persisted = self._read_identity_file()
+        persisted = (
+            self._read_identity_file()
+            if persisted_identity is _UNSET
+            else persisted_identity
+        )
         if persisted is None:
             if require_persisted:
                 raise CostManifestMismatch(
@@ -2458,6 +3472,16 @@ class CostManifest:
                 )
             return requested
 
+        if not isinstance(persisted, CostIdentity):
+            raise CostManifestMismatch("invalid persisted cost identity")
+        if group is None:
+            raise CostManifestMismatch(
+                "rank-local cost identity exists without group-identity.json; "
+                "reopen with allow_scan=True and start a matching producer for "
+                "an explicit all-rank identity migration."
+            )
+
+        persisted = _identity_with_group(persisted, group)
         validate_values(persisted, label="persisted cost identity")
         if requested is not None:
             return _complete_identity(persisted, requested)
@@ -2823,17 +3847,6 @@ class CostManifest:
                 "manifest contains conflicting costs for "
                 f"sample_id={sample_id!r}, shard={shard_name!r}."
             )
-        # ``manifest_stats.cost_count`` is a manifest-wide distinct-sample
-        # count, not a row count.  A sample may legitimately occur in more
-        # than one rank shard (with different local costs), so determine
-        # whether any shard already owns the identity before inserting.
-        global_exists = (
-            self._index.execute(
-                "SELECT 1 FROM cost_rows WHERE sample_id = ? LIMIT 1",
-                (sample_id,),
-            ).fetchone()
-            is not None
-        )
         self._index.execute(
             """
             INSERT INTO cost_rows(sample_id, shard, cost)
@@ -2842,14 +3855,31 @@ class CostManifest:
             """,
             (sample_id, shard_name, cost),
         )
-        if existing is None and not global_exists:
-            self._index.execute(
-                """
-                UPDATE manifest_stats
-                SET cost_count = cost_count + 1
-                WHERE singleton = 1
-                """
-            )
+        # A durable cost is authoritative over a transient/sticky local
+        # failure (for example a claim-wait timeout recorded before a peer
+        # finished publishing). Keep the two terminal states disjoint so a
+        # later reopen/replay cannot resurrect the stale failure.
+        self._index.execute(
+            "DELETE FROM local_failure_rows WHERE shard = ? AND sample_id = ?",
+            (shard_name, sample_id),
+        )
+        if existing is None:
+            # The INSERT above starts (or joins) the SQLite write transaction.
+            # Count after it so two ranks inserting the same sample ID cannot
+            # both observe a stale pre-transaction miss and over-increment the
+            # manifest-wide distinct-sample statistic.
+            global_rows = self._index.execute(
+                "SELECT COUNT(*) FROM cost_rows WHERE sample_id = ?",
+                (sample_id,),
+            ).fetchone()
+            if global_rows is not None and int(global_rows[0]) == 1:
+                self._index.execute(
+                    """
+                    UPDATE manifest_stats
+                    SET cost_count = cost_count + 1
+                    WHERE singleton = 1
+                    """
+                )
 
     def _save_shard_state(self, shard: Path, state: _ShardState) -> None:
         device, inode, size, mtime_ns, ctime_ns = state.fingerprint
@@ -3043,6 +4073,15 @@ class CostManifest:
 
     def _shard_lock_for(self, shard: Path) -> Path:
         return self.path / f".{shard.stem}.lock"
+
+    def _reconcile_owned_shard(self, *, blocking: bool) -> None:
+        """Import only this rank's unindexed JSONL suffix into SQLite."""
+
+        if type(blocking) is not bool:
+            raise TypeError("blocking must be a boolean.")
+        with self._local_lock(blocking=blocking):
+            with self._shard_lock(blocking=blocking):
+                self._refresh_owned_shard_for_append(blocking=blocking)
 
     def _refresh_owned_shard_for_append(self, *, blocking: bool) -> None:
         """Make the owned shard cursor exact before appending one row.
@@ -3656,6 +4695,37 @@ class CostManifest:
                     (shard_name, claim.sample_id, claim.token, claim.expires_at),
                 )
             return
+        if operation == "renew":
+            expires_at = _finite_positive_float(
+                event.get("expires_at"), "claim expires_at"
+            )
+            if shard_name is None:
+                current = self._claims.get(sample_id)
+                if current is not None and current.token == token:
+                    renewed = _CostClaim(sample_id, token, expires_at)
+                    self._claims[sample_id] = renewed
+                    self._index.execute(
+                        """
+                        UPDATE active_claims
+                        SET expires_at = ?
+                        WHERE sample_id = ? AND token = ?
+                        """,
+                        (expires_at, sample_id, token),
+                    )
+            else:
+                current = self._local_claims.get((shard_name, sample_id))
+                if current is not None and current.token == token:
+                    renewed = _CostClaim(sample_id, token, expires_at, shard_name)
+                    self._local_claims[(shard_name, sample_id)] = renewed
+                    self._index.execute(
+                        """
+                        UPDATE local_active_claims
+                        SET expires_at = ?
+                        WHERE shard = ? AND sample_id = ? AND token = ?
+                        """,
+                        (expires_at, shard_name, sample_id, token),
+                    )
+            return
         if operation == "release":
             if shard_name is None:
                 current = self._claims.get(sample_id)
@@ -3884,8 +4954,11 @@ class CostReader:
         self.identity = identity
         self.wait_timeout = positive_float("wait_timeout", wait_timeout)
         self.poll_interval = positive_float("poll_interval", poll_interval)
-        self._scope_indexes = (
-            None if self.scope is None else frozenset(self.scope.indexes)
+        # Persisted rank identity is a startup handshake.  Once one read has
+        # validated it successfully, avoid re-reading the identity JSON for
+        # every point lookup; marker validation remains per-session below.
+        self._persisted_identity_validated = bool(
+            self.scope is None or isinstance(manifest.identity, CostIdentity)
         )
         self._lock = threading.RLock()
         self._closed = False
@@ -3991,7 +5064,7 @@ class CostReader:
                     selected_identity,
                 )
                 self.scope = scope
-                self._scope_indexes = frozenset(scope.indexes)
+                self._persisted_identity_validated = False
                 self.identity = validated_identity
 
     def _validate_open(self) -> None:
@@ -4006,15 +5079,15 @@ class CostReader:
         # lookup, so a start racing the first read cannot leave this operation
         # on the manifest-wide namespace.
         self._sync_producer_declaration()
-        # Snapshot the scope and its index set together. ``declare_scope`` may
-        # run concurrently with a detached reader; choosing the bounds and
-        # namespace from one reader-lock snapshot prevents a lookup from
-        # mixing a newly declared local scope with the old global set.
+        # Snapshot the immutable scope once. ``declare_scope`` may run
+        # concurrently with a detached reader; choosing bounds and namespace
+        # from one reader-lock snapshot prevents a local/global mix. Membership
+        # uses the scope's shared binary-search/set representation rather than
+        # copying an O(N) frozenset into every reader.
         with self._lock:
-            scope_indexes = self._scope_indexes
             declared_scope = self.scope
             producer = self.producer
-        if producer is not None and scope_indexes is None:
+        if producer is not None and declared_scope is None:
             # A reader attached to an explicit producer must never fall back
             # to the manifest-wide namespace while that producer is still
             # waiting for its rank-local scope.  Another rank may already
@@ -4026,11 +5099,11 @@ class CostReader:
                 "producer-bound cost reader has no declared rank-local scope; "
                 "start the producer with a LocalShardScope before reading."
             )
-        if scope_indexes is not None and resolved not in scope_indexes:
-            digest = declared_scope.digest if declared_scope is not None else None
+        if declared_scope is not None and resolved not in declared_scope:
             raise CostScopeError(
                 "cost index is outside the declared rank-local scope: "
-                f"index={resolved}, rank={self.manifest.rank}, scope_digest={digest}."
+                f"index={resolved}, rank={self.manifest.rank}, "
+                f"scope_digest={declared_scope.digest}."
             )
         return resolved
 
@@ -4088,7 +5161,7 @@ class CostReader:
                 )
                 if self.scope is None:
                     self.scope = current_scope
-                    self._scope_indexes = frozenset(current_scope.indexes)
+                    self._persisted_identity_validated = False
                 if self.identity is None and validated_identity is not None:
                     self.identity = validated_identity
                 return producer
@@ -4111,9 +5184,15 @@ class CostReader:
         fail explicitly instead of serving a stale hit.
         """
 
-        scope = self.scope
+        with self._lock:
+            if self._persisted_identity_validated:
+                return True
+            scope = self.scope
         if scope is None:
             return True
+        with self._lock:
+            if self._persisted_identity_validated:
+                return True
         persisted = self.manifest._read_identity_file()
         if persisted is None:
             # An attached producer may be created before ``start`` and an
@@ -4132,10 +5211,12 @@ class CostReader:
             scope,
             self.identity,
             require_persisted=True,
+            persisted_identity=persisted,
         )
         if validated is not None:
             with self._lock:
                 self.identity = validated
+                self._persisted_identity_validated = True
         return True
 
     def _lookup_method(self) -> Callable[..., Any]:
@@ -4223,11 +5304,22 @@ class CostReader:
         failure = self._lookup_failure(sample_id)
         if failure is not None:
             raise CostProductionError.from_failure(failure)
+        detached_result = self._check_detached_session(resolved, sample_id)
+        if type(detached_result) is int:
+            return detached_result
         return None
 
-    def get(self, index: int, *, timeout: float | None = None) -> int:
+    def get(
+        self,
+        index: int,
+        *,
+        timeout: float | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> int:
         """Return a durable cost, waiting only up to ``timeout`` seconds."""
 
+        if cancel_event is not None and not isinstance(cancel_event, threading.Event):
+            raise TypeError("cancel_event must be a threading.Event or None.")
         self._validate_open()
         resolved = self._validate_index(index)
         sample_id = self._sample_id(resolved)
@@ -4238,6 +5330,8 @@ class CostReader:
         wait_warning_emitted = False
         completed_missing_since: float | None = None
         while True:
+            if cancel_event is not None and cancel_event.is_set():
+                raise CostProducerCancelled("cost reader wait was cancelled")
             self._validate_open()
             producer, producer_generation = self._producer_snapshot()
             # Capture the producer generation before taking the first
@@ -4257,6 +5351,21 @@ class CostReader:
             failure = None if not identity_ready else self._lookup_failure(sample_id)
             if failure is not None:
                 raise CostProductionError.from_failure(failure)
+
+            if producer is None and self.scope is not None:
+                detached_result = self._check_detached_session(
+                    resolved,
+                    sample_id,
+                    deadline=deadline,
+                    cancel_event=cancel_event,
+                )
+                if type(detached_result) is int:
+                    if waited:
+                        self._record_wait(
+                            time.monotonic() - started,
+                            index=resolved,
+                        )
+                    return detached_result
 
             if producer is None and self.scope is None:
                 raise RuntimeError(
@@ -4416,6 +5525,7 @@ class CostReader:
                 min(self.poll_interval, remaining),
                 producer,
                 generation=producer_generation,
+                cancel_event=cancel_event,
             )
 
     def wait_for(
@@ -4423,9 +5533,12 @@ class CostReader:
         indexes: Iterable[int],
         *,
         timeout: float | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> None:
         """Wait for every requested cost under one group deadline."""
 
+        if cancel_event is not None and not isinstance(cancel_event, threading.Event):
+            raise TypeError("cancel_event must be a threading.Event or None.")
         self._validate_open()
         normalized = tuple(self._validate_index(index) for index in indexes)
         if len(set(normalized)) != len(normalized):
@@ -4436,15 +5549,27 @@ class CostReader:
         deadline = time.monotonic() + wait_timeout
         for index in normalized:
             remaining = max(0.0, deadline - time.monotonic())
-            self.get(index, timeout=remaining)
+            self.get(index, timeout=remaining, cancel_event=cancel_event)
+
+    def _wait_for_cancelable(
+        self,
+        indexes: Iterable[int],
+        *,
+        timeout: float | None = None,
+        cancel_event: threading.Event,
+    ) -> None:
+        """Private bucket-runtime hook for interruptible pool waits."""
+
+        self.wait_for(indexes, timeout=timeout, cancel_event=cancel_event)
 
     def report_consumed(self, watermark: int) -> None:
-        """Record an exclusive monotonic local-index watermark.
+        """Record an optional exclusive raw-index prefix watermark.
 
-        The planner reports ``max(consumed_index) + 1``.  Keeping the
-        convention explicit lets sparse local-shard scopes translate the raw
-        value to positional coverage without confusing an index with a row
-        count.
+        Only an external coordinator that can prove monotonic contiguous
+        raw-index consumption should report this telemetry. The batching
+        planner deliberately does not derive it from shuffled/bucketed plans.
+        Sparse scopes translate the raw value to positional coverage without
+        confusing an index with a row count.
         """
 
         self._validate_open()
@@ -4499,6 +5624,14 @@ class CostReader:
             producer = self.producer
         if producer is not None:
             producer._unregister_reader(self)
+
+    def __getstate__(self) -> NoReturn:
+        """Reject pickling a reader with process-local locks and callbacks."""
+
+        raise TypeError(
+            "CostReader is process-local and cannot be pickled; construct a "
+            "fresh reader against a child-process CostManifest."
+        )
 
     def _bind_producer(
         self,
@@ -4593,19 +5726,17 @@ class CostReader:
 
                 old_producer = self.producer
                 old_scope = self.scope
-                old_scope_indexes = self._scope_indexes
                 old_identity = self.identity
                 self.producer = producer
                 if selected_scope is not None:
                     self.scope = selected_scope
-                    self._scope_indexes = frozenset(selected_scope.indexes)
+                    self._persisted_identity_validated = False
                 self.identity = selected_identity
                 try:
                     producer._register_reader_locked(self)
                 except BaseException:
                     self.producer = old_producer
                     self.scope = old_scope
-                    self._scope_indexes = old_scope_indexes
                     self.identity = old_identity
                     raise
 
@@ -4621,19 +5752,199 @@ class CostReader:
         except _CostManifestBusy:
             return None
 
+    def _check_detached_session(
+        self,
+        index: int,
+        sample_id: str,
+        *,
+        deadline: float | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> CostProducerPhase | int | None:
+        """Apply the rank-local durable session contract for a detached read.
+
+        ``None`` means no marker has been published yet and the caller should
+        continue its normal bounded wait.  A live ``STARTING``/``RUNNING``
+        session is also returned so the caller can wait; all terminal phases
+        raise their typed public exception here.  A positive integer is a row
+        found by the final terminal-state recheck and can be returned directly.
+
+        ``deadline`` is supplied only by the blocking ``get`` path.  A
+        non-blocking ``try_get`` must never sleep while giving a replacement
+        producer a chance to publish its ``STARTING`` marker.
+        """
+
+        with self._lock:
+            scope = self.scope
+            producer = self.producer
+            declared_identity = self.identity
+        if producer is not None or scope is None:
+            return None
+        session = self.manifest._read_producer_session()
+        # A terminal transition and lease release can race the first marker
+        # read. Interpret a changed atomic snapshot immediately instead of
+        # classifying its older RUNNING predecessor as stale. Bound the local
+        # retry: sustained producer replacement remains subject to get()'s
+        # normal deadline.
+        for _attempt in range(3):
+            if session is None:
+                return None
+            snapshot, session_identity = session
+            if snapshot["scope_digest"] != scope.digest:
+                raise CostManifestMismatch(
+                    "producer session scope_digest does not match reader scope: "
+                    f"index={index}, rank={self.manifest.rank}."
+                )
+            # The atomic marker carries a complete identity, so this binds the
+            # detached reader to the current cost universe without accepting a
+            # context-only or foreign-rank row.
+            validated = self.manifest._validate_scope_identity(
+                scope,
+                declared_identity,
+                persisted_identity=session_identity,
+            )
+            if validated is not None:
+                with self._lock:
+                    self.identity = validated
+                declared_identity = validated
+            phase = CostProducerPhase(snapshot["phase"])
+            if phase in {CostProducerPhase.STARTING, CostProducerPhase.RUNNING}:
+                if self.manifest._producer_lease_active():
+                    return phase
+                refreshed = self.manifest._read_producer_session()
+                if refreshed is not None and refreshed[0] != snapshot:
+                    session = refreshed
+                    continue
+                # Lease acquisition is the next session's linearization point.
+                # Probe it again after refreshing the marker so a replacement
+                # paused before its STARTING write is treated as live.
+                if self.manifest._producer_lease_active():
+                    return CostProducerPhase.STARTING
+                # Give a replacement one bounded scheduling interval to take
+                # the lease and publish its STARTING marker.  Without this
+                # grace, a detached reader can observe the old RUNNING marker
+                # in the gap between the old process exit and the replacement
+                # startup, turning a recoverable restart into a false stale
+                # failure.  The stale-session test still fails promptly after
+                # this single poll when no replacement appears.
+                if deadline is None:
+                    # ``try_get`` is explicitly non-blocking.  Returning a
+                    # live phase makes it report a miss while allowing a
+                    # subsequent blocking read to perform the grace probe.
+                    return CostProducerPhase.STARTING
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    # Let the caller's normal deadline path emit its timeout
+                    # diagnostic; never sleep beyond the caller's budget.
+                    return CostProducerPhase.STARTING
+                self._wait_once(
+                    min(
+                        max(self.poll_interval, _READER_CANCEL_POLL_SECONDS), remaining
+                    ),
+                    None,
+                    cancel_event=cancel_event,
+                )
+                if cancel_event is not None and cancel_event.is_set():
+                    raise CostProducerCancelled("cost reader wait was cancelled")
+                if self._closed_event.is_set():
+                    return CostProducerPhase.STARTING
+                refreshed = self.manifest._read_producer_session()
+                if refreshed is not None and refreshed[0] != snapshot:
+                    session = refreshed
+                    continue
+                if self.manifest._producer_lease_active():
+                    return CostProducerPhase.STARTING
+                raise CostProducerError(
+                    "stale producer session: rank-local producer lease is no "
+                    "longer active while the session marker remains "
+                    f"{phase.value}: index={index}, sample_id={sample_id!r}."
+                )
+
+            # A replacement producer may own the lease while the old terminal
+            # marker is still visible. Keep the reader waiting in that window.
+            if self.manifest._producer_lease_active():
+                return CostProducerPhase.STARTING
+
+            # The caller's first lookup can precede the terminal marker commit.
+            # Re-probe both durable namespaces after observing terminal state;
+            # a busy probe is not evidence of missing coverage.
+            try:
+                cached = _manifest_call(
+                    lambda: _call_manifest_method(
+                        self.manifest._lookup_local,
+                        sample_id,
+                        blocking=False,
+                    )
+                )
+                if cached is not None:
+                    return cached
+                failure = _manifest_call(
+                    lambda: _call_manifest_method(
+                        self.manifest._lookup_failure_local,
+                        sample_id,
+                        blocking=False,
+                    )
+                )
+            except _CostManifestBusy:
+                return CostProducerPhase.STARTING
+            if failure is not None:
+                raise CostProductionError.from_failure(failure)
+
+            if self.manifest._producer_lease_active():
+                return CostProducerPhase.STARTING
+            refreshed = self.manifest._read_producer_session()
+            if refreshed is not None and refreshed[0] != snapshot:
+                session = refreshed
+                continue
+            if phase is CostProducerPhase.COMPLETED:
+                raise CostProducerError(
+                    "cost producer session completed without publishing or "
+                    "marking the requested index: "
+                    f"index={index}, sample_id={sample_id!r}, "
+                    f"coverage={snapshot['published_count']}/"
+                    f"{snapshot['total_count']}, "
+                    f"scope_digest={snapshot['scope_digest']}."
+                )
+            if phase is CostProducerPhase.CANCELLED:
+                raise CostProducerCancelled(
+                    "cost producer session was cancelled while waiting for "
+                    f"index={index}, sample_id={sample_id!r}."
+                )
+            raw_error = snapshot.get("error")
+            if isinstance(raw_error, Mapping):
+                detail = raw_error.get("message")
+                stage = raw_error.get("stage")
+                error_type = raw_error.get("type")
+                suffix = f": {detail}" if isinstance(detail, str) and detail else ""
+                if isinstance(stage, str) and stage:
+                    suffix = f" (stage={stage})" + suffix
+                if isinstance(error_type, str) and error_type:
+                    suffix = f" [{error_type}]" + suffix
+            else:
+                suffix = ""
+            raise CostProducerError(
+                "cost producer session failed while waiting for "
+                f"index={index}, sample_id={sample_id!r}{suffix}"
+            )
+        return CostProducerPhase.STARTING
+
     def _wait_once(
         self,
         delay: float,
         producer: CostProducer | None,
         *,
         generation: int | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> None:
         # Polling through a local event makes ``close()`` interrupt a blocked
         # reader even when the producer is executing an uninterruptible user
         # callback.  Also wait on the producer's cancellation event when one
         # is attached; this avoids making cancellation latency proportional to
         # a caller's large ``poll_interval``.
-        if self._closed_event.wait(0.0):
+        if cancel_event is not None and not isinstance(cancel_event, threading.Event):
+            raise TypeError("cancel_event must be a threading.Event or None.")
+        if self._closed_event.is_set() or (
+            cancel_event is not None and cancel_event.is_set()
+        ):
             return
         if producer is not None:
             # Use the producer condition for in-process readers so publication
@@ -4662,6 +5973,7 @@ class CostReader:
                 producer._condition.wait_for(
                     lambda: (
                         self._closed_event.is_set()
+                        or (cancel_event is not None and cancel_event.is_set())
                         or producer._cancel_event.is_set()
                         or producer._phase
                         in {
@@ -4671,10 +5983,17 @@ class CostReader:
                         }
                         or producer._change_generation != observed_generation
                     ),
-                    timeout=delay,
+                    timeout=(
+                        min(delay, _READER_CANCEL_POLL_SECONDS)
+                        if cancel_event is not None
+                        else delay
+                    ),
                 )
             return
-        self._closed_event.wait(delay)
+        if cancel_event is None:
+            self._closed_event.wait(delay)
+        else:
+            cancel_event.wait(delay)
 
     def _maybe_report_slow_wait(
         self,
@@ -4774,8 +6093,10 @@ class CostProducer:
         publish_retries: int = 2,
         retry_delay: float = 0.05,
         wait_timeout: float = _DEFAULT_WAIT_TIMEOUT,
+        claim_timeout: float | None = None,
         poll_interval: float = _PRODUCER_QUEUE_POLL_SECONDS,
         warn_after: float = 1.0,
+        allow_degraded: bool = False,
         row_fn: Callable[[int], Any] | None = None,
         max_retries: int | None = None,
     ) -> None:
@@ -4846,8 +6167,13 @@ class CostProducer:
         publish_retries = _non_negative_int(publish_retries, "publish_retries")
         retry_delay = _finite_non_negative_float(retry_delay, "retry_delay")
         wait_timeout = positive_float("wait_timeout", wait_timeout)
+        if claim_timeout is None:
+            claim_timeout = _DEFAULT_CLAIM_TIMEOUT
+        claim_timeout = positive_float("claim_timeout", claim_timeout)
         poll_interval = positive_float("poll_interval", poll_interval)
         warn_after = _finite_non_negative_float(warn_after, "warn_after")
+        if type(allow_degraded) is not bool:
+            raise TypeError("allow_degraded must be a boolean.")
         self.manifest = manifest
         self.cost_fn = cost_fn
         self.cost_spec = cost_spec
@@ -4859,11 +6185,30 @@ class CostProducer:
         self.publish_retries = publish_retries
         self.retry_delay = retry_delay
         self.wait_timeout = wait_timeout
+        self.claim_timeout = claim_timeout
         self.poll_interval = poll_interval
         self.warn_after = warn_after
+        # Strict coverage is the default: a durable per-index failure must
+        # make the producer terminally FAILED so orchestration cannot mistake
+        # a sparse/degraded shard for a complete one.  The opt-in escape hatch
+        # is deliberately explicit and remains visible through
+        # ``CostProducerStatus.degraded``.
+        self.allow_degraded = allow_degraded
         self._lock = threading.RLock()
         self._condition = threading.Condition(self._lock)
+        # Cancellation and the final durable success/failure transition share
+        # one producer-local linearization gate.  A cancellation request that
+        # wins this gate is observed before the manifest call starts; a
+        # publication that wins it is allowed to finish before cancellation is
+        # recorded.  This closes the check-then-publish race without using the
+        # legacy process-wide durable-write gate.
+        self._publication_gate = threading.Lock()
         self._cancel_event = threading.Event()
+        # One live producer is allowed for a manifest/rank.  The lease is
+        # process-owned and therefore also protects against a second producer
+        # created in another DDP-related process; the in-process flock path
+        # covers two handles created by the same rank process.
+        self._producer_lease: FileLease | None = None
         # Closing is a lifecycle boundary for the producer handle.  Keep it
         # separate from the production phase so a draining close can let the
         # worker reach COMPLETED while rejecting new reader registrations.
@@ -4881,7 +6226,11 @@ class CostProducer:
         self._current_stage: str | None = None
         self._consumer_watermark = -1
         self._consumer_coverage = 0
-        self._scope_index_order: tuple[int, ...] = ()
+        self._scope_index_order: Sequence[int] = ()
+        # Resolve sample IDs in the worker as its cursor advances.  Eagerly
+        # materializing them in start() delays the first publication by O(N)
+        # and calls user code before the producer thread owns the lifecycle.
+        self._scope_sample_id_set: set[str] = set()
         self._started_at: float | None = None
         self._first_published_at: float | None = None
         self._completed_at: float | None = None
@@ -4893,13 +6242,17 @@ class CostProducer:
         self._last_error: CostFailure | None = None
         self._errors: dict[int, CostFailure] = {}
         self._stage_metrics: dict[str, CostStageStats] = {}
-        self._source: ManifestCostSource | None = None
         self._reader: CostReader | None = None
         # ``_reader`` is the canonical convenience view returned by
         # ``producer.reader()``. Keep all explicitly attached readers too so
         # startup can fail fast on a scope/identity mismatch even when a
         # caller constructed ``CostReader(producer=...)`` directly.
         self._readers: list[CostReader] = []
+        # The session id changes on every successful ``start``.  It binds the
+        # durable marker to one producer lifecycle so a previous terminal
+        # snapshot can never be reused for a replacement producer.
+        self._session_id: str | None = None
+        self._session_started_at: float | None = None
 
     @property
     def scope(self) -> LocalShardScope | None:
@@ -4968,15 +6321,9 @@ class CostProducer:
                 "CostProducer requires an explicit cost_row callback; "
                 "the cost_row -> __getitem__ fallback is not supported."
             )
-        sample_ids = tuple(
-            _nonempty_string(self.sample_id(index), "sample_id")
-            for index in selected_scope.indexes
-        )
-        if len(set(sample_ids)) != len(sample_ids):
-            raise CostScopeError(
-                "local shard scope maps more than one index to the same sample_id."
-            )
-        with self._condition:
+        from .audit import _cost_producer_start_guard
+
+        with _cost_producer_start_guard(), self._condition:
             if self._closed:
                 raise RuntimeError("CostProducer is closed.")
             if self._phase is not CostProducerPhase.IDLE:
@@ -5034,6 +6381,22 @@ class CostProducer:
             # initialization, and avoids leaving an identity file behind when
             # startup is rejected for a scope mismatch.
             normalized_identity = self.manifest._ensure_identity(normalized_identity)
+            producer_lease = FileLease(
+                self.manifest.producer_lease_path,
+                mode="exclusive",
+            )
+            try:
+                # FileLease.acquire() is nonblocking when no wait timeout is
+                # supplied.  A second live producer therefore fails at the
+                # ownership boundary instead of silently competing for claims.
+                producer_lease.acquire()
+            except FileLockError as error:
+                raise RuntimeError(
+                    "a live CostProducer already owns this rank-local manifest: "
+                    f"rank={self.manifest.rank}, "
+                    f"manifest={self.manifest.path}"
+                ) from error
+            self._producer_lease = producer_lease
             # Commit deferred reader declarations only after the durable
             # identity has been accepted.  A reader may close while manifest
             # validation is in progress; closed views are intentionally not
@@ -5044,19 +6407,21 @@ class CostProducer:
                         continue
                     if attached_reader.scope is None:
                         attached_reader.scope = selected_scope
-                        attached_reader._scope_indexes = frozenset(
-                            selected_scope.indexes
-                        )
                     if attached_reader.identity is None:
                         attached_reader.identity = normalized_identity
             self._scope = selected_scope
             self._identity = normalized_identity
-            # ``report_consumed`` carries an exclusive raw-index watermark
-            # (the batching planner reports ``max(index) + 1``).  Keep a
-            # sorted copy so sparse local shards can be translated to a
-            # positional coverage count before comparing them with the
-            # producer's publication count.
-            self._scope_index_order = tuple(sorted(selected_scope.indexes))
+            self._scope_sample_id_set.clear()
+            # ``report_consumed`` carries optional coordinator telemetry for an
+            # exclusive raw-index prefix. Keep a sorted copy so sparse local
+            # shards can translate it to positional coverage before comparing
+            # it with the producer's publication count.
+            indexes = selected_scope.indexes
+            self._scope_index_order = (
+                indexes
+                if selected_scope._strictly_increasing
+                else tuple(sorted(indexes))
+            )
             self._consumer_coverage = (
                 0
                 if self._consumer_watermark < 0
@@ -5069,12 +6434,28 @@ class CostProducer:
             self._last_consumed_coverage = 0
             self._phase = CostProducerPhase.STARTING
             self._started_at = time.monotonic()
-            self._thread = threading.Thread(
-                target=self._run,
-                name="anydataset-cost-producer",
-                daemon=True,
-            )
-            self._thread.start()
+            self._session_id = uuid.uuid4().hex
+            self._session_started_at = time.time()
+            try:
+                # Publish STARTING while the exclusive lease is held and
+                # before the worker can execute user callbacks.  This replaces
+                # any previous terminal marker with a fresh session id.
+                self._write_session_marker_locked()
+                self._thread = threading.Thread(
+                    target=self._run,
+                    name="anydataset-cost-producer",
+                    daemon=True,
+                )
+                self._thread.start()
+            except BaseException:
+                self._producer_lease.close()
+                self._producer_lease = None
+                self._thread = None
+                self._phase = CostProducerPhase.IDLE
+                self._started_at = None
+                self._session_id = None
+                self._session_started_at = None
+                raise
             self._notify_change_locked()
         return self
 
@@ -5105,6 +6486,27 @@ class CostProducer:
         current_scope = self._scope
         if current_scope is None and self._phase is CostProducerPhase.IDLE:
             current_scope = self._initial_scope
+        current_identity = self._identity
+        if current_identity is None and self._phase is CostProducerPhase.IDLE:
+            current_identity = self._initial_identity
+        if self._phase is CostProducerPhase.COMPLETED:
+            # A completed producer is still a valid read-only replay source.
+            # Revalidate the durable per-rank header while holding the
+            # producer lock so a late reader cannot attach to an in-memory
+            # terminal snapshot whose persisted identity was replaced or
+            # removed by another process.  Missing rows are handled by
+            # ``CostReader.get`` as a typed coverage error; registration must
+            # not start a wait after the terminal broadcast.
+            if current_scope is None or current_identity is None:
+                raise CostScopeError(
+                    "completed cost producer has no rank-local scope/identity "
+                    "for read-only replay."
+                )
+            self.manifest._validate_scope_identity(
+                current_scope,
+                current_identity,
+                require_persisted=True,
+            )
         # Keep the producer lock -> reader lock order. A reader can be
         # constructed concurrently with ``start()``: it may have observed
         # ``producer.scope is None`` before startup published the declaration.
@@ -5126,10 +6528,6 @@ class CostProducer:
                     )
             if current_scope is not None and reader_scope is None:
                 reader.scope = current_scope
-                reader._scope_indexes = frozenset(current_scope.indexes)
-        current_identity = self._identity
-        if current_identity is None and self._phase is CostProducerPhase.IDLE:
-            current_identity = self._initial_identity
         with reader._lock:
             reader_identity = reader.identity
             if current_identity is not None and reader_identity is not None:
@@ -5219,6 +6617,15 @@ class CostProducer:
     def wait(self, timeout: float | None = None) -> CostProducerStatus:
         """Wait for a terminal producer phase and return its status."""
 
+        with self._lock:
+            if self._thread is threading.current_thread() and self._phase not in {
+                CostProducerPhase.COMPLETED,
+                CostProducerPhase.CANCELLED,
+                CostProducerPhase.FAILED,
+            }:
+                raise RuntimeError(
+                    "a CostProducer worker cannot wait for its own terminal state"
+                )
         wait_timeout = None if timeout is None else _timeout(timeout)
         deadline = None if wait_timeout is None else time.monotonic() + wait_timeout
         while True:
@@ -5247,6 +6654,12 @@ class CostProducer:
     def cancel(self) -> None:
         """Cancel production while retaining already durable rows."""
 
+        # Publish cancellation before touching the publication gate.  A
+        # manifest backend can block while committing one row; cancellation
+        # must still become visible to readers immediately instead of waiting
+        # behind that arbitrary I/O.  A publication that already acquired the
+        # gate is allowed to finish; the worker observes this event before
+        # advancing to the next cursor entry and transitions to CANCELLED.
         with self._condition:
             if self._phase in {
                 CostProducerPhase.COMPLETED,
@@ -5284,10 +6697,33 @@ class CostProducer:
                 )
 
     def close(self, *, drain: bool = True) -> None:
-        """Close the producer, optionally draining the whole-shard cursor."""
+        """Close the producer and join its worker.
+
+        ``drain=False`` cancels the remaining cursor, but an arbitrary user
+        callback cannot be interrupted safely. Closing therefore waits for
+        the current callback and any already-started atomic publication to
+        leave before returning. Call :meth:`cancel` when only a prompt
+        cancellation request is required; call ``close`` before closing the
+        manifest handle shared with this producer.
+        """
 
         if type(drain) is not bool:
             raise TypeError("drain must be a boolean.")
+        with self._lock:
+            if (
+                drain
+                and self._thread is threading.current_thread()
+                and self._phase
+                not in {
+                    CostProducerPhase.COMPLETED,
+                    CostProducerPhase.CANCELLED,
+                    CostProducerPhase.FAILED,
+                }
+            ):
+                raise RuntimeError(
+                    "a CostProducer worker cannot close itself with drain=True; "
+                    "use drain=False to request cancellation"
+                )
         with self._condition:
             # Mark the handle closed before waiting so a concurrent reader
             # registration cannot slip in after the snapshot below. Existing
@@ -5296,38 +6732,61 @@ class CostProducer:
             readers = list(self._readers)
             if self._reader is not None and self._reader not in readers:
                 readers.append(self._reader)
-            if not drain and self._phase not in {
-                CostProducerPhase.COMPLETED,
-                CostProducerPhase.CANCELLED,
-                CostProducerPhase.FAILED,
-            }:
-                self._cancel_event.set()
-                if self._phase is CostProducerPhase.IDLE:
-                    self._phase = CostProducerPhase.CANCELLED
-                    self._completed_at = time.monotonic()
-                self._notify_change_locked()
-            else:
-                self._notify_change_locked()
+            self._notify_change_locked()
+        if not drain:
+            # Match ``cancel``'s prompt intent publication.  The subsequent
+            # join is the resource barrier: it waits for an already-entered
+            # publication to leave before the caller can close the manifest.
+            with self._condition:
+                if self._phase not in {
+                    CostProducerPhase.COMPLETED,
+                    CostProducerPhase.CANCELLED,
+                    CostProducerPhase.FAILED,
+                }:
+                    self._cancel_event.set()
+                    if self._phase is CostProducerPhase.IDLE:
+                        self._phase = CostProducerPhase.CANCELLED
+                        self._completed_at = time.monotonic()
+                    self._notify_change_locked()
         try:
             if drain:
                 status = self.status()
                 if not status.done and status.phase is not CostProducerPhase.IDLE:
                     self.wait()
-            else:
-                # The cancellation event was set while holding the producer
-                # condition above.  ``cancel()`` is intentionally not called
-                # here because this handle is already closed and must not
-                # race a second lifecycle transition.
-                thread = self._thread
-                if thread is not None and thread is not threading.current_thread():
-                    thread.join(timeout=min(0.1, self.wait_timeout))
         finally:
+            # A terminal phase becomes observable just before the worker's
+            # final diagnostics return.  Join for both drain modes, including
+            # when wait() raised a terminal error, so close remains a true
+            # resource boundary for the caller-owned manifest handle.
+            thread = self._thread
+            if thread is not None and thread is not threading.current_thread():
+                thread.join()
+            # A terminal marker write can fail after the worker has already
+            # transitioned in memory.  In that case ``_finish_terminal_locked``
+            # deliberately keeps the lease until the worker exits so a
+            # detached reader can classify the old RUNNING marker as stale.
+            # ``close`` is the explicit resource boundary that releases such
+            # a post-exit lease; never release it while the worker is current.
+            with self._condition:
+                thread = self._thread
+                if thread is None or (
+                    thread is not threading.current_thread() and not thread.is_alive()
+                ):
+                    self._release_producer_lease_locked()
             # Closing a producer also closes every attached reader, including
             # views constructed directly with ``CostReader(producer=...)``.
             # Snapshotting and de-duplicating keeps reader.close()'s
             # unregister callback from mutating the list we iterate.
             for reader in tuple(dict.fromkeys(readers)):
                 reader.close()
+
+    def __getstate__(self) -> NoReturn:
+        """Reject pickling a live producer thread, lease, and callbacks."""
+
+        raise TypeError(
+            "CostProducer is process-local and cannot be pickled; construct it "
+            "inside the owning rank process from a lightweight descriptor."
+        )
 
     def _normalize_identity(
         self,
@@ -5407,32 +6866,202 @@ class CostProducer:
             )
         return result
 
+    def _session_snapshot_locked(
+        self,
+        *,
+        phase: CostProducerPhase | None = None,
+    ) -> dict[str, Any]:
+        """Build the bounded durable snapshot; caller holds ``_condition``."""
+
+        if self._session_id is None:
+            raise RuntimeError("cost producer session has not been initialized")
+        scope = self._scope
+        identity = self._identity
+        if scope is None or identity is None:
+            raise RuntimeError("cost producer session has no scope/identity")
+        selected_phase = self._phase if phase is None else phase
+        now = time.time()
+        snapshot: dict[str, Any] = {
+            "schema_version": _PRODUCER_SESSION_SCHEMA_VERSION,
+            "session_id": self._session_id,
+            "phase": selected_phase.value,
+            "rank_id": scope.rank_id,
+            "world_size": scope.world_size,
+            "scope_digest": scope.digest,
+            "identity": identity.to_dict(),
+            "started_at": self._session_started_at,
+            "updated_at": now,
+            "completed_at": now
+            if selected_phase
+            in {
+                CostProducerPhase.COMPLETED,
+                CostProducerPhase.CANCELLED,
+                CostProducerPhase.FAILED,
+            }
+            else None,
+            "total_count": len(scope),
+            "processed_count": self._processed_count,
+            "published_count": self._published_count,
+            "failed_count": self._failed_count,
+            "next_position": self._position,
+            "current_index": self._current_index,
+            "current_stage": self._current_stage,
+        }
+        if self._last_error is not None:
+            failure = self._last_error
+            snapshot["error"] = {
+                "stage": failure.stage,
+                "type": failure.error_type,
+                "message": failure.message,
+                "index": failure.index,
+            }
+        else:
+            snapshot["error"] = None
+        return snapshot
+
+    def _write_session_marker_locked(
+        self,
+        *,
+        phase: CostProducerPhase | None = None,
+    ) -> None:
+        """Atomically publish the current session snapshot."""
+
+        self.manifest._write_producer_session(
+            self._session_snapshot_locked(phase=phase)
+        )
+
+    def _finish_terminal_locked(
+        self,
+        phase: CostProducerPhase,
+        *,
+        error: BaseException | None = None,
+    ) -> CostProducerPhase:
+        """Publish a terminal marker before releasing the rank lease.
+
+        If the marker write itself fails, retain the lease until a best-effort
+        ``FAILED`` marker has been written.  A detached reader then either sees
+        that explicit failure or, after the owner exits and the lease is
+        released by cleanup, classifies the old RUNNING marker as stale.
+        """
+
+        if phase not in {
+            CostProducerPhase.COMPLETED,
+            CostProducerPhase.CANCELLED,
+            CostProducerPhase.FAILED,
+        }:
+            raise ValueError("terminal producer phase required")
+        terminal_stage = self._current_stage or "producer"
+        self._phase = phase
+        self._completed_at = time.monotonic()
+        self._current_stage = None
+        if error is not None:
+            self._last_error = CostFailure(
+                sample_id="<producer>",
+                stage=terminal_stage,
+                error_type=type(error).__name__,
+                message=str(error),
+                attempts=1,
+                index=self._current_index,
+                created_at=time.time(),
+            )
+        marker_published = False
+        try:
+            self._write_session_marker_locked()
+            marker_published = True
+        except BaseException as marker_error:
+            # Do not expose a clean terminal state to detached readers when
+            # the atomic control-plane write failed.  Keep the original cause
+            # when possible, but make the marker failure observable locally.
+            self._phase = CostProducerPhase.FAILED
+            self._completed_at = time.monotonic()
+            self._last_error = CostFailure(
+                sample_id="<producer>",
+                stage="session_marker",
+                error_type=type(marker_error).__name__,
+                message=str(marker_error),
+                attempts=1,
+                index=self._current_index,
+                created_at=time.time(),
+            )
+            try:
+                self._write_session_marker_locked()
+                marker_published = True
+            except BaseException:
+                # The lease intentionally remains held.  ``close``/process
+                # teardown will release it, allowing a detached reader to
+                # report the stale RUNNING session instead of hanging.
+                marker_published = False
+            _write_cost_diagnostic(
+                write_warning,
+                "cost producer terminal session marker failed",
+                event="cost_producer_session_marker_error",
+                fields={
+                    "rank": self.manifest.rank,
+                    "rank_id": self.manifest.rank,
+                    "requested_phase": phase.value,
+                    "error_type": type(marker_error).__name__,
+                    "error": str(marker_error)[:500],
+                    "index": self._current_index,
+                    "scope_digest": (
+                        None if self._scope is None else self._scope.digest
+                    ),
+                },
+            )
+        if marker_published:
+            self._release_producer_lease_locked()
+        self._notify_change_locked()
+        return self._phase
+
     def _run(self) -> None:
+        """Run the worker and always release its rank-local lease on exit."""
+
+        try:
+            self._run_impl()
+        except BaseException as error:
+            # ``_run_impl`` owns the expected callback/manifest failure paths,
+            # but keep the thread entry point fail-closed as well.  A future
+            # stage or a monkeypatched integration must not let the worker die
+            # while leaving readers on a live-looking STARTING/RUNNING marker.
+            with self._condition:
+                terminal = self._phase in {
+                    CostProducerPhase.COMPLETED,
+                    CostProducerPhase.CANCELLED,
+                    CostProducerPhase.FAILED,
+                }
+                cancelled = self._cancel_event.is_set()
+            if not terminal:
+                if cancelled and isinstance(error, CostProducerCancelled):
+                    self._set_cancelled()
+                else:
+                    self._fail_terminal(error)
+        finally:
+            # ``_finish_terminal_locked`` normally releases the lease after a
+            # successful marker write.  Keep a worker-level fallback for a
+            # marker sink that fails twice or for an unexpected exception while
+            # emitting terminal diagnostics; a dead daemon thread must never
+            # strand the rank-local lease indefinitely.
+            with self._condition:
+                if self._thread is threading.current_thread():
+                    self._release_producer_lease_locked()
+                    self._notify_change_locked()
+
+    def _run_impl(self) -> None:
         with self._condition:
             if self._cancel_event.is_set():
-                self._phase = CostProducerPhase.CANCELLED
-                self._completed_at = time.monotonic()
-                self._notify_change_locked()
+                self._finish_terminal_locked(CostProducerPhase.CANCELLED)
                 return
             self._phase = CostProducerPhase.RUNNING
+            try:
+                self._write_session_marker_locked()
+            except BaseException as error:
+                self._finish_terminal_locked(CostProducerPhase.FAILED, error=error)
+                return
             self._notify_change_locked()
         scope = self._scope
         if scope is None:
             self._fail_terminal(RuntimeError("producer scope was lost"))
             return
-        with self._condition:
-            identity = self._identity
         try:
-            self._source = ManifestCostSource(
-                self.manifest,
-                self.cost_fn,
-                self.sample_id,
-                claim_timeout=self.wait_timeout,
-                wait_timeout=self.wait_timeout,
-                poll_interval=self.poll_interval,
-                scope=scope,
-                identity=identity,
-            )
             while self._position < len(scope):
                 if self._cancel_event.is_set():
                     self._set_cancelled()
@@ -5442,11 +7071,21 @@ class CostProducer:
                     self._current_index = index
                     self._current_stage = "lookup"
                     self._notify_change_locked()
-                try:
-                    result = self._produce_index(index)
-                except _RetryLater:
-                    self._wait_for_change(self.poll_interval)
-                    continue
+                with self._stage("sample_id"):
+                    sample_id = _nonempty_string(
+                        self.sample_id(index),
+                        "sample_id",
+                    )
+                if self._cancel_event.is_set():
+                    raise CostProducerCancelled("cost producer cancelled")
+                with self._condition:
+                    if sample_id in self._scope_sample_id_set:
+                        raise CostScopeError(
+                            "local shard scope maps more than one index to the "
+                            f"same sample_id: sample_id={sample_id!r}, index={index}."
+                        )
+                    self._scope_sample_id_set.add(sample_id)
+                result = self._produce_index(index, sample_id)
                 if result == "published":
                     with self._condition:
                         self._published_count += 1
@@ -5461,14 +7100,15 @@ class CostProducer:
                     self._current_index = None
                     self._current_stage = None
                     self._notify_change_locked()
+            self._validate_completion()
             with self._condition:
-                if self._cancel_event.is_set():
-                    self._phase = CostProducerPhase.CANCELLED
-                else:
-                    self._phase = CostProducerPhase.COMPLETED
-                self._completed_at = time.monotonic()
-                self._notify_change_locked()
-            if self._phase is CostProducerPhase.CANCELLED:
+                terminal_phase = (
+                    CostProducerPhase.CANCELLED
+                    if self._cancel_event.is_set()
+                    else CostProducerPhase.COMPLETED
+                )
+                terminal_phase = self._finish_terminal_locked(terminal_phase)
+            if terminal_phase is not CostProducerPhase.COMPLETED:
                 return
             self._emit_completion_diagnostic()
         except CostProducerCancelled:
@@ -5480,30 +7120,86 @@ class CostProducer:
         except BaseException as error:
             self._fail_terminal(error)
 
-    def _produce_index(self, index: int) -> str:
-        sample_id = _nonempty_string(self.sample_id(index), "sample_id")
-        try:
-            cached = _manifest_call(
-                lambda: _call_manifest_method(
-                    self.manifest._lookup_local,
-                    sample_id,
-                    blocking=False,
-                )
+    def _validate_completion(self) -> None:
+        """Enforce the whole-local-shard coverage invariant before COMPLETED."""
+
+        with self._condition:
+            scope = self._scope
+            # The cursor cannot advance again after entering completion. Move
+            # the one uniqueness set into this stack frame for the chunked
+            # integrity pass; retaining a parallel whole-shard list would add
+            # an unnecessary O(N) pointer array throughout production.
+            sample_ids = self._scope_sample_id_set
+            self._scope_sample_id_set = set()
+            processed = self._processed_count
+            published = self._published_count
+            failed = self._failed_count
+            failures = tuple(self._errors.values())
+        if scope is None:
+            raise CostProducerError("producer scope was lost before completion")
+        total = len(scope)
+        if processed != total or published + failed != total:
+            raise CostProducerError(
+                "cost producer coverage counters are inconsistent: "
+                f"processed={processed}, published={published}, failed={failed}, "
+                f"total={total}, scope_digest={scope.digest}."
             )
-        except _CostManifestBusy:
-            raise _RetryLater
+        # A failed index is durable coverage of an error, not successful cost
+        # coverage.  Treating ``published + failed == total`` as COMPLETED
+        # makes a reader/launcher silently accept a sparse cost universe.  A
+        # caller that intentionally accepts this policy must opt in with
+        # ``allow_degraded=True``; the terminal marker then remains
+        # COMPLETED, with ``status.degraded`` and the durable typed failures
+        # making the trade-off explicit.
+        if failed and not self.allow_degraded and not self._cancel_event.is_set():
+            preview = tuple(
+                f"index={failure.index!r}, stage={failure.stage!r}, "
+                f"type={failure.error_type}, message={failure.message[:200]}"
+                for failure in failures[:8]
+            )
+            suffix = "..." if len(failures) > len(preview) else ""
+            raise CostProducerError(
+                "cost producer completed with durable per-index failures; "
+                "strict coverage refuses COMPLETED: "
+                f"failed={failed}, total={total}, failures={preview!r}{suffix}, "
+                f"scope_digest={scope.digest}. Set allow_degraded=True only "
+                "when sparse cost coverage is an explicit policy."
+            )
+        missing = self.manifest._missing_local_coverage(sample_ids)
+        if missing:
+            preview = missing[:8]
+            suffix = "..." if len(missing) > len(preview) else ""
+            raise CostProducerError(
+                "cost producer reached the end of its cursor without durable "
+                "coverage for local sample IDs "
+                f"{preview!r}{suffix}; total_missing={len(missing)}, "
+                f"scope_digest={scope.digest}."
+            )
+
+    def _produce_index(self, index: int, sample_id: str) -> str:
+        """Compute one cursor entry on the producer-owned rank-local lane."""
+
+        cached = self._run_manifest_stage(
+            "lookup",
+            lambda: _call_manifest_method(
+                self.manifest._lookup_local,
+                sample_id,
+                blocking=False,
+            ),
+        )
         if cached is not None:
             return "published"
-        failure = self._lookup_failure(sample_id)
+        failure = self._run_manifest_stage(
+            "lookup",
+            lambda: _call_manifest_method(
+                self.manifest._lookup_failure_local,
+                sample_id,
+                blocking=False,
+            ),
+        )
         if failure is not None:
             self._remember_error(index, failure)
             return "failed"
-
-        claim = self._claim(sample_id)
-        if claim is None:
-            # Another owner is computing this identity.  Do not duplicate
-            # expensive work; revisit this index after a short bounded wait.
-            return self._retry_or_observe(index, sample_id)
 
         row: Any
         try:
@@ -5514,11 +7210,23 @@ class CostProducer:
             if self._cancel_event.is_set():
                 raise CostProducerCancelled("cost producer cancelled")
         except CostProducerCancelled:
-            _release_claim_best_effort(self.manifest, claim, blocking=True)
             raise
         except BaseException as error:
-            _release_claim_best_effort(self.manifest, claim, blocking=True)
-            failure = self._record_index_failure(index, sample_id, "cost_row", error)
+            # Cancellation discards the result of an in-flight callback.  A
+            # callback may raise only after ``cancel()`` has set the event, so
+            # checking solely on entry to ``_run_stage`` is insufficient.  Do
+            # not turn that cancelled attempt into a sticky failure that would
+            # poison a later producer restart for the same cost identity.
+            if self._cancel_event.is_set():
+                raise CostProducerCancelled("cost producer cancelled") from error
+            failure = self._record_failure_with_cancellation_boundary(
+                index,
+                sample_id,
+                "cost_row",
+                error,
+            )
+            if failure is None:
+                return "published"
             self._remember_error(index, failure)
             return "failed"
         try:
@@ -5529,115 +7237,133 @@ class CostProducer:
             if self._cancel_event.is_set():
                 raise CostProducerCancelled("cost producer cancelled")
         except CostProducerCancelled:
-            _release_claim_best_effort(self.manifest, claim, blocking=True)
             raise
         except BaseException as error:
-            _release_claim_best_effort(self.manifest, claim, blocking=True)
-            failure = self._record_index_failure(index, sample_id, "cost_fn", error)
+            # This also covers validation after the callback (for example a
+            # non-positive cost) when cancellation raced the callback return.
+            # As with a successful callback result, cancellation wins before a
+            # new durable row/failure transition has started.
+            if self._cancel_event.is_set():
+                raise CostProducerCancelled("cost producer cancelled") from error
+            failure = self._record_failure_with_cancellation_boundary(
+                index,
+                sample_id,
+                "cost_fn",
+                error,
+            )
+            if failure is None:
+                return "published"
             self._remember_error(index, failure)
             return "failed"
         try:
-            with self._stage("publish"):
-                if self._cancel_event.is_set():
-                    raise CostProducerCancelled("cost producer cancelled")
-                source = self._source
-                if source is None:
-                    raise RuntimeError("cost producer source was not initialized")
-                deadline = time.monotonic() + self.wait_timeout
-                published = source._publish_claim_with_retry(
-                    claim,
+            self._run_manifest_stage(
+                "publish",
+                lambda: self._publish_with_cancellation_boundary(
+                    sample_id,
                     cost,
-                    blocking=True,
-                    deadline=deadline,
-                    max_retries=self.publish_retries,
-                    retry_delay=self.retry_delay,
-                    cancel_event=self._cancel_event,
-                )
-            # The ownership result is handled after the exception boundary so
-            # the internal retry signal cannot be wrapped as a publication
-            # failure below.
+                ),
+            )
         except CostProducerCancelled:
-            _release_claim_best_effort(self.manifest, claim, blocking=True)
             raise
         except BaseException as error:
-            _release_claim_best_effort(self.manifest, claim, blocking=True)
-            # Publication failures are producer-terminal by contract.  Keep
-            # the original exception for the status/reader diagnostics.
+            # Publication is the only durable success boundary.  Keep the
+            # already-computed cost across retries, then fail the producer
+            # explicitly rather than recomputing or silently degrading.
             raise CostProducerError(
                 f"manifest publication failed for index={index}: {error}"
             ) from error
-        if published is None:
-            # A lost lease is a normal single-flight race: another owner may
-            # have taken over while the expensive callbacks ran.  Do not turn
-            # that race into a producer-terminal failure.  The cursor remains
-            # on this index and the next pass will either observe the
-            # replacement publication or acquire a fresh claim and recompute
-            # without accepting an unowned result.
-            _release_claim_best_effort(self.manifest, claim, blocking=True)
-            _write_cost_diagnostic(
-                write_warning,
-                "cost producer lost claim before publication; retrying",
-                event="cost_producer_claim_lost",
-                fields={
-                    "index": index,
-                    "sample_id": sample_id,
-                    "rank": self.manifest.rank,
-                    "rank_id": self.manifest.rank,
-                    "scope_digest": (
-                        None if self._scope is None else self._scope.digest
-                    ),
-                },
-            )
-            return self._retry_or_observe(index, sample_id)
         return "published"
 
-    def _claim(self, sample_id: str) -> _CostClaim | None:
-        deadline = time.monotonic() + self.wait_timeout
-        while True:
+    def _publish_with_cancellation_boundary(self, sample_id: str, cost: int) -> Any:
+        """Run one durable publication after a linearized cancel check."""
+
+        with self._publication_gate:
             if self._cancel_event.is_set():
                 raise CostProducerCancelled("cost producer cancelled")
-            try:
-                with _durable_write_gate(
-                    self.manifest,
-                    blocking=True,
-                    deadline=deadline,
-                ):
-                    return _manifest_call(
-                        lambda: _call_manifest_method(
-                            self.manifest._try_claim,
-                            sample_id,
-                            lease_seconds=self.wait_timeout,
-                            blocking=True,
-                            local=True,
-                        )
-                    )
-            except _CostManifestBusy:
-                if time.monotonic() >= deadline:
-                    raise
-                self._wait_for_change(
-                    min(self.poll_interval, deadline - time.monotonic())
-                )
-
-    def _retry_or_observe(self, index: int, sample_id: str) -> str:
-        # A durable failure published by another producer is terminal for this
-        # index; otherwise leave the cursor in place and try again later.
-        failure = self._lookup_failure(sample_id)
-        if failure is not None:
-            self._remember_error(index, failure)
-            return "failed"
-        raise _RetryLater
-
-    def _lookup_failure(self, sample_id: str) -> CostFailure | None:
-        try:
-            return _manifest_call(
-                lambda: _call_manifest_method(
-                    self.manifest._lookup_failure_local,
-                    sample_id,
-                    blocking=False,
-                )
+            return _call_manifest_method(
+                self.manifest._publish_local,
+                sample_id,
+                cost,
+                # Publication is the durable success boundary. It must
+                # reconcile any JSONL suffix left by a prior failed SQLite
+                # commit before trying the append again.
+                blocking=True,
             )
-        except _CostManifestBusy:
-            return None
+
+    def _record_failure_with_cancellation_boundary(
+        self,
+        index: int,
+        sample_id: str,
+        stage: str,
+        error: BaseException,
+    ) -> CostFailure | None:
+        """Persist a per-index failure only after a linearized cancel check."""
+
+        with self._publication_gate:
+            if self._cancel_event.is_set():
+                raise CostProducerCancelled("cost producer cancelled")
+            return self._record_index_failure(index, sample_id, stage, error)
+
+    def _run_manifest_stage(
+        self,
+        stage: str,
+        operation: Callable[[], Any],
+    ) -> Any:
+        """Retry one rank-local manifest operation without recomputing cost."""
+
+        deadline = time.monotonic() + self.wait_timeout
+        attempts = 0
+        budget_warning_emitted = False
+        with self._stage(stage):
+            while True:
+                if self._cancel_event.is_set():
+                    raise CostProducerCancelled("cost producer cancelled")
+                try:
+                    return _manifest_call(operation)
+                except _CostManifestBusy:
+                    if self._cancel_event.is_set():
+                        raise CostProducerCancelled("cost producer cancelled")
+                    remaining = deadline - time.monotonic()
+                    # Lookups retain their small retry budget because they are
+                    # advisory probes. Publication is different: once the
+                    # cost has been computed, dropping it after a few busy
+                    # SQLite attempts would leave an append-only row
+                    # unindexed and could make the producer fail spuriously
+                    # under ordinary cross-rank write contention. Keep
+                    # retrying publication until the producer's explicit
+                    # deadline; each blocking operation still has the
+                    # manifest's bounded lock/SQLite timeout.
+                    if (
+                        stage != "publish" and attempts >= self.publish_retries
+                    ) or remaining <= 0.0:
+                        raise
+                    attempts += 1
+                    if (
+                        stage == "publish"
+                        and not budget_warning_emitted
+                        and attempts > self.publish_retries
+                    ):
+                        budget_warning_emitted = True
+                        _write_cost_diagnostic(
+                            write_warning,
+                            "cost producer publication is contended; continuing until wait timeout",
+                            event="cost_producer_publish_contention",
+                            fields={
+                                "rank": self.manifest.rank,
+                                "rank_id": self.manifest.rank,
+                                "attempts": attempts,
+                                "configured_publish_retries": self.publish_retries,
+                                "wait_timeout_seconds": self.wait_timeout,
+                                "remaining_seconds": remaining,
+                                "scope_digest": (
+                                    None if self._scope is None else self._scope.digest
+                                ),
+                                "current_index": self._current_index,
+                            },
+                        )
+                    delay = min(self.retry_delay, remaining)
+                    if delay > 0.0:
+                        self._wait_for_change(delay)
 
     def _record_index_failure(
         self,
@@ -5645,19 +7371,20 @@ class CostProducer:
         sample_id: str,
         stage: str,
         error: BaseException,
-    ) -> CostFailure:
-        failure = self.manifest.record_failure(
+    ) -> CostFailure | None:
+        failure = self.manifest._record_failure_if_unpublished(
             sample_id,
             stage=stage,
             error=error,
             attempts=self.retries + 1,
             index=index,
-            local=True,
             metadata={
                 "rank": str(self.manifest.rank),
                 "scope_digest": "" if self._scope is None else self._scope.digest,
             },
         )
+        if failure is None:
+            return None
         _write_cost_diagnostic(
             write_warning,
             "cost producer marked an index failed",
@@ -5685,6 +7412,13 @@ class CostProducer:
                     return operation()
             except BaseException as error:
                 last_error = error
+                # The cancellation notification may arrive while arbitrary
+                # user code is running.  Observe it before retry backoff so a
+                # missed condition notification cannot strand cancellation for
+                # a large configured retry_delay, and so the callback error is
+                # not later persisted as a sticky production failure.
+                if self._cancel_event.is_set():
+                    raise CostProducerCancelled("cost producer cancelled") from error
                 if attempt >= self.retries:
                     break
                 if self.retry_delay > 0.0:
@@ -5737,25 +7471,14 @@ class CostProducer:
 
     def _set_cancelled(self) -> None:
         with self._condition:
-            self._phase = CostProducerPhase.CANCELLED
-            self._completed_at = time.monotonic()
-            self._current_stage = None
-            self._notify_change_locked()
+            self._finish_terminal_locked(CostProducerPhase.CANCELLED)
 
     def _fail_terminal(self, error: BaseException) -> None:
         with self._condition:
-            self._phase = CostProducerPhase.FAILED
-            self._completed_at = time.monotonic()
-            self._last_error = CostFailure(
-                sample_id="<producer>",
-                stage=self._current_stage or "producer",
-                error_type=type(error).__name__,
-                message=str(error),
-                attempts=1,
-                index=self._current_index,
-                created_at=time.time(),
-            )
-            self._notify_change_locked()
+            failure_stage = self._current_stage
+            failure_index = self._current_index
+        with self._condition:
+            self._finish_terminal_locked(CostProducerPhase.FAILED, error=error)
         _write_cost_diagnostic(
             write_warning,
             "cost producer failed",
@@ -5765,11 +7488,19 @@ class CostProducer:
                 "rank_id": self.manifest.rank,
                 "error_type": type(error).__name__,
                 "error": str(error)[:500],
-                "stage": self._current_stage,
-                "index": self._current_index,
+                "stage": failure_stage,
+                "index": failure_index,
                 "scope_digest": None if self._scope is None else self._scope.digest,
             },
         )
+
+    def _release_producer_lease_locked(self) -> None:
+        """Release the live-producer lease; caller holds ``self._condition``."""
+
+        lease = self._producer_lease
+        self._producer_lease = None
+        if lease is not None:
+            lease.close()
 
     def _emit_completion_diagnostic(self) -> None:
         status = self.status()
@@ -6025,10 +7756,6 @@ class CostProducer:
             self._notify_change_locked()
 
 
-class _RetryLater(Exception):
-    """Internal signal to revisit an index after another owner progresses."""
-
-
 @runtime_checkable
 class CostSource(Protocol):
     """Planner protocol for cost sources needing the sample index."""
@@ -6037,7 +7764,7 @@ class CostSource(Protocol):
 
 
 class ManifestCostSource:
-    """Consume durable costs while a bounded producer fills manifest misses."""
+    """Read durable costs, with explicit legacy producer-side helpers."""
 
     cost_row_required = False
 
@@ -6439,10 +8166,20 @@ class ManifestCostSource:
         scope, _identity = self._sync_reader_declaration()
         return scope is not None
 
-    def get(self, index: int, *, timeout: float | None = None) -> int:
+    def get(
+        self,
+        index: int,
+        *,
+        timeout: float | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> int:
         """Read one durable cost; never compute or enqueue a miss."""
 
-        return self.reader().get(index, timeout=timeout)
+        return self.reader().get(
+            index,
+            timeout=timeout,
+            cancel_event=cancel_event,
+        )
 
     def try_get(self, index: int) -> int | None:
         """Return a published cost without waiting or invoking callbacks."""
@@ -6454,10 +8191,26 @@ class ManifestCostSource:
         indexes: Iterable[int],
         *,
         timeout: float | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> None:
         """Wait for a group of durable costs using one bounded deadline."""
 
-        self.reader().wait_for(indexes, timeout=timeout)
+        self.reader().wait_for(
+            indexes,
+            timeout=timeout,
+            cancel_event=cancel_event,
+        )
+
+    def _wait_for_cancelable(
+        self,
+        indexes: Iterable[int],
+        *,
+        timeout: float | None = None,
+        cancel_event: threading.Event,
+    ) -> None:
+        """Private bucket-runtime hook for interruptible pool waits."""
+
+        self.wait_for(indexes, timeout=timeout, cancel_event=cancel_event)
 
     def declare_scope(
         self,
@@ -6487,7 +8240,7 @@ class ManifestCostSource:
         self.reader().declare_epoch(epoch, order_id=order_id, seed=seed)
 
     def report_consumed(self, watermark: int) -> None:
-        """Report the highest consumed local index for diagnostics."""
+        """Forward a coordinator-proven exclusive raw-prefix watermark."""
 
         self.reader().report_consumed(watermark)
 
@@ -6601,6 +8354,21 @@ class ManifestCostSource:
         del row
         return self.get(index)
 
+    def _acquire_legacy_writer_lease(self) -> FileLease:
+        """Acquire the shared rank writer lease without waiting on a producer."""
+
+        lease = FileLease(
+            self.manifest.producer_lease_path,
+            mode="shared",
+        )
+        try:
+            lease.acquire()
+        except FileLockError as error:
+            raise _CostProducerLeaseBusy(
+                "an explicit CostProducer owns this rank-local manifest"
+            ) from error
+        return lease
+
     def _try_compute(
         self,
         sample_id: str,
@@ -6641,59 +8409,87 @@ class ManifestCostSource:
         )
         if cached is not None:
             return cached
-        with _durable_write_gate(
-            self.manifest,
-            blocking=blocking,
-            deadline=deadline,
-        ):
-            claim = _manifest_call(
+
+        # Legacy demand writers may still run concurrently with each other;
+        # their per-sample claims retain that single-flight behavior.  The
+        # shared rank lease prevents either one from entering its callback
+        # while a whole-shard explicit producer owns the exclusive lane.
+        writer_lease = self._acquire_legacy_writer_lease()
+        try:
+            # The cache may have been filled between the optimistic lookup and
+            # lease acquisition.  Recheck both terminal states while holding
+            # the lease so an explicit producer cannot start between this
+            # decision and the callback.
+            existing_failure = _manifest_call(
                 lambda: _call_manifest_method(
-                    self.manifest._try_claim,
+                    self._failure_lookup_method(),
                     sample_id,
-                    lease_seconds=self.claim_timeout,
                     blocking=blocking,
-                    local=self._local_namespace,
                 )
             )
-        if claim is None:
-            # A concurrent publisher may have completed between the first
-            # lookup and the claim transition. Re-read once so that race is
-            # reported as a cache hit rather than as a busy sample.
-            return _manifest_call(
+            if existing_failure is not None:
+                raise CostProductionError.from_failure(existing_failure)
+            cached = _manifest_call(
                 lambda: _call_manifest_method(
                     self._lookup_method(),
                     sample_id,
                     blocking=blocking,
                 )
             )
-        try:
-            cost = _positive_int(self.cost_fn(row), "cost")
-            published = self._publish_claim_with_retry(
-                claim,
-                cost,
+            if cached is not None:
+                return cached
+            with _durable_write_gate(
+                self.manifest,
                 blocking=blocking,
                 deadline=deadline,
-            )
-            return published
-        except _CostManifestBusy:
-            # Publication can lose the lock after an expensive calculation.
-            # The lease may remain visible until it expires; do not turn this
-            # normal contention into a producer-fatal error.
-            _release_claim_best_effort(
-                self.manifest,
-                claim,
-                blocking=blocking,
-            )
-            raise
-        except BaseException:
-            # Keep the original cost-function failure if the best-effort
-            # cleanup races with another manifest writer.
-            _release_claim_best_effort(
-                self.manifest,
-                claim,
-                blocking=blocking,
-            )
-            raise
+            ):
+                claim = _manifest_call(
+                    lambda: _call_manifest_method(
+                        self.manifest._try_claim,
+                        sample_id,
+                        lease_seconds=self.claim_timeout,
+                        blocking=blocking,
+                        local=self._local_namespace,
+                    )
+                )
+            if claim is None:
+                # A concurrent legacy publisher may have completed between
+                # the second lookup and the claim transition.
+                return _manifest_call(
+                    lambda: _call_manifest_method(
+                        self._lookup_method(),
+                        sample_id,
+                        blocking=blocking,
+                    )
+                )
+            try:
+                cost = _positive_int(self.cost_fn(row), "cost")
+                published = self._publish_claim_with_retry(
+                    claim,
+                    cost,
+                    blocking=blocking,
+                    deadline=deadline,
+                )
+                return published
+            except _CostManifestBusy:
+                # Publication can lose the lock after an expensive
+                # calculation. Keep the legacy cleanup best effort; the rank
+                # lease remains held until this attempt has fully unwound.
+                _release_claim_best_effort(
+                    self.manifest,
+                    claim,
+                    blocking=blocking,
+                )
+                raise
+            except BaseException:
+                _release_claim_best_effort(
+                    self.manifest,
+                    claim,
+                    blocking=blocking,
+                )
+                raise
+        finally:
+            writer_lease.close()
 
     def _publish_claim_with_retry(
         self,
@@ -6845,7 +8641,7 @@ class ManifestCostSource:
         sample_id = _nonempty_string(self.sample_id(resolved_index), "sample_id")
         try:
             return self._try_compute(sample_id, row, blocking=blocking)
-        except _CostManifestBusy:
+        except (_CostManifestBusy, _CostProducerLeaseBusy):
             return None
 
     def _wait_for_cost(
@@ -6855,8 +8651,14 @@ class ManifestCostSource:
         *,
         deadline: float,
         started: float,
-    ) -> None:
-        if time.monotonic() >= deadline:
+    ) -> int:
+        """Wait read-only after observing an explicit producer's rank lease."""
+
+        while True:
+            if self._producer_closed.is_set():
+                raise CostProducerCancelled(
+                    "legacy cost wait was cancelled because the source closed"
+                )
             try:
                 cached = _manifest_call(
                     lambda: _call_manifest_method(
@@ -6869,7 +8671,28 @@ class ManifestCostSource:
                 cached = None
             if cached is not None:
                 self._clear_producer_error(index)
-                return
+                self._record_wait(index, time.monotonic() - started)
+                return cached
+            try:
+                failure = _manifest_call(
+                    lambda: _call_manifest_method(
+                        self._failure_lookup_method(),
+                        sample_id,
+                        blocking=False,
+                    )
+                )
+            except _CostManifestBusy:
+                failure = None
+            if failure is not None:
+                raise CostProductionError.from_failure(failure)
+            if time.monotonic() < deadline:
+                delay = min(
+                    self.poll_interval,
+                    max(0.0, deadline - time.monotonic()),
+                )
+                if delay > 0.0:
+                    time.sleep(delay)
+                continue
             self._raise_producer_error(index)
             elapsed = time.monotonic() - started
             _write_cost_diagnostic(
@@ -6880,6 +8703,7 @@ class ManifestCostSource:
                     "index": index,
                     "wait_seconds": elapsed,
                     "wait_timeout_seconds": self.wait_timeout,
+                    "reason": "explicit_producer_lease",
                     "manifest_path": self.manifest.path,
                     "rank": self.manifest.rank,
                 },
@@ -6889,13 +8713,9 @@ class ManifestCostSource:
                 f"index={index}, sample_id={sample_id!r}, "
                 f"wait_seconds={elapsed:.3f}."
             )
-        delay = self.poll_interval
-        delay = min(delay, max(0.0, deadline - time.monotonic()))
-        if delay > 0.0:
-            time.sleep(delay)
 
     def prefetch_indexes(self, indexes: Iterable[int]) -> int:
-        """Submit up to ``prefetch_window`` available planner indexes."""
+        """Submit legacy work for explicit caller-provided indexes."""
 
         if self._producer is not None:
             raise RuntimeError(
@@ -6937,7 +8757,7 @@ class ManifestCostSource:
         return accepted
 
     def compute_if_missing(self, index: int, row: Any) -> int:
-        """Synchronously compute a miss, or wait for the active producer."""
+        """Run the explicit legacy demand API, or wait for an active producer."""
 
         if self._producer is not None:
             raise RuntimeError(
@@ -6956,6 +8776,17 @@ class ManifestCostSource:
                     row,
                     blocking=True,
                     deadline=deadline,
+                )
+            except _CostProducerLeaseBusy:
+                # Once an exclusive owner is observed, this invocation stays
+                # read-only.  Retrying writer-lease acquisition after the
+                # explicit producer exits could recompute a failed/missing
+                # entry and hide that producer's terminal state.
+                return self._wait_for_cost(
+                    resolved_index,
+                    sample_id,
+                    deadline=deadline,
+                    started=started,
                 )
             except _CostManifestBusy:
                 published = None
@@ -7044,6 +8875,38 @@ class ManifestCostSource:
             return True
 
     def _produce_batch(self, indexes: list[int]) -> dict[int, BaseException]:
+        """Run one legacy batch under the shared rank writer lease."""
+
+        try:
+            writer_lease = self._acquire_legacy_writer_lease()
+        except _CostProducerLeaseBusy:
+            # A whole-shard producer owns the rank. Keep this invocation
+            # read-only even if that lease is released before all requested
+            # rows become visible.
+            errors: dict[int, BaseException] = {}
+            deadline = time.monotonic() + self.wait_timeout
+            started = time.monotonic()
+            for index in indexes:
+                try:
+                    sample_id = _nonempty_string(self.sample_id(index), "sample_id")
+                    self._wait_for_cost(
+                        index,
+                        sample_id,
+                        deadline=deadline,
+                        started=started,
+                    )
+                except BaseException as error:
+                    errors[index] = error
+            return errors
+        try:
+            return self._produce_batch_with_writer_lease(indexes)
+        finally:
+            writer_lease.close()
+
+    def _produce_batch_with_writer_lease(
+        self,
+        indexes: list[int],
+    ) -> dict[int, BaseException]:
         """Compute a FIFO group and publish owned results together."""
 
         cost_row = self._cost_row
@@ -7580,6 +9443,485 @@ def _normalize_string_metadata(
     ):
         raise TypeError("metadata must map non-empty strings to strings.")
     return normalized
+
+
+def _group_identity(identity: CostIdentity) -> _CostGroupIdentity:
+    """Project one rank identity onto its immutable DDP-wide fields."""
+
+    if not isinstance(identity, CostIdentity):
+        raise TypeError("identity must be a CostIdentity.")
+    metadata = dict(identity.metadata)
+
+    def committed_field(name: str, value: str | None) -> str | None:
+        metadata_value = metadata.pop(name, None)
+        if metadata_value is not None and value is not None and metadata_value != value:
+            raise CostManifestMismatch(
+                f"cost identity field {name!r} conflicts with identity metadata: "
+                f"field={value!r}, metadata={metadata_value!r}."
+            )
+        return value if value is not None else metadata_value
+
+    metadata_world_size = metadata.pop("world_size", None)
+    if metadata_world_size is not None and metadata_world_size != str(
+        identity.world_size
+    ):
+        raise CostManifestMismatch(
+            "cost identity world_size conflicts with identity metadata: "
+            f"field={identity.world_size}, metadata={metadata_world_size!r}."
+        )
+    metadata.pop("rank_id", None)
+    metadata.pop("scope_digest", None)
+    dataset_revision = committed_field(
+        "dataset_revision",
+        identity.dataset_revision,
+    )
+    if dataset_revision is None:
+        raise CostManifestMismatch(
+            "a complete cost group identity requires dataset_revision."
+        )
+    sharding_version = committed_field(
+        "sharding_version",
+        identity.sharding_version,
+    )
+    assert sharding_version is not None
+    cost_row_version = committed_field(
+        "cost_row_version",
+        identity.cost_row_version,
+    )
+    cost_fn_version = committed_field(
+        "cost_fn_version",
+        identity.cost_fn_version,
+    )
+    return _CostGroupIdentity(
+        signature=identity.signature,
+        universe_id=identity.universe_id,
+        world_size=identity.world_size,
+        dataset_revision=dataset_revision,
+        sharding_version=sharding_version,
+        cost_row_version=cost_row_version,
+        cost_fn_version=cost_fn_version,
+        metadata=tuple(sorted(metadata.items())),
+    )
+
+
+def _planner_group_identity(
+    identity: CostIdentity | CostContext | None,
+    *,
+    world_size: int | None = None,
+    dataset_revision: str | None = None,
+    sharding_version: str | None = None,
+    cost_row_version: str | None = None,
+    cost_fn_version: str | None = None,
+) -> dict[str, object] | None:
+    """Project a cost declaration onto the rank-invariant planner identity.
+
+    The persisted group header and the DDP planner handshake must use the same
+    field rules.  In particular, rank and scope digest are deliberately
+    excluded while topology and all result-affecting versions remain part of
+    the projection.  A declaration can be partial before producer startup;
+    the planner keeps the explicit ``None`` values in that case and fills
+    fields supplied by the live scope when available.
+
+    This helper is intentionally private: it is a serialization primitive for
+    the dataset planner, not a second public manifest identity API.
+    """
+
+    if identity is None:
+        return None
+    if not isinstance(identity, (CostIdentity, CostContext)):
+        raise TypeError("identity must be CostIdentity, CostContext, or None.")
+    if world_size is not None:
+        world_size = _positive_int(world_size, "planner world_size")
+
+    metadata = dict(identity.metadata)
+
+    def selected(
+        name: str,
+        value: str | None,
+        fallback: str | None = None,
+    ) -> str | None:
+        metadata_value = metadata.pop(name, None)
+        if metadata_value is not None and value is not None and metadata_value != value:
+            raise CostManifestMismatch(
+                f"cost identity field {name!r} conflicts with identity metadata: "
+                f"field={value!r}, metadata={metadata_value!r}."
+            )
+        if value is not None:
+            return value
+        if metadata_value is not None:
+            return metadata_value
+        return fallback
+
+    if isinstance(identity, CostIdentity):
+        declared_world_size: int | None = identity.world_size
+        declared_sharding = identity.sharding_version
+        declared_revision = identity.dataset_revision
+        declared_row_version = identity.cost_row_version
+        declared_fn_version = identity.cost_fn_version
+    else:
+        declared_world_size = None
+        declared_sharding = None
+        declared_revision = None
+        declared_row_version = None
+        declared_fn_version = None
+
+    metadata_world_size = metadata.pop("world_size", None)
+    if metadata_world_size is not None:
+        try:
+            parsed_world_size = _positive_int(
+                int(metadata_world_size),
+                "cost identity metadata world_size",
+            )
+        except (TypeError, ValueError) as error:
+            raise CostManifestMismatch(
+                "cost identity metadata world_size must be an integer."
+            ) from error
+        if declared_world_size is not None and parsed_world_size != declared_world_size:
+            raise CostManifestMismatch(
+                "cost identity world_size conflicts with identity metadata: "
+                f"field={declared_world_size}, metadata={metadata_world_size!r}."
+            )
+        declared_world_size = parsed_world_size
+    # ``CostIdentity.to_rank_context()`` is useful for diagnostics and may be
+    # carried through a generic CostContext declaration.  Its rank and local
+    # scope fields must never become part of the DDP-wide planner identity;
+    # world size is handled above as the shared topology field.
+    metadata.pop("rank_id", None)
+    metadata.pop("scope_digest", None)
+    if world_size is not None:
+        if declared_world_size is not None and declared_world_size != world_size:
+            raise CostManifestMismatch(
+                "cost identity world_size does not match planner world_size: "
+                f"identity={declared_world_size}, planner={world_size}."
+            )
+        declared_world_size = world_size
+
+    selected_revision = selected(
+        "dataset_revision",
+        declared_revision,
+        dataset_revision,
+    )
+    selected_sharding = selected(
+        "sharding_version",
+        declared_sharding,
+        sharding_version or "v1",
+    )
+    selected_row_version = selected(
+        "cost_row_version",
+        declared_row_version,
+        cost_row_version,
+    )
+    selected_fn_version = selected(
+        "cost_fn_version",
+        declared_fn_version,
+        cost_fn_version,
+    )
+
+    # ``_group_identity`` is the authority for complete declarations.  Use it
+    # whenever the required revision is known, so metadata ordering and
+    # reserved-field handling cannot drift from manifest validation.
+    if selected_revision is not None and declared_world_size is not None:
+        normalized = CostIdentity(
+            signature=identity.signature,
+            universe_id=identity.universe_id,
+            rank_id=(identity.rank_id if isinstance(identity, CostIdentity) else 0),
+            world_size=declared_world_size,
+            dataset_revision=selected_revision,
+            sharding_version=selected_sharding or "v1",
+            scope_digest=(
+                identity.scope_digest if isinstance(identity, CostIdentity) else None
+            ),
+            cost_row_version=selected_row_version,
+            cost_fn_version=selected_fn_version,
+            metadata=metadata,
+        )
+        return _group_identity(normalized).to_dict()
+
+    # A partial context is valid before a producer has attached its concrete
+    # scope. Keep the same key shape as a group header but do not pretend it is
+    # persistable: ``dataset_revision`` remains explicitly ``None``.
+    return {
+        "schema_version": _GROUP_IDENTITY_SCHEMA_VERSION,
+        "signature": identity.signature,
+        "universe_id": identity.universe_id,
+        "world_size": declared_world_size,
+        "dataset_revision": selected_revision,
+        "sharding_version": selected_sharding or "v1",
+        "cost_row_version": selected_row_version,
+        "cost_fn_version": selected_fn_version,
+        "metadata": dict(sorted(metadata.items())),
+    }
+
+
+def _parse_group_identity(value: object) -> _CostGroupIdentity:
+    """Parse one versioned group header without accepting implicit upgrades."""
+
+    if not isinstance(value, Mapping):
+        raise TypeError("group identity must be an object")
+    required_fields = {
+        "schema_version",
+        "signature",
+        "universe_id",
+        "world_size",
+        "dataset_revision",
+        "sharding_version",
+        "cost_row_version",
+        "cost_fn_version",
+        "metadata",
+    }
+    if set(value) != required_fields:
+        raise ValueError(
+            "group identity fields do not match schema: "
+            f"expected={sorted(required_fields)!r}, found={sorted(value)!r}"
+        )
+    schema_version = value.get("schema_version")
+    if (
+        type(schema_version) is not int
+        or schema_version != _GROUP_IDENTITY_SCHEMA_VERSION
+    ):
+        raise ValueError(
+            f"unsupported group identity schema_version: {schema_version!r}"
+        )
+    signature = _nonempty_string(value.get("signature"), "group signature")
+    universe_id = value.get("universe_id")
+    if universe_id is not None:
+        universe_id = _nonempty_string(universe_id, "group universe_id")
+    world_size = _positive_int(value.get("world_size"), "group world_size")
+    dataset_revision = _nonempty_string(
+        value.get("dataset_revision"),
+        "group dataset_revision",
+    )
+    sharding_version = _nonempty_string(
+        value.get("sharding_version"),
+        "group sharding_version",
+    )
+
+    def optional_string(name: str) -> str | None:
+        item = value.get(name)
+        return None if item is None else _nonempty_string(item, f"group {name}")
+
+    metadata_value = value.get("metadata")
+    if not isinstance(metadata_value, Mapping):
+        raise TypeError("group identity metadata must be a mapping")
+    metadata = _normalize_string_metadata(metadata_value)
+    reserved = (
+        _RANK_LOCAL_IDENTITY_FIELDS | _ROOT_OPTIONAL_IDENTITY_FIELDS
+    ).intersection(metadata)
+    if reserved:
+        raise ValueError(
+            f"group identity metadata duplicates reserved fields: {sorted(reserved)!r}"
+        )
+    return _CostGroupIdentity(
+        signature=signature,
+        universe_id=universe_id,
+        world_size=world_size,
+        dataset_revision=dataset_revision,
+        sharding_version=sharding_version,
+        cost_row_version=optional_string("cost_row_version"),
+        cost_fn_version=optional_string("cost_fn_version"),
+        metadata=tuple(sorted(metadata.items())),
+    )
+
+
+def _group_context(group: _CostGroupIdentity) -> CostContext:
+    """Reconstruct the rank-invariant context represented by a group header."""
+
+    metadata = dict(group.metadata)
+    metadata["dataset_revision"] = group.dataset_revision
+    metadata["sharding_version"] = group.sharding_version
+    if group.cost_row_version is not None:
+        metadata["cost_row_version"] = group.cost_row_version
+    if group.cost_fn_version is not None:
+        metadata["cost_fn_version"] = group.cost_fn_version
+    return CostContext(group.signature, group.universe_id, metadata)
+
+
+def _validate_group_identity(
+    committed: _CostGroupIdentity,
+    requested: _CostGroupIdentity,
+) -> None:
+    """Reject a conflicting rank while allowing omitted optional versions."""
+
+    required = (
+        "signature",
+        "universe_id",
+        "world_size",
+        "dataset_revision",
+        "sharding_version",
+        "metadata",
+    )
+    conflicts = [
+        name
+        for name in required
+        if getattr(committed, name) != getattr(requested, name)
+    ]
+    for name in ("cost_row_version", "cost_fn_version"):
+        requested_value = getattr(requested, name)
+        if requested_value is not None and requested_value != getattr(committed, name):
+            conflicts.append(name)
+    if conflicts:
+        raise CostManifestMismatch(
+            "cost group identity does not match the committed DDP root: "
+            f"fields={sorted(conflicts)!r}, "
+            f"requested={requested.to_dict()!r}, "
+            f"committed={committed.to_dict()!r}."
+        )
+
+
+def _identity_with_group(
+    identity: CostIdentity,
+    group: _CostGroupIdentity,
+) -> CostIdentity:
+    """Validate and complete omitted versions from one committed group."""
+
+    if not isinstance(identity, CostIdentity):
+        raise TypeError("identity must be a CostIdentity.")
+    metadata = dict(identity.metadata)
+
+    def requested_field(name: str, value: str | None) -> str | None:
+        metadata_value = metadata.pop(name, None)
+        if metadata_value is not None and value is not None and metadata_value != value:
+            raise CostManifestMismatch(
+                f"cost identity field {name!r} conflicts with identity metadata: "
+                f"field={value!r}, metadata={metadata_value!r}."
+            )
+        return value if value is not None else metadata_value
+
+    metadata_world_size = metadata.pop("world_size", None)
+    if metadata_world_size is not None and metadata_world_size != str(
+        identity.world_size
+    ):
+        raise CostManifestMismatch(
+            "cost identity world_size conflicts with identity metadata: "
+            f"field={identity.world_size}, metadata={metadata_world_size!r}."
+        )
+    metadata.pop("rank_id", None)
+    metadata.pop("scope_digest", None)
+    dataset_revision = requested_field(
+        "dataset_revision",
+        identity.dataset_revision,
+    )
+    cost_row_version = requested_field(
+        "cost_row_version",
+        identity.cost_row_version,
+    )
+    cost_fn_version = requested_field(
+        "cost_fn_version",
+        identity.cost_fn_version,
+    )
+    conflicts: list[str] = []
+    if identity.signature != group.signature:
+        conflicts.append("signature")
+    if identity.universe_id != group.universe_id:
+        conflicts.append("universe_id")
+    if identity.world_size != group.world_size:
+        conflicts.append("world_size")
+    if identity.sharding_version != group.sharding_version:
+        conflicts.append("sharding_version")
+    if tuple(sorted(metadata.items())) != group.metadata:
+        conflicts.append("metadata")
+    for name, requested_value, committed_value in (
+        ("dataset_revision", dataset_revision, group.dataset_revision),
+        ("cost_row_version", cost_row_version, group.cost_row_version),
+        ("cost_fn_version", cost_fn_version, group.cost_fn_version),
+    ):
+        if requested_value is not None and requested_value != committed_value:
+            conflicts.append(name)
+    if conflicts:
+        raise CostManifestMismatch(
+            "cost group identity does not match the committed DDP root: "
+            f"fields={sorted(conflicts)!r}, "
+            f"requested={identity.to_dict()!r}, "
+            f"committed={group.to_dict()!r}."
+        )
+    return CostIdentity(
+        signature=identity.signature,
+        universe_id=identity.universe_id,
+        rank_id=identity.rank_id,
+        world_size=group.world_size,
+        dataset_revision=group.dataset_revision,
+        sharding_version=group.sharding_version,
+        scope_digest=identity.scope_digest,
+        cost_row_version=(
+            group.cost_row_version if cost_row_version is None else cost_row_version
+        ),
+        cost_fn_version=(
+            group.cost_fn_version if cost_fn_version is None else cost_fn_version
+        ),
+        metadata=identity.metadata,
+    )
+
+
+def _merge_legacy_group_identities(
+    requested: _CostGroupIdentity,
+    legacy: tuple[_CostGroupIdentity, ...],
+) -> _CostGroupIdentity:
+    """Build one header after explicitly validating every legacy rank."""
+
+    if not legacy:
+        raise CostManifestMismatch("legacy group migration found no rank identities")
+    required = (
+        "signature",
+        "universe_id",
+        "world_size",
+        "dataset_revision",
+        "sharding_version",
+        "metadata",
+    )
+    for identity in legacy:
+        conflicts = [
+            name
+            for name in required
+            if getattr(identity, name) != getattr(requested, name)
+        ]
+        if conflicts:
+            raise CostManifestMismatch(
+                "legacy rank identities disagree with the requested group: "
+                f"fields={sorted(conflicts)!r}."
+            )
+
+    selected_versions: dict[str, str | None] = {}
+    for name in ("cost_row_version", "cost_fn_version"):
+        values = {
+            value
+            for value in (
+                getattr(requested, name),
+                *(getattr(identity, name) for identity in legacy),
+            )
+            if value is not None
+        }
+        if len(values) > 1:
+            raise CostManifestMismatch(
+                "legacy rank identities disagree on group identity field "
+                f"{name!r}: {sorted(values)!r}."
+            )
+        selected_versions[name] = next(iter(values), None)
+    return _CostGroupIdentity(
+        signature=requested.signature,
+        universe_id=requested.universe_id,
+        world_size=requested.world_size,
+        dataset_revision=requested.dataset_revision,
+        sharding_version=requested.sharding_version,
+        cost_row_version=selected_versions["cost_row_version"],
+        cost_fn_version=selected_versions["cost_fn_version"],
+        metadata=requested.metadata,
+    )
+
+
+def _rank_from_artifact_name(
+    name: str,
+    *,
+    prefix: str,
+    suffix: str,
+    label: str,
+) -> int:
+    if not name.startswith(prefix) or not name.endswith(suffix):
+        raise CostManifestMismatch(f"invalid {label} filename: {name!r}")
+    raw_rank = name[len(prefix) : len(name) - len(suffix)]
+    try:
+        return _non_negative_int(int(raw_rank), f"{label} rank")
+    except (TypeError, ValueError) as error:
+        raise CostManifestMismatch(f"invalid {label} filename: {name!r}") from error
 
 
 def _contexts_compatible(expected: object, actual: object) -> bool:

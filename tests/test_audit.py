@@ -58,8 +58,177 @@ class _DirectRowsSource:
         return _Rows([7])
 
 
+class _RaisingAuditSink(audit_module.AuditSink):
+    def __init__(self, *, fail_flush: bool = False) -> None:
+        self.events: list[str] = []
+        self.fail_flush = fail_flush
+
+    def emit(self, event: str, **fields: object) -> None:
+        del fields
+        self.events.append(event)
+        raise RuntimeError(f"audit sink failed at {event}")
+
+    def flush(self) -> None:
+        if self.fail_flush:
+            raise RuntimeError("audit sink flush failed")
+
+
 def _records(path: Path) -> list[dict[str, object]]:
     return [json.loads(line) for line in path.read_text().splitlines()]
+
+
+@pytest.mark.skipif(
+    "fork" not in multiprocessing.get_all_start_methods(),
+    reason="requires fork multiprocessing context",
+)
+def test_loader_rejects_fork_with_active_cost_producer_thread() -> None:
+    release = Event()
+    started = Event()
+
+    def hold_producer_thread() -> None:
+        started.set()
+        release.wait(timeout=5.0)
+
+    thread = Thread(
+        target=hold_producer_thread,
+        name="anydataset-cost-producer",
+        daemon=True,
+    )
+    thread.start()
+    try:
+        assert started.wait(timeout=1.0)
+        with pytest.raises(
+            RuntimeError,
+            match=r"forked worker processes.*active CostProducer.*spawn",
+        ):
+            AuditedDataLoader(
+                _Rows([1]),
+                batch_size=1,
+                num_workers=1,
+                multiprocessing_context="fork",
+            )
+    finally:
+        release.set()
+        thread.join(timeout=1.0)
+    assert not thread.is_alive()
+
+
+@pytest.mark.skipif(
+    "fork" not in multiprocessing.get_all_start_methods(),
+    reason="requires fork multiprocessing context",
+)
+def test_loader_rechecks_fork_safety_when_producer_starts_after_construction() -> None:
+    loader = AuditedDataLoader(
+        _Rows([1]),
+        batch_size=1,
+        num_workers=1,
+        multiprocessing_context="fork",
+    )
+    release = Event()
+    started = Event()
+
+    def hold_producer_thread() -> None:
+        started.set()
+        release.wait(timeout=5.0)
+
+    thread = Thread(
+        target=hold_producer_thread,
+        name="anydataset-cost-producer",
+        daemon=True,
+    )
+    thread.start()
+    try:
+        assert started.wait(timeout=1.0)
+        with pytest.raises(
+            RuntimeError,
+            match=r"forked worker processes.*active CostProducer.*spawn",
+        ):
+            iter(loader)
+    finally:
+        release.set()
+        thread.join(timeout=1.0)
+    assert not thread.is_alive()
+
+
+@pytest.mark.skipif(
+    "fork" not in multiprocessing.get_all_start_methods(),
+    reason="requires fork multiprocessing context",
+)
+def test_loader_rejects_positional_num_workers_with_active_cost_producer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The guard also covers DataLoader's legacy positional signature."""
+
+    monkeypatch.setattr(audit_module, "active_cost_producer_thread", lambda: True)
+    with pytest.raises(
+        RuntimeError,
+        match=r"forked worker processes.*active CostProducer.*spawn",
+    ):
+        AuditedDataLoader(
+            _Rows([1]),
+            1,
+            None,
+            None,
+            None,
+            1,
+            None,
+            False,
+            False,
+            0,
+            None,
+            "fork",
+        )
+
+
+def test_fork_worker_creation_serializes_producer_startup() -> None:
+    fork_entered = Event()
+    release_fork = Event()
+    producer_entered = Event()
+
+    def hold_fork_window() -> None:
+        with audit_module._dataloader_cost_producer_fork_guard(
+            num_workers=1,
+            multiprocessing_context="fork",
+        ):
+            fork_entered.set()
+            release_fork.wait(timeout=5.0)
+
+    def start_producer() -> None:
+        with audit_module._cost_producer_start_guard():
+            producer_entered.set()
+
+    fork_thread = Thread(target=hold_fork_window)
+    producer_thread = Thread(target=start_producer)
+    with mock.patch.object(
+        audit_module,
+        "active_cost_producer_thread",
+        return_value=False,
+    ):
+        fork_thread.start()
+        assert fork_entered.wait(timeout=1.0)
+        producer_thread.start()
+        assert not producer_entered.wait(timeout=0.05)
+        release_fork.set()
+        fork_thread.join(timeout=1.0)
+        producer_thread.join(timeout=1.0)
+
+    assert not fork_thread.is_alive()
+    assert not producer_thread.is_alive()
+    assert producer_entered.is_set()
+
+
+def test_fork_guard_does_not_treat_boolean_worker_count_as_zero(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(audit_module, "active_cost_producer_thread", lambda: True)
+    with pytest.raises(
+        RuntimeError,
+        match=r"forked worker processes.*active CostProducer.*spawn",
+    ):
+        audit_module.validate_dataloader_cost_producer_fork(
+            num_workers=True,
+            multiprocessing_context="fork",
+        )
 
 
 def test_jsonl_sink_schema_and_unique_step_pruning(tmp_path: Path, monkeypatch) -> None:
@@ -680,6 +849,47 @@ def test_audited_loader_records_iterator_startup_error(tmp_path: Path) -> None:
     sink.discard()
 
 
+def test_runtime_audit_sink_failure_does_not_change_loader_control_flow() -> None:
+    """A rank-local diagnostic failure cannot skip sampler/loader work."""
+
+    sink = _RaisingAuditSink()
+    loader = AuditedDataLoader(
+        _Rows([1]),
+        batch_size=1,
+        num_workers=0,
+        audit_name="failing-audit-loader",
+        audit_sink=sink,
+    )
+
+    batch = next(iter(loader))
+
+    assert batch.tolist() == [1]
+    assert "dataloader_iterator_start" in sink.events
+    assert "batch_fetch_start" in sink.events
+    assert "dataset_read_start" in sink.events
+    assert "collate_start" in sink.events
+
+
+def test_runtime_audit_failure_does_not_mask_batch_report_error() -> None:
+    sink = _RaisingAuditSink(fail_flush=True)
+
+    def fail_report(batch: object) -> dict[str, object]:
+        del batch
+        raise ValueError("batch report failed")
+
+    loader = AuditedDataLoader(
+        _Rows([1]),
+        batch_size=1,
+        num_workers=0,
+        audit_name="failing-report-loader",
+        audit_sink=sink,
+        batch_report=fail_report,
+    )
+
+    with pytest.raises(ValueError, match="batch report failed"):
+        next(iter(loader))
+
+
 def test_dataset_read_operation_ids_are_unique_across_wrappers(tmp_path: Path) -> None:
     sink = JsonlAuditSink(tmp_path, flush_interval=0)
     first = AuditedMapDataset(_Rows([1]), name="first", sink=sink)
@@ -887,7 +1097,11 @@ def test_cost_planner_observer_failure_closes_error_span(tmp_path: Path) -> None
     with pytest.raises(RuntimeError, match="observer failed"):
         next(iter(sampler))
 
-    records = list(sink._records)
+    records = [
+        record
+        for record in sink._records
+        if str(record["event"]).startswith("planner_")
+    ]
     assert [record["event"] for record in records] == [
         "planner_iterator_opened",
         "planner_batch_start",

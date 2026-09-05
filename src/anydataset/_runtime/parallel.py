@@ -8,16 +8,19 @@ layout, or store writing rules.
 
 from __future__ import annotations
 
-import multiprocessing
+import hashlib
 import inspect
+import json
+import multiprocessing
 import os
 import pickle
 import socket
 import threading
+from array import array
 from bisect import bisect_left
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import islice
 from pathlib import Path
 from threading import RLock
@@ -37,9 +40,10 @@ from torch.utils.data import DataLoader, Dataset, IterableDataset, Sampler
 
 from ..dataset._map_style import _BatchDataset, _Growth
 from ..dataset._shuffle import shuffle_prefix
+from ..dataset.audit import validate_no_fork_with_active_cost_producer
 from ..dataset.batching import CostBatching, _DataLoader
 from .logging import run_logs_dir, set_run_logs_dir
-from .resume import ComplementIndexes
+from .resume import CompactIndexes, ComplementIndexes
 from .sharding import (
     SHARD_COUNT_ENV,
     SHARD_INDEX_ENV,
@@ -68,6 +72,79 @@ _MAX_SOURCE_GROUP_INTERSECTION_SAMPLES = 4096
 # allocated only for positions observed from the source shuffle.
 _SEEN_SELECTED_PAGE_BITS = 4096
 _SEEN_SELECTED_PAGE_BYTES = _SEEN_SELECTED_PAGE_BITS // 8
+
+
+def _sequence_digest_identity(indexes: Sequence[int]) -> dict[str, object]:
+    """Hash one concrete sequence without materializing another index list."""
+
+    digest = hashlib.sha256()
+    for index in indexes:
+        digest.update(str(index).encode("ascii"))
+        digest.update(b"\0")
+    return {
+        "kind": "sequence_digest",
+        "length": len(indexes),
+        "sha256": digest.hexdigest(),
+    }
+
+
+def _index_sequence_identity(indexes: Sequence[int]) -> dict[str, object]:
+    """Describe an immutable selected-index sequence exactly."""
+
+    if isinstance(indexes, range):
+        return {
+            "kind": "range",
+            "start": indexes.start,
+            "stop": indexes.stop,
+            "step": indexes.step,
+        }
+    if isinstance(indexes, ComplementIndexes):
+        return {
+            "kind": "complement",
+            "expected": indexes.expected,
+            "completed": _index_sequence_identity(indexes.completed),
+        }
+    if isinstance(indexes, CompactIndexes):
+        return {
+            "kind": "compact",
+            "expected": indexes.expected,
+            "length": len(indexes),
+            "sha256": indexes.digest,
+        }
+    if isinstance(indexes, _SelectedIndexView):
+        return {
+            "kind": "selected_view",
+            "indexes": indexes._indexes_identity,
+            "positions": _index_sequence_identity(indexes.positions),
+        }
+    return _sequence_digest_identity(indexes)
+
+
+def _cost_loader_sampler_identity(
+    sampler: SelectedIndexSampler | SourceIndexSampler,
+) -> str:
+    """Return the rank-invariant ownership/order declaration for an internal sampler."""
+
+    fields: dict[str, object] = {
+        "schema_version": 1,
+        "sampler": type(sampler).__name__,
+        "num_shards": sampler.num_shards,
+        "indexes": sampler._planner_identity_indexes,
+    }
+    if isinstance(sampler, SourceIndexSampler):
+        fields.update(
+            {
+                "sample_count": sampler.sample_count,
+                "seed": sampler.seed,
+                "epoch": sampler.epoch,
+            }
+        )
+    return json.dumps(
+        fields,
+        ensure_ascii=True,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
 
 
 @dataclass(frozen=True)
@@ -254,6 +331,7 @@ def resolve_setup_sample_count(dataset: Any, requested: int | None) -> int:
 class _SelectedIndexView(Sequence[int]):
     indexes: Sequence[int]
     positions: range
+    _indexes_identity: dict[str, object] = field(repr=False, compare=False)
 
     def __len__(self) -> int:
         return len(self.positions)
@@ -266,12 +344,45 @@ class _SelectedIndexView(Sequence[int]):
 
     def __getitem__(self, index: int | slice) -> int | _SelectedIndexView:
         if isinstance(index, slice):
-            return _SelectedIndexView(self.indexes, self.positions[index])
+            return _SelectedIndexView(
+                self.indexes,
+                self.positions[index],
+                self._indexes_identity,
+            )
         return self.indexes[self.positions[index]]
 
     def __iter__(self) -> Iterator[int]:
         for position in self.positions:
             yield self.indexes[position]
+
+
+def _immutable_selected_indexes(indexes: Sequence[int]) -> Sequence[int]:
+    """Snapshot caller-mutable selections while retaining compact built-ins."""
+
+    if isinstance(indexes, (range, tuple, CompactIndexes)):
+        return indexes
+    if isinstance(indexes, ComplementIndexes):
+        completed = indexes.completed
+        if isinstance(completed, array):
+            immutable_completed: Sequence[int] = CompactIndexes(
+                indexes.expected,
+                completed,
+            )
+        else:
+            immutable_completed = _immutable_selected_indexes(completed)
+        if immutable_completed is completed:
+            return indexes
+        return ComplementIndexes(indexes.expected, immutable_completed)
+    if isinstance(indexes, _SelectedIndexView):
+        immutable_indexes = _immutable_selected_indexes(indexes.indexes)
+        if immutable_indexes is indexes.indexes:
+            return indexes
+        return _SelectedIndexView(
+            immutable_indexes,
+            indexes.positions,
+            _index_sequence_identity(immutable_indexes),
+        )
+    return tuple(indexes)
 
 
 def selected_index_prefix(
@@ -284,17 +395,22 @@ def selected_index_prefix(
 
     if not changed:
         return indexes
-    SelectedIndexSampler(indexes, num_shards=1, shard_id=0)
-    if isinstance(indexes, range):
-        return indexes[: bisect_left(indexes, sample_count)]
-    if isinstance(indexes, ComplementIndexes):
-        limit = min(indexes.expected, sample_count)
-        stop = limit - bisect_left(indexes.completed, limit)
+    validator = SelectedIndexSampler(indexes, num_shards=1, shard_id=0)
+    validated = validator.indexes
+    if isinstance(validated, range):
+        return validated[: bisect_left(validated, sample_count)]
+    if isinstance(validated, ComplementIndexes):
+        limit = min(validated.expected, sample_count)
+        stop = limit - bisect_left(validated.completed, limit)
     else:
-        stop = bisect_left(indexes, sample_count)
-    if stop == len(indexes):
-        return indexes
-    return _SelectedIndexView(indexes, range(stop))
+        stop = bisect_left(validated, sample_count)
+    if stop == len(validated):
+        return validated
+    return _SelectedIndexView(
+        validated,
+        range(stop),
+        validator._planner_identity_indexes,
+    )
 
 
 def _cap_selected_indexes(
@@ -353,32 +469,48 @@ class GlobalIndexSampler(Sampler[int]):
         return (self.sample_count - 1 - self.shard_id) // self.num_shards + 1
 
 
-@dataclass(frozen=True)
+@dataclass
 class SelectedIndexSampler(Sampler[int]):
     indexes: Sequence[int]
     num_shards: int
     shard_id: int
+    _planner_identity_indexes: dict[str, object] = field(
+        init=False,
+        repr=False,
+        compare=False,
+    )
 
     def __post_init__(self) -> None:
         validate_shard(self.num_shards, self.shard_id)
+        self.indexes = _immutable_selected_indexes(self.indexes)
         if isinstance(self.indexes, range):
             if self.indexes.step <= 0:
                 raise ValueError("sample indexes must be strictly increasing.")
             if self.indexes and self.indexes.start < 0:
                 raise ValueError("sample indexes must be non-negative.")
-            return
-        if isinstance(self.indexes, (ComplementIndexes, _SelectedIndexView)):
-            return
-        previous: int | None = None
-        for position in range(len(self.indexes)):
-            index = self.indexes[position]
-            if isinstance(index, bool) or not isinstance(index, int):
-                raise ValueError("sample indexes must be integers.")
-            if index < 0:
-                raise ValueError("sample indexes must be non-negative.")
-            if previous is not None and index <= previous:
-                raise ValueError("sample indexes must be strictly increasing.")
-            previous = index
+            identity = _index_sequence_identity(self.indexes)
+        elif isinstance(self.indexes, (ComplementIndexes, _SelectedIndexView)):
+            identity = _index_sequence_identity(self.indexes)
+        else:
+            digest = hashlib.sha256()
+            previous: int | None = None
+            for position in range(len(self.indexes)):
+                index = self.indexes[position]
+                if isinstance(index, bool) or not isinstance(index, int):
+                    raise ValueError("sample indexes must be integers.")
+                if index < 0:
+                    raise ValueError("sample indexes must be non-negative.")
+                if previous is not None and index <= previous:
+                    raise ValueError("sample indexes must be strictly increasing.")
+                previous = index
+                digest.update(str(index).encode("ascii"))
+                digest.update(b"\0")
+            identity = {
+                "kind": "sequence_digest",
+                "length": len(self.indexes),
+                "sha256": digest.hexdigest(),
+            }
+        self._planner_identity_indexes = identity
 
     def __iter__(self) -> Iterator[int]:
         if isinstance(self.indexes, range):
@@ -394,6 +526,11 @@ class SelectedIndexSampler(Sampler[int]):
         if self.shard_id >= len(self.indexes):
             return 0
         return (len(self.indexes) - 1 - self.shard_id) // self.num_shards + 1
+
+    def planner_identity(self) -> str:
+        """Return the rank-invariant selection declaration for DDP planning."""
+
+        return _cost_loader_sampler_identity(self)
 
 
 @dataclass(frozen=True)
@@ -447,6 +584,17 @@ class SourceIndexSampler(Sampler[int]):
     shard_id: int
     seed: int = 0
     epoch: int = 0
+    _planner_identity_indexes: dict[str, object] = field(
+        init=False,
+        repr=False,
+        compare=False,
+    )
+    _planner_epoch_callback: Callable[[int], None] | None = field(
+        init=False,
+        default=None,
+        repr=False,
+        compare=False,
+    )
 
     def __post_init__(self) -> None:
         if isinstance(self.sample_count, bool) or not isinstance(
@@ -461,7 +609,9 @@ class SourceIndexSampler(Sampler[int]):
             raise TypeError("epoch must be an integer.")
         if self.epoch < 0:
             raise ValueError("epoch must be non-negative.")
-        SelectedIndexSampler(self.indexes, num_shards=1, shard_id=0)
+        validator = SelectedIndexSampler(self.indexes, num_shards=1, shard_id=0)
+        self.indexes = validator.indexes
+        self._planner_identity_indexes = validator._planner_identity_indexes
         if self.indexes and self.indexes[-1] >= self.sample_count:
             raise ValueError("sample index is outside sample_count.")
         validate_shard(self.num_shards, self.shard_id)
@@ -472,6 +622,16 @@ class SourceIndexSampler(Sampler[int]):
         if epoch < 0:
             raise ValueError("epoch must be non-negative.")
         self.epoch = epoch
+        callback = self._planner_epoch_callback
+        if callback is not None:
+            callback(epoch)
+
+    def _bind_planner_epoch(self, callback: Callable[[int], None]) -> None:
+        """Let the owning batch planner observe direct sampler epoch updates."""
+
+        if not callable(callback):
+            raise TypeError("planner epoch callback must be callable.")
+        self._planner_epoch_callback = callback
 
     def index_groups(self) -> Iterator[Sequence[int]]:
         """Yield rank-local selected groups without flattening locality."""
@@ -513,6 +673,11 @@ class SourceIndexSampler(Sampler[int]):
         if self.shard_id >= len(self.indexes):
             return 0
         return (len(self.indexes) - 1 - self.shard_id) // self.num_shards + 1
+
+    def planner_identity(self) -> str:
+        """Return the current rank-invariant source-order declaration."""
+
+        return _cost_loader_sampler_identity(self)
 
 
 @dataclass(frozen=True)
@@ -564,9 +729,7 @@ def _selected_source_groups(
         # complete group.  Advancing ``selected_position`` per chunk preserves
         # the same flattened rank ownership as processing the group at once.
         source = iter(group)
-        while chunk := tuple(
-            islice(source, _MAX_SOURCE_GROUP_INTERSECTION_SAMPLES)
-        ):
+        while chunk := tuple(islice(source, _MAX_SOURCE_GROUP_INTERSECTION_SAMPLES)):
             selected_group: list[int] = []
             for index in chunk:
                 if isinstance(index, bool) or not isinstance(index, int):
@@ -587,8 +750,7 @@ def _selected_source_groups(
                 mask = 1 << bit
                 if page_bits[offset] & mask:
                     raise ValueError(
-                        "source shuffle returned a duplicate selected index: "
-                        f"{index}."
+                        f"source shuffle returned a duplicate selected index: {index}."
                     )
                 page_bits[offset] |= mask
                 matched += 1
@@ -633,18 +795,16 @@ def iter_shard(
     allow_scan_fallback: bool | None = None,
 ) -> Iterator[tuple[int, Any]]:
     validate_shard(num_shards, shard_id)
-    if allow_scan_fallback is not None and not isinstance(
-        allow_scan_fallback, bool
-    ):
+    if allow_scan_fallback is not None and not isinstance(allow_scan_fallback, bool):
         raise TypeError("allow_scan_fallback must be a bool or None.")
     iter_shard = getattr(dataset, "iter_shard", None)
     if callable(iter_shard):
         # An IterableDataset may expose ``__len__`` for an estimate or an
         # expensive source cardinality probe.  Runtime sharding must not invoke
         # that probe before the first native shard is yielded.
-        defer_sample_count = not isinstance(dataset, IterableDataset) and can_select_indexes(
-            dataset
-        )
+        defer_sample_count = not isinstance(
+            dataset, IterableDataset
+        ) and can_select_indexes(dataset)
         sample_count = None
         if not defer_sample_count and not isinstance(dataset, IterableDataset):
             sample_count = len(dataset) if can_select_indexes(dataset) else None
@@ -1141,6 +1301,10 @@ def worker_configs(
 
 
 def multiprocessing_context(start_method: StartMethod = "spawn") -> ProcessContext:
+    validate_no_fork_with_active_cost_producer(
+        start_method,
+        num_workers=1,
+    )
     if start_method == "fork" and threading.active_count() > 1:
         raise RuntimeError(
             "fork is not allowed when multiple threads are active; use spawn "

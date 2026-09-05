@@ -159,7 +159,16 @@ class CompactIndexes(Sequence[int]):
         if indexes.typecode != "q":
             raise TypeError("compact indexes must use signed 64-bit storage.")
         self.expected = expected
-        self._indexes = indexes
+        # The public object is immutable even when the caller retains and later
+        # mutates the array used to construct it.
+        self._indexes = array("q", indexes)
+        self._digest = hashlib.sha256(memoryview(self._indexes)).hexdigest()
+
+    @property
+    def digest(self) -> str:
+        """Return the cached content digest used by planner identities."""
+
+        return self._digest
 
     def __len__(self) -> int:
         return len(self._indexes)

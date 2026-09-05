@@ -139,6 +139,32 @@ def _pickle_cost_provider(value: int) -> int:
     return abs(value)
 
 
+def _identity_for_scope(
+    scope: LocalShardScope,
+    *,
+    signature: str = "v1",
+    cost_row_version: str | None = None,
+    cost_fn_version: str | None = None,
+) -> CostIdentity:
+    return CostIdentity(
+        signature,
+        rank_id=scope.rank_id,
+        world_size=scope.world_size,
+        dataset_revision=scope.dataset_revision,
+        sharding_version=scope.sharding_version,
+        scope_digest=scope.digest,
+        cost_row_version=cost_row_version,
+        cost_fn_version=cost_fn_version,
+    )
+
+
+def _write_rank_identity(path: Path, identity: CostIdentity) -> None:
+    (path / f"identity.rank-{identity.rank_id}.json").write_text(
+        json.dumps(identity.to_dict(), sort_keys=True, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+
 @pytest.mark.parametrize(
     ("value", "field"),
     (
@@ -192,6 +218,54 @@ def test_cost_declarations_pickle_and_remain_immutable(
         delattr(restored, field)
     with pytest.raises(TypeError):
         restored.metadata["task"] = "changed"
+
+
+def test_contiguous_scope_range_preserves_tuple_digest() -> None:
+    scope = LocalShardScope.contiguous(
+        11,
+        rank_id=1,
+        world_size=3,
+        dataset_revision="revision-1",
+        metadata={"task": "speech"},
+    )
+    tuple_scope = LocalShardScope(
+        tuple(scope.indexes),
+        rank_id=scope.rank_id,
+        world_size=scope.world_size,
+        dataset_revision=scope.dataset_revision,
+        sharding_version=scope.sharding_version,
+        metadata=scope.metadata,
+    )
+
+    assert isinstance(scope.indexes, range)
+    assert scope.to_dict(include_digest=False) == tuple_scope.to_dict(
+        include_digest=False
+    )
+    assert scope.digest == tuple_scope.digest
+
+
+def test_process_local_cost_runtime_handles_reject_pickling(tmp_path: Path) -> None:
+    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
+    scope = LocalShardScope((0,), rank_id=0, world_size=1)
+    producer = CostProducer(
+        manifest,
+        lambda _row: 1,
+        lambda index: f"sample-{index}",
+        lambda _index: object(),
+        scope=scope,
+    )
+    reader = producer.reader()
+    try:
+        for value, label in (
+            (manifest, "CostManifest"),
+            (reader, "CostReader"),
+            (producer, "CostProducer"),
+        ):
+            with pytest.raises(TypeError, match=rf"{label} is process-local"):
+                pickle.dumps(value)
+    finally:
+        producer.close(drain=False)
+        manifest.close()
 
 
 def test_manifest_round_trip_and_rank_refresh(tmp_path: Path) -> None:
@@ -920,8 +994,8 @@ def test_manifest_cost_source_producer_computes_once_and_consumer_uses_index(
     assert source.cost_for(2, 999) == 10
     assert calls == [5]
 
-    # Background producers use the explicit boundary, while the manifest
-    # lookup and persistence remain owned by the canonical indexed operation.
+    # The legacy producer-side API keeps computation separate from read-only
+    # lookup; the whole-shard CostProducer does not call this demand method.
     assert source.compute_if_missing(3, 7) == 14
     assert calls == [5, 7]
 
@@ -1748,7 +1822,7 @@ def test_manifest_cost_source_try_returns_none_after_losing_lease(
     replacement._release_claim(replacement_claims[0])
 
 
-def test_manifest_prefetch_uses_actual_planner_indexes(tmp_path: Path) -> None:
+def test_legacy_prefetch_uses_explicit_caller_indexes(tmp_path: Path) -> None:
     manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
     submitted: list[int] = []
     source = ManifestCostSource(
@@ -1763,7 +1837,7 @@ def test_manifest_prefetch_uses_actual_planner_indexes(tmp_path: Path) -> None:
     assert submitted == [8, 3]
 
 
-def test_manifest_prefetch_skips_an_active_claim(tmp_path: Path) -> None:
+def test_legacy_prefetch_skips_an_active_claim(tmp_path: Path) -> None:
     manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
     submitted: list[int] = []
     source = ManifestCostSource(
@@ -1841,28 +1915,28 @@ def test_attach_producer_reuses_reader_created_before_attachment(
     assert producer.wait(timeout=2.0).phase is CostProducerPhase.COMPLETED
 
 
-def test_producer_retries_after_losing_claim_before_publication(
+def test_producer_retries_publication_without_recomputing(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A stale lease must retry the index instead of failing the shard."""
+    """Manifest contention retries the computed value, not user callbacks."""
 
     manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
-    original_publish = manifest._publish_claim
+    original_publish = manifest._publish_local
     publish_attempts = 0
 
-    def lose_once(
-        claim: Any,
+    def busy_once(
+        sample_id: str,
         cost: int,
         **kwargs: Any,
-    ) -> int | None:
+    ) -> int:
         nonlocal publish_attempts
         publish_attempts += 1
         if publish_attempts == 1:
-            return None
-        return original_publish(claim, cost, **kwargs)
+            raise cost_module._CostManifestBusy("simulated publication contention")
+        return original_publish(sample_id, cost, **kwargs)
 
-    monkeypatch.setattr(manifest, "_publish_claim", lose_once)
+    monkeypatch.setattr(manifest, "_publish_local", busy_once)
     rows: list[int] = []
     producer = CostProducer(
         manifest,
@@ -1885,7 +1959,57 @@ def test_producer_retries_after_losing_claim_before_publication(
         manifest.close()
 
     assert publish_attempts == 2
-    assert rows == [0, 0]
+    assert rows == [0]
+
+
+def test_producer_publication_retry_budget_is_not_a_silent_failure_cap(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cross-rank-style busy publication keeps retrying past the hint budget."""
+
+    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
+    original_publish = manifest._publish_local
+    publish_attempts = 0
+    row_calls: list[int] = []
+    fn_calls: list[int] = []
+
+    def busy_three_times(
+        sample_id: str,
+        cost: int,
+        **kwargs: Any,
+    ) -> int:
+        nonlocal publish_attempts
+        publish_attempts += 1
+        if publish_attempts <= 3:
+            raise cost_module._CostManifestBusy("simulated cross-rank contention")
+        return original_publish(sample_id, cost, **kwargs)
+
+    monkeypatch.setattr(manifest, "_publish_local", busy_three_times)
+    producer = CostProducer(
+        manifest,
+        lambda row: fn_calls.append(int(row)) or int(row) + 1,
+        lambda index: f"sample-{index}",
+        lambda index: row_calls.append(index) or 10,
+        scope=LocalShardScope((0,), rank_id=0, world_size=1),
+        # The default publish_retries=2 is intentionally exceeded.
+        wait_timeout=1.0,
+        poll_interval=0.001,
+        retry_delay=0.0,
+    ).start()
+
+    try:
+        status = producer.wait(timeout=2.0)
+        assert status.phase is CostProducerPhase.COMPLETED
+        assert status.published_count == 1
+        assert manifest.lookup("sample-0") == 11
+    finally:
+        producer.close(drain=False)
+        manifest.close()
+
+    assert publish_attempts == 4
+    assert row_calls == [0]
+    assert fn_calls == [10]
 
 
 def test_producer_reader_is_singleton_under_concurrency(tmp_path: Path) -> None:
@@ -2026,6 +2150,25 @@ def test_producer_start_identity_failure_does_not_commit_deferred_reader(
         json.dumps(persisted.to_dict()),
         encoding="utf-8",
     )
+    (path / "group-identity.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "signature": "v1",
+                "universe_id": None,
+                "world_size": 1,
+                "dataset_revision": persisted_scope.dataset_revision,
+                "sharding_version": persisted_scope.sharding_version,
+                "cost_row_version": None,
+                "cost_fn_version": None,
+                "metadata": {},
+            },
+            sort_keys=True,
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
 
     producer = CostProducer(
         manifest,
@@ -2053,7 +2196,18 @@ def test_unscoped_producer_reader_refuses_manifest_wide_lookup(
 
     path = tmp_path / "costs"
     rank_one = CostManifest(path, CostContext("v1"), rank=1)
-    rank_one.put("sample-0", 999)
+    rank_one_producer = CostProducer(
+        rank_one,
+        lambda _row: 999,
+        lambda _index: "sample-0",
+        lambda _index: object(),
+        scope=LocalShardScope((1,), rank_id=1, world_size=2),
+    ).start()
+    try:
+        assert rank_one_producer.wait(timeout=2.0).phase is CostProducerPhase.COMPLETED
+    finally:
+        rank_one_producer.close(drain=False)
+        rank_one.close()
 
     rank_zero = CostManifest(path, CostContext("v1"), rank=0)
     producer = CostProducer(
@@ -2076,6 +2230,7 @@ def test_unscoped_producer_reader_refuses_manifest_wide_lookup(
         assert reader.try_get(0) == 1
     finally:
         producer.close()
+        rank_zero.close()
 
 
 def test_attach_producer_failure_does_not_half_update_source(
@@ -2121,7 +2276,7 @@ def test_idle_producer_close_closes_early_reader_without_starting_work(
         manifest,
         lambda row: int(row),
         lambda index: f"sample-{index}",
-        lambda index: index,
+        lambda index: index + 1,
         scope=LocalShardScope((0,), rank_id=0, world_size=1),
     )
     reader = producer.reader()
@@ -2170,7 +2325,7 @@ def test_producer_cancel_interrupts_publication_contention(
     def busy(*_args: Any, **_kwargs: Any) -> None:
         raise cost_module._CostManifestBusy("simulated publication contention")
 
-    monkeypatch.setattr(manifest, "_publish_claim", busy)
+    monkeypatch.setattr(manifest, "_publish_local", busy)
     producer = CostProducer(
         manifest,
         lambda row: int(row),
@@ -2195,6 +2350,59 @@ def test_producer_cancel_interrupts_publication_contention(
         assert producer.status().phase is CostProducerPhase.CANCELLED
     finally:
         producer.close(drain=False)
+
+
+@pytest.mark.parametrize(
+    "callback_result",
+    ("cost_row_error", "cost_fn_error", "invalid_cost"),
+)
+def test_cancelled_callback_does_not_publish_a_sticky_failure(
+    tmp_path: Path,
+    callback_result: str,
+) -> None:
+    manifest = CostManifest(tmp_path / callback_result, CostContext("v1"), rank=0)
+    scope = LocalShardScope((0,), rank_id=0, world_size=1)
+    started = threading.Event()
+    release = threading.Event()
+
+    def cost_row(_index: int) -> object:
+        if callback_result == "cost_row_error":
+            started.set()
+            assert release.wait(timeout=2.0)
+            raise RuntimeError("cost row failed during cancellation")
+        return object()
+
+    def cost_fn(_row: object) -> int:
+        started.set()
+        assert release.wait(timeout=2.0)
+        if callback_result == "cost_fn_error":
+            raise RuntimeError("cost function failed during cancellation")
+        return 0
+
+    producer = CostProducer(
+        manifest,
+        cost_fn,
+        lambda index: f"sample-{index}",
+        cost_row,
+        scope=scope,
+        retries=2,
+        retry_delay=5.0,
+        poll_interval=0.005,
+    ).start()
+    try:
+        assert started.wait(timeout=1.0)
+        producer.cancel()
+        release.set()
+        with pytest.raises(CostProducerCancelled):
+            producer.wait(timeout=2.0)
+
+        assert producer.phase is CostProducerPhase.CANCELLED
+        assert manifest._lookup_local("sample-0", blocking=True) is None
+        assert manifest._lookup_failure_local("sample-0", blocking=True) is None
+    finally:
+        release.set()
+        producer.close(drain=False)
+        manifest.close()
 
 
 def test_source_close_rejects_late_producer_attachment(tmp_path: Path) -> None:
@@ -2404,6 +2612,70 @@ def test_cost_reader_wait_warning_identifies_active_stage(
         producer.wait(timeout=2.0)
 
 
+def test_cost_producer_start_serializes_against_fork_guard(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Producer startup cannot race with DataLoader fork worker creation."""
+
+    import anydataset.dataset.audit as audit_module
+
+    fork_entered = threading.Event()
+    release_fork = threading.Event()
+    start_returned = threading.Event()
+
+    def hold_fork_window() -> None:
+        with audit_module._dataloader_cost_producer_fork_guard(
+            num_workers=1,
+            multiprocessing_context="fork",
+        ):
+            fork_entered.set()
+            release_fork.wait(timeout=5.0)
+
+    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
+    producer = CostProducer(
+        manifest,
+        lambda row: int(row),
+        lambda index: f"sample-{index}",
+        lambda index: index + 1,
+        scope=LocalShardScope((0,), rank_id=0, world_size=1),
+        poll_interval=0.001,
+    )
+
+    original = audit_module.active_cost_producer_thread
+    monkeypatch.setattr(
+        audit_module,
+        "active_cost_producer_thread",
+        lambda: False if fork_entered.is_set() else original(),
+    )
+
+    fork_thread = threading.Thread(target=hold_fork_window)
+    producer_thread = threading.Thread(
+        target=lambda: (producer.start(), start_returned.set())
+    )
+    fork_thread.start()
+    try:
+        assert fork_entered.wait(timeout=1.0)
+        producer_thread.start()
+        assert not start_returned.wait(timeout=0.05)
+        release_fork.set()
+        fork_thread.join(timeout=1.0)
+        producer_thread.join(timeout=2.0)
+        assert start_returned.is_set()
+        assert producer.wait(timeout=2.0).phase is CostProducerPhase.COMPLETED
+    finally:
+        release_fork.set()
+        if producer_thread.is_alive():
+            producer.cancel()
+        producer_thread.join(timeout=1.0)
+        fork_thread.join(timeout=1.0)
+        if producer.phase in {
+            CostProducerPhase.STARTING,
+            CostProducerPhase.RUNNING,
+        }:
+            producer.cancel()
+
+
 def test_cost_reader_passes_pre_lookup_generation_to_wait(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2496,6 +2768,384 @@ def test_cost_reader_wait_once_returns_promptly_for_terminal_phase(
 
     assert not waiting.is_alive()
     assert time.monotonic() - started < 0.2
+
+
+@pytest.mark.parametrize(
+    ("field", "scope", "cost_row_version", "cost_fn_version"),
+    (
+        (
+            "world_size",
+            LocalShardScope((1,), rank_id=1, world_size=3),
+            "rows-v1",
+            "cost-v1",
+        ),
+        (
+            "dataset_revision",
+            LocalShardScope(
+                (1,),
+                dataset_revision="revision-2",
+                rank_id=1,
+                world_size=2,
+            ),
+            "rows-v1",
+            "cost-v1",
+        ),
+        (
+            "sharding_version",
+            LocalShardScope(
+                (1,),
+                rank_id=1,
+                world_size=2,
+                sharding_version="v2",
+            ),
+            "rows-v1",
+            "cost-v1",
+        ),
+        (
+            "cost_row_version",
+            LocalShardScope((1,), rank_id=1, world_size=2),
+            "rows-v2",
+            "cost-v1",
+        ),
+        (
+            "cost_fn_version",
+            LocalShardScope((1,), rank_id=1, world_size=2),
+            "rows-v1",
+            "cost-v2",
+        ),
+    ),
+)
+def test_group_identity_rejects_cross_rank_conflicts(
+    tmp_path: Path,
+    field: str,
+    scope: LocalShardScope,
+    cost_row_version: str,
+    cost_fn_version: str,
+) -> None:
+    path = tmp_path / "costs"
+    rank_zero_scope = LocalShardScope((0,), rank_id=0, world_size=2)
+    rank_zero_manifest = CostManifest(path, CostContext("v1"), rank=0)
+    rank_zero = CostProducer(
+        rank_zero_manifest,
+        lambda _row: 3,
+        lambda index: f"sample-{index}",
+        lambda _index: object(),
+        scope=rank_zero_scope,
+        identity=_identity_for_scope(
+            rank_zero_scope,
+            cost_row_version="rows-v1",
+            cost_fn_version="cost-v1",
+        ),
+    ).start()
+    try:
+        assert rank_zero.wait(timeout=2.0).phase is CostProducerPhase.COMPLETED
+    finally:
+        rank_zero.close(drain=False)
+        rank_zero_manifest.close()
+
+    rank_one_manifest = CostManifest(path, CostContext("v1"), rank=1)
+    rank_one = CostProducer(
+        rank_one_manifest,
+        lambda _row: 5,
+        lambda index: f"sample-{index}",
+        lambda _index: object(),
+        scope=scope,
+        identity=_identity_for_scope(
+            scope,
+            cost_row_version=cost_row_version,
+            cost_fn_version=cost_fn_version,
+        ),
+    )
+    try:
+        with pytest.raises(CostManifestMismatch, match=field):
+            rank_one.start()
+        assert rank_one.phase is CostProducerPhase.IDLE
+        assert not (path / "identity.rank-1.json").exists()
+    finally:
+        rank_one.close(drain=False)
+        rank_one_manifest.close()
+
+
+def test_concurrent_conflicting_group_writers_commit_exactly_one(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "costs"
+    manifests = (
+        CostManifest(path, CostContext("v1"), rank=0),
+        CostManifest(path, CostContext("v1"), rank=1),
+    )
+    scopes = (
+        LocalShardScope((0,), rank_id=0, world_size=2),
+        LocalShardScope((1,), rank_id=1, world_size=3),
+    )
+    producers = tuple(
+        CostProducer(
+            manifest,
+            lambda _row: 7,
+            lambda index: f"sample-{index}",
+            lambda _index: object(),
+            scope=scope,
+        )
+        for manifest, scope in zip(manifests, scopes, strict=True)
+    )
+    barrier = threading.Barrier(3)
+    outcomes: list[tuple[int, BaseException | None]] = []
+
+    def start(rank_id: int) -> None:
+        barrier.wait(timeout=2.0)
+        try:
+            producers[rank_id].start()
+        except BaseException as error:
+            outcomes.append((rank_id, error))
+        else:
+            outcomes.append((rank_id, None))
+
+    threads = tuple(threading.Thread(target=start, args=(rank,)) for rank in range(2))
+    for thread in threads:
+        thread.start()
+    barrier.wait(timeout=2.0)
+    for thread in threads:
+        thread.join(timeout=2.0)
+
+    try:
+        assert all(not thread.is_alive() for thread in threads)
+        assert len(outcomes) == 2
+        winners = [rank for rank, error in outcomes if error is None]
+        errors = [error for _rank, error in outcomes if error is not None]
+        assert len(winners) == 1
+        assert len(errors) == 1
+        assert isinstance(errors[0], CostManifestMismatch)
+        assert "world_size" in str(errors[0])
+        winner = winners[0]
+        assert producers[winner].wait(timeout=2.0).phase is CostProducerPhase.COMPLETED
+        group = json.loads((path / "group-identity.json").read_text(encoding="utf-8"))
+        assert group["world_size"] == scopes[winner].world_size
+        identity_files = tuple(path.glob("identity.rank-*.json"))
+        assert len(identity_files) == 1
+        assert identity_files[0].name == f"identity.rank-{winner}.json"
+    finally:
+        for producer in producers:
+            producer.close(drain=False)
+        for manifest in manifests:
+            manifest.close()
+
+
+def test_concurrent_matching_group_writers_both_succeed(tmp_path: Path) -> None:
+    path = tmp_path / "costs"
+    manifests = (
+        CostManifest(path, CostContext("v1"), rank=0),
+        CostManifest(path, CostContext("v1"), rank=1),
+    )
+    scopes = (
+        LocalShardScope((0,), rank_id=0, world_size=2),
+        LocalShardScope((1,), rank_id=1, world_size=2),
+    )
+    producers = tuple(
+        CostProducer(
+            manifest,
+            lambda _row: 7,
+            lambda index: f"sample-{index}",
+            lambda _index: object(),
+            scope=scope,
+        )
+        for manifest, scope in zip(manifests, scopes, strict=True)
+    )
+    barrier = threading.Barrier(3)
+    errors: list[BaseException] = []
+
+    def start(producer: CostProducer) -> None:
+        barrier.wait(timeout=2.0)
+        try:
+            producer.start()
+        except BaseException as error:
+            errors.append(error)
+
+    threads = tuple(
+        threading.Thread(target=start, args=(value,)) for value in producers
+    )
+    for thread in threads:
+        thread.start()
+    barrier.wait(timeout=2.0)
+    for thread in threads:
+        thread.join(timeout=2.0)
+
+    try:
+        assert all(not thread.is_alive() for thread in threads)
+        assert errors == []
+        for producer in producers:
+            assert producer.wait(timeout=2.0).phase is CostProducerPhase.COMPLETED
+        assert len(tuple(path.glob("identity.rank-*.json"))) == 2
+    finally:
+        for producer in producers:
+            producer.close(drain=False)
+        for manifest in manifests:
+            manifest.close()
+
+
+def test_legacy_rank_identity_requires_explicit_group_migration(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "costs"
+    path.mkdir()
+    scope = LocalShardScope((0,), rank_id=0, world_size=1)
+    _write_rank_identity(path, _identity_for_scope(scope))
+    manifest = CostManifest(path, CostContext("v1"), rank=0)
+    producer = CostProducer(
+        manifest,
+        lambda _row: 7,
+        lambda index: f"sample-{index}",
+        lambda _index: object(),
+        scope=scope,
+    )
+    try:
+        with pytest.raises(CostManifestMismatch, match="allow_scan=True"):
+            producer.start()
+        assert not (path / "group-identity.json").exists()
+    finally:
+        producer.close(drain=False)
+        manifest.close()
+
+
+def test_complete_legacy_rank_set_migrates_group_identity(tmp_path: Path) -> None:
+    path = tmp_path / "costs"
+    path.mkdir()
+    scopes = (
+        LocalShardScope((0,), rank_id=0, world_size=2),
+        LocalShardScope((1,), rank_id=1, world_size=2),
+    )
+    for scope in scopes:
+        _write_rank_identity(
+            path,
+            _identity_for_scope(
+                scope,
+                cost_row_version="rows-v1",
+                cost_fn_version="cost-v1",
+            ),
+        )
+
+    rank_zero_manifest = CostManifest(
+        path,
+        CostContext("v1"),
+        rank=0,
+        allow_scan=True,
+    )
+    rank_zero = CostProducer(
+        rank_zero_manifest,
+        lambda _row: 3,
+        lambda index: f"sample-{index}",
+        lambda _index: object(),
+        scope=scopes[0],
+        identity=_identity_for_scope(
+            scopes[0],
+            cost_row_version="rows-v1",
+            cost_fn_version="cost-v1",
+        ),
+    ).start()
+    try:
+        assert rank_zero.wait(timeout=2.0).phase is CostProducerPhase.COMPLETED
+    finally:
+        rank_zero.close(drain=False)
+        rank_zero_manifest.close()
+
+    group = json.loads((path / "group-identity.json").read_text(encoding="utf-8"))
+    assert group["world_size"] == 2
+    assert group["dataset_revision"] == scopes[0].dataset_revision
+    assert group["cost_row_version"] == "rows-v1"
+    assert group["cost_fn_version"] == "cost-v1"
+
+    rank_one_manifest = CostManifest(path, CostContext("v1"), rank=1)
+    rank_one = CostProducer(
+        rank_one_manifest,
+        lambda _row: 5,
+        lambda index: f"sample-{index}",
+        lambda _index: object(),
+        scope=scopes[1],
+        identity=_identity_for_scope(
+            scopes[1],
+            cost_row_version="rows-v1",
+            cost_fn_version="cost-v1",
+        ),
+    ).start()
+    try:
+        assert rank_one.wait(timeout=2.0).phase is CostProducerPhase.COMPLETED
+    finally:
+        rank_one.close(drain=False)
+        rank_one_manifest.close()
+
+
+@pytest.mark.parametrize("mismatch", [False, True], ids=["incomplete", "mismatched"])
+def test_legacy_group_migration_rejects_incomplete_or_mismatched_ranks(
+    tmp_path: Path,
+    mismatch: bool,
+) -> None:
+    path = tmp_path / "costs"
+    path.mkdir()
+    scope = LocalShardScope((0,), rank_id=0, world_size=2)
+    _write_rank_identity(path, _identity_for_scope(scope))
+    if mismatch:
+        other_scope = LocalShardScope(
+            (1,),
+            dataset_revision="different-revision",
+            rank_id=1,
+            world_size=2,
+        )
+        _write_rank_identity(path, _identity_for_scope(other_scope))
+    manifest = CostManifest(
+        path,
+        CostContext("v1"),
+        rank=0,
+        allow_scan=True,
+    )
+    producer = CostProducer(
+        manifest,
+        lambda _row: 7,
+        lambda index: f"sample-{index}",
+        lambda _index: object(),
+        scope=scope,
+    )
+    expected = "disagree" if mismatch else "every rank header"
+    try:
+        with pytest.raises(CostManifestMismatch, match=expected):
+            producer.start()
+        assert not (path / "group-identity.json").exists()
+    finally:
+        producer.close(drain=False)
+        manifest.close()
+
+
+def test_reader_partial_identity_is_completed_from_group_header(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "costs"
+    scope = LocalShardScope((0,), rank_id=0, world_size=1)
+    producer_manifest = CostManifest(path, CostContext("v1"), rank=0)
+    producer = CostProducer(
+        producer_manifest,
+        lambda _row: 17,
+        lambda index: f"sample-{index}",
+        lambda _index: object(),
+        scope=scope,
+    ).start()
+    try:
+        assert producer.wait(timeout=2.0).phase is CostProducerPhase.COMPLETED
+    finally:
+        producer.close(drain=False)
+        producer_manifest.close()
+
+    reader_manifest = CostManifest(path, CostContext("v1"), rank=0)
+    reader = CostReader(
+        reader_manifest,
+        lambda index: f"sample-{index}",
+        scope=scope,
+        identity=CostIdentity("v1", rank_id=0, world_size=1),
+    )
+    try:
+        assert reader.identity is not None
+        assert reader.identity.dataset_revision == scope.dataset_revision
+        assert reader.get(0, timeout=1.0) == 17
+    finally:
+        reader.close()
+        reader_manifest.close()
 
 
 def _capture_error(target: list[BaseException], operation: Any) -> None:

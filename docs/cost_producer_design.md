@@ -1,12 +1,14 @@
 # Cost Producer Design
 
-> Status: implemented core contract. `CostProducer` now advances a complete
+> Status: implemented. `CostProducer` advances a complete
 > rank-local scope independently of the planner, and `CostReader`/bucketing
-> only wait for and read published rows. The current producer is a
-> caller-owned background thread; process-per-rank orchestration, the
-> dedicated cross-process bucket request API, and migration of older tests are
-> still integration work. The sections below describe the implemented
-> behavior and the remaining boundaries explicitly.
+> only wait for and read published rows. The shipped producer is a
+> caller-owned background thread in the rank process that creates it. An
+> orchestrator may place that handle in a dedicated process per rank, but that
+> process placement is deployment policy rather than an implicit library
+> behavior. Length bucketing is the implemented bounded, in-process read-side
+> stage. The sections below describe the implemented behavior and its explicit
+> boundaries.
 
 ## Goals
 
@@ -50,27 +52,63 @@ rank for one dataset revision:
 
 The sequence is the whole local shard, not an epoch sampler subset. Epoch
 shuffle, seed, and bucket pool membership are read-side consumers of this
-sequence and never change the producer's scope. The scope is snapshotted at
-startup (or at an explicit revision boundary); an append-only dataset change
-creates a new scope declaration after the current epoch rather than changing
-the index universe in place.
+sequence and never change the producer's scope. Caller-mutable iterables are
+snapshotted at startup (or at an explicit revision boundary), while the
+canonical contiguous form retains an immutable `range` so its resident index
+storage is O(1). Scope identity still streams every owned index once into the
+canonical digest. An append-only dataset change creates a new scope declaration
+after the current epoch rather than changing the index universe in place.
 
-`local_index` is the rank-local index used by the source. The manifest records
-the stable sample identity as well, so a changed source revision cannot reuse a
-row accidentally.
+The entries are logical indexes in the dataset view consumed by the producer
+and loader. `LocalShardScope.contiguous(sample_count, rank_id=..., world_size=...)`
+constructs the canonical contiguous ownership used by the built-in map-style
+datasets. It does not inspect a custom sampler or a custom `_shuffle()` override.
+Those integrations must provide an explicit complete scope with exactly the
+same stable ownership, and must keep that ownership fixed across epochs. The
+manifest records stable sample identity as well, so a changed source revision
+cannot reuse a row accidentally.
 
 ## Topology
 
-There is one producer process per `(rank, local-shard scope, cost identity)` by
-default. It opens its own manifest handle and writes only the manifest shard
-for that rank. The planner (or a rank-local coordinator) owns a read-only
-`CostReader`. Creating or destroying a DataLoader does not implicitly start or
-stop the producer. A producer can serve multiple loaders on the same rank when
-they declare the same immutable scope and cost identity.
+There is one producer handle per `(rank, local-shard scope, cost identity)` in
+the owning rank process by default. The shipped handle runs a background
+thread, opens the manifest in that process, and writes only that rank's
+manifest shard. A deployment may instead create the handle inside a dedicated
+producer process for the rank; in that topology the manifest must also be
+opened in that process, and only path/context/rank configuration should cross
+the process boundary. The planner (or a rank-local coordinator) owns a
+read-only `CostReader`. Creating or destroying a DataLoader does not implicitly
+start or stop the producer. A producer can serve multiple loaders on the same
+rank when they declare the same immutable scope and cost identity.
+
+When several distributed loaders share the default process group, their
+iterators are separate collective lanes from the application's point of view.
+Every rank must enter those iterators in the same stable order; identical
+`plan_identity` values do not establish ordering or create a new process group.
+Do not overlap planner collectives from different loaders or interleave them
+with model collectives. A dedicated planner process group is required for a
+different ordering policy, and is outside this implementation.
+
+A multi-rank `torch.distributed` process group is authoritative for rank
+ownership. `ANYDATASET_SHARD_COUNT` / `ANYDATASET_SHARD_INDEX` may remain
+present only when they exactly match `(world_size, rank)`; a conflicting worker
+override is carried through the planner configuration sentinel so every rank
+fails before planning instead of silently duplicating, omitting, or hanging on
+a shard. Construction uses the process-group topology while that synchronized
+validation is pending. The existing single-rank isolated materializer/filter worker is the
+explicit exception: its model group is `(1, 0)` while the private dataset shard
+override retains outer worker ownership.
+
+The standard loader setup and preflight sentinels cannot protect an arbitrary
+custom `_shuffle()`/`_planning_length()` hook that raises on one rank before
+entering its own collective while another rank has already entered it. Such
+hooks must perform matching local validation and enter collectives in the same
+order on every rank; otherwise the hook violates the caller-owned DDP
+contract.
 
 ```text
 rank r
-  CostProducer process
+  rank process: CostProducer + background thread
     canonical local-shard cursor
       -> cost_row -> cost_fn -> publish
              |                    |
@@ -78,40 +116,43 @@ rank r
              |                    |
              +----------> CostReader (read-only)
                                   |
-                epoch order + pool requests
+                epoch order + bounded pool waits
                                   |
-                         Bucket stage (same runtime)
+                    Bucket stage (read-side executor)
                                   |
                               planner
                                   |
                            DataLoader workers
 ```
 
-The source must expose a replayable rank-local scope (for example,
-`iter_cost_scope(rank, world_size, data_revision)`). If it cannot do so, the
-orchestrator must materialize an explicit local-shard index list before
-starting the producer. A DataLoader sampler is not a producer scope and may
-not silently become one.
+The orchestrator must construct a replayable rank-local scope before starting
+the producer. Built-in map-style ownership uses `LocalShardScope.contiguous()`;
+a custom sampler or ownership override must materialize the complete explicit
+index sequence instead. A DataLoader sampler is not automatically a producer
+scope and may not silently become one. A reader request outside its declared
+scope fails with `CostScopeError` rather than changing ownership.
 
 ## Producer scheduling
 
 ### Continuous whole-shard lane
 
-At `start`, the producer validates the scope and manifest identity, resumes
-any valid claim/publish state, and advances a single canonical cursor through
-every index in the local shard. It keeps computing while the control queue is
-empty and exits only after all indexes are durably published or durably marked
-failed. Production has no lookahead quota, priority lane, non-sequential jump,
-or read-triggered computation in the target protocol.
+At `start`, the producer validates the scope and manifest identity, preserves
+any valid durable cost/failure rows, and advances a single canonical cursor
+through every index in the local shard. It keeps computing while the control
+queue is empty and exits only after all indexes are durably published or
+durably marked failed. Production has no lookahead quota, priority lane,
+non-sequential jump, or read-triggered computation.
 
 The producer may use an internal bounded work queue to cap memory and payload
 decoding concurrency. This is an implementation backpressure limit, not a
 semantic limit on how far production may advance. Queue saturation is
 observable and must never drop an index.
 
-Already published rows are skipped after identity verification. A restart
-resumes from the persisted cursor/claim table; it does not invalidate rows
-that were published before the restart.
+Already published rows and durable failures are skipped after identity
+verification. A restart traverses the declared scope again and advances past
+that durable coverage; the explicit producer has no persisted cursor or
+per-row claim table. Claims belong only to the separately named legacy demand
+writer APIs. Restart never invalidates rows published by an earlier session.
 
 ### Consumer overlap
 
@@ -119,14 +160,15 @@ The planner and DataLoader are allowed to start before the local shard is
 complete. The first plan waits for the costs required by its requested pools,
 with a finite deadline. Once a cost row is published, it is available to all
 later epochs without recomputation. The normal steady state is therefore a
-producer that stays ahead of the DataLoader watermark; a lagging producer is a
-diagnostic condition, not a reason to change shuffle semantics or skip costs.
+producer that satisfies each DataLoader pool without a material reader wait; a
+lagging producer is a diagnostic condition, not a reason to change shuffle
+semantics or skip costs.
 
-## Request and read protocol
+## Read and optional progress protocol
 
-The cost calculation itself is producer-driven. Control requests are
-batch-level declarations and progress notifications only; they do not name
-individual cost indexes to compute.
+The cost calculation itself is producer-driven. Reader operations wait for and
+fetch already published rows; they never name individual indexes for the
+producer to compute.
 
 Conceptual interfaces:
 
@@ -141,29 +183,34 @@ class CostReader:
     def get(self, index: int, *, timeout: float | None = None) -> int: ...
     def wait_for(self, indexes: Iterable[int], *, timeout: float | None = None) -> None: ...
     def try_get(self, index: int) -> int | None: ...
+    # Optional coordinator telemetry for a proven monotonic raw-index prefix.
     def report_consumed(self, watermark: int) -> None: ...
     def status(self) -> CostReaderStatus: ...
     def close(self) -> None: ...
-
-class BucketReader:
-    def declare_epoch(self, epoch: int, *, order_id: str, seed: int) -> None: ...
-    def request_pool(self, pool_id: str, indexes: Iterable[int], *, epoch: int) -> RequestId: ...
-    def get_pool(self, request_id: RequestId, *, timeout: float | None = None) -> BucketPool: ...
 ```
 
-The coordinator sends `declare_epoch`, batched `request_pool`, consumed
-watermarks, and lifecycle messages. A pool request identifies the indexes to
-join and sort, but it never asks the cost stage to calculate an index. The
-request response reports accepted, already-complete, and rejected pool counts,
-queue depth, and the producer coverage watermark. DataLoader workers only
-consume completed plans and load payload samples; they do not own a producer,
-claim manifest rows, or write cost shards.
+The planner's main process calls `declare_epoch`, one bounded
+`wait_for(indexes)` per planning window or bucket pool, and then point lookups.
+The bucket pool identifies the indexes to join and sort locally, but the wait
+never asks the cost stage to calculate an index. DataLoader workers only consume
+completed plans and load payload samples; they do not own a producer, claim
+manifest rows, or write cost shards. Producer `cancel`/`close` remains an
+orchestrator lifecycle operation, not a planner message.
+
+`report_consumed(watermark)` is optional coordinator telemetry. Its argument is
+an exclusive raw-index high-water mark and is only a valid coverage proxy when
+the coordinator can prove a monotonic index-prefix traversal. The planner does
+not synthesize it from batches: after shuffle, selection, or length bucketing,
+`max(batch_index) + 1` can greatly overstate consumed prefix coverage and emit a
+false producer-lag warning. When that proof is unavailable, omit the report;
+actual `CostReader.wait_for()` latency and producer stage metrics are the
+authoritative automatic slow-producer signals.
 
 `CostReader.get()` may poll the manifest or wait on a completion notification,
 but it never invokes `cost_row`, `cost_fn`, starts a producer, or changes the
 shuffle/order policy. A request for an index outside the declared local shard,
 or for a row that is neither published nor durably failed by the deadline,
-raises an explicit error with scope and producer status. The target protocol
+raises an explicit error with scope and producer status. The reader protocol
 has no per-index production request or read-triggered compatibility path.
 
 Reader registration is validated against the producer's current scope and
@@ -172,13 +219,18 @@ replay a completed producer) only when those declarations match; registration
 after cancellation, failure, or producer close is rejected. `close()` closes
 all attached reader views, including readers constructed directly with the
 producer, while `cancel()` wakes existing waiters before the worker finishes
-its current callback.
+its current callback. `cancel()` only requests that prompt transition; the
+rank-local producer lease remains held until the callback actually exits.
+`close(drain=False)` cancels the remaining cursor and joins that worker, so it
+may wait for an uninterruptible callback but guarantees that the caller-owned
+manifest handle is no longer in use when it returns.
 
 ## Cost and bucket pipeline
 
-Cost and length bucketing share one producer runtime (lifecycle, keyed
-completion, queue accounting, backpressure, cancellation, status, and error
-transport), but they remain distinct stages with distinct result contracts:
+Cost and length bucketing share `CostReader` completion, bounded-wait,
+cancellation, status, and error semantics while keeping distinct stage/result
+contracts. The shipped bucket path uses a bounded single-thread read-side
+executor and no separate producer:
 
 ```text
 whole local shard
@@ -202,11 +254,10 @@ manifest. If bucket results need durability for replay, they use a separate
 derived-manifest namespace keyed by that bucket identity; a missing or stale
 derived result is rebuilt from the cost manifest.
 
-Bucket joins and sorting may execute asynchronously in the same runtime when
-sorting throughput warrants it. They have a separate queue and status counter
-so a slow sort cannot be misreported as a slow cost function. The planner
-still owns final memory-budget packing, tail handling, and DDP shape
-coordination.
+Bucket joins and sorting execute asynchronously in the planner-owned executor.
+Its bounded future queue and bucket-specific diagnostics keep a slow join or
+sort from being misreported as a slow cost function. The planner still owns
+final memory-budget packing, tail handling, and DDP shape coordination.
 
 ## State and failure semantics
 
@@ -220,9 +271,14 @@ IDLE -> STARTING -> RUNNING -> COMPLETED
 ```
 
 `RUNNING` may expose a `DEGRADED` flag when individual indexes have retryable
-failures. Structural errors are fail-fast: invalid cost capability, identity
-mismatch, an incompatible manifest context, an unpicklable configuration, or
-an invalid local-shard declaration stops startup.
+failures, but the default terminal policy is strict: a producer with any
+durable per-index failure ends in `FAILED`, not `COMPLETED`. Structural errors
+are fail-fast: invalid cost capability, identity mismatch, an incompatible
+manifest context, an unpicklable configuration, or an invalid local-shard
+declaration stops startup. The only opt-in exception is
+`CostProducer(..., allow_degraded=True)`, which makes a `COMPLETED` marker with
+`status.degraded=True` explicit; readers still raise the typed failure for the
+affected index.
 
 For each index, the producer records stage and attempt metadata. A
 `cost_row` or `cost_fn` exception is retried only under the configured policy;
@@ -289,8 +345,17 @@ capability. Missing capability names the offending wrapper in the startup
 error instead of failing inside a DataLoader worker.
 
 `from_sample` is the explicit escape hatch for costs that require decoding a
-payload or running a model. It is allowed only in the producer process and is
-never a reason for the planner or a DataLoader worker to load a full sample.
+payload or running a model. It is allowed only in the producer-owned execution
+context (the shipped background thread, or an explicitly dedicated producer
+process) and is never a reason for the planner or a DataLoader worker to load a
+full sample.
+
+The loader still accepts a plain callable or row-domain `CostSpec` as an
+explicit compatibility path. That path emits `RuntimeWarning` at construction
+and executes synchronously in the planner; it is not a `CostProducer` /
+`CostReader` implementation. A reader miss never switches to that path, and
+length bucketing rejects it because bucket cancellation requires a
+cancel-aware reader (or already precomputed costs).
 
 ## DDP and DataLoader boundaries
 
@@ -302,47 +367,125 @@ planner, but it must surface a rank-local warning and participate in the
 orchestrator's explicit timeout/fail-fast policy rather than silently changing
 the global sample order.
 
-The planner/coordinator sends cost progress and bucket pool requests from the
-main process. DataLoader worker lifecycle is independent of producer
-lifecycle; worker restart must not cause cost recomputation or claim-table
-mutation.
+For the default DDP process group, an epoch loader follows one fixed pre-yield
+sequence: `mode agreement -> setup -> full rank-local plan/count -> final
+preflight -> first yield`. Setup failures (including refresh and epoch
+declaration) are transported by a sentinel before dataset-owned planning
+collectives. The rank-local plan is then fully materialized, so its first reader
+wait and any later bounded waits happen before the plan-count collective. After
+count/tail validation, accepted-plan observers and diagnostics are preflighted
+on every rank; only the final sentinel permits the first batch. The loader
+passes a deterministic `plan_identity` containing dataset/type and epoch/order
+configuration through the existing mode handshake. A mismatch fails all ranks
+before consuming plans; rank and process identity are deliberately excluded.
+
+The planner main process declares epoch/order metadata and performs bounded
+reader waits for planning windows or bucket pools. It does not automatically
+publish a consumption watermark. DataLoader worker lifecycle is independent of
+producer lifecycle; worker restart must not cause cost recomputation, demand
+submission, or manifest mutation.
 
 ## Observability and slow-producer diagnostics
 
-All producer and bucket events carry `rank_id`, `scope_digest`, `epoch` (when
-applicable), `pool_id` (for bucket work), `index` (for per-index failures),
-`stage`, and a correlation/request id. At minimum, record:
+Producer and bucket events carry the identifiers applicable to that event:
+`rank_id` and `scope_digest` for producer work, `epoch` and `pool_id` for bucket
+work, and `index` for per-index failures. The implemented runtime records:
 
 - time from producer start to first published cost and to complete local-shard
   coverage;
-- per-stage latency and throughput for `cost_row`, `cost_fn`, manifest
-  publication, scheduler/queue wait, bucket join, and bucket sort (p50/p95/p99);
-- published costs per second per rank, manifest hit ratio, and restart/resume
-  counts;
-- reader wait-time distribution, timeout count, and bucket-pool wait time;
-- `consumer_watermark - published_coverage` (coverage lag), in-flight queue
-  depth, and computed-but-not-consumed rows;
+- per-stage count, total, average, and latest latency for `cost_row`, `cost_fn`,
+  manifest publication, bucket join, and bucket sort;
+- published rate, plus optional coordinator-reported consumer rate when a
+  monotonic watermark is valid;
+- reader wait count, cumulative wait time, timeout diagnostics, and bucket-pool
+  wait time;
+- optional watermark-derived coverage lag, in-flight queue depth, and producer
+  coverage; watermark fields are unset or advisory when no coordinator report
+  is available;
 - failed-index and failed-pool coverage.
 
-The coordinator emits a `cost_producer_slow` warning when a reader waits longer
-than `warn_after_ms`, when coverage lag grows for `lag_window`, or when the
-producer falls below the configured expected throughput. The warning includes
-the slowest stage and its p95, the oldest waiting index/pool, producer and
-consumer rates, and the rank delta from the fastest rank. A separate
-`bucket_stage_slow` warning identifies join/sort bottlenecks. These warnings
-are diagnostic only; they do not enable a fallback, skip rows, or alter
-shuffle semantics. Terminal timeouts remain errors.
+The producer emits a `cost_producer_slow` warning when an actual reader wait
+exceeds the configured threshold. It may also warn on sustained coverage lag
+when an external coordinator supplied a valid monotonic watermark. The warning
+includes the dominant stage, aggregate stage counters, waiting/current index,
+producer rate, and any valid optional consumer telemetry. A separate
+`bucket_stage_slow` warning identifies join/sort bottlenecks. Producers
+deliberately perform no cross-rank collective, so rank-median/outlier aggregation
+belongs to the orchestrator over these rank-tagged events. These warnings are
+diagnostic only; they do not enable a fallback, skip rows, or alter shuffle
+semantics. Terminal timeouts remain errors.
 
 The first-batch target is overlap, not zero latency: producer startup and first
 window computation run concurrently with planner/DataLoader setup, and the
 irreducible cost-function latency is measured separately from IPC, manifest,
 bucket, and worker startup time.
 
-## Migration stages
+## Cross-Process Session Handshake
 
-The first four stages are implemented in the current library surface. The
-remaining items are deliberately caller/orchestrator work rather than hidden
-DataLoader behavior:
+An in-memory `CostProducerStatus` wakes readers in the same process, but it
+cannot carry a terminal reason to a detached reader in another process. The
+rank-local manifest therefore keeps one atomic session snapshot at
+`producer-session.rank-N.json`. It is deliberately separate from the durable
+cost rows, claim log, and SQLite index: it describes one producer lifecycle,
+not one sample.
+
+The snapshot contains a schema version, a fresh opaque `session_id`, phase,
+rank/world size, scope digest, complete `CostIdentity`, timestamps, final
+coverage counters, and an optional structured terminal error. The identity and
+scope fields are checked against the reader's declaration before the phase is
+trusted. Rank N never reads rank M's snapshot, and a different scope or cost
+identity is rejected rather than treated as a cache miss.
+
+Lifecycle ordering is the key invariant:
+
+```text
+acquire exclusive rank lease
+    -> atomically publish STARTING/RUNNING(session_id)
+    -> calculate and durably publish rows/failures
+    -> validate whole-shard coverage
+    -> atomically publish COMPLETED/CANCELLED/FAILED(session_id)
+    -> release exclusive rank lease
+```
+
+The marker is not updated for every row. Startup and terminal writes are
+bounded, atomic snapshots, so the hot path remains cost-row calculation plus
+the per-row durable publication used by the explicit producer. (The manifest's
+batched publication helper is retained for claim-based/legacy writers and is
+not implicitly applied here.) The terminal marker is published while the
+producer lease is still held. A crash can therefore leave only an old
+`STARTING`/`RUNNING` marker; once the process dies, the OS releases the lease
+and a detached reader can distinguish that stale owner from a healthy, slow
+callback.
+
+Detached-reader handling is:
+
+1. Return a durable cost row immediately, or raise its durable per-index
+   failure.
+2. Read and validate the rank-local session snapshot. Corrupt JSON, an unknown
+   schema, or identity/scope mismatch raises `CostManifestMismatch`.
+3. For `STARTING`/`RUNNING`, probe the rank lease. An active lease means wait
+   with bounded polling and a slow-producer warning; no lease means raise a
+   stale-session `CostProducerError` immediately.
+4. For `COMPLETED`, require requested coverage and raise an explicit coverage
+   error if it is absent. For `FAILED`, raise `CostProducerError` with the
+   recorded terminal reason. For `CANCELLED`, raise `CostProducerCancelled`.
+5. If a new `session_id` appears while waiting, discard the previous terminal
+   interpretation and evaluate the new snapshot. An old terminal marker is
+   never reused for a later session.
+
+The existing public status and exception types are sufficient. The JSON
+snapshot and its parser are internal until a caller needs a stable public
+cross-process status contract; publishing a new dataclass prematurely would
+couple training code to the on-disk schema. Tests cover terminal propagation,
+stale `RUNNING` after process death, active-lease waiting, replacement by a new
+session, rank isolation, corruption, identity mismatch, and the reader's
+one-time persisted-identity validation latch.
+
+## Implementation status
+
+The runtime and validation stages are implemented in the current library
+surface. Deployment remains explicit caller/orchestrator work rather than
+hidden DataLoader behavior:
 
 1. **Completed:** typed cost domains, complete `CostIdentity`, startup
    capability/purity validation, and removal of the silent `__getitem__`
@@ -351,18 +494,19 @@ DataLoader behavior:
    `CostProducer`, with durable rows, sticky failures, identity checks, and
    bounded waits.
 3. **Completed:** continuous traversal of the declared whole local shard,
-   restart/resume through the manifest claim state, cancellation, retries, and
-   stage-specific diagnostics. The shipped producer is thread-backed; a
-   process-per-rank launcher remains the orchestrator's responsibility.
-4. **Completed (in-process):** length bucketing reuses the reader and waits
+   restart by rescanning the scope and skipping durable coverage, cancellation,
+   retries, and stage-specific diagnostics. The explicit producer does not use
+   per-row claims. The shipped producer is thread-backed; a process-per-rank
+   launcher remains the orchestrator's responsibility.
+4. **Completed:** length bucketing reuses the reader and waits
    once per pool before its independent join/sort work. Bucket output remains
-   separate from the cost manifest. A standalone cross-process `BucketReader`
-   or durable derived bucket namespace is not yet exposed.
-5. **Remaining integration:** wire producer startup, lifetime, and explicit
-   local-shard declarations into the training orchestrator, and make
-   DataLoader/worker setup consume the reader without owning producer state.
-6. **Remaining validation:** replace legacy tests that assert automatic
-   producer creation, per-index prefetch, foreground cost callbacks, or
-   shuffle fallback with tests for explicit producer/reader startup,
-   rank-local scope, lag warnings, timeout/error propagation, and DDP step
-   contracts.
+   separate from the cost manifest and execution remains in the bounded
+   planner-owned executor.
+5. **Completed:** tests cover explicit producer/reader startup, immutable
+   rank-local scope, reader waits and stage diagnostics, timeout/error
+   propagation, strict versus explicitly degraded completion, cancellation,
+   leases, and DDP planning contracts.
+6. **Caller integration:** the training orchestrator starts and closes one
+   producer per rank, supplies the explicit local-shard declaration, and passes
+   only its reader to loader planning. The library does not infer that lifecycle
+   from DataLoader construction.

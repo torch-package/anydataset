@@ -38,6 +38,7 @@ from .dataset.cost import (
     LocalShardScope,
     ManifestCostSource,
 )
+from .dataset.batching import PlanShortfall
 from .dataset.source.registry import register_source
 from .filter import FilterRule
 from .types import Lang, Preset, Source, Spec, remap_lang
@@ -75,6 +76,7 @@ __all__ = [
     "IterableAnyDataset",
     "Lang",
     "ManifestCostSource",
+    "PlanShortfall",
     "LocalShardScope",
     "JsonlAuditSink",
     "audit_close",

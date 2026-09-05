@@ -52,16 +52,19 @@ class LoadingPlan:
     preset: LoadingPreset
     cost_source: None | Iterable[int] | CostFn | IndexedCostSource = None
     max_batch_memory: int | None = None
-    materialize_callable_costs: bool = False
     cost_batching: CostBatching = field(default_factory=CostBatching)
     shuffle: bool = False
     sampler: Sampler[int] | None = None
+    # Custom samplers must identify their rank-invariant ownership/order in
+    # distributed planning.  The value is intentionally compact metadata; it
+    # is never derived by iterating a sampler.
+    sampler_identity: str | None = field(default=None, kw_only=True)
     seed: int = 0
     epoch: int = 0
     distributed_plan_window: int = 32
-    # Keep first-batch planning bounded.  Full-epoch synchronization remains
-    # available as an explicit opt-in for callers that need one collective.
-    distributed_plan_sync: DistributedPlanSync = "window"
+    # DDP planning uses the default process group, so every collective must
+    # finish before the first training batch can reach model collectives.
+    distributed_plan_sync: DistributedPlanSync = "epoch"
     locality_window: int | None = None
     max_batch_samples: int | None = None
     length_bucket: LengthBucketOrder | None = None
@@ -96,10 +99,7 @@ class LoadingPlan:
                 max_padding_ratio=0.2,
             ),
             locality_window=2048,
-            # Keep first-batch planning bounded. Callers that have a small,
-            # repeatedly reused dataset can still opt into a dense cost scan
-            # through ``costs(..., materialize_callable_costs=True)``.
-            distributed_plan_sync="window",
+            distributed_plan_sync="epoch",
         )
 
     def costs(
@@ -107,7 +107,6 @@ class LoadingPlan:
         costs: Iterable[int] | CostFn | IndexedCostSource,
         *,
         max_batch_memory: int | None = None,
-        materialize_callable_costs: bool | None = None,
     ) -> LoadingPlan:
         """Set explicit sample costs used by cost-aware planning."""
 
@@ -118,11 +117,6 @@ class LoadingPlan:
                 self.max_batch_memory
                 if max_batch_memory is None
                 else _positive_int("max_batch_memory", max_batch_memory)
-            ),
-            materialize_callable_costs=(
-                self.materialize_callable_costs
-                if materialize_callable_costs is None
-                else _bool("materialize_callable_costs", materialize_callable_costs)
             ),
         )
 
@@ -144,6 +138,7 @@ class LoadingPlan:
         drop_distributed_tail: bool | None = None,
         shuffle: bool | None = None,
         sampler: Sampler[int] | None = None,
+        sampler_identity: str | None = None,
         seed: int | None = None,
         epoch: int | None = None,
         plan_observer: PlanObserver | None = None,
@@ -158,6 +153,18 @@ class LoadingPlan:
             length_bucket, LengthBucketOrder
         ):
             raise TypeError("length_bucket must be a LengthBucketOrder or None.")
+        selected_sampler = self.sampler if sampler is None else sampler
+        selected_sampler_identity = (
+            self.sampler_identity
+            if sampler is None and sampler_identity is None
+            else (
+                None
+                if sampler_identity is None
+                else _sampler_identity(sampler_identity)
+            )
+        )
+        if selected_sampler is None and selected_sampler_identity is not None:
+            raise ValueError("sampler_identity requires a custom sampler.")
         memory = self.max_batch_memory
         if batch_size is not None:
             memory = _positive_int("batch_size", batch_size)
@@ -224,7 +231,8 @@ class LoadingPlan:
                 else _bool("drop_distributed_tail", drop_distributed_tail)
             ),
             shuffle=self.shuffle if shuffle is None else _bool("shuffle", shuffle),
-            sampler=self.sampler if sampler is None else sampler,
+            sampler=selected_sampler,
+            sampler_identity=selected_sampler_identity,
             seed=self.seed if seed is None else _int("seed", seed),
             epoch=self.epoch if epoch is None else _non_negative_int("epoch", epoch),
             plan_observer=(
@@ -250,6 +258,8 @@ class LoadingPlan:
             )
         if self.preset == "locality_aware" and self.cost_source is None:
             raise ValueError("locality_aware loading preset requires explicit costs.")
+        if self.sampler is None and self.sampler_identity is not None:
+            raise ValueError("sampler_identity requires a custom sampler.")
         # ``_DataLoader`` constructs its batch sampler synchronously.  The
         # sampler needs the dataset length to validate costs, and asking a cold
         # ``AnyDataset`` for that length would implicitly run source.prepare()
@@ -272,10 +282,10 @@ class LoadingPlan:
             self.dataset,
             costs=self.cost_source,
             max_batch_memory=self.max_batch_memory,
-            materialize_callable_costs=self.materialize_callable_costs,
             cost_aggregation=self.cost_batching.cost_aggregation,
             shuffle=self.shuffle,
             sampler=self.sampler,
+            sampler_identity=self.sampler_identity,
             seed=self.seed,
             epoch=self.epoch,
             planning_window=self.cost_batching.planning_window,
@@ -307,19 +317,15 @@ class LoadingPlan:
             "preset": self.preset,
             "cost_source": cost_source,
             "max_batch_memory": self.max_batch_memory,
-            "materialize_callable_costs": self.materialize_callable_costs,
             "cost_scan": (
-                "full_dataset_before_first_batch"
-                if self.materialize_callable_costs
-                else (
-                    "bounded_length_bucket_pool"
-                    if self.length_bucket is not None
-                    else "lazy_planning_window"
-                )
+                "bounded_length_bucket_pool"
+                if self.length_bucket is not None
+                else "lazy_planning_window"
             ),
             "cost_batching": self.cost_batching.fields(),
             "shuffle": self.shuffle,
             "sampler": None if self.sampler is None else type(self.sampler).__name__,
+            "sampler_identity": self.sampler_identity,
             "seed": self.seed,
             "epoch": self.epoch,
             "distributed_plan_window": self.distributed_plan_window,
@@ -361,11 +367,7 @@ class LoadingPlan:
             notes.append(f"locality_window={self.locality_window}")
         if self.length_bucket is not None:
             notes.append("bounded asynchronous length bucket ordering")
-        if self.materialize_callable_costs:
-            notes.append(
-                "callable costs materialized once per loader (O(N) first-batch scan)"
-            )
-        elif self.length_bucket is not None:
+        if self.length_bucket is not None:
             notes.append("callable costs stay lazy within bounded length bucket pools")
         else:
             notes.append("callable costs stay lazy within the planning window")
@@ -406,6 +408,18 @@ def _bool(name: str, value: bool) -> bool:
 def _plan_observer(value: PlanObserver) -> PlanObserver:
     if not callable(value):
         raise TypeError("plan_observer must be callable.")
+    return value
+
+
+def _sampler_identity(value: str) -> str:
+    """Validate a compact rank-invariant custom-sampler identity."""
+
+    if not isinstance(value, str) or not value:
+        raise TypeError("sampler_identity must be a non-empty string.")
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError as error:
+        raise ValueError("sampler_identity must be valid UTF-8.") from error
     return value
 
 

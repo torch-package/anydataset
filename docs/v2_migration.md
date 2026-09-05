@@ -52,6 +52,11 @@ The following names are no longer emitted or exposed: `MissingSampleIdsError.mis
 `wall_clock_samples_per_second` fields).
 `ManifestCostSource.busy_policy` and the public `CostFallbackStats` counters are
 removed. Delete the `busy_policy` argument rather than translating its value.
+The `materialize_callable_costs` loading option is also removed. Direct callable
+costs remain a bounded, synchronous planner compatibility path and loader
+construction emits `RuntimeWarning`; use an explicit rank-local `CostProducer`
+with a `ManifestCostSource` reader for asynchronous precomputation and
+cross-epoch reuse.
 `cost_for(index, row)` is now a consumer-only operation: it performs bounded
 point-lookup polling until the explicit rank-local whole-shard producer durably
 publishes the cost, and it never invokes `cost_row` or `cost_fn` as a foreground
@@ -63,15 +68,15 @@ and ordering semantics and either waits within the configured bound or fails
 explicitly; it does not silently enter an ordered warmup or drop samples.
 
 `ManifestCostSource.compute_if_missing(index, row)` remains the synchronous
-producer-side boundary for the implementation transition. It must be called
-only by the producer, never by the planner or a `DataLoader` worker. Background
-producer code that can move on to independent work should use
-`try_compute_if_missing(index, row)` instead. It returns `None` without
-polling when another process owns the sample, when a bounded lock/index
-operation is busy, or when the caller loses its lease before publication; an
-integer means the cost is durable or was published concurrently. Operational
-wait durations and stage attribution are in persistent run logs rather than a
-public fallback-stats object.
+legacy producer-side boundary for the implementation transition. It must be
+called only by an explicit legacy writer, never by the whole-shard
+`CostProducer`, planner, or a `DataLoader` worker. Legacy code that can move on
+to independent work should use `try_compute_if_missing(index, row)` instead.
+It returns `None` without polling when another process owns the sample, when a
+bounded lock/index operation is busy, or when the caller loses its lease before
+publication; an integer means the cost is durable or was published
+concurrently. Operational wait durations and stage attribution are in
+persistent run logs rather than a public fallback-stats object.
 
 Compatibility that protects an external or persisted contract stays at its
 boundary: scalar `sample_id(index)` implementations are expanded only by

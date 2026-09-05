@@ -4,12 +4,12 @@ import inspect
 import json
 import random
 import threading
+import time
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Event, Lock
 from time import sleep
-from typing import Literal
 from unittest import mock
 
 import pytest
@@ -46,8 +46,10 @@ from anydataset.dataset.cost import (
     CostContext,
     CostManifest,
     CostProducer,
+    CostProducerCancelled,
     CostProducerPhase,
     LocalShardScope,
+    _planner_group_identity,
 )
 
 
@@ -57,6 +59,41 @@ class _RecordingAuditSink(AuditSink):
 
     def emit(self, event: str, **fields: object) -> None:
         self.records.append({"event": event, **fields})
+
+
+class _RaisingAuditSink(AuditSink):
+    def __init__(self, event: str, *, fail_flush: bool = False) -> None:
+        self.event = event
+        self.fail_flush = fail_flush
+        self.events: list[str] = []
+        self.flush_calls = 0
+
+    def emit(self, event: str, **fields: object) -> None:
+        del fields
+        self.events.append(event)
+        if event == self.event:
+            raise RuntimeError(f"audit sink failed at {event}")
+
+    def flush(self) -> None:
+        self.flush_calls += 1
+        if self.fail_flush:
+            raise RuntimeError("audit sink flush failed")
+
+
+@pytest.fixture(autouse=True)
+def _mock_ddp_preflight_for_unit_tests(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep mocked DDP tests focused on planner behavior, not torch setup."""
+
+    monkeypatch.setattr(
+        dataset_ddp,
+        "plan_mode_codes",
+        lambda mode_code, world_size: (mode_code,) * world_size,
+    )
+    monkeypatch.setattr(
+        dataset_ddp,
+        "plan_preflight_failures",
+        lambda local_failed, world_size: (local_failed,) * world_size,
+    )
 
 
 def _dataset(rows, *, parse_fn=lambda row: row):
@@ -88,6 +125,16 @@ def test_loading_plan_is_public() -> None:
     assert parameters["locality_window"].default is None
     assert parameters["max_batch_samples"].default is None
     assert parameters["length_bucket"].default is None
+
+
+@pytest.mark.parametrize("world_size", [0, -1])
+def test_planner_group_identity_rejects_invalid_world_size_metadata(
+    world_size: int,
+) -> None:
+    with pytest.raises((ValueError, TypeError), match="world_size"):
+        _planner_group_identity(
+            CostContext("v1", metadata={"world_size": str(world_size)})
+        )
 
 
 def test_loading_build_rejects_cold_dataset_without_preparing() -> None:
@@ -173,13 +220,50 @@ def test_loading_plan_requires_callable_plan_observer() -> None:
         )
 
 
+def test_loading_plan_rejects_sampler_identity_without_custom_sampler() -> None:
+    dataset = _dataset([1])
+
+    with pytest.raises(ValueError, match="requires a custom sampler"):
+        dataset.loading().batching(
+            batch_size=1,
+            sampler_identity="rank-local-v1",
+        )
+
+
+def test_loading_plan_resets_identity_when_custom_sampler_changes() -> None:
+    dataset = _dataset([1, 2])
+    first = torch.utils.data.SequentialSampler(dataset)
+    second = torch.utils.data.RandomSampler(dataset)
+    plan = dataset.loading().batching(
+        batch_size=1,
+        sampler=first,
+        sampler_identity="first-rank-local-v1",
+    )
+
+    replaced = plan.batching(sampler=second)
+
+    assert replaced.sampler is second
+    assert replaced.sampler_identity is None
+
+
+def test_loading_plan_direct_construction_rejects_orphan_sampler_identity() -> None:
+    plan = LoadingPlan(
+        dataset=_dataset([1]),
+        preset="sequential",
+        max_batch_memory=1,
+        sampler_identity="rank-local-v1",
+    )
+
+    with pytest.raises(ValueError, match="requires a custom sampler"):
+        plan.build()
+
+
 def test_locality_aware_requires_costs() -> None:
     config = _dataset([1]).loading("locality_aware").effective_config()
     assert config["cost_batching"]["planning_window"] == 2048
     assert config["locality_window"] == 2048
-    assert config["materialize_callable_costs"] is False
     assert config["cost_scan"] == "lazy_planning_window"
-    assert config["distributed_plan_sync"] == "window"
+    assert config["distributed_plan_sync"] == "epoch"
 
     with pytest.raises(ValueError, match="requires explicit costs"):
         _dataset([1]).loading("locality_aware").batching(max_batch_memory=1).build()
@@ -357,7 +441,7 @@ def test_cost_does_not_parse_sample() -> None:
     assert batches == [[40, 30], [10, 20]]
 
 
-def test_indexed_cost_planner_does_not_submit_per_index_prefetch() -> None:
+def test_legacy_records_adapter_does_not_submit_per_index_prefetch() -> None:
     class Source:
         prefetch_window = 2
 
@@ -384,7 +468,7 @@ def test_indexed_cost_planner_does_not_submit_per_index_prefetch() -> None:
     assert source.prefetched == []
 
 
-def test_indexed_cost_planner_does_not_replace_busy_prefetch_candidates() -> None:
+def test_legacy_records_adapter_does_not_replace_busy_prefetch_candidates() -> None:
     class Source:
         prefetch_window = 2
 
@@ -449,7 +533,7 @@ def test_explicit_producer_advances_the_complete_scope_without_loader_requests(
     assert manifest.lookup("sample-0") == 1
 
 
-def test_explicit_producer_retries_after_active_claim_is_released(
+def test_explicit_producer_ignores_legacy_active_claim(
     tmp_path: Path,
 ) -> None:
     path = tmp_path / "costs"
@@ -478,10 +562,10 @@ def test_explicit_producer_retries_after_active_claim_is_released(
     try:
         with ThreadPoolExecutor(max_workers=1) as executor:
             result = executor.submit(costs.__getitem__, 0)
-            assert not attempted.wait(timeout=0.05)
-            owner._release_claim(claim)
+            assert attempted.wait(timeout=0.5)
             assert result.result(timeout=1.0) == 42
     finally:
+        owner._release_claim(claim)
         producer.close(drain=False)
         owner.close()
 
@@ -690,49 +774,6 @@ def test_manifest_shuffle_does_not_depend_on_warmup_logging(
         assert sum(len(batch) for batch in batches) == len(dataset)
     finally:
         producer.close(drain=False)
-
-
-def test_each_loader_cycle_refreshes_growing_dataset_and_callable_costs() -> None:
-    measured: list[int] = []
-
-    class GrowingDataset(AppendOnlyMapStyleABC):
-        def __init__(self) -> None:
-            self.rows = [1]
-            self.refreshes = 0
-
-        def _refresh_impl(self) -> None:
-            self.refreshes += 1
-            if self.refreshes == 2:
-                self.rows.append(2)
-
-        def __len__(self) -> int:
-            return len(self.rows)
-
-        def __getitem__(self, index: int) -> int:
-            return self.rows[index]
-
-        def cost_row(self, index: int) -> int:
-            return self.rows[index]
-
-    dataset = GrowingDataset()
-    loader = (
-        dataset.loading("cost_aware")
-        .costs(
-            lambda row: measured.append(row) or row,
-            max_batch_memory=2,
-            materialize_callable_costs=True,
-        )
-        .batching(max_batch_samples=1, shuffle=False)
-        .runtime(collate_fn=list)
-        .build()
-    )
-
-    with pytest.warns(RuntimeWarning, match=r"O\(N\) metadata scan"):
-        assert list(loader) == [[1]]
-    assert measured == [1]
-    loader.set_epoch(1)
-    assert list(loader) == [[1], [2]]
-    assert measured == [1, 2]
 
 
 def test_fixed_costs_reject_append_only_dataset_growth() -> None:
@@ -1184,13 +1225,14 @@ def test_map_style_abc_can_build_loading_plan() -> None:
 def test_callable_costs_use_map_style_cost_row() -> None:
     dataset = _CostRowDataset([4, 1, 3, 2])
 
-    loader = (
-        dataset.loading("cost_aware")
-        .costs(lambda row: row["cost"], max_batch_memory=8)
-        .batching(planning_window=4)
-        .runtime(collate_fn=list)
-        .build()
-    )
+    with pytest.warns(RuntimeWarning, match="execute synchronously"):
+        loader = (
+            dataset.loading("cost_aware")
+            .costs(lambda row: row["cost"], max_batch_memory=8)
+            .batching(planning_window=4)
+            .runtime(collate_fn=list)
+            .build()
+        )
 
     assert list(loader) == [[40, 30], [10, 20]]
     assert dataset.cost_rows == [0, 1, 2, 3]
@@ -1238,7 +1280,10 @@ def test_reader_costs_wait_in_batches_without_binding_or_prefetching() -> None:
     assert reader.waits == [(0,), (1,), (2,), (3,)]
     assert reader.gets == [0, 1, 2, 3]
     assert reader.prefetch_calls == 0
-    assert reader.watermarks == [1, 2, 3, 4]
+    # Consumption reporting is an explicit coordinator operation.  The
+    # planner only reads costs and must not synthesize a fragile max-index
+    # watermark from shuffled batches.
+    assert reader.watermarks == []
     assert dataset.cost_rows == []
 
 
@@ -1296,34 +1341,6 @@ def test_reader_costs_do_not_reuse_planner_cache_after_a_new_read() -> None:
     assert costs[0] == 7
 
 
-def test_reader_cost_materialization_does_not_survive_a_new_read() -> None:
-    class Reader:
-        cost_row_required = False
-
-        def __init__(self) -> None:
-            self.value = 3
-
-        def wait_for(self, indexes, *, timeout=None) -> None:
-            del indexes, timeout
-
-        def get(self, index: int, *, timeout=None) -> int:
-            del timeout
-            assert index == 0
-            return self.value
-
-    reader = Reader()
-    costs = _CallableCosts(_CostRowDataset([object()]), reader)
-
-    assert costs.materialize() == (3,)
-    # Even a stale tuple left by an older planner implementation must not
-    # bypass the live reader on a subsequent lookup.
-    costs._materialized = (99,)
-    reader.value = 7
-    assert costs.materialize() == (7,)
-    assert costs._materialized is None
-    assert costs[0] == 7
-
-
 def test_length_bucket_reader_waits_once_per_pool() -> None:
     class Reader:
         cost_row_required = False
@@ -1334,6 +1351,12 @@ def test_length_bucket_reader_waits_once_per_pool() -> None:
         def wait_for(self, indexes, *, timeout=None) -> None:
             del timeout
             self.waits.append(tuple(indexes))
+
+        def _wait_for_cancelable(
+            self, indexes, *, timeout=None, cancel_event=None
+        ) -> None:
+            del cancel_event
+            self.wait_for(indexes, timeout=timeout)
 
         def get(self, index: int, *, timeout=None) -> int:
             del timeout
@@ -1396,6 +1419,31 @@ def test_length_bucket_error_keeps_pool_context_and_cause() -> None:
     assert error.__cause__ is error.cause
 
 
+def test_length_bucket_producer_cancellation_is_not_wrapped() -> None:
+    class Reader:
+        cost_row_required = False
+
+        def wait_for(self, indexes, *, timeout=None) -> None:
+            del indexes, timeout
+            raise CostProducerCancelled("producer session cancelled")
+
+        def get(self, index: int, *, timeout=None) -> int:
+            del index, timeout
+            raise AssertionError("get should not run after cancellation")
+
+    costs = _CallableCosts(_CostRowDataset([1, 1]), Reader())
+    with pytest.raises(CostProducerCancelled, match="producer session cancelled"):
+        _sort_length_bucket(
+            costs,
+            (0, 1),
+            shuffle_ties=False,
+            seed=11,
+            epoch=4,
+            pool_number=0,
+            pool_id="rank=0/epoch=4/pool=0",
+        )
+
+
 def test_length_bucket_rejects_duplicate_indexes() -> None:
     costs = _CallableCosts(_CostRowDataset([1, 1]), [1, 2])
 
@@ -1429,6 +1477,12 @@ def test_length_bucket_generator_close_shuts_down_executor() -> None:
         def wait_for(self, indexes, *, timeout=None) -> None:
             del indexes, timeout
 
+        def _wait_for_cancelable(
+            self, indexes, *, timeout=None, cancel_event=None
+        ) -> None:
+            del cancel_event
+            self.wait_for(indexes, timeout=timeout)
+
         def get(self, index: int, *, timeout=None) -> int:
             del timeout
             return index + 1
@@ -1452,91 +1506,190 @@ def test_length_bucket_generator_close_shuts_down_executor() -> None:
     )
 
 
-def test_callable_costs_materialize_in_global_index_order_once() -> None:
-    dataset = _CostRowDataset([4, 1, 3, 2])
-    loader = (
-        dataset.loading("cost_aware")
-        .costs(
-            lambda row: row["cost"],
-            max_batch_memory=8,
-            materialize_callable_costs=True,
-        )
-        .batching(max_batch_samples=1)
-        .build()
+def test_cost_reader_wait_for_cancel_event_interrupts_large_poll_interval(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A bucket cancellation hook must wake a reader condition wait promptly."""
+
+    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
+    callback_started = threading.Event()
+    release = threading.Event()
+
+    def cost_row(index: int) -> int:
+        del index
+        callback_started.set()
+        assert release.wait(timeout=2.0)
+        return 7
+
+    producer = CostProducer(
+        manifest,
+        lambda row: row,
+        lambda index: f"sample-{index}",
+        cost_row,
+        scope=LocalShardScope((0,), rank_id=0, world_size=1),
+        wait_timeout=5.0,
+        poll_interval=5.0,
+    ).start()
+    reader = producer.reader()
+    wait_entered = threading.Event()
+    original_wait_once = reader._wait_once
+
+    def wrapped_wait_once(*args: object, **kwargs: object) -> None:
+        wait_entered.set()
+        original_wait_once(*args, **kwargs)
+
+    monkeypatch.setattr(reader, "_wait_once", wrapped_wait_once)
+    cancel_event = threading.Event()
+    outcome: list[BaseException] = []
+
+    def wait_for_cost() -> None:
+        try:
+            reader.wait_for((0,), timeout=5.0, cancel_event=cancel_event)
+        except BaseException as error:
+            outcome.append(error)
+
+    waiter = threading.Thread(target=wait_for_cost)
+    waiter.start()
+    try:
+        assert callback_started.wait(timeout=1.0)
+        assert wait_entered.wait(timeout=1.0)
+        started = time.monotonic()
+        cancel_event.set()
+        waiter.join(timeout=0.5)
+        elapsed = time.monotonic() - started
+        assert not waiter.is_alive()
+        assert elapsed < 0.5
+        assert len(outcome) == 1
+        assert isinstance(outcome[0], CostProducerCancelled)
+    finally:
+        release.set()
+        waiter.join(timeout=1.0)
+        producer.close(drain=False)
+        manifest.close()
+
+
+def test_cost_reader_close_wakes_active_wait_without_cancelling_producer(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Closing a view interrupts its wait but leaves the producer running."""
+
+    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
+    callback_started = threading.Event()
+    release = threading.Event()
+
+    def cost_row(index: int) -> int:
+        del index
+        callback_started.set()
+        assert release.wait(timeout=2.0)
+        return 7
+
+    producer = CostProducer(
+        manifest,
+        lambda row: row,
+        lambda index: f"sample-{index}",
+        cost_row,
+        scope=LocalShardScope((0,), rank_id=0, world_size=1),
+        wait_timeout=5.0,
+        poll_interval=5.0,
+    ).start()
+    reader = producer.reader()
+    wait_entered = threading.Event()
+    original_wait_once = reader._wait_once
+
+    def wrapped_wait_once(*args: object, **kwargs: object) -> None:
+        wait_entered.set()
+        original_wait_once(*args, **kwargs)
+
+    monkeypatch.setattr(reader, "_wait_once", wrapped_wait_once)
+    outcome: list[BaseException] = []
+
+    def get_cost() -> None:
+        try:
+            reader.get(0, timeout=5.0)
+        except BaseException as error:
+            outcome.append(error)
+
+    waiter = threading.Thread(target=get_cost)
+    waiter.start()
+    try:
+        assert callback_started.wait(timeout=1.0)
+        assert wait_entered.wait(timeout=1.0)
+        started = time.monotonic()
+        reader.close()
+        waiter.join(timeout=0.5)
+        elapsed = time.monotonic() - started
+        assert not waiter.is_alive()
+        assert elapsed < 0.5
+        assert len(outcome) == 1
+        assert isinstance(outcome[0], RuntimeError)
+        assert "CostReader is closed" in str(outcome[0])
+        assert producer.status().phase is CostProducerPhase.RUNNING
+        assert not producer.status().cancel_requested
+    finally:
+        release.set()
+        waiter.join(timeout=1.0)
+        producer.close(drain=False)
+        manifest.close()
+
+
+def test_length_bucket_close_cancels_pool_without_closing_shared_producer(
+    tmp_path: Path,
+) -> None:
+    """Closing a bucket stream only stops bucket work, never its producer."""
+
+    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
+    callback_started = threading.Event()
+    release = threading.Event()
+
+    def cost_row(index: int) -> int:
+        if index == 2:
+            callback_started.set()
+            assert release.wait(timeout=2.0)
+        return index + 1
+
+    producer = CostProducer(
+        manifest,
+        lambda row: row,
+        lambda index: f"sample-{index}",
+        cost_row,
+        scope=LocalShardScope((0, 1, 2, 3), rank_id=0, world_size=1),
+        wait_timeout=5.0,
+        poll_interval=5.0,
+    ).start()
+    reader = producer.reader()
+    costs = _CallableCosts(_CostRowDataset([0, 1, 2, 3]), reader)
+    records = _length_bucket_records(
+        costs,
+        range(4),
+        order=LengthBucketOrder(pool_size=2, prefetch_pools=1),
+        seed=7,
+        epoch=3,
     )
-
-    def shuffled(**_kwargs: object):
-        return iter(([3, 1, 2, 0],))
-
-    with mock.patch.object(dataset, "_shuffle", side_effect=shuffled):
-        iterator = iter(loader.batch_sampler)
-        assert dataset.cost_rows == []
-
-        with pytest.warns(RuntimeWarning, match=r"O\(N\) metadata scan"):
-            assert next(iterator) == [3]
-        assert dataset.cost_rows == [0, 1, 2, 3]
-        assert list(iterator) == [[1], [2], [0]]
-
-        loader.set_epoch(1)
-        assert list(loader.batch_sampler) == [[3], [1], [2], [0]]
-
-    assert dataset.cost_rows == [0, 1, 2, 3]
-
-
-def test_explicit_cost_materialization_explains_full_scan() -> None:
-    plan = (
-        _dataset([1])
-        .loading("cost_aware")
-        .costs(
-            lambda row: row,
-            max_batch_memory=1,
-            materialize_callable_costs=True,
+    try:
+        assert next(records).index in {0, 1}
+        assert callback_started.wait(timeout=1.0)
+        started = time.monotonic()
+        records.close()
+        elapsed = time.monotonic() - started
+        assert elapsed < 0.5
+        # The bucket owns only its executor and cancellation event.  The
+        # reader and producer remain usable until the orchestrator closes them.
+        assert reader.get(0, timeout=0.5) == 1
+        assert producer.status().phase is CostProducerPhase.RUNNING
+        assert not any(
+            thread.name.startswith("anydataset-length-bucket")
+            for thread in threading.enumerate()
         )
-    )
-
-    assert plan.effective_config()["cost_scan"] == ("full_dataset_before_first_batch")
-    assert any("O(N) first-batch scan" in note for note in plan.explain())
-
-
-def test_callable_cost_materialization_is_atomic_after_failure() -> None:
-    dataset = _CostRowDataset([1, 2, 3, 4])
-    calls: list[int] = []
-    fail = True
-
-    def cost(row: dict[str, int]) -> int:
-        nonlocal fail
-        value = row["cost"]
-        calls.append(value)
-        if fail and value == 3:
-            fail = False
-            raise ValueError("boom")
-        return value
-
-    loader = (
-        dataset.loading("cost_aware")
-        .costs(
-            cost,
-            max_batch_memory=4,
-            materialize_callable_costs=True,
-        )
-        .batching(max_batch_samples=1)
-        .build()
-    )
-
-    with (
-        pytest.warns(RuntimeWarning, match=r"O\(N\) metadata scan"),
-        pytest.raises(ValueError, match="boom"),
-    ):
-        list(loader.batch_sampler)
-
-    assert calls == [1, 2, 3]
-    assert dataset.cost_rows == [0, 1, 2]
-    assert list(loader.batch_sampler) == [[0], [1], [2], [3]]
-    assert calls == [1, 2, 3, 1, 2, 3, 4]
-    assert dataset.cost_rows == [0, 1, 2, 0, 1, 2, 3]
+    finally:
+        release.set()
+        assert producer.wait(timeout=2.0).phase is CostProducerPhase.COMPLETED
+        producer.close(drain=False)
+        manifest.close()
 
 
-def test_callable_costs_remain_lazy_without_materialization() -> None:
+def test_callable_costs_remain_lazy_with_bounded_planning() -> None:
     dataset = _CostRowDataset([1] * 100)
     loader = (
         dataset.loading("cost_aware")
@@ -1549,7 +1702,7 @@ def test_callable_costs_remain_lazy_without_materialization() -> None:
     assert dataset.cost_rows == [0]
 
 
-def test_map_style_shuffle_strides_flattened_groups_across_ranks() -> None:
+def test_map_style_shuffle_keeps_rank_local_ownership_across_epochs() -> None:
     dataset = _IndexDataset(list(range(10)))
     shuffled = [
         index
@@ -1578,7 +1731,29 @@ def test_map_style_shuffle_strides_flattened_groups_across_ranks() -> None:
         for rank in range(3)
     ]
 
-    assert rank_indexes == [shuffled[rank::3] for rank in range(3)]
+    assert set(rank_indexes[0]).isdisjoint(rank_indexes[1])
+    assert set(rank_indexes[1]).isdisjoint(rank_indexes[2])
+    assert {
+        index
+        for rank_indexes_for_rank in rank_indexes
+        for index in rank_indexes_for_rank
+    } == set(shuffled)
+
+    next_epoch = [
+        {
+            index
+            for group in dataset._shuffle(
+                shuffle=True,
+                seed=7,
+                epoch=4,
+                num_replicas=3,
+                rank=rank,
+            )
+            for index in group
+        }
+        for rank in range(3)
+    ]
+    assert next_epoch == [set(values) for values in rank_indexes]
 
 
 def test_cost_dataloader_uses_rank_environment() -> None:
@@ -1671,9 +1846,11 @@ def test_length_bucket_reorders_a_bounded_pool_before_planning() -> None:
 
 def test_length_bucket_sync_reads_only_the_first_pool_for_first_batch() -> None:
     dataset = _CostRowDataset(list(range(1, 101)))
+    measured: list[int] = []
+    costs = _MeasuredCosts(dataset.rows, measured)
     loader = (
         dataset.loading("cost_aware")
-        .costs(lambda row: row["cost"], max_batch_memory=100)
+        .costs(costs, max_batch_memory=100)
         .batching(
             planning_window=1,
             max_batch_samples=1,
@@ -1687,15 +1864,18 @@ def test_length_bucket_sync_reads_only_the_first_pool_for_first_batch() -> None:
 
     iterator = iter(loader.batch_sampler)
     assert next(iterator) == [3]
-    assert dataset.cost_rows == [0, 1, 2, 3]
+    assert measured == [0, 1, 2, 3]
+    assert dataset.cost_rows == []
     iterator.close()
 
 
 def test_length_bucket_prefetch_stays_bounded() -> None:
     dataset = _CostRowDataset(list(range(1, 101)))
+    measured: list[int] = []
+    costs = _MeasuredCosts(dataset.rows, measured)
     plan = (
         dataset.loading("cost_aware")
-        .costs(lambda row: row["cost"], max_batch_memory=100)
+        .costs(costs, max_batch_memory=100)
         .batching(
             planning_window=1,
             max_batch_samples=1,
@@ -1709,8 +1889,9 @@ def test_length_bucket_prefetch_stays_bounded() -> None:
     iterator = iter(plan.build().batch_sampler)
 
     assert next(iterator) == [3]
-    assert 4 <= len(dataset.cost_rows) <= 8
-    assert set(dataset.cost_rows) <= set(range(8))
+    assert 4 <= len(measured) <= 8
+    assert set(measured) <= set(range(8))
+    assert dataset.cost_rows == []
     iterator.close()
     assert plan.effective_config()["cost_scan"] == "bounded_length_bucket_pool"
     assert plan.effective_config()["length_bucket"] == {
@@ -1818,7 +1999,7 @@ def test_plan_sync_audit_separates_local_planning_from_collective_wait() -> None
             synchronized_plans(
                 plans(),
                 drop_tail=True,
-                mode="window",
+                mode="epoch",
                 plan_window=8,
                 audit_name="train",
                 audit_sink=sink,
@@ -1854,7 +2035,7 @@ def test_plan_sync_audit_fields_cannot_override_span_context() -> None:
             synchronized_plans(
                 (1,),
                 drop_tail=True,
-                mode="window",
+                mode="epoch",
                 plan_window=8,
                 audit_name="train",
                 audit_sink=sink,
@@ -1882,12 +2063,11 @@ def test_plan_sync_audit_fields_cannot_override_span_context() -> None:
     [
         ((1, -1), True, "remote_planning", "remote planning failure"),
         ((1, -2), True, "count_validation", "invalid rank-local plan counts"),
-        ((1, 9), True, "count_validation", "invalid rank-local plan counts"),
         ((1, 0), True, "rank_balance", "produced zero batches"),
         ((1, 2), False, "rank_balance", "equal rank-local batch counts"),
     ],
 )
-def test_window_plan_sync_validation_failure_emits_only_error(
+def test_epoch_plan_sync_validation_failure_emits_error(
     counts: tuple[int, int],
     drop_tail: bool,
     stage: str,
@@ -1907,7 +2087,7 @@ def test_window_plan_sync_validation_failure_emits_only_error(
             synchronized_plans(
                 (1,),
                 drop_tail=drop_tail,
-                mode="window",
+                mode="epoch",
                 plan_window=8,
                 audit_name="train",
                 audit_sink=sink,
@@ -1929,10 +2109,7 @@ def test_window_plan_sync_validation_failure_emits_only_error(
     assert "planning_ms" in error
 
 
-@pytest.mark.parametrize("mode", ["epoch", "window"])
-def test_plan_sync_local_planning_failure_emits_only_error(
-    mode: Literal["epoch", "window"],
-) -> None:
+def test_plan_sync_local_planning_failure_emits_only_error() -> None:
     sink = _RecordingAuditSink()
 
     def plans():
@@ -1951,7 +2128,7 @@ def test_plan_sync_local_planning_failure_emits_only_error(
             synchronized_plans(
                 plans(),
                 drop_tail=True,
-                mode=mode,
+                mode="epoch",
                 plan_window=8,
                 audit_name="train",
                 audit_sink=sink,
@@ -1988,7 +2165,7 @@ def test_plan_sync_collective_failure_emits_only_error() -> None:
             synchronized_plans(
                 (1,),
                 drop_tail=True,
-                mode="window",
+                mode="epoch",
                 plan_window=8,
                 audit_name="train",
                 audit_sink=sink,
@@ -2004,6 +2181,62 @@ def test_plan_sync_collective_failure_emits_only_error() -> None:
     assert error["error_type"] == "OSError"
     assert error["counts"] == ()
     assert error["local_count"] == 1
+
+
+def test_plan_sync_start_sink_failure_is_carried_through_count_collective() -> None:
+    """A diagnostic sink cannot make one rank skip the planner rendezvous."""
+
+    sink = _RaisingAuditSink("plan_sync_start")
+    with (
+        mock.patch("anydataset.dataset._ddp.dist.is_available", return_value=True),
+        mock.patch("anydataset.dataset._ddp.dist.is_initialized", return_value=True),
+        mock.patch("anydataset.dataset._ddp.dist.get_world_size", return_value=2),
+        mock.patch("anydataset.dataset._ddp.dist.get_rank", return_value=0),
+        mock.patch("anydataset.dataset._ddp.plan_mode_codes", return_value=(0, 0)),
+        mock.patch(
+            "anydataset.dataset._ddp.plan_counts", return_value=(-1, 1)
+        ) as counts,
+        pytest.raises(RuntimeError, match="audit sink failed at plan_sync_start"),
+    ):
+        list(
+            synchronized_plans(
+                (1,),
+                drop_tail=True,
+                mode="epoch",
+                audit_sink=sink,
+            )
+        )
+
+    counts.assert_called_once_with(-1, 2)
+    assert sink.events == ["plan_sync_start", "plan_sync_error"]
+
+
+def test_plan_sync_error_sink_failure_does_not_replace_planning_error() -> None:
+    sink = _RaisingAuditSink("plan_sync_error")
+
+    def plans():
+        raise TimeoutError("cost manifest busy")
+        yield  # pragma: no cover
+
+    with (
+        mock.patch("anydataset.dataset._ddp.dist.is_available", return_value=True),
+        mock.patch("anydataset.dataset._ddp.dist.is_initialized", return_value=True),
+        mock.patch("anydataset.dataset._ddp.dist.get_world_size", return_value=2),
+        mock.patch("anydataset.dataset._ddp.dist.get_rank", return_value=0),
+        mock.patch("anydataset.dataset._ddp.plan_mode_codes", return_value=(0, 0)),
+        mock.patch("anydataset.dataset._ddp.plan_counts", return_value=(-1, 1)),
+        pytest.raises(TimeoutError, match="cost manifest busy"),
+    ):
+        list(
+            synchronized_plans(
+                plans(),
+                drop_tail=True,
+                mode="epoch",
+                audit_sink=sink,
+            )
+        )
+
+    assert sink.events == ["plan_sync_start", "plan_sync_error"]
 
 
 @pytest.mark.parametrize(
@@ -2062,6 +2295,70 @@ def test_setup_collectives_emit_audited_spans(helper) -> None:
     assert start["source"].startswith("anydataset.dataset._ddp.")
     assert done["execution_scope"] == "foreground"
     assert done["blocks_train_loop"] is True
+
+
+@pytest.mark.parametrize("failing_event", ["collective_start", "collective_done"])
+def test_setup_collective_audit_failure_does_not_skip_collective(
+    failing_event: str,
+) -> None:
+    """A diagnostic failure cannot change whether a setup collective runs."""
+
+    sink = _RaisingAuditSink(failing_event)
+
+    def reduce_min(value: torch.Tensor, *, op: object) -> None:
+        assert op == dataset_ddp.dist.ReduceOp.MIN
+        value.fill_(3)
+
+    with (
+        mock.patch("anydataset.dataset._ddp.dist.is_available", return_value=True),
+        mock.patch("anydataset.dataset._ddp.dist.is_initialized", return_value=True),
+        mock.patch("anydataset.dataset._ddp.dist.get_world_size", return_value=2),
+        mock.patch("anydataset.dataset._ddp.dist.get_rank", return_value=0),
+        mock.patch("anydataset.dataset._ddp.dist.get_backend", return_value="gloo"),
+        mock.patch(
+            "anydataset.dataset._ddp.dist.all_reduce", side_effect=reduce_min
+        ) as collective,
+    ):
+        assert dataset_ddp.minimum_rank_length(7, audit_sink=sink) == 3
+
+    collective.assert_called_once()
+    assert failing_event in sink.events
+
+
+def test_synchronized_flag_audit_error_and_flush_failures_preserve_local_error() -> (
+    None
+):
+    """Error diagnostics cannot mask a failure after ranks rendezvous."""
+
+    sink = _RaisingAuditSink("collective_error", fail_flush=True)
+
+    def fail_readiness() -> bool:
+        raise TimeoutError("cost readiness timed out")
+
+    with (
+        mock.patch("anydataset.dataset._ddp.dist.is_available", return_value=True),
+        mock.patch("anydataset.dataset._ddp.dist.is_initialized", return_value=True),
+        mock.patch("anydataset.dataset._ddp.dist.get_world_size", return_value=2),
+        mock.patch("anydataset.dataset._ddp.dist.get_rank", return_value=0),
+        mock.patch(
+            "anydataset.dataset._ddp.plan_counts", return_value=(-1, 1)
+        ) as collective,
+        pytest.raises(TimeoutError, match="cost readiness timed out"),
+    ):
+        dataset_ddp.synchronized_flag(
+            fail_readiness,
+            context="cost readiness",
+            audit_sink=sink,
+        )
+
+    collective.assert_called_once_with(-1, 2)
+    assert sink.events == [
+        "collective_start",
+        "collective_start",
+        "collective_done",
+        "collective_error",
+    ]
+    assert sink.flush_calls == 1
 
 
 @pytest.mark.parametrize("initialized", [False, True])
@@ -2265,7 +2562,7 @@ def test_synchronized_flag_collective_error_is_terminal() -> None:
     )
 
 
-def test_distributed_planning_syncs_once_before_first_yield() -> None:
+def test_distributed_planning_runs_count_sync_before_first_yield_only() -> None:
     consumed: list[int] = []
 
     def plans():
@@ -2317,7 +2614,7 @@ def test_single_rank_process_group_keeps_planning_lazy() -> None:
         collective.assert_not_called()
 
 
-def test_window_distributed_planning_keeps_bounded_legacy_mode() -> None:
+def test_distributed_window_mode_is_rejected_before_consuming_plans() -> None:
     consumed: list[int] = []
 
     def plans():
@@ -2329,13 +2626,9 @@ def test_window_distributed_planning_keeps_bounded_legacy_mode() -> None:
         mock.patch("anydataset.dataset._ddp.dist.is_available", return_value=True),
         mock.patch("anydataset.dataset._ddp.dist.is_initialized", return_value=True),
         mock.patch("anydataset.dataset._ddp.dist.get_world_size", return_value=2),
-        mock.patch(
-            "anydataset.dataset._ddp.plan_counts",
-            side_effect=lambda local, _world_size: (local, 7),
-        ),
-        pytest.warns(RuntimeWarning, match="dropped rank-local final batches"),
+        pytest.raises(RuntimeError, match="window.*unsafe.*default process group"),
     ):
-        synchronized = list(
+        list(
             synchronized_plans(
                 plans(),
                 drop_tail=True,
@@ -2344,8 +2637,7 @@ def test_window_distributed_planning_keeps_bounded_legacy_mode() -> None:
             )
         )
 
-    assert len(synchronized) == 7
-    assert consumed == list(range(8))
+    assert consumed == []
 
 
 def test_distributed_planning_balance_matches_order_statistics() -> None:
@@ -2374,7 +2666,7 @@ def test_distributed_planning_balance_matches_order_statistics() -> None:
                 synchronized_plans(
                     plans,
                     drop_tail=True,
-                    mode="window",
+                    mode="epoch",
                     plan_window=4,
                     balance_key=lambda plan: plan.cost,
                 )
@@ -2415,7 +2707,7 @@ def test_distributed_planning_balances_after_tail_truncation() -> None:
             synchronized_plans(
                 plans,
                 drop_tail=True,
-                mode="window",
+                mode="epoch",
                 plan_window=3,
                 balance_key=lambda plan: plan.cost,
             )
@@ -2444,13 +2736,13 @@ def test_distributed_planning_balance_is_stable_with_multiple_chunks() -> None:
             synchronized_plans(
                 plans,
                 drop_tail=True,
-                mode="window",
+                mode="epoch",
                 plan_window=3,
                 balance_key=lambda plan: plan.cost,
             )
         )
 
-    assert [plan.records[0].index for plan in synchronized] == [1, 0, 2, 4, 3, 5]
+    assert [plan.records[0].index for plan in synchronized] == [1, 4, 0, 2, 3, 5]
 
 
 def test_distributed_planning_default_preserves_local_order() -> None:
@@ -2472,7 +2764,7 @@ def test_distributed_planning_default_preserves_local_order() -> None:
             synchronized_plans(
                 plans,
                 drop_tail=True,
-                mode="window",
+                mode="epoch",
                 plan_window=3,
             )
         )
@@ -2601,7 +2893,7 @@ def test_window_distributed_planning_syncs_local_failure_before_reraising() -> N
             synchronized_plans(
                 plans(),
                 drop_tail=True,
-                mode="window",
+                mode="epoch",
                 plan_window=8,
             )
         )
@@ -2633,40 +2925,6 @@ def test_distributed_planning_rejects_invalid_negative_counts() -> None:
         ),
     ):
         list(synchronized_plans(plans(), drop_tail=True, plan_window=8))
-
-    assert consumed == list(range(8))
-
-
-def test_window_distributed_planning_rejects_counts_above_window() -> None:
-    consumed: list[int] = []
-
-    def plans():
-        for index in range(8):
-            consumed.append(index)
-            yield _Plan(records=(_Record(index=index, cost=1),), cost=1)
-
-    with (
-        mock.patch("anydataset.dataset._ddp.dist.is_available", return_value=True),
-        mock.patch("anydataset.dataset._ddp.dist.is_initialized", return_value=True),
-        mock.patch("anydataset.dataset._ddp.dist.get_world_size", return_value=2),
-        mock.patch("anydataset.dataset._ddp.dist.get_rank", return_value=0),
-        mock.patch(
-            "anydataset.dataset._ddp.plan_counts",
-            return_value=(8, 999),
-        ),
-        pytest.raises(
-            RuntimeError,
-            match="invalid rank-local plan counts",
-        ),
-    ):
-        list(
-            synchronized_plans(
-                plans(),
-                drop_tail=True,
-                mode="window",
-                plan_window=8,
-            )
-        )
 
     assert consumed == list(range(8))
 
@@ -2775,15 +3033,17 @@ def test_distributed_plan_sync_is_loader_configurable() -> None:
     assert loader.batch_sampler.distributed_plan_sync == "window"
 
 
-def test_distributed_plan_sync_defaults_to_bounded_window() -> None:
+def test_distributed_plan_sync_defaults_to_epoch() -> None:
     plan = _dataset([1]).loading().batching(batch_size=1)
 
-    assert plan.distributed_plan_sync == "window"
-    assert plan.effective_config()["distributed_plan_sync"] == "window"
-    assert plan.build().batch_sampler.distributed_plan_sync == "window"
+    assert plan.distributed_plan_sync == "epoch"
+    assert plan.effective_config()["distributed_plan_sync"] == "epoch"
+    assert plan.build().batch_sampler.distributed_plan_sync == "epoch"
 
 
-def test_batch_sampler_default_sync_does_not_consume_full_plan() -> None:
+def test_batch_sampler_default_epoch_sync_consumes_full_plan_before_first_yield() -> (
+    None
+):
     consumed: list[int] = []
 
     def plans():
@@ -2810,14 +3070,345 @@ def test_batch_sampler_default_sync_does_not_consume_full_plan() -> None:
         mock.patch("anydataset.dataset._ddp.dist.is_initialized", return_value=True),
         mock.patch("anydataset.dataset._ddp.dist.get_world_size", return_value=2),
         mock.patch(
-            "anydataset.dataset._ddp.plan_counts", return_value=(4, 4)
+            "anydataset.dataset._ddp.plan_counts", return_value=(100, 100)
         ) as collective,
     ):
         first = next(iter(sampler))
 
     assert first == [0]
-    assert consumed == [0, 1, 2, 3]
-    collective.assert_called_once_with(4, 2)
+    assert consumed == list(range(100))
+    assert collective.call_args_list == [mock.call(1, 2), mock.call(100, 2)]
+
+
+def test_batch_sampler_passes_stable_plan_identity_to_ddp_handshake(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from anydataset.dataset.batching import _BatchSampler
+
+    captured: list[dict[str, object]] = []
+    original = batching_module.synchronized_plans
+
+    def wrapped(plans, **kwargs):
+        captured.append(dict(kwargs))
+        return original(plans, **kwargs)
+
+    monkeypatch.setattr(batching_module, "synchronized_plans", wrapped)
+    sampler = _BatchSampler(
+        _dataset([0]),
+        costs=None,
+        max_batch_memory=1,
+        sampler=None,
+        shuffle=True,
+        seed=17,
+        epoch=3,
+        planning_window=8,
+        distributed_plan_window=4,
+        locality_window=2,
+        max_batch_samples=1,
+        ordered=True,
+        drop_oversized=True,
+        drop_distributed_tail=False,
+        audit_name="train-loader",
+    )
+
+    assert next(iter(sampler)) == [0]
+    assert len(captured) == 1
+    identity = captured[0]["plan_identity"]
+    assert isinstance(identity, str)
+    fields = json.loads(identity)
+    assert fields == {
+        "audit_name": "train-loader",
+        "cost_aggregation": "sum",
+        "cost_source": None,
+        "dataset_type": "anydataset.dataset.abc.AnyDataset",
+        "distributed_plan_sync": "epoch",
+        "distributed_plan_window": 4,
+        "drop_distributed_tail": False,
+        "drop_oversized": True,
+        "epoch": 3,
+        "iteration": 0,
+        "length_bucket": None,
+        "locality_window": 2,
+        "max_batch_memory": 1,
+        "max_batch_samples": 1,
+        "max_padding_ratio": 0.2,
+        "ordered": True,
+        "planning_window": 8,
+        "sampler_type": None,
+        "schema_version": 1,
+        "seed": 17,
+        "shuffle": True,
+    }
+
+
+def test_batch_sampler_rejects_epoch_plan_shortfall_before_next_epoch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An accepted epoch count cannot end in a clean, shorter iterator."""
+
+    from anydataset.dataset.batching import PlanShortfall, _BatchSampler
+
+    sampler = _BatchSampler(
+        _dataset([0, 1]),
+        costs=None,
+        max_batch_memory=1,
+        sampler=None,
+        shuffle=False,
+        seed=0,
+        epoch=4,
+    )
+
+    def truncated(plans, *, plan_count_out, **_kwargs):
+        plan_count_out[:] = [2]
+        yield next(iter(plans))
+
+    monkeypatch.setattr(batching_module, "synchronized_plans", truncated)
+    iterator = iter(sampler)
+    assert next(iterator) == [0]
+    with pytest.raises(PlanShortfall, match="expected=2, actual=1") as raised:
+        next(iterator)
+    assert raised.value.expected_count == 2
+    assert raised.value.actual_count == 1
+    assert raised.value.epoch == 4
+
+
+def test_ddp_shard_override_error_uses_configuration_sentinel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A rank-local env error cannot make peers skip the first collective."""
+
+    from anydataset.dataset.batching import _BatchSampler
+
+    sampler = _BatchSampler(
+        _dataset([0]),
+        costs=None,
+        max_batch_memory=1,
+        sampler=None,
+        shuffle=False,
+        seed=0,
+        epoch=0,
+    )
+    with (
+        mock.patch("anydataset.dataset._ddp.dist.is_available", return_value=True),
+        mock.patch("anydataset.dataset._ddp.dist.is_initialized", return_value=True),
+        mock.patch("anydataset.dataset._ddp.dist.get_world_size", return_value=2),
+        mock.patch(
+            "anydataset.dataset.batching.validate_distributed_shard_override",
+            side_effect=RuntimeError("conflicting shard override"),
+        ),
+        mock.patch(
+            "anydataset.dataset._ddp.plan_mode_codes", return_value=(-1, -1)
+        ) as sentinel,
+    ):
+        with pytest.raises(RuntimeError, match="conflicting shard override"):
+            next(iter(sampler))
+
+    sentinel.assert_called_once_with(-1, 2)
+
+
+@pytest.mark.parametrize(
+    "failing_event",
+    ["planner_iterator_opened", "planner_batch_start"],
+)
+def test_batch_sampler_audit_emit_failure_still_enters_ddp_preflight(
+    failing_event: str,
+) -> None:
+    """Metadata diagnostics cannot make one rank skip planner collectives."""
+
+    from anydataset.dataset.batching import _BatchSampler
+
+    sink = _RaisingAuditSink(failing_event)
+    sampler = _BatchSampler(
+        _dataset([0]),
+        costs=None,
+        max_batch_memory=1,
+        sampler=None,
+        shuffle=False,
+        seed=0,
+        epoch=0,
+        audit_sink=sink,
+    )
+
+    with (
+        mock.patch("anydataset.dataset._ddp.dist.is_available", return_value=True),
+        mock.patch("anydataset.dataset._ddp.dist.is_initialized", return_value=True),
+        mock.patch("anydataset.dataset._ddp.dist.get_world_size", return_value=2),
+        mock.patch("anydataset.dataset.batching.rank", return_value=(2, 0)),
+        mock.patch(
+            "anydataset.dataset._ddp.plan_counts", return_value=(1, 1)
+        ) as counts,
+        mock.patch(
+            "anydataset.dataset._ddp.plan_preflight_failures",
+            return_value=(False, False),
+        ) as preflight,
+    ):
+        iterator = iter(sampler)
+        assert next(iterator) == [0]
+        iterator.close()
+
+    assert counts.call_args_list == [mock.call(1, 2), mock.call(1, 2)]
+    preflight.assert_called_once_with(False, 2)
+    assert failing_event in sink.events
+
+
+def test_batch_sampler_ready_audit_emit_failure_does_not_drop_batch() -> None:
+    """A post-preflight diagnostic failure cannot replace an accepted plan."""
+
+    from anydataset.dataset.batching import _BatchSampler
+
+    sink = _RaisingAuditSink("planner_batch_done")
+    sampler = _BatchSampler(
+        _dataset([0]),
+        costs=None,
+        max_batch_memory=1,
+        sampler=None,
+        shuffle=False,
+        seed=0,
+        epoch=0,
+        audit_sink=sink,
+    )
+
+    with (
+        mock.patch("anydataset.dataset._ddp.dist.is_available", return_value=True),
+        mock.patch("anydataset.dataset._ddp.dist.is_initialized", return_value=True),
+        mock.patch("anydataset.dataset._ddp.dist.get_world_size", return_value=2),
+        mock.patch("anydataset.dataset.batching.rank", return_value=(2, 0)),
+        mock.patch("anydataset.dataset._ddp.plan_counts", return_value=(1, 1)),
+        mock.patch(
+            "anydataset.dataset._ddp.plan_preflight_failures",
+            return_value=(False, False),
+        ),
+    ):
+        iterator = iter(sampler)
+        assert next(iterator) == [0]
+        iterator.close()
+
+    assert "planner_batch_done" in sink.events
+
+
+def test_batch_sampler_audit_emit_and_flush_failures_preserve_planner_error() -> None:
+    """Broken error diagnostics cannot mask the synchronized planner failure."""
+
+    from anydataset.dataset.batching import _BatchSampler
+
+    sink = _RaisingAuditSink("planner_batch_error")
+    sampler = _BatchSampler(
+        _dataset([0]),
+        costs=None,
+        max_batch_memory=1,
+        sampler=None,
+        shuffle=False,
+        seed=0,
+        epoch=0,
+        audit_sink=sink,
+    )
+
+    with (
+        mock.patch.object(
+            sampler,
+            "_iter_plans",
+            side_effect=TimeoutError("cost manifest busy"),
+        ),
+        mock.patch("anydataset.dataset._ddp.dist.is_available", return_value=True),
+        mock.patch("anydataset.dataset._ddp.dist.is_initialized", return_value=True),
+        mock.patch("anydataset.dataset._ddp.dist.get_world_size", return_value=2),
+        mock.patch(
+            "anydataset.dataset._ddp.plan_counts",
+            side_effect=((1, 1), (-1, 1)),
+        ) as counts,
+        mock.patch(
+            "anydataset.dataset.batching.audit_flush",
+            side_effect=RuntimeError("audit flush failed"),
+        ) as flush,
+        pytest.raises(TimeoutError, match="cost manifest busy"),
+    ):
+        next(iter(sampler))
+
+    assert counts.call_args_list == [mock.call(1, 2), mock.call(-1, 2)]
+    flush.assert_called_once_with(sink=sink)
+    assert "planner_batch_error" in sink.events
+
+
+@pytest.mark.parametrize("failure_stage", ["refresh", "advance", "declare"])
+def test_batch_sampler_synchronizes_setup_failure_before_planning(
+    failure_stage: str,
+) -> None:
+    from anydataset.dataset.batching import _BatchSampler
+
+    failing = _BatchSampler(
+        _dataset([0]),
+        costs=None,
+        max_batch_memory=1,
+        sampler=None,
+        shuffle=False,
+        seed=0,
+        epoch=0,
+    )
+    healthy = _BatchSampler(
+        _dataset([0]),
+        costs=None,
+        max_batch_memory=1,
+        sampler=None,
+        shuffle=False,
+        seed=0,
+        epoch=0,
+    )
+    barrier = threading.Barrier(2)
+    state_lock = Lock()
+    call_counts: dict[int, int] = {}
+    round_states: list[list[int]] = [[], []]
+
+    def rendezvous(local: int, world_size: int) -> tuple[int, ...]:
+        assert world_size == 2
+        thread_id = threading.get_ident()
+        with state_lock:
+            round_index = call_counts.get(thread_id, 0)
+            call_counts[thread_id] = round_index + 1
+            round_states[round_index].append(local)
+        barrier.wait(timeout=1.0)
+        with state_lock:
+            result = tuple(round_states[round_index])
+        barrier.wait(timeout=1.0)
+        return result
+
+    target = {
+        "refresh": failing.dataset,
+        "advance": failing,
+        "declare": failing,
+    }[failure_stage]
+    attribute = {
+        "refresh": "refresh",
+        "advance": "_advance_costs",
+        "declare": "_declare_cost_epoch",
+    }[failure_stage]
+    failing_plans = mock.Mock(side_effect=AssertionError("failing rank planned"))
+    healthy_plans = mock.Mock(side_effect=AssertionError("healthy rank planned"))
+
+    with (
+        mock.patch.object(target, attribute, side_effect=TimeoutError("setup failed")),
+        mock.patch.object(failing, "_iter_plans", failing_plans),
+        mock.patch.object(healthy, "_iter_plans", healthy_plans),
+        mock.patch("anydataset.dataset._ddp.dist.is_available", return_value=True),
+        mock.patch("anydataset.dataset._ddp.dist.is_initialized", return_value=True),
+        mock.patch("anydataset.dataset._ddp.dist.get_world_size", return_value=2),
+        mock.patch("anydataset.dataset._ddp.plan_counts", side_effect=rendezvous),
+        mock.patch("anydataset.dataset.batching.rank", return_value=(2, 0)),
+        ThreadPoolExecutor(max_workers=2) as executor,
+    ):
+        failed = executor.submit(lambda: next(iter(failing)))
+        remote = executor.submit(lambda: next(iter(healthy)))
+        with pytest.raises(TimeoutError, match="setup failed"):
+            failed.result(timeout=2.0)
+        with pytest.raises(
+            RuntimeError,
+            match="remote cost planner setup failure",
+        ):
+            remote.result(timeout=2.0)
+
+    assert sorted(round_states[0]) == [-1, 1]
+    assert round_states[1] == [-1, -1]
+    failing_plans.assert_not_called()
+    healthy_plans.assert_not_called()
 
 
 def test_slow_epoch_planning_warns_about_full_rank_scan() -> None:
@@ -2920,15 +3511,6 @@ def test_requires_positive_distributed_plan_window() -> None:
             batch_size=1,
             distributed_plan_window=0,
         ).build()
-
-
-def test_requires_boolean_callable_cost_materialization() -> None:
-    with pytest.raises(TypeError, match="materialize_callable_costs"):
-        _dataset([1]).loading("cost_aware").costs(
-            [1],
-            max_batch_memory=1,
-            materialize_callable_costs=1,  # type: ignore[arg-type]
-        )
 
 
 @pytest.mark.parametrize("value", [1, True])

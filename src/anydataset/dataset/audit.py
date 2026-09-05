@@ -12,6 +12,7 @@ import contextlib
 import fcntl
 import itertools
 import json
+import logging
 import math
 import multiprocessing
 import os
@@ -53,6 +54,7 @@ _AUDIT_FLUSH_INTERVAL_ENV = "ANYDATASET_AUDIT_FLUSH_INTERVAL"
 _DEFAULT_KEEP_STEPS = 128
 _DEFAULT_FLUSH_INTERVAL = 1.0
 _MAX_EVENTS_PER_SINK = 8192
+_LOGGER = logging.getLogger(__name__)
 _SINK_OWNED_FIELDS = frozenset(
     {
         "schema_version",
@@ -339,12 +341,79 @@ _cached_signature: tuple[object, ...] | None = None
 _cached_pid: int | None = None
 _cached_sink_lock = threading.Lock()
 
+# ``CostProducer`` deliberately owns its lifecycle outside DataLoader, but it
+# currently computes in a rank-local background thread.  Forking a worker from
+# a process that contains that live thread can inherit locks and half-open
+# SQLite state.  Keep the marker here so loader/runtime code can share one
+# process-local check without importing the producer implementation.
+_COST_PRODUCER_THREAD_NAME = "anydataset-cost-producer"
+_cost_producer_fork_lock = threading.RLock()
+
+
+def active_cost_producer_thread() -> bool:
+    """Return whether this process has a live explicit cost producer thread."""
+
+    return any(
+        thread.is_alive() and thread.name == _COST_PRODUCER_THREAD_NAME
+        for thread in threading.enumerate()
+    )
+
+
+def validate_no_fork_with_active_cost_producer(
+    start_method: str | None,
+    *,
+    num_workers: int,
+) -> None:
+    """Reject unsafe DataLoader worker forks while a cost producer is live."""
+
+    if num_workers <= 0 or start_method != "fork":
+        return
+    if active_cost_producer_thread():
+        raise RuntimeError(
+            "forked worker processes are unsafe while an active CostProducer "
+            "thread exists; use multiprocessing_context='spawn' or "
+            "'forkserver', or stop the producer before creating/starting the "
+            "worker process."
+        )
+
+
+@contextlib.contextmanager
+def _cost_producer_start_guard() -> Iterator[None]:
+    """Serialize producer thread startup with DataLoader worker forks."""
+
+    with _cost_producer_fork_lock:
+        yield
+
+
+@contextlib.contextmanager
+def _dataloader_cost_producer_fork_guard(
+    *,
+    num_workers: object,
+    multiprocessing_context: object,
+) -> Iterator[None]:
+    """Keep producer state stable while PyTorch creates fork workers."""
+
+    start_method, worker_count = _dataloader_start_method(
+        num_workers=num_workers,
+        multiprocessing_context=multiprocessing_context,
+    )
+    if worker_count <= 0 or start_method != "fork":
+        yield
+        return
+    with _cost_producer_fork_lock:
+        validate_no_fork_with_active_cost_producer(
+            start_method,
+            num_workers=worker_count,
+        )
+        yield
+
 
 def _after_fork_env_sink() -> None:
-    global _cached_pid, _cached_sink_lock
+    global _cached_pid, _cached_sink_lock, _cost_producer_fork_lock
     global _collective_occurrences, _collective_occurrence_lock
     global _worker_sink_finalizers
     _cached_sink_lock = threading.Lock()
+    _cost_producer_fork_lock = threading.RLock()
     _cached_pid = None if _cached_sink is None else os.getpid()
     # A fork can inherit a lock held by the parent's audit caller.  Reset the
     # occurrence tracker as well so worker-side call sites cannot deadlock or
@@ -355,6 +424,10 @@ def _after_fork_env_sink() -> None:
 
 
 if hasattr(os, "register_at_fork"):
+    # Reset audit-only state in children.  Direct ``os.fork`` cannot be made
+    # fail-closed from a Python at-fork callback because CPython ignores
+    # callback exceptions; DataLoader and runtime construction paths perform
+    # the explicit producer-thread guard instead.
     os.register_at_fork(after_in_child=_after_fork_env_sink)
 
 
@@ -402,6 +475,96 @@ def audit_flush(*, sink: AuditSink | None = None) -> None:
         actual = _env_sink()
     if actual is not None:
         actual.flush()
+
+
+def _best_effort_runtime_audit_log(
+    action: str,
+    event: str,
+    error: BaseException,
+) -> None:
+    """Report instrumentation failure without changing data-path control flow."""
+
+    try:
+        _LOGGER.warning(
+            "runtime audit %s failed for event=%s (%s); continuing without this "
+            "diagnostic",
+            action,
+            event,
+            type(error).__name__,
+        )
+    except BaseException:
+        # Logging handlers are application callbacks as well. In particular,
+        # a rank-local handler failure must not make that rank skip a planner
+        # collective reached from DataLoader.__iter__ or iterator.__next__.
+        pass
+
+
+def _best_effort_runtime_event(
+    event: str,
+    *,
+    sink: AuditSink | None,
+    **fields: object,
+) -> None:
+    try:
+        audit_event(event, sink=sink, **fields)
+    except BaseException as error:
+        _best_effort_runtime_audit_log("event", event, error)
+
+
+def _best_effort_runtime_flush(*, sink: AuditSink | None) -> None:
+    try:
+        audit_flush(sink=sink)
+    except BaseException as error:
+        _best_effort_runtime_audit_log("flush", "audit_flush", error)
+
+
+def _best_effort_collective_audit_log(
+    action: str,
+    event: str,
+    collective: str,
+    error: BaseException,
+) -> None:
+    """Report a collective diagnostic failure without changing control flow."""
+
+    try:
+        _LOGGER.warning(
+            "collective audit %s failed for event=%s collective=%s (%s); "
+            "continuing without this diagnostic",
+            action,
+            event,
+            collective,
+            type(error).__name__,
+        )
+    except BaseException:
+        # Logging handlers are application-provided too.  They cannot become
+        # a second path that makes one rank skip or leave a collective.
+        pass
+
+
+def _best_effort_collective_event(
+    event: str,
+    *,
+    sink: AuditSink | None,
+    collective: str,
+    **fields: object,
+) -> None:
+    try:
+        audit_event(event, sink=sink, collective=collective, **fields)
+    except BaseException as error:
+        _best_effort_collective_audit_log("event", event, collective, error)
+
+
+def _best_effort_collective_flush(
+    *,
+    sink: AuditSink | None,
+    collective: str,
+) -> None:
+    try:
+        audit_flush(sink=sink)
+    except BaseException as error:
+        _best_effort_collective_audit_log(
+            "flush", "collective_error", collective, error
+        )
 
 
 def audit_collective(
@@ -485,14 +648,19 @@ def audit_collective(
         if key in common and common[key] is not None
     }
     with _use_audit_context(trusted_context):
-        audit_event("collective_start", sink=sink, collective=name, **common)
+        _best_effort_collective_event(
+            "collective_start",
+            sink=sink,
+            collective=name,
+            **common,
+        )
         try:
             # Nested dataset instrumentation retains the explicit sink/process
             # context while the collective is in flight.
             with _use_audit_sink(sink):
                 result = operation()
         except BaseException as error:
-            audit_event(
+            _best_effort_collective_event(
                 "collective_error",
                 sink=sink,
                 collective=name,
@@ -501,9 +669,9 @@ def audit_collective(
                 error=str(error)[:500],
                 **common,
             )
-            audit_flush(sink=sink)
+            _best_effort_collective_flush(sink=sink, collective=name)
             raise
-        audit_event(
+        _best_effort_collective_event(
             "collective_done",
             sink=sink,
             collective=name,
@@ -744,7 +912,7 @@ class AuditedMapDataset(Dataset[Any]):
         return result
 
     def _emit(self, event: str, **fields: object) -> None:
-        audit_event(event, sink=self.sink, **fields)
+        _best_effort_runtime_event(event, sink=self.sink, **fields)
 
 
 class AuditedCollate:
@@ -772,7 +940,7 @@ class AuditedCollate:
         started = time.perf_counter_ns()
         input_count = len(samples) if isinstance(samples, Sequence) else None
         execution_scope = "worker" if get_worker_info() is not None else "foreground"
-        audit_event(
+        _best_effort_runtime_event(
             "collate_start",
             sink=self.sink,
             dataloader=self.name,
@@ -789,7 +957,7 @@ class AuditedCollate:
                 batch = self.collate(samples)
         except BaseException as error:
             _mark_audit_stage(error, "collate")
-            audit_event(
+            _best_effort_runtime_event(
                 "collate_error",
                 sink=self.sink,
                 dataloader=self.name,
@@ -817,10 +985,10 @@ class AuditedCollate:
                 blocks_train_loop=execution_scope == "foreground",
                 latency_ms=(time.perf_counter_ns() - started) / 1_000_000.0,
             )
-            audit_event("collate_done", sink=self.sink, **done_fields)
+            _best_effort_runtime_event("collate_done", sink=self.sink, **done_fields)
         except BaseException as error:
             _mark_audit_stage(error, "batch_report")
-            audit_event(
+            _best_effort_runtime_event(
                 "collate_error",
                 sink=self.sink,
                 dataloader=self.name,
@@ -833,7 +1001,7 @@ class AuditedCollate:
                 error_type=type(error).__name__,
                 error=str(error)[:500],
             )
-            audit_flush(sink=self.sink)
+            _best_effort_runtime_flush(sink=self.sink)
             raise
         return batch
 
@@ -865,7 +1033,7 @@ class _TimedIterator:
         self.fetch_sequence += 1
         operation_id = f"batch-fetch-{self.name or 'loader'}-{next(_fetch_sequence)}"
         started = time.perf_counter()
-        audit_event(
+        _best_effort_runtime_event(
             "batch_fetch_start",
             sink=self.sink,
             dataloader=self.name,
@@ -883,7 +1051,7 @@ class _TimedIterator:
             with _use_audit_sink(self.sink):
                 batch = next(self.iterator)
         except StopIteration:
-            audit_event(
+            _best_effort_runtime_event(
                 "batch_fetch_exhausted",
                 sink=self.sink,
                 dataloader=self.name,
@@ -898,7 +1066,7 @@ class _TimedIterator:
             stage = getattr(error, "_anydataset_audit_stage", None)
             if not isinstance(stage, str):
                 stage = None
-            audit_event(
+            _best_effort_runtime_event(
                 "batch_fetch_error",
                 sink=self.sink,
                 dataloader=self.name,
@@ -919,7 +1087,7 @@ class _TimedIterator:
                 with _use_audit_sink(self.sink):
                     self.wait_recorder(batch, elapsed)
         except BaseException as error:
-            audit_event(
+            _best_effort_runtime_event(
                 "batch_fetch_error",
                 sink=self.sink,
                 dataloader=self.name,
@@ -932,7 +1100,7 @@ class _TimedIterator:
                 error_type=type(error).__name__,
                 error=str(error)[:500],
             )
-            audit_flush(sink=self.sink)
+            _best_effort_runtime_flush(sink=self.sink)
             raise
         try:
             with _use_audit_sink(self.sink):
@@ -948,9 +1116,11 @@ class _TimedIterator:
                 blocks_train_loop=True,
                 latency_ms=elapsed * 1000.0,
             )
-            audit_event("batch_fetch_done", sink=self.sink, **done_fields)
+            _best_effort_runtime_event(
+                "batch_fetch_done", sink=self.sink, **done_fields
+            )
         except BaseException as error:
-            audit_event(
+            _best_effort_runtime_event(
                 "batch_fetch_error",
                 sink=self.sink,
                 dataloader=self.name,
@@ -963,7 +1133,7 @@ class _TimedIterator:
                 error_type=type(error).__name__,
                 error=str(error)[:500],
             )
-            audit_flush(sink=self.sink)
+            _best_effort_runtime_flush(sink=self.sink)
             raise
         return batch
 
@@ -980,6 +1150,21 @@ class AuditedDataLoader(DataLoader[Any]):
         wait_recorder: Callable[[object, float], None] | None = None,
         **kwargs: Any,
     ) -> None:
+        # ``DataLoader`` keeps ``num_workers`` and ``multiprocessing_context``
+        # in its positional signature for backwards compatibility.  Inspect
+        # those slots as well as keyword arguments so the fork guard cannot be
+        # bypassed by a valid positional call.
+        positional_num_workers = args[5] if len(args) > 5 else 0
+        # DataLoader's positional slots are: dataset, batch_size, shuffle,
+        # sampler, batch_sampler, num_workers, collate_fn, pin_memory,
+        # drop_last, timeout, worker_init_fn, multiprocessing_context.
+        positional_context = args[11] if len(args) > 11 else None
+        validate_dataloader_cost_producer_fork(
+            num_workers=kwargs.get("num_workers", positional_num_workers),
+            multiprocessing_context=kwargs.get(
+                "multiprocessing_context", positional_context
+            ),
+        )
         auditing = audit_enabled() or audit_sink is not None
         effective_name = audit_name or ("dataloader" if auditing else None)
         if auditing:
@@ -1041,7 +1226,11 @@ class AuditedDataLoader(DataLoader[Any]):
             and self.batch_report is None
             and self.wait_recorder is None
         ):
-            return super().__iter__()
+            with _dataloader_cost_producer_fork_guard(
+                num_workers=self.num_workers,
+                multiprocessing_context=self.multiprocessing_context,
+            ):
+                return super().__iter__()
         sequence = next(_dataloader_iterator_sequence)
         operation_id = f"dataloader-iterator-{self.audit_name or 'loader'}-{sequence}"
         worker_start_method = (
@@ -1070,12 +1259,20 @@ class AuditedDataLoader(DataLoader[Any]):
             "blocks_train_loop": True,
         }
         started = time.perf_counter()
-        audit_event("dataloader_iterator_start", sink=self.audit_sink, **fields)
+        _best_effort_runtime_event(
+            "dataloader_iterator_start", sink=self.audit_sink, **fields
+        )
         try:
-            with _use_audit_sink(self.audit_sink):
+            with (
+                _dataloader_cost_producer_fork_guard(
+                    num_workers=self.num_workers,
+                    multiprocessing_context=self.multiprocessing_context,
+                ),
+                _use_audit_sink(self.audit_sink),
+            ):
                 iterator = super().__iter__()
         except BaseException as error:
-            audit_event(
+            _best_effort_runtime_event(
                 "dataloader_iterator_error",
                 sink=self.audit_sink,
                 latency_ms=(time.perf_counter() - started) * 1000.0,
@@ -1084,9 +1281,9 @@ class AuditedDataLoader(DataLoader[Any]):
                 status="error",
                 **fields,
             )
-            audit_flush(sink=self.audit_sink)
+            _best_effort_runtime_flush(sink=self.audit_sink)
             raise
-        audit_event(
+        _best_effort_runtime_event(
             "dataloader_iterator_done",
             sink=self.audit_sink,
             latency_ms=(time.perf_counter() - started) * 1000.0,
@@ -1108,6 +1305,46 @@ class AuditedDataLoader(DataLoader[Any]):
         # wrapped sampler resolves its length.
         with _use_audit_sink(self.audit_sink):
             return super().__len__()
+
+
+def validate_dataloader_cost_producer_fork(
+    *,
+    num_workers: object,
+    multiprocessing_context: object,
+) -> None:
+    """Reject an effective ``fork`` context while a producer thread is live."""
+
+    start_method, worker_count = _dataloader_start_method(
+        num_workers=num_workers,
+        multiprocessing_context=multiprocessing_context,
+    )
+    validate_no_fork_with_active_cost_producer(
+        start_method,
+        num_workers=worker_count,
+    )
+
+
+def _dataloader_start_method(
+    *,
+    num_workers: object,
+    multiprocessing_context: object,
+) -> tuple[str | None, int]:
+    """Resolve the effective worker count and multiprocessing start method."""
+
+    if not isinstance(num_workers, int):
+        return None, 0
+    worker_count = int(num_workers)
+    if worker_count <= 0:
+        return None, worker_count
+    if multiprocessing_context is None:
+        start_method = multiprocessing.get_context().get_start_method()
+    elif isinstance(multiprocessing_context, str):
+        start_method = multiprocessing_context
+    else:
+        getter = getattr(multiprocessing_context, "get_start_method", None)
+        candidate = getter() if callable(getter) else None
+        start_method = candidate if isinstance(candidate, str) else None
+    return start_method, worker_count
 
 
 def audit_dataset(
@@ -1137,7 +1374,7 @@ def audit_collate(
 
 
 def audit_worker_init(worker_id: int, *, sink: AuditSink | None = None) -> None:
-    audit_event("worker_init", sink=sink, worker_id=worker_id)
+    _best_effort_runtime_event("worker_init", sink=sink, worker_id=worker_id)
     actual = sink if sink is not None else _active_sink.get()
     if actual is None:
         actual = _env_sink()
@@ -1185,7 +1422,7 @@ def _sample_ids(
     try:
         return dataset.sample_ids(indexes)
     except BaseException as error:
-        audit_event(
+        _best_effort_runtime_event(
             "dataset_identity_failure",
             sink=sink,
             dataset=dataset.name,
@@ -1204,7 +1441,7 @@ def _global_indexes(
     try:
         return tuple(dataset.global_index(index) for index in indexes)
     except BaseException as error:
-        audit_event(
+        _best_effort_runtime_event(
             "dataset_identity_failure",
             sink=sink,
             dataset=dataset.name,

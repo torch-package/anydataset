@@ -1,12 +1,15 @@
 """Cost-aware batching for map-style dataset inputs.
 
-The planner is a consumer of index-level costs.  When a cost source exposes
-the reader protocol, it waits for batches of durable values and reports a
-rank-local consumption watermark; it never starts or feeds a producer.
+The planner is a consumer of index-level costs. When a cost source exposes the
+reader protocol, it waits for batches of durable values; it never starts or
+feeds a producer, nor does it infer a raw-index consumption watermark from
+shuffled plans.
 """
 
 from __future__ import annotations
 
+import json
+import logging
 import operator
 import random
 import time
@@ -18,7 +21,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from itertools import islice
 from math import isfinite
-from threading import RLock
+from threading import Event, RLock
 from typing import (
     Any,
     Literal,
@@ -29,12 +32,15 @@ from typing import (
     overload,
     runtime_checkable,
 )
+import torch.distributed as dist
 from torch.utils.data import Dataset, Sampler
 
 from ._ddp import (
     debug_plans_enabled,
     log_debug_plan,
     rank,
+    synchronized_flag,
+    synchronized_plan_identity,
     synchronized_plans,
 )
 from ._map_style import _BatchDataset
@@ -45,9 +51,25 @@ from .audit import (
     _use_audit_sink,
     audit_event,
     audit_flush,
+    validate_dataloader_cost_producer_fork,
 )
 from .._runtime.logging import write_warning
-from .cost import CostBucketError, CostReader, CostSpec, _write_cost_diagnostic
+from .._runtime.sharding import validate_distributed_shard_override
+from .cost import (
+    CostBucketError,
+    CostContext,
+    CostIdentity,
+    CostManifest,
+    LocalShardScope,
+    CostProducerCancelled,
+    CostReader,
+    CostSpec,
+    _planner_group_identity,
+    _write_cost_diagnostic,
+)
+
+
+_LOGGER = logging.getLogger(__name__)
 
 
 _CostFn = Callable[[Any], int] | CostSpec
@@ -62,6 +84,55 @@ _MAX_CALLABLE_COST_CACHE = 4096
 # iterable.  Callers that need unrestricted random access should provide a
 # ``Sequence`` (or a callable/indexed ``CostSource``) instead.
 _MAX_ITERABLE_COST_CATCH_UP = 4096
+
+
+def _best_effort_audit_log(
+    action: str,
+    event: str,
+    error: BaseException,
+) -> None:
+    """Report an audit failure without changing planner control flow.
+
+    Audit sinks are application-provided callbacks.  They run beside planner
+    collectives, so allowing one to raise can make a DDP rank skip a rendezvous
+    while its peers continue.  The fallback logger is deliberately guarded as
+    well: logging handlers are user-configurable and must not become a second
+    failure path.
+    """
+
+    try:
+        _LOGGER.warning(
+            "cost batching audit %s failed for event=%s (%s); continuing without "
+            "this diagnostic",
+            action,
+            event,
+            type(error).__name__,
+        )
+    except BaseException:
+        pass
+
+
+def _safe_audit_event(
+    event: str,
+    *,
+    sink: AuditSink | None = None,
+    **fields: object,
+) -> None:
+    """Emit one planner audit event without affecting synchronization."""
+
+    try:
+        audit_event(event, sink=sink, **fields)
+    except BaseException as error:
+        _best_effort_audit_log("event", event, error)
+
+
+def _safe_audit_flush(*, sink: AuditSink | None = None) -> None:
+    """Flush planner diagnostics best-effort, preserving the real outcome."""
+
+    try:
+        audit_flush(sink=sink)
+    except BaseException as error:
+        _best_effort_audit_log("flush", "audit_flush", error)
 
 
 @runtime_checkable
@@ -187,7 +258,6 @@ class _CallableCosts(Sequence[int]):
         self.cost_fn = cost_fn
         self._sample_count = len(dataset)
         self._cache: OrderedDict[int, int] = OrderedDict()
-        self._materialized: tuple[int, ...] | None = None
         self._lock = RLock()
         # A CostReader is deliberately not bound to the dataset.  Binding a
         # ``cost_row`` callback here used to create a loader-owned producer;
@@ -251,11 +321,20 @@ class _CallableCosts(Sequence[int]):
             getattr(self.cost_fn, "wait_for", None)
         )
 
+    @property
+    def cancelable_reader_supported(self) -> bool:
+        """Whether a bucket wait can be interrupted without closing the reader."""
+
+        return self.reader_supported and callable(
+            getattr(self.cost_fn, "_wait_for_cancelable", None)
+        )
+
     def wait_for(
         self,
         indexes: Iterable[int],
         *,
         timeout: float | None = None,
+        cancel_event: Event | None = None,
     ) -> None:
         """Wait for a batch of durable costs without computing any row.
 
@@ -275,7 +354,21 @@ class _CallableCosts(Sequence[int]):
                 self._reader_get(index, timeout=timeout)
             return
         typed_wait = cast(Callable[..., object], wait_for)
-        typed_wait(values, timeout=timeout)
+        # Built-in manifest readers expose a private cancel-aware hook.  Keep
+        # the public compatibility protocol permissive for third-party
+        # readers that only accept ``timeout``.
+        cancelable = getattr(self.cost_fn, "_wait_for_cancelable", None)
+        if cancel_event is not None and callable(cancelable):
+            typed_cancelable = cast(Callable[..., object], cancelable)
+            typed_cancelable(values, timeout=timeout, cancel_event=cancel_event)
+        elif cancel_event is not None:
+            raise TypeError(
+                "asynchronous length bucketing requires a cancel-aware cost "
+                "reader; use CostReader/ManifestCostSource or provide "
+                "_wait_for_cancelable(indexes, timeout=..., cancel_event=...)"
+            )
+        else:
+            typed_wait(values, timeout=timeout)
 
     def declare_epoch(self, epoch: int, *, order_id: str, seed: int) -> None:
         """Declare read-side epoch/order state when the reader supports it."""
@@ -287,7 +380,7 @@ class _CallableCosts(Sequence[int]):
         typed_declare(epoch, order_id=order_id, seed=seed)
 
     def report_consumed(self, watermark: int) -> None:
-        """Publish a monotonic consumer watermark to the reader."""
+        """Forward optional coordinator telemetry through this private adapter."""
 
         resolved = operator.index(watermark)
         if resolved < self._consumed_watermark:
@@ -358,8 +451,6 @@ class _CallableCosts(Sequence[int]):
                 # planner's callable-cost LRU turn a later reader miss or
                 # generation change into a stale in-memory hit.
                 return self._reader_get(resolved)
-            if self._materialized is not None:
-                return self._materialized[resolved]
             cached = self._cache.get(resolved)
             if cached is None:
                 if _is_indexed_cost_source(self.cost_fn):
@@ -391,29 +482,6 @@ class _CallableCosts(Sequence[int]):
                 self._cache.move_to_end(resolved)
             return cached
 
-    def materialize(self) -> tuple[int, ...]:
-        with self._lock:
-            # A reader is a live identity-checked view.  Retaining a
-            # materialized tuple across epochs would turn a later reader
-            # lookup into a cache hit and could bypass a persisted
-            # scope/identity generation check.  The caller still receives a
-            # tuple for the current planning pass; only the planner-owned
-            # cache is disabled for reader-backed sources.
-            if self.reader_supported:
-                self._materialized = None
-                self._cache.clear()
-                return self._materialize_range(0, len(self))
-            if self._materialized is not None:
-                return self._materialized
-            try:
-                materialized = self._materialize_range(0, len(self))
-            except BaseException:
-                self._cache.clear()
-                raise
-            self._cache.clear()
-            self._materialized = materialized
-            return materialized
-
     def advance(self, sample_count: int) -> None:
         """Expose an appended suffix without recomputing stable prefix costs."""
 
@@ -423,50 +491,7 @@ class _CallableCosts(Sequence[int]):
                 raise ValueError(
                     "callable costs cannot shrink with an append-only dataset."
                 )
-            if current == self._sample_count:
-                return
-            if self._materialized is not None:
-                previous_count = self._sample_count
-                prefix = self._materialized
-                self._sample_count = current
-                self._materialized = None
-                try:
-                    suffix = self._materialize_range(previous_count, current)
-                except BaseException:
-                    self._cache.clear()
-                    self._sample_count = previous_count
-                    self._materialized = prefix
-                    raise
-                self._cache.clear()
-                self._materialized = prefix + suffix
-                return
             self._sample_count = current
-
-    def _materialize_range(self, start: int, stop: int) -> tuple[int, ...]:
-        records = _records(
-            self,
-            range(start, stop),
-            # Materialization is an explicit O(N) compatibility mode.  Keep
-            # reader waits batched even when a strict CostReader does not
-            # expose the legacy prefetch_window hint.
-            planning_window=max(1, self.prefetch_window or 256),
-        )
-        return tuple(record.cost for record in records)
-
-    def _compute(self, index: int) -> int:
-        if _is_reader_cost_source(self.cost_fn):
-            return self._reader_get(index)
-        if _is_indexed_cost_source(self.cost_fn):
-            row = (
-                self.dataset.cost_row(index)
-                if bool(getattr(self.cost_fn, "cost_row_required", True))
-                else None
-            )
-            indexed = cast(_IndexedCostSource, self.cost_fn)
-            return operator.index(indexed.cost_for(index, row))
-        row = self.dataset.cost_row(index)
-        typed_cost_fn = cast(Callable[[Any], int], self.cost_fn)
-        return operator.index(typed_cost_fn(row))
 
 
 class _IterableCosts(Sequence[int]):
@@ -604,6 +629,58 @@ class _Plan:
     cost: int
 
 
+class PlanShortfall(RuntimeError):
+    """Raised when an epoch yields a different number of plans than accepted.
+
+    In distributed planning the accepted count is decided before the first
+    batch.  Ending an iterator early must therefore be terminal: allowing a
+    rank to enter the next epoch with fewer plans can reorder planner and model
+    collectives across ranks.  The exception keeps the counts and loader epoch
+    available to the training orchestrator for diagnostics.
+    """
+
+    def __init__(
+        self,
+        expected: int,
+        actual: int,
+        *,
+        epoch: int | None = None,
+        iteration: int | None = None,
+        plan_identity: str | None = None,
+    ) -> None:
+        if isinstance(expected, bool) or not isinstance(expected, int):
+            raise TypeError("expected plan count must be an integer.")
+        if isinstance(actual, bool) or not isinstance(actual, int):
+            raise TypeError("actual plan count must be an integer.")
+        if expected < 0 or actual < 0:
+            raise ValueError("plan counts must be non-negative.")
+        if epoch is not None and (
+            isinstance(epoch, bool) or not isinstance(epoch, int)
+        ):
+            raise TypeError("epoch must be an integer or None.")
+        if iteration is not None and (
+            isinstance(iteration, bool) or not isinstance(iteration, int)
+        ):
+            raise TypeError("iteration must be an integer or None.")
+        if plan_identity is not None and not isinstance(plan_identity, str):
+            raise TypeError("plan_identity must be a string or None.")
+        self.expected = expected
+        self.actual = actual
+        self.expected_count = expected
+        self.actual_count = actual
+        self.epoch = epoch
+        self.iteration = iteration
+        self.plan_identity = plan_identity
+        details = [f"expected={expected}", f"actual={actual}"]
+        if epoch is not None:
+            details.append(f"epoch={epoch}")
+        if iteration is not None:
+            details.append(f"iteration={iteration}")
+        super().__init__(
+            "dataloader planner epoch plan shortfall: " + ", ".join(details)
+        )
+
+
 @dataclass(frozen=True)
 class _Candidate:
     records: tuple[_PendingRecord, ...]
@@ -635,6 +712,522 @@ class _DatasetSampler(Sampler[int]):
         self.batch_sampler.epoch = _non_negative_int("epoch", epoch)
 
 
+def _qualified_identity(value: object) -> str:
+    """Return a process-independent name for one type or callable."""
+
+    module = getattr(value, "__module__", type(value).__module__)
+    qualname = getattr(value, "__qualname__", type(value).__qualname__)
+    if not isinstance(module, str) or not module:
+        module = type(value).__module__
+    if not isinstance(qualname, str) or not qualname:
+        qualname = type(value).__qualname__
+    return f"{module}.{qualname}"
+
+
+def _validate_sampler_identity(value: object) -> str:
+    """Validate one rank-invariant custom-sampler declaration.
+
+    The declaration is metadata only.  In particular, resolving it must never
+    inspect or iterate the sampler's index stream; callers with a large or
+    lazy sampler should provide a compact configuration/ownership identity.
+    """
+
+    if not isinstance(value, str) or not value:
+        raise TypeError(
+            "sampler_identity must be a non-empty string returned by the "
+            "explicit value or planner_identity hook."
+        )
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError as error:
+        raise ValueError("sampler_identity must be valid UTF-8.") from error
+    return value
+
+
+def _resolve_sampler_identity(
+    sampler: Sampler[int],
+    explicit: str | None,
+) -> str | None:
+    """Resolve explicit or sampler-provided identity without touching indices."""
+
+    if explicit is not None:
+        return _validate_sampler_identity(explicit)
+    hook = getattr(sampler, "planner_identity", _IDENTITY_MISSING)
+    if hook is _IDENTITY_MISSING:
+        return None
+    candidate = hook() if callable(hook) else hook
+    return _validate_sampler_identity(candidate)
+
+
+_IDENTITY_MISSING = object()
+
+
+def _direct_member(value: object, name: str) -> object:
+    """Read a declaration from an object's instance state without a property."""
+
+    state = getattr(value, "__dict__", None)
+    if not isinstance(state, Mapping):
+        return _IDENTITY_MISSING
+    for candidate in (name, f"_{name}", f"_initial_{name}"):
+        if candidate in state:
+            return state[candidate]
+    return _IDENTITY_MISSING
+
+
+def _declared_member(value: object, name: str, *, include_live: bool) -> object:
+    """Read known live declarations only after planner setup has completed."""
+
+    direct = _direct_member(value, name)
+    if direct is not _IDENTITY_MISSING:
+        return direct
+    if not include_live or name not in {"identity", "scope", "manifest", "producer"}:
+        return _IDENTITY_MISSING
+    try:
+        return getattr(value, name)
+    except AttributeError:
+        return _IDENTITY_MISSING
+
+
+def _related_cost_objects(source: object, *, include_live: bool) -> tuple[object, ...]:
+    """Collect a bounded declaration graph without invoking arbitrary methods."""
+
+    result: list[object] = []
+    pending: list[tuple[object, int]] = [(source, 0)]
+    seen: set[int] = set()
+    while pending:
+        value, depth = pending.pop(0)
+        marker = id(value)
+        if marker in seen:
+            continue
+        seen.add(marker)
+        result.append(value)
+        if depth >= 2:
+            continue
+        for name in ("producer", "reader", "manifest"):
+            child = _declared_member(value, name, include_live=include_live)
+            if child is _IDENTITY_MISSING or child is None or callable(child):
+                continue
+            pending.append((child, depth + 1))
+    return tuple(result)
+
+
+def _scope_projection(scope: LocalShardScope) -> dict[str, object]:
+    """Return only rank-invariant fields from a complete local scope."""
+
+    return {
+        "world_size": scope.world_size,
+        "dataset_revision": scope.dataset_revision,
+        "sharding_version": scope.sharding_version,
+    }
+
+
+def _json_unique(values: Iterable[Mapping[str, object]]) -> list[dict[str, object]]:
+    """Deduplicate JSON-compatible declarations while keeping deterministic order."""
+
+    encoded: dict[str, dict[str, object]] = {}
+    for value in values:
+        key = json.dumps(
+            value,
+            ensure_ascii=True,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        encoded[key] = dict(value)
+    return [encoded[key] for key in sorted(encoded)]
+
+
+def _drop_redundant_identity_projections(
+    values: list[dict[str, object]],
+) -> list[dict[str, object]]:
+    """Drop declarations superseded by a richer projection.
+
+    A reader often retains both the context supplied before producer startup
+    and the complete identity published by that producer.  They describe one
+    group, with the latter filling optional version fields.  Keep the richer
+    declaration while preserving genuinely conflicting non-null fields so the
+    DDP handshake still reports a mismatch.
+    """
+
+    def supersedes(richer: Mapping[str, object], partial: Mapping[str, object]) -> bool:
+        if set(richer) != set(partial):
+            return False
+        has_extra = False
+        for key, partial_value in partial.items():
+            richer_value = richer.get(key)
+            if partial_value is None and richer_value is not None:
+                has_extra = True
+            elif richer_value != partial_value:
+                return False
+        return has_extra
+
+    return [
+        value
+        for value in values
+        if not any(other is not value and supersedes(other, value) for other in values)
+    ]
+
+
+def _cost_identity_fields(
+    source: object,
+    *,
+    include_live: bool,
+    planner_world_size: int | None,
+) -> tuple[
+    list[dict[str, object]],
+    list[dict[str, object]],
+    list[dict[str, object]],
+]:
+    """Collect group, scope, and CostSpec declarations from one cost source."""
+
+    objects = _related_cost_objects(source, include_live=include_live)
+    scopes: list[LocalShardScope] = []
+    identities: list[CostIdentity | CostContext] = []
+    specs: list[CostSpec] = []
+    for value in objects:
+        if isinstance(value, CostSpec):
+            specs.append(value)
+        for name in ("identity", "initial_identity"):
+            candidate = _declared_member(value, name, include_live=include_live)
+            if isinstance(candidate, (CostIdentity, CostContext)):
+                identities.append(candidate)
+        for name in ("scope", "initial_scope"):
+            candidate = _declared_member(value, name, include_live=include_live)
+            if isinstance(candidate, LocalShardScope):
+                scopes.append(candidate)
+
+        # A live manifest group header is the authoritative declaration once a
+        # producer has committed it. Reading it is intentionally deferred until
+        # setup has completed so construction remains free of foreground I/O.
+        if include_live and isinstance(value, CostManifest):
+            group = value._read_group_identity()
+            if group is not None:
+                identities.append(
+                    CostIdentity(
+                        signature=group.signature,
+                        universe_id=group.universe_id,
+                        world_size=group.world_size,
+                        dataset_revision=group.dataset_revision,
+                        sharding_version=group.sharding_version,
+                        cost_row_version=group.cost_row_version,
+                        cost_fn_version=group.cost_fn_version,
+                        metadata=dict(group.metadata),
+                    )
+                )
+            else:
+                context = _direct_member(value, "context")
+                if isinstance(context, CostContext):
+                    identities.append(context)
+
+        # Producers may carry the CostSpec separately from the reader facade.
+        candidate_spec = _declared_member(
+            value,
+            "cost_spec",
+            include_live=include_live,
+        )
+        if isinstance(candidate_spec, CostSpec):
+            specs.append(candidate_spec)
+
+    scope_values = _json_unique(_scope_projection(scope) for scope in scopes)
+    group_values: list[dict[str, object]] = []
+    for identity in identities:
+        matching_scope = next(
+            (
+                scope
+                for scope in scopes
+                if (
+                    isinstance(identity, CostIdentity)
+                    and scope.world_size == identity.world_size
+                )
+                or not isinstance(identity, CostIdentity)
+            ),
+            scopes[0] if scopes else None,
+        )
+        if isinstance(identity, CostIdentity):
+            projection_world_size = (
+                planner_world_size if include_live else identity.world_size
+            )
+        else:
+            projection_world_size = (
+                planner_world_size
+                if planner_world_size is not None and planner_world_size > 1
+                else (
+                    matching_scope.world_size
+                    if matching_scope is not None
+                    else planner_world_size
+                )
+            )
+        group_values.append(
+            cast(
+                dict[str, object],
+                _planner_group_identity(
+                    identity,
+                    # A full CostIdentity already commits its topology. Keep
+                    # it during pre-setup identity construction; live setup
+                    # validates it against the actual process-group size.
+                    world_size=projection_world_size,
+                    dataset_revision=(
+                        None
+                        if matching_scope is None
+                        or (isinstance(identity, CostIdentity) and not include_live)
+                        else matching_scope.dataset_revision
+                    ),
+                    sharding_version=(
+                        None
+                        if matching_scope is None
+                        or (isinstance(identity, CostIdentity) and not include_live)
+                        else matching_scope.sharding_version
+                    ),
+                ),
+            )
+        )
+    group_values = _drop_redundant_identity_projections(_json_unique(group_values))
+
+    spec_values = _json_unique(
+        {
+            "provider": _qualified_identity(spec.provider),
+            "domain": spec.domain,
+            "version": spec.version,
+            "metadata": dict(sorted(spec.metadata.items())),
+            "dependencies": list(spec.dependencies),
+        }
+        for spec in specs
+    )
+    return group_values, scope_values, spec_values
+
+
+def _dataset_identity_fields(
+    dataset: object,
+    *,
+    include_live: bool,
+    sample_count: int | None,
+) -> dict[str, object]:
+    """Collect stable dataset identity without preparing it on the early path."""
+
+    objects = _related_cost_objects(dataset, include_live=False)
+    spec_id: str | None = None
+    spec_version: str | None = None
+    dataset_revision: str | None = None
+    sharding_version: str | None = None
+    universe_id: str | None = None
+    for value in objects:
+        spec = _direct_member(value, "spec")
+        if spec is not _IDENTITY_MISSING:
+            candidate = getattr(spec, "id", None)
+            if isinstance(candidate, str) and candidate:
+                spec_id = candidate
+            candidate = getattr(spec, "version", None)
+            if isinstance(candidate, str) and candidate:
+                spec_version = candidate
+        for name in ("dataset_revision", "revision"):
+            candidate = _direct_member(value, name)
+            if isinstance(candidate, str) and candidate:
+                dataset_revision = candidate
+        candidate = _direct_member(value, "sharding_version")
+        if isinstance(candidate, str) and candidate:
+            sharding_version = candidate
+        candidate = _direct_member(value, "universe_id")
+        if isinstance(candidate, str) and candidate:
+            universe_id = candidate
+
+    if include_live:
+        # ``universe_id()`` is a read-side identity query. It is allowed only
+        # after ``refresh``/prepare has completed and is wrapped by the DDP
+        # identity rendezvous so a rank-local failure cannot strand peers.
+        method = getattr(dataset, "universe_id", None)
+        if callable(method):
+            candidate = method()
+            if candidate is not None and (
+                not isinstance(candidate, str) or not candidate
+            ):
+                raise ValueError(
+                    "dataset universe_id() must return a non-empty string or None."
+                )
+            universe_id = candidate
+
+        # A reader's public ``identity`` property may synchronize a deferred
+        # producer declaration back onto its source.  Include that declaration
+        # in the live projection even when the source graph only exposed the
+        # direct reader object before setup.
+        live_identity = _declared_member(dataset, "identity", include_live=True)
+        if isinstance(live_identity, (CostIdentity, CostContext)):
+            identity = live_identity
+            if isinstance(identity, CostIdentity):
+                dataset_revision = identity.dataset_revision or dataset_revision
+                sharding_version = identity.sharding_version
+            universe_id = identity.universe_id or universe_id
+
+    fields: dict[str, object] = {}
+    if spec_id is not None:
+        fields["spec_id"] = spec_id
+    if spec_version is not None:
+        fields["spec_version"] = spec_version
+    if dataset_revision is not None:
+        fields["dataset_revision"] = dataset_revision
+    if sharding_version is not None:
+        fields["sharding_version"] = sharding_version
+    if universe_id is not None:
+        fields["universe_id"] = universe_id
+    if sample_count is not None:
+        fields["sample_count"] = sample_count
+    return fields
+
+
+def _planner_world_size() -> int | None:
+    try:
+        world_size, _rank_id = rank()
+    except (TypeError, ValueError, RuntimeError):
+        return None
+    return world_size if isinstance(world_size, int) and world_size > 0 else None
+
+
+def _planner_distributed_world_size() -> int | None:
+    """Return the initialized DDP world size, excluding env-only sharding."""
+
+    try:
+        if not dist.is_available() or not dist.is_initialized():
+            return None
+        world_size = dist.get_world_size()
+    except (TypeError, ValueError, RuntimeError):
+        return None
+    return world_size if isinstance(world_size, int) and world_size > 1 else None
+
+
+def _planner_identity(
+    sampler: _BatchSampler,
+    iteration: int,
+    *,
+    sample_count: int | None = None,
+    include_live: bool = False,
+    sampler_identity: str | None = None,
+    sampler_identity_resolved: bool = False,
+) -> str:
+    """Serialize the rank-invariant inputs that define one loader plan.
+
+    This value is hashed by ``synchronized_plans`` and is intentionally kept
+    free of rank, process, object-address, and live-source state.  Cost
+    manifest identity is validated by the reader itself; this handshake only
+    prevents ranks from entering a different planner epoch/configuration.
+    """
+
+    validate_distributed_shard_override()
+    costs = sampler.costs
+    if costs is None:
+        cost_source = None
+    elif isinstance(costs, _CallableCosts):
+        cost_source = _qualified_identity(costs.cost_fn)
+    else:
+        cost_source = _qualified_identity(costs)
+    bucket = None if sampler.length_bucket is None else sampler.length_bucket.fields()
+    resolved_sampler_identity: str | None = None
+    if sampler._source_sampler is not None:
+        resolved_sampler_identity = (
+            _validate_sampler_identity(sampler_identity)
+            if sampler_identity_resolved and sampler_identity is not None
+            else (
+                None
+                if sampler_identity_resolved
+                else _resolve_sampler_identity(
+                    sampler._source_sampler,
+                    sampler.sampler_identity,
+                )
+            )
+        )
+        # A custom sampler's type does not describe its ownership or order.
+        # In a real DDP planner handshake, accepting the type alone can let
+        # ranks silently consume different index streams.
+        if (
+            resolved_sampler_identity is None
+            and _planner_distributed_world_size() is not None
+        ):
+            raise ValueError(
+                "distributed custom sampler requires a stable rank-invariant "
+                "sampler_identity (or planner_identity hook); sampler type "
+                "alone cannot verify ownership/order"
+            )
+    payload = {
+        "schema_version": 1,
+        "dataset_type": _qualified_identity(sampler.dataset),
+        "audit_name": sampler.audit_name,
+        "iteration": iteration,
+        "epoch": sampler.epoch,
+        "seed": sampler.seed,
+        "shuffle": sampler.shuffle,
+        "sampler_type": (
+            None
+            if sampler._source_sampler is None
+            else _qualified_identity(sampler._source_sampler)
+        ),
+        "cost_source": cost_source,
+        "cost_aggregation": sampler.cost_aggregation,
+        "max_batch_memory": sampler.max_batch_memory,
+        "planning_window": sampler.planning_window,
+        "distributed_plan_window": sampler.distributed_plan_window,
+        "distributed_plan_sync": sampler.distributed_plan_sync,
+        "locality_window": sampler.locality_window,
+        "max_batch_samples": sampler.max_batch_samples,
+        "length_bucket": bucket,
+        "max_padding_ratio": sampler.max_padding_ratio,
+        "ordered": sampler.ordered,
+        "drop_oversized": sampler.drop_oversized,
+        "drop_distributed_tail": sampler.drop_distributed_tail,
+    }
+    # Keep the historical identity payload stable when no custom sampler is
+    # involved.  The field is meaningful only for an injected sampler (where
+    # it protects the DDP handshake from rank-local stream divergence), so do
+    # not add a null field to every existing planner identity.
+    if sampler._source_sampler is not None and resolved_sampler_identity is not None:
+        payload["sampler_identity"] = resolved_sampler_identity
+    world_size = _planner_world_size()
+    # Keep the historical single-rank/no-cost shape stable, but commit the
+    # topology whenever it can participate in a real DDP handshake.
+    if include_live or (world_size is not None and world_size > 1):
+        payload["world_size"] = world_size
+
+    source = (
+        None
+        if costs is None
+        else costs.cost_fn
+        if isinstance(costs, _CallableCosts)
+        else costs
+    )
+    if source is not None:
+        group_values, scope_values, spec_values = _cost_identity_fields(
+            source,
+            include_live=include_live,
+            planner_world_size=world_size,
+        )
+        if group_values:
+            payload["cost_group_identity"] = (
+                group_values[0] if len(group_values) == 1 else group_values
+            )
+        elif include_live or (world_size is not None and world_size > 1):
+            payload["cost_group_identity"] = None
+        if scope_values:
+            payload["cost_scope"] = (
+                scope_values[0] if len(scope_values) == 1 else scope_values
+            )
+        if spec_values:
+            payload["cost_spec"] = (
+                spec_values[0] if len(spec_values) == 1 else spec_values
+            )
+
+    dataset_fields = _dataset_identity_fields(
+        sampler.dataset,
+        include_live=include_live,
+        sample_count=sample_count,
+    )
+    if dataset_fields and (
+        include_live or costs is not None or (world_size is not None and world_size > 1)
+    ):
+        payload["dataset_identity"] = dataset_fields
+    return json.dumps(
+        payload,
+        ensure_ascii=True,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+
+
 class _BatchSampler(Sampler[list[int]]):
     """Plan memory-bounded batches and balance their compute across ranks."""
 
@@ -649,12 +1242,11 @@ class _BatchSampler(Sampler[list[int]]):
         shuffle: bool,
         seed: int,
         epoch: int,
-        materialize_callable_costs: bool = False,
         planning_window: int = 256,
         distributed_plan_window: int = 32,
-        # Windowed synchronization bounds first-batch latency by default;
-        # callers can explicitly request the legacy full-epoch mode.
-        distributed_plan_sync: _DistributedPlanSync = "window",
+        # DDP planning collectives must finish before DataLoader prefetch can
+        # interleave them with model collectives on the default process group.
+        distributed_plan_sync: _DistributedPlanSync = "epoch",
         locality_window: int | None = None,
         max_batch_samples: int | None = None,
         length_bucket: LengthBucketOrder | None = None,
@@ -664,6 +1256,7 @@ class _BatchSampler(Sampler[list[int]]):
         drop_distributed_tail: bool = True,
         plan_observer: Callable[[Sequence[int], Sequence[int], int, int], None]
         | None = None,
+        sampler_identity: str | None = None,
         audit_name: str | None = None,
         audit_sink: AuditSink | None = None,
     ) -> None:
@@ -673,10 +1266,12 @@ class _BatchSampler(Sampler[list[int]]):
         self.cost_aggregation: CostAggregation = _cost_aggregation(cost_aggregation)
         self.costs = _costs(costs, dataset=dataset, sample_count=len(dataset))
         self.max_batch_memory = _positive_int("max_batch_memory", max_batch_memory)
-        if not isinstance(materialize_callable_costs, bool):
-            raise TypeError("materialize_callable_costs must be a bool.")
-        self.materialize_callable_costs = materialize_callable_costs
         self._source_sampler = sampler
+        if sampler_identity is not None:
+            sampler_identity = _validate_sampler_identity(sampler_identity)
+        if sampler is None and sampler_identity is not None:
+            raise ValueError("sampler_identity requires a custom sampler.")
+        self.sampler_identity = sampler_identity
         if not isinstance(shuffle, bool):
             raise TypeError("shuffle must be a bool.")
         self.shuffle = shuffle
@@ -705,6 +1300,17 @@ class _BatchSampler(Sampler[list[int]]):
             raise TypeError("length_bucket must be a LengthBucketOrder or None.")
         if length_bucket is not None and self.costs is None:
             raise ValueError("length_bucket requires explicit costs.")
+        if length_bucket is not None and isinstance(self.costs, _CallableCosts):
+            if not self.costs.reader_supported:
+                raise TypeError(
+                    "length_bucket does not execute foreground cost callbacks; "
+                    "pass precomputed costs or an explicit CostReader"
+                )
+            if not self.costs.cancelable_reader_supported:
+                raise TypeError(
+                    "length_bucket requires a cancel-aware CostReader so closing "
+                    "the bucket cannot block on an uninterruptible reader wait"
+                )
         self.length_bucket = length_bucket
         self.max_padding_ratio = _non_negative_float(
             "max_padding_ratio", max_padding_ratio
@@ -723,11 +1329,13 @@ class _BatchSampler(Sampler[list[int]]):
         self.plan_observer = plan_observer
         self.audit_name = audit_name
         self.audit_sink = audit_sink
-        self._cost_materialization_warning_emitted = False
         self._audit_iteration = 0
         self.sampler: Sampler[int] = (
             sampler if sampler is not None else _DatasetSampler(self)
         )
+        bind_epoch = getattr(self.sampler, "_bind_planner_epoch", None)
+        if callable(bind_epoch):
+            bind_epoch(self._set_epoch_from_sampler)
 
     def __iter__(self) -> Iterator[list[int]]:
         iteration = self._audit_iteration
@@ -736,6 +1344,40 @@ class _BatchSampler(Sampler[list[int]]):
             f"{self.audit_name or type(self.dataset).__qualname__}:epoch:{self.epoch}"
             f":iteration:{iteration}"
         )
+        # The DDP configuration handshake also carries one stable identity for
+        # this concrete loader epoch. Keep it limited to deterministic
+        # metadata: invoking dataset methods here could perform I/O or observe
+        # a rank-local live prefix before the setup sentinel has run. Identity
+        # construction is still fallible (custom dataset/cost declarations),
+        # so defer a failure through ``synchronized_plans`` instead of letting
+        # one rank exit before its peers enter the first collective.
+        initial_identity_error: BaseException | None = None
+        resolved_sampler_identity: str | None = None
+        try:
+            if self._source_sampler is not None:
+                resolved_sampler_identity = _resolve_sampler_identity(
+                    self._source_sampler,
+                    self.sampler_identity,
+                )
+            plan_identity = _planner_identity(
+                self,
+                iteration,
+                sampler_identity=resolved_sampler_identity,
+                sampler_identity_resolved=True,
+            )
+        except BaseException as error:
+            plan_identity = None
+            initial_identity_error = error
+
+        initial_plan_identity: str | Callable[[], str] | None = plan_identity
+        if initial_identity_error is not None:
+
+            def failed_initial_identity(
+                error: BaseException = initial_identity_error,
+            ) -> str:
+                raise error
+
+            initial_plan_identity = failed_initial_identity
         common = {
             "dataloader": self.audit_name,
             "planner": "cost_batching",
@@ -750,7 +1392,7 @@ class _BatchSampler(Sampler[list[int]]):
             "shuffle": self.shuffle,
             "ordered": self.ordered,
         }
-        audit_event(
+        _safe_audit_event(
             "planner_iterator_opened",
             sink=self.audit_sink,
             operation_id=planner_operation_id,
@@ -763,12 +1405,16 @@ class _BatchSampler(Sampler[list[int]]):
         planned_samples = 0
         plan_sequence = 0
         sample_count: int | None = None
+        # ``synchronized_plans`` fills this before its first DDP yield.  A
+        # local path fills it when exhausted, so the same iterator contract is
+        # available without a process group.
+        plan_count_box: list[int] = []
         synchronized: Iterator[_Plan] | None = None
         try:
             while True:
                 operation_id = f"{planner_operation_id}:batch:{plan_sequence}"
                 planner_started = time.perf_counter_ns()
-                audit_event(
+                _safe_audit_event(
                     "planner_batch_start",
                     sink=self.audit_sink,
                     operation_id=operation_id,
@@ -779,29 +1425,106 @@ class _BatchSampler(Sampler[list[int]]):
                 )
                 try:
                     if synchronized is None:
-                        with _use_audit_sink(self.audit_sink):
-                            previous_length = len(self.dataset)
-                            growth = self.dataset.refresh()
-                            sample_count = len(self.dataset)
-                        if growth is not None and (
-                            growth.previous_length != previous_length
-                            or growth.current_length != sample_count
-                        ):
-                            raise RuntimeError(
-                                "dataset refresh returned inconsistent growth lengths."
+                        plan_audit_fields: dict[str, object] = {
+                            "epoch": self.epoch,
+                            "iteration": iteration,
+                            "plan_identity": plan_identity,
+                            "sample_count": sample_count,
+                            "cost_aggregation": self.cost_aggregation,
+                            "planning_window": self.planning_window,
+                            "distributed_plan_window": self.distributed_plan_window,
+                            "distributed_plan_sync": self.distributed_plan_sync,
+                        }
+
+                        def prepare_planner() -> bool:
+                            nonlocal sample_count
+                            with _use_audit_sink(self.audit_sink):
+                                previous_length = len(self.dataset)
+                                growth = self.dataset.refresh()
+                                sample_count = len(self.dataset)
+                            if growth is not None and (
+                                growth.previous_length != previous_length
+                                or growth.current_length != sample_count
+                            ):
+                                raise RuntimeError(
+                                    "dataset refresh returned inconsistent growth "
+                                    "lengths."
+                                )
+                            self._advance_costs(sample_count)
+                            # Epoch/order declarations are read-side metadata.  A
+                            # CostProducer is started by the orchestrator and is
+                            # intentionally never created or nudged here.
+                            self._declare_cost_epoch()
+                            plan_audit_fields["sample_count"] = sample_count
+                            return True
+
+                        def setup_and_iter_plans() -> Iterator[_Plan]:
+                            nonlocal plan_identity
+                            # Refresh/reader declarations are rank-local and may
+                            # fail before dataset._shuffle enters its own DDP
+                            # planning-length collective.  Rendezvous here so a
+                            # failing rank cannot jump directly to the outer plan
+                            # count while a healthy peer enters that inner
+                            # all-reduce/broadcast.
+                            synchronized_flag(
+                                prepare_planner,
+                                context="cost planner setup",
+                                audit_name=self.audit_name,
+                                audit_sink=self.audit_sink,
+                                audit_operation_id=(f"{planner_operation_id}:setup"),
+                                audit_fields=plan_audit_fields,
                             )
-                        self._advance_costs(sample_count)
-                        # Epoch/order declarations are read-side metadata.  A
-                        # CostProducer is started by the orchestrator and is
-                        # intentionally never created or nudged here.
-                        self._declare_cost_epoch()
-                        plans = self._iter_plans()
+                            # The initial handshake intentionally avoids live
+                            # dataset/manifest reads. Once setup has refreshed
+                            # the dataset and synchronized reader declarations,
+                            # commit the concrete revision/group identity before
+                            # any dataset-owned shuffle or length collective.
+                            plan_identity = synchronized_plan_identity(
+                                lambda: _planner_identity(
+                                    self,
+                                    iteration,
+                                    sample_count=sample_count,
+                                    include_live=True,
+                                    sampler_identity=resolved_sampler_identity,
+                                    sampler_identity_resolved=True,
+                                ),
+                                context="cost planner identity",
+                            )
+                            plan_audit_fields["plan_identity"] = plan_identity
+                            yield from self._iter_plans()
+
+                        def observe_accepted_plan(plan: _Plan) -> None:
+                            observer = self.plan_observer
+                            if observer is None:
+                                return
+                            indexes = tuple(record.index for record in plan.records)
+                            observer(
+                                indexes,
+                                tuple(record.cost for record in plan.records),
+                                (
+                                    plan.cost
+                                    if self.cost_aggregation == "sum"
+                                    else _padded_plan_cost(plan)
+                                ),
+                                self.max_batch_memory,
+                            )
+
+                        # Setup is deliberately deferred into the generator
+                        # consumed by ``synchronized_plans`` so mode agreement
+                        # happens first. ``synchronized_flag`` then transports
+                        # a rank-local setup failure before dataset-owned
+                        # planning collectives; epoch count synchronization
+                        # follows only after planning completes.
+                        # A third-party ``refresh`` that diverges inside its own
+                        # collective is outside this post-operation sentinel.
+                        plans = setup_and_iter_plans()
                         synchronized = iter(
                             synchronized_plans(
                                 plans,
                                 drop_tail=self.drop_distributed_tail,
                                 mode=self.distributed_plan_sync,
                                 plan_window=self.distributed_plan_window,
+                                plan_identity=initial_plan_identity,
                                 balance_key=(
                                     _padded_plan_cost
                                     if self.cost_aggregation == "padded_max"
@@ -810,19 +1533,17 @@ class _BatchSampler(Sampler[list[int]]):
                                 audit_name=self.audit_name,
                                 audit_sink=self.audit_sink,
                                 audit_operation_id=planner_operation_id,
-                                audit_fields={
-                                    "epoch": self.epoch,
-                                    "iteration": iteration,
-                                    "sample_count": sample_count,
-                                    "cost_aggregation": self.cost_aggregation,
-                                    "planning_window": self.planning_window,
-                                    "distributed_plan_window": (
-                                        self.distributed_plan_window
-                                    ),
-                                    "distributed_plan_sync": (
-                                        self.distributed_plan_sync
-                                    ),
-                                },
+                                audit_fields=plan_audit_fields,
+                                # DDP preflights the optional user callback
+                                # before the first yield. The epoch path still
+                                # performs its final sentinel without an
+                                # observer so diagnostics cannot split ranks.
+                                before_yield=(
+                                    observe_accepted_plan
+                                    if self.plan_observer is not None
+                                    else None
+                                ),
+                                plan_count_out=plan_count_box,
                             )
                         )
                     try:
@@ -832,7 +1553,45 @@ class _BatchSampler(Sampler[list[int]]):
                         with _use_audit_sink(self.audit_sink):
                             plan = next(synchronized)
                     except StopIteration:
-                        audit_event(
+                        expected_count = (
+                            plan_count_box[0] if len(plan_count_box) == 1 else None
+                        )
+                        if (
+                            expected_count is not None
+                            and planned_batches != expected_count
+                        ):
+                            shortfall = PlanShortfall(
+                                expected_count,
+                                planned_batches,
+                                epoch=self.epoch,
+                                iteration=iteration,
+                                plan_identity=plan_identity,
+                            )
+                            _safe_audit_event(
+                                "planner_shortfall",
+                                sink=self.audit_sink,
+                                operation_id=operation_id,
+                                plan_sequence=plan_sequence,
+                                sample_count=sample_count,
+                                expected_plans=expected_count,
+                                actual_plans=planned_batches,
+                                expected_count=expected_count,
+                                actual_count=planned_batches,
+                                status="error",
+                                error_type=type(shortfall).__name__,
+                                error=str(shortfall),
+                                execution_scope="foreground",
+                                blocks_train_loop=True,
+                                **common,
+                            )
+                            close = getattr(synchronized, "close", None)
+                            if callable(close):
+                                try:
+                                    close()
+                                except BaseException:
+                                    pass
+                            raise shortfall
+                        _safe_audit_event(
                             "planner_batch_done",
                             sink=self.audit_sink,
                             operation_id=operation_id,
@@ -847,7 +1606,7 @@ class _BatchSampler(Sampler[list[int]]):
                             blocks_train_loop=True,
                             **common,
                         )
-                        audit_event(
+                        _safe_audit_event(
                             "planner_iterator_closed",
                             sink=self.audit_sink,
                             operation_id=planner_operation_id,
@@ -862,22 +1621,10 @@ class _BatchSampler(Sampler[list[int]]):
                         )
                         return
                     indexes = tuple(record.index for record in plan.records)
-                    self._report_consumed(indexes)
-                    if self.plan_observer is not None:
-                        self.plan_observer(
-                            indexes,
-                            tuple(record.cost for record in plan.records),
-                            (
-                                plan.cost
-                                if self.cost_aggregation == "sum"
-                                else _padded_plan_cost(plan)
-                            ),
-                            self.max_batch_memory,
-                        )
                     batch = list(indexes)
                     planned_batches += 1
                     planned_samples += len(batch)
-                    audit_event(
+                    _safe_audit_event(
                         "planner_batch_done",
                         sink=self.audit_sink,
                         operation_id=operation_id,
@@ -894,7 +1641,7 @@ class _BatchSampler(Sampler[list[int]]):
                         **common,
                     )
                 except BaseException as error:
-                    audit_event(
+                    _safe_audit_event(
                         "planner_batch_error",
                         sink=self.audit_sink,
                         operation_id=operation_id,
@@ -911,7 +1658,7 @@ class _BatchSampler(Sampler[list[int]]):
                         blocks_train_loop=True,
                         **common,
                     )
-                    audit_event(
+                    _safe_audit_event(
                         "planner_iterator_closed",
                         sink=self.audit_sink,
                         operation_id=planner_operation_id,
@@ -926,12 +1673,12 @@ class _BatchSampler(Sampler[list[int]]):
                         blocks_train_loop=False,
                         **common,
                     )
-                    audit_flush(sink=self.audit_sink)
+                    _safe_audit_flush(sink=self.audit_sink)
                     raise
                 plan_sequence += 1
                 yield batch
         except GeneratorExit:
-            audit_event(
+            _safe_audit_event(
                 "planner_iterator_closed",
                 sink=self.audit_sink,
                 operation_id=planner_operation_id,
@@ -944,7 +1691,7 @@ class _BatchSampler(Sampler[list[int]]):
                 blocks_train_loop=False,
                 **common,
             )
-            audit_flush(sink=self.audit_sink)
+            _safe_audit_flush(sink=self.audit_sink)
             raise
 
     def _advance_costs(self, sample_count: int) -> None:
@@ -970,29 +1717,8 @@ class _BatchSampler(Sampler[list[int]]):
             seed=self.seed,
         )
 
-    def _report_consumed(self, indexes: Sequence[int]) -> None:
-        """Report a rank-local high-water mark after a plan is accepted."""
-
-        if not indexes or not isinstance(self.costs, _CallableCosts):
-            return
-        # The reader's watermark is a rank-local index frontier.  Shuffle and
-        # bucket order may make it jump forward; the reader itself keeps the
-        # value monotonic and uses it for lag diagnostics only.
-        self.costs.report_consumed(max(operator.index(index) for index in indexes) + 1)
-
     def _iter_plans(self) -> Iterator[_Plan]:
         costs = self.costs
-        if self.materialize_callable_costs and isinstance(costs, _CallableCosts):
-            if not self._cost_materialization_warning_emitted:
-                warnings.warn(
-                    "materialize_callable_costs=True performs an O(N) metadata "
-                    "scan before the first batch and retains one cost per sample; "
-                    "use the default lazy mode for one-pass or very large datasets.",
-                    RuntimeWarning,
-                    stacklevel=3,
-                )
-                self._cost_materialization_warning_emitted = True
-            costs = costs.materialize()
         # A singleton-batch planner has no useful lookahead.  Keep its reader
         # request stream equally bounded; otherwise a large planning_window
         # would make the first step wait for unrelated costs.
@@ -1040,6 +1766,11 @@ class _BatchSampler(Sampler[list[int]]):
         set_epoch = getattr(self._source_sampler, "set_epoch", None)
         if callable(set_epoch):
             set_epoch(epoch)
+
+    def _set_epoch_from_sampler(self, epoch: int) -> None:
+        """Mirror a direct ``batch_sampler.sampler.set_epoch`` call."""
+
+        self.epoch = _non_negative_int("epoch", epoch)
 
     def _index_groups(self) -> Iterator[Iterable[int]]:
         if self._source_sampler is not None:
@@ -1160,6 +1891,7 @@ def _length_bucket_records(
     pending: deque[Future[tuple[_Record, ...]]] = deque()
     active: Future[tuple[_Record, ...]] | None = None
     pool_number = 0
+    cancel_event = Event()
 
     def submit_next() -> bool:
         nonlocal pool_number
@@ -1181,6 +1913,7 @@ def _length_bucket_records(
                 epoch=epoch,
                 pool_number=pool_number,
                 pool_id=f"epoch={epoch}/seed={seed}/pool={pool_number}",
+                cancel_event=cancel_event,
             )
         )
         pool_number += 1
@@ -1208,6 +1941,10 @@ def _length_bucket_records(
                 active = None
             submit_next()
     finally:
+        # Wake a pool currently blocked in a reader wait before asking the
+        # executor to join.  The shared CostProducer/CostReader remains owned
+        # by the orchestrator and is intentionally not closed here.
+        cancel_event.set()
         to_settle: list[Future[tuple[_Record, ...]]] = []
         if active is not None:
             to_settle.append(active)
@@ -1315,7 +2052,10 @@ def _sort_length_bucket(
     epoch: int,
     pool_number: int,
     pool_id: str,
+    cancel_event: Event | None = None,
 ) -> tuple[_Record, ...]:
+    if cancel_event is not None and not isinstance(cancel_event, Event):
+        raise TypeError("cancel_event must be a threading.Event or None.")
     if len(set(indexes)) != len(indexes):
         raise ValueError(
             "length bucket pool indexes must be unique: "
@@ -1327,10 +2067,15 @@ def _sort_length_bucket(
     join_started = time.monotonic()
     try:
         if isinstance(costs, _CallableCosts) and costs.reader_supported:
-            costs.wait_for(indexes)
+            costs.wait_for(indexes, cancel_event=cancel_event)
             records = [_record(costs, index) for index in indexes]
         else:
             records = list(_records(costs, indexes, planning_window=0))
+    except CostProducerCancelled:
+        # Producer/session cancellation is a lifecycle signal, not a bucket
+        # derivation failure. Preserve the typed exception so teardown can
+        # distinguish it from a join timeout or malformed pool.
+        raise
     except BaseException as error:
         scope_fields = _bucket_scope_fields(costs)
         bucket_error = CostBucketError(
@@ -1378,6 +2123,9 @@ def _sort_length_bucket(
             random.Random(f"{seed}:{epoch}:{pool_number}:{indexes[0]}").shuffle(records)
         records.sort(key=lambda record: record.cost, reverse=True)
         result = tuple(records)
+    except CostProducerCancelled:
+        # Do not turn producer cancellation into a misleading sort failure.
+        raise
     except BaseException as error:
         scope_fields = _bucket_scope_fields(costs)
         bucket_error = CostBucketError(
@@ -1429,7 +2177,6 @@ class _DataLoader(AuditedDataLoader):
         *,
         costs: None | Iterable[int] | _CostFn | _CostSource,
         max_batch_memory: int,
-        materialize_callable_costs: bool = False,
         cost_aggregation: CostAggregation = "sum",
         shuffle: bool = False,
         sampler: Sampler[int] | None = None,
@@ -1437,8 +2184,8 @@ class _DataLoader(AuditedDataLoader):
         epoch: int = 0,
         planning_window: int = 256,
         distributed_plan_window: int = 32,
-        # Match _BatchSampler's bounded default for direct internal callers.
-        distributed_plan_sync: _DistributedPlanSync = "window",
+        # Match _BatchSampler's pre-yield DDP synchronization default.
+        distributed_plan_sync: _DistributedPlanSync = "epoch",
         locality_window: int | None = None,
         max_batch_samples: int | None = None,
         length_bucket: LengthBucketOrder | None = None,
@@ -1448,12 +2195,17 @@ class _DataLoader(AuditedDataLoader):
         drop_distributed_tail: bool = True,
         plan_observer: Callable[[Sequence[int], Sequence[int], int, int], None]
         | None = None,
+        sampler_identity: str | None = None,
         audit_name: str | None = None,
         audit_sink: AuditSink | None = None,
         batch_report: BatchReporter | None = None,
         wait_recorder: Callable[[object, float], None] | None = None,
         **loader_kwargs: Any,
     ) -> None:
+        validate_dataloader_cost_producer_fork(
+            num_workers=loader_kwargs.get("num_workers", 0),
+            multiprocessing_context=loader_kwargs.get("multiprocessing_context"),
+        )
         conflicts = {"batch_sampler", "batch_size", "drop_last"} & loader_kwargs.keys()
         if conflicts:
             names = ", ".join(sorted(conflicts))
@@ -1465,7 +2217,6 @@ class _DataLoader(AuditedDataLoader):
             dataset,
             costs=costs,
             max_batch_memory=max_batch_memory,
-            materialize_callable_costs=materialize_callable_costs,
             cost_aggregation=cost_aggregation,
             sampler=sampler,
             shuffle=shuffle,
@@ -1482,6 +2233,7 @@ class _DataLoader(AuditedDataLoader):
             drop_oversized=drop_oversized,
             drop_distributed_tail=drop_distributed_tail,
             plan_observer=plan_observer,
+            sampler_identity=sampler_identity,
             audit_name=effective_audit_name,
             audit_sink=audit_sink,
         )
@@ -1929,7 +2681,24 @@ def _costs(
             "sample-domain CostSpec is producer-only; pass a CostReader or "
             "row-domain CostSpec to the DataLoader"
         )
-    if callable(costs) or _is_indexed_cost_source(costs):
+    if _is_reader_cost_source(costs):
+        return _CallableCosts(
+            dataset,
+            cast(_CostFn | _CostSource, costs),
+        )
+    if _is_indexed_cost_source(costs):
+        raise TypeError(
+            "cost_for-only sources are producer-capable and cannot run in the "
+            "DataLoader planner; pass a read-only CostReader exposing get(index)"
+        )
+    if callable(costs):
+        warnings.warn(
+            "callable costs execute synchronously in the DataLoader planner; "
+            "use an explicit rank-local CostProducer and CostReader for "
+            "continuous asynchronous whole-shard production",
+            RuntimeWarning,
+            stacklevel=3,
+        )
         return _CallableCosts(
             dataset,
             cast(_CostFn | _CostSource, costs),

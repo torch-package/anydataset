@@ -5,7 +5,11 @@ from collections.abc import Iterator, Sequence
 from itertools import islice
 from typing import TYPE_CHECKING
 
-from ._shuffle import contiguous_rank_range
+from ._shuffle import (
+    contiguous_rank_index_groups,
+    contiguous_rank_range,
+    shuffle_index_groups,
+)
 
 if TYPE_CHECKING:
     from .abc import MapStyleABC
@@ -42,47 +46,65 @@ def selected_index_groups(
         else {index: position for position, index in enumerate(indices)}
     )
     index_count = len(indices) if indices_sorted else 0
-    selected_position = 0
     owned = None
     if not shuffle:
         owned = contiguous_rank_range(len(indices), num_replicas, rank)
         if owned.stop <= owned.start:
             return
     groups = dataset._shuffle(
-        shuffle=shuffle,
+        # Stable rank ownership is assigned before epoch ordering.  Asking
+        # the base for its unshuffled source groups gives this view one fixed
+        # local shard; the selected shard is shuffled independently below.
+        shuffle=False if shuffle else shuffle,
         seed=seed,
         epoch=epoch,
         num_replicas=1,
         rank=0,
     )
-    for group in groups:
-        source = iter(group)
-        while chunk := tuple(islice(source, _MAX_SELECTED_GROUP_SAMPLES)):
-            if indices_sorted:
-                selected = []
-                for index in chunk:
-                    position = bisect_left(indices, index, hi=index_count)
-                    if position < index_count and indices[position] == index:
-                        selected.append(position)
-            else:
-                # ``positions`` is populated above whenever the compatibility
-                # (arbitrary-order) path is selected.
-                assert positions is not None
-                selected = [positions[index] for index in chunk if index in positions]
-            if not selected:
-                continue
-            if shuffle:
-                offset = (rank - selected_position) % num_replicas
-                selected_position += len(selected)
-                if offset < len(selected):
-                    yield selected[offset::num_replicas]
-            else:
-                assert owned is not None
-                start = max(owned.start - selected_position, 0)
-                stop = min(owned.stop - selected_position, len(selected))
-                selected_position += len(selected)
-                if start < stop:
-                    yield selected[start:stop]
+
+    def selected_groups() -> Iterator[Sequence[int]]:
+        for group in groups:
+            source = iter(group)
+            while chunk := tuple(islice(source, _MAX_SELECTED_GROUP_SAMPLES)):
+                if indices_sorted:
+                    selected = []
+                    for index in chunk:
+                        position = bisect_left(indices, index, hi=index_count)
+                        if position < index_count and indices[position] == index:
+                            selected.append(position)
+                else:
+                    # ``positions`` is populated above whenever the
+                    # compatibility (arbitrary-order) path is selected.
+                    assert positions is not None
+                    selected = [
+                        positions[index] for index in chunk if index in positions
+                    ]
+                if selected:
+                    yield selected
+
+    # The source groups may be ordered by physical source index rather than
+    # by the view's logical position (OrderedIndexView is the important case).
+    # Assign rank ownership from the mapped positions themselves so a view's
+    # rank-local shard remains the same as its canonical logical order.
+    local = contiguous_rank_index_groups(
+        selected_groups(),
+        sample_count=len(indices),
+        num_replicas=num_replicas,
+        rank=rank,
+    )
+    if shuffle:
+        yield from shuffle_index_groups(
+            local,
+            shuffle=True,
+            seed=seed,
+            epoch=epoch,
+            num_replicas=1,
+            rank=0,
+        )
+        return
+
+    assert owned is not None
+    yield from local
 
 
 __all__: list[str] = []

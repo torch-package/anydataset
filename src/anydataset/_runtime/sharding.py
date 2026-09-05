@@ -176,18 +176,19 @@ def runtime_shard() -> Shard:
 
 
 def runtime_rank() -> tuple[int, int]:
-    shard_count = _optional_env_int(SHARD_COUNT_ENV)
-    shard_index = _optional_env_int(SHARD_INDEX_ENV)
-    if shard_count is not None or shard_index is not None:
-        if shard_count is None or shard_index is None:
-            raise ValueError(
-                f"{SHARD_COUNT_ENV} and {SHARD_INDEX_ENV} must be set together."
-            )
-        validate_shard(shard_count, shard_index)
-        return shard_count, shard_index
-
     if dist.is_available() and dist.is_initialized():
-        return dist.get_world_size(), dist.get_rank()
+        world_size = dist.get_world_size()
+        rank = dist.get_rank()
+        if world_size > 1:
+            # Never let a rank-local environment error change ownership before
+            # peers reach the planner configuration sentinel.
+            return world_size, rank
+        override = _runtime_shard_override()
+        return (world_size, rank) if override is None else override
+
+    override = _runtime_shard_override()
+    if override is not None:
+        return override
 
     world_size = _optional_env_int("WORLD_SIZE")
     rank = _optional_env_int("RANK")
@@ -196,6 +197,42 @@ def runtime_rank() -> tuple[int, int]:
     if world_size is None or rank is None:
         raise ValueError("RANK and WORLD_SIZE must be set together.")
     return world_size, rank
+
+
+def validate_distributed_shard_override() -> None:
+    """Validate private shard env inside a planner's synchronized handshake."""
+
+    if not dist.is_available() or not dist.is_initialized():
+        return
+    world_size = dist.get_world_size()
+    if world_size <= 1:
+        return
+    override = _runtime_shard_override()
+    if override is None:
+        return
+    rank = dist.get_rank()
+    if override != (world_size, rank):
+        shard_count, shard_index = override
+        raise RuntimeError(
+            "dataset shard override conflicts with the initialized DDP process "
+            "group: "
+            f"{SHARD_COUNT_ENV}={shard_count}, "
+            f"{SHARD_INDEX_ENV}={shard_index}, "
+            f"world_size={world_size}, rank={rank}."
+        )
+
+
+def _runtime_shard_override() -> tuple[int, int] | None:
+    shard_count = _optional_env_int(SHARD_COUNT_ENV)
+    shard_index = _optional_env_int(SHARD_INDEX_ENV)
+    if shard_count is None and shard_index is None:
+        return None
+    if shard_count is None or shard_index is None:
+        raise ValueError(
+            f"{SHARD_COUNT_ENV} and {SHARD_INDEX_ENV} must be set together."
+        )
+    validate_shard(shard_count, shard_index)
+    return shard_count, shard_index
 
 
 def _optional_env_int(name: str) -> int | None:

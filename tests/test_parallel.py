@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import json
+import multiprocessing
 import os
 import pickle
-import multiprocessing
 import unittest
+from array import array
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
+from typing import Any, cast
 from unittest import mock
 
 from torch.utils.data import IterableDataset
@@ -32,8 +35,11 @@ from anydataset._runtime.parallel import (
     validate_process_parent,
     worker_configs,
 )
-from anydataset._runtime.sharding import runtime_rank
-from anydataset._runtime.resume import missing_indexes
+from anydataset._runtime.sharding import (
+    runtime_rank,
+    validate_distributed_shard_override,
+)
+from anydataset._runtime.resume import CompactIndexes, missing_indexes
 from anydataset.dataset import CostBatching, IterableAnyDataset
 from anydataset import Source, Spec
 from anydataset.dataset._shuffle import planned_shuffle_length
@@ -64,6 +70,23 @@ class ParallelRuntimeTest(unittest.TestCase):
         ):
             context = multiprocessing_context("fork")
         self.assertEqual(context.get_start_method(), "fork")
+
+    def test_multiprocessing_context_rejects_fork_with_cost_producer(self):
+        with (
+            mock.patch(
+                "anydataset.dataset.audit.active_cost_producer_thread",
+                return_value=True,
+            ),
+            mock.patch(
+                "anydataset._runtime.parallel.threading.active_count",
+                return_value=1,
+            ),
+        ):
+            with self.assertRaisesRegex(
+                RuntimeError,
+                "forked worker processes.*active CostProducer.*spawn",
+            ):
+                multiprocessing_context("fork")
 
     def test_iter_shard_accepts_dense_global_indexes(self):
         rows = ((1, "one"), (3, "three"))
@@ -167,6 +190,116 @@ class ParallelRuntimeTest(unittest.TestCase):
         self.assertEqual(list(sampler), [5, 12])
         self.assertEqual(len(sampler), 2)
 
+    def test_selected_index_sampler_identity_covers_large_sequence_contents(self):
+        first = SelectedIndexSampler(
+            tuple(range(5_000)),
+            num_shards=2,
+            shard_id=0,
+        )
+        second = SelectedIndexSampler(
+            (*range(4_999), 6_000),
+            num_shards=2,
+            shard_id=1,
+        )
+
+        self.assertNotEqual(first.planner_identity(), second.planner_identity())
+
+    def test_selected_index_sampler_identity_is_rank_invariant(self):
+        first_rank = SelectedIndexSampler((1, 3, 8), num_shards=2, shard_id=0)
+        second_rank = SelectedIndexSampler((1, 3, 8), num_shards=2, shard_id=1)
+        other_topology = SelectedIndexSampler((1, 3, 8), num_shards=3, shard_id=0)
+
+        self.assertEqual(first_rank.planner_identity(), second_rank.planner_identity())
+        self.assertNotEqual(
+            first_rank.planner_identity(), other_topology.planner_identity()
+        )
+
+    def test_selected_index_sampler_snapshots_mutable_indexes(self):
+        indexes = [1, 3, 8]
+        sampler = SelectedIndexSampler(indexes, num_shards=1, shard_id=0)
+        identity = sampler.planner_identity()
+
+        indexes[1] = 4
+
+        self.assertEqual(list(sampler), [1, 3, 8])
+        self.assertEqual(sampler.planner_identity(), identity)
+
+    def test_compact_indexes_snapshot_constructor_array(self):
+        indexes = array("q", (1, 3, 8))
+        compact = CompactIndexes(10, indexes)
+        sampler = SelectedIndexSampler(compact, num_shards=1, shard_id=0)
+        identity = sampler.planner_identity()
+
+        indexes[1] = 4
+
+        self.assertEqual(list(sampler), [1, 3, 8])
+        self.assertEqual(sampler.planner_identity(), identity)
+
+    def test_selected_index_sampler_identity_covers_compact_contents(self):
+        first = CompactIndexes(10, array("q", (1, 3, 8)))
+        second = CompactIndexes(10, array("q", (1, 4, 8)))
+
+        self.assertNotEqual(
+            SelectedIndexSampler(first, 1, 0).planner_identity(),
+            SelectedIndexSampler(second, 1, 0).planner_identity(),
+        )
+
+    def test_selected_index_sampler_identity_covers_complement_contents(self):
+        first = missing_indexes(frozenset({1, 3}), 10)
+        second = missing_indexes(frozenset({1, 4}), 10)
+
+        self.assertNotEqual(
+            SelectedIndexSampler(first, 1, 0).planner_identity(),
+            SelectedIndexSampler(second, 1, 0).planner_identity(),
+        )
+
+    def test_selected_index_sampler_identity_covers_selected_view_contents(self):
+        first = _cap_selected_indexes((0, 2, 4, 8), 6, changed=True)
+        second = _cap_selected_indexes((0, 3, 4, 8), 6, changed=True)
+
+        self.assertNotEqual(
+            SelectedIndexSampler(first, 1, 0).planner_identity(),
+            SelectedIndexSampler(second, 1, 0).planner_identity(),
+        )
+
+    def test_selected_index_sampler_hashes_during_validation_scan(self):
+        class CountingIndexes:
+            def __init__(self, count: int) -> None:
+                self.size = count
+                self.reads = 0
+
+            def __len__(self) -> int:
+                return self.size
+
+            def __getitem__(self, index: int) -> int:
+                if index < 0:
+                    index += self.size
+                if index < 0 or index >= self.size:
+                    raise IndexError(index)
+                self.reads += 1
+                return index
+
+        indexes = CountingIndexes(5_000)
+        sampler = SelectedIndexSampler(
+            cast(Sequence[int], indexes),
+            num_shards=1,
+            shard_id=0,
+        )
+
+        self.assertEqual(indexes.reads, 5_000)
+        sampler.planner_identity()
+        self.assertEqual(indexes.reads, 5_000)
+
+        view_indexes = CountingIndexes(5_000)
+        view = _cap_selected_indexes(
+            cast(Sequence[int], view_indexes),
+            2_500,
+            changed=True,
+        )
+        reads_after_cap = view_indexes.reads
+        SelectedIndexSampler(view, num_shards=1, shard_id=0).planner_identity()
+        self.assertEqual(view_indexes.reads, reads_after_cap)
+
     def test_selected_index_sampler_accepts_compact_range(self):
         sampler = SelectedIndexSampler(
             range(20_000_000),
@@ -240,6 +373,38 @@ class ParallelRuntimeTest(unittest.TestCase):
         self.assertEqual(list(sampler), [3, 2])
         self.assertEqual(dataset.shuffle_calls, [(True, 7, 0, 1, 0)])
 
+    def test_source_index_sampler_identity_is_rank_invariant(self):
+        dataset = _SourceShuffledDataset(6)
+        first_rank = SourceIndexSampler(
+            dataset,
+            range(6),
+            sample_count=6,
+            num_shards=2,
+            shard_id=0,
+            seed=7,
+        )
+        second_rank = SourceIndexSampler(
+            dataset,
+            range(6),
+            sample_count=6,
+            num_shards=2,
+            shard_id=1,
+            seed=7,
+        )
+        other_topology = SourceIndexSampler(
+            dataset,
+            range(6),
+            sample_count=6,
+            num_shards=3,
+            shard_id=0,
+            seed=7,
+        )
+
+        self.assertEqual(first_rank.planner_identity(), second_rank.planner_identity())
+        self.assertNotEqual(
+            first_rank.planner_identity(), other_topology.planner_identity()
+        )
+
     def test_source_index_sampler_bounds_large_custom_group_intersection(self):
         count = 1_000_000
         reads = 0
@@ -252,7 +417,9 @@ class ParallelRuntimeTest(unittest.TestCase):
                 nonlocal reads
                 if isinstance(index, slice):
                     start, stop, step = index.indices(len(self))
-                    return tuple(self[position] for position in range(start, stop, step))
+                    return tuple(
+                        self[position] for position in range(start, stop, step)
+                    )
                 if index < 0:
                     index += len(self)
                 if index < 0 or index >= len(self):
@@ -329,6 +496,35 @@ class ParallelRuntimeTest(unittest.TestCase):
         rows = [[index for index, _value in batch] for batch in loader]
 
         self.assertEqual(rows, [[5, 1, 3], [0, 4, 2]])
+
+    def test_cost_loader_sampler_epoch_updates_planner_epoch(self):
+        dataset = _CostSourceShuffledDataset(6)
+        loader = cost_aware_sample_index_loader(
+            _DatasetFactory(6),
+            costs=None,
+            max_batch_memory=10,
+            max_batch_samples=10,
+            dataset=dataset,
+            sample_count=6,
+            shuffle=True,
+            seed=7,
+            num_workers=0,
+        )
+
+        batch_sampler = cast(Any, loader.batch_sampler)
+        sampler = batch_sampler.sampler
+        assert isinstance(sampler, SourceIndexSampler)
+        before = json.loads(sampler.planner_identity())
+        sampler.set_epoch(5)
+        after = json.loads(sampler.planner_identity())
+
+        assert batch_sampler.epoch == 5
+        assert batch_sampler.sampler_identity is None
+        assert before["epoch"] == 0
+        assert after["epoch"] == 5
+        rows = [[index for index, _value in batch] for batch in loader]
+        assert rows == [[5, 1, 3], [0, 4, 2]]
+        assert dataset.shuffle_calls[-1][2] == 5
 
     def test_source_index_sampler_caps_prefix_during_source_planning(self):
         dataset = _PrefixPlanningDataset(6)
@@ -587,6 +783,75 @@ class ParallelRuntimeTest(unittest.TestCase):
 
         self.assertEqual(sorted(index for index, _value in rows), [0, 1, 2, 3])
 
+    def test_cost_loader_declares_rank_invariant_selected_sampler_identity(self):
+        with (
+            mock.patch(
+                "anydataset._runtime.parallel.runtime_shard",
+                return_value=mock.Mock(rank_count=2, rank_index=1),
+            ),
+            mock.patch("anydataset._runtime.parallel._DataLoader") as dataloader,
+        ):
+            cost_aware_sample_index_loader(
+                _DatasetFactory(6),
+                costs=None,
+                max_batch_memory=2,
+                max_batch_samples=2,
+                dataset=_CostSourceShuffledDataset(6),
+                sample_count=6,
+                sample_indexes=(0, 2, 5),
+                num_workers=0,
+            )
+
+        sampler = dataloader.call_args.kwargs["sampler"]
+        assert isinstance(sampler, SelectedIndexSampler)
+        fields = json.loads(sampler.planner_identity())
+        self.assertEqual(
+            fields,
+            {
+                "indexes": {
+                    "kind": "sequence_digest",
+                    "length": 3,
+                    "sha256": (
+                        "ceda0a499ef7038fdc2097fbe73ebe297fd260abe8cdcc9c7"
+                        "8ded28f52125720"
+                    ),
+                },
+                "num_shards": 2,
+                "sampler": "SelectedIndexSampler",
+                "schema_version": 1,
+            },
+        )
+        self.assertNotIn("shard_id", fields)
+        self.assertNotIn("sampler_identity", dataloader.call_args.kwargs)
+
+    def test_cost_loader_declares_source_shuffle_sampler_identity(self):
+        with mock.patch("anydataset._runtime.parallel._DataLoader") as dataloader:
+            cost_aware_sample_index_loader(
+                _DatasetFactory(6),
+                costs=None,
+                max_batch_memory=2,
+                max_batch_samples=2,
+                dataset=_CostSourceShuffledDataset(6),
+                sample_count=6,
+                shuffle=True,
+                seed=7,
+                num_workers=0,
+            )
+
+        sampler = dataloader.call_args.kwargs["sampler"]
+        assert isinstance(sampler, SourceIndexSampler)
+        fields = json.loads(sampler.planner_identity())
+        self.assertEqual(fields["sampler"], "SourceIndexSampler")
+        self.assertEqual(fields["sample_count"], 6)
+        self.assertEqual(fields["seed"], 7)
+        self.assertEqual(fields["epoch"], 0)
+        self.assertEqual(
+            fields["indexes"],
+            {"kind": "range", "start": 0, "stop": 6, "step": 1},
+        )
+        self.assertNotIn("shard_id", fields)
+        self.assertNotIn("sampler_identity", dataloader.call_args.kwargs)
+
     def test_cost_loader_defers_explicit_count_source_open(self):
         factory = mock.Mock(return_value=_CostSourceShuffledDataset(3))
 
@@ -701,6 +966,70 @@ class ParallelRuntimeTest(unittest.TestCase):
 
             self.assertNotIn("ANYDATASET_SHARD_COUNT", os.environ)
             self.assertNotIn("ANYDATASET_SHARD_INDEX", os.environ)
+
+    def test_runtime_rank_accepts_matching_ddp_shard_override(self):
+        with (
+            mock.patch.dict(
+                os.environ,
+                {"ANYDATASET_SHARD_COUNT": "4", "ANYDATASET_SHARD_INDEX": "2"},
+                clear=True,
+            ),
+            mock.patch(
+                "anydataset._runtime.sharding.dist.is_available", return_value=True
+            ),
+            mock.patch(
+                "anydataset._runtime.sharding.dist.is_initialized", return_value=True
+            ),
+            mock.patch(
+                "anydataset._runtime.sharding.dist.get_world_size", return_value=4
+            ),
+            mock.patch("anydataset._runtime.sharding.dist.get_rank", return_value=2),
+        ):
+            self.assertEqual(runtime_rank(), (4, 2))
+
+    def test_runtime_rank_uses_ddp_topology_before_synchronized_validation(self):
+        with (
+            mock.patch.dict(
+                os.environ,
+                {"ANYDATASET_SHARD_COUNT": "4", "ANYDATASET_SHARD_INDEX": "1"},
+                clear=True,
+            ),
+            mock.patch(
+                "anydataset._runtime.sharding.dist.is_available", return_value=True
+            ),
+            mock.patch(
+                "anydataset._runtime.sharding.dist.is_initialized", return_value=True
+            ),
+            mock.patch(
+                "anydataset._runtime.sharding.dist.get_world_size", return_value=4
+            ),
+            mock.patch("anydataset._runtime.sharding.dist.get_rank", return_value=2),
+        ):
+            self.assertEqual(runtime_rank(), (4, 2))
+            with self.assertRaisesRegex(
+                RuntimeError, "conflicts with the initialized DDP"
+            ):
+                validate_distributed_shard_override()
+
+    def test_runtime_rank_keeps_private_shard_for_isolated_process_group(self):
+        with (
+            mock.patch.dict(
+                os.environ,
+                {"ANYDATASET_SHARD_COUNT": "4", "ANYDATASET_SHARD_INDEX": "2"},
+                clear=True,
+            ),
+            mock.patch(
+                "anydataset._runtime.sharding.dist.is_available", return_value=True
+            ),
+            mock.patch(
+                "anydataset._runtime.sharding.dist.is_initialized", return_value=True
+            ),
+            mock.patch(
+                "anydataset._runtime.sharding.dist.get_world_size", return_value=1
+            ),
+            mock.patch("anydataset._runtime.sharding.dist.get_rank", return_value=0),
+        ):
+            self.assertEqual(runtime_rank(), (4, 2))
 
     def test_cuda_worker_visibility_maps_numeric_and_uuid_tokens(self):
         visibility = "6, GPU-aaaaaaaa, MIG-bbbbbbbb"

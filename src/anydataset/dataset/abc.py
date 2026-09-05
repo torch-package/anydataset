@@ -34,7 +34,7 @@ from ._shuffle import (
     contiguous_rank_range,
     index_groups,
     planned_shuffle_length,
-    shuffle_index_groups,
+    rank_local_shuffle_groups,
 )
 from .audit import audit_enabled, audit_event
 from .loading import LoadingPlan
@@ -427,8 +427,10 @@ class MapStyleABC(_DatasetOperations, Dataset, ABC):
         if not shuffle:
             yield contiguous_rank_range(sample_count, num_replicas, rank)
             return
-        yield from shuffle_index_groups(
+        yield from rank_local_shuffle_groups(
             index_groups(sample_count, _DEFAULT_SHUFFLE_GROUP_SAMPLES),
+            sample_count=sample_count,
+            shuffle=True,
             seed=seed,
             epoch=epoch,
             num_replicas=num_replicas,
@@ -556,8 +558,10 @@ class LiveMapStyleABC(AppendOnlyMapStyleABC, ABC):
         if not shuffle:
             yield contiguous_rank_range(sample_count, num_replicas, rank)
             return
-        yield from shuffle_index_groups(
+        yield from rank_local_shuffle_groups(
             index_groups(sample_count, _DEFAULT_SHUFFLE_GROUP_SAMPLES),
+            sample_count=sample_count,
+            shuffle=True,
             seed=seed,
             epoch=epoch,
             num_replicas=num_replicas,
@@ -963,22 +967,20 @@ class AnyDataset(_Base, MapStyleABC):
             )
             return
         if isinstance(dataset, _IndexGrouped):
-            sample_count: int | None = None
-            if not shuffle:
-                prefix = active_shuffle_prefix()
-                sample_count = (
-                    self._planning_length()
-                    if prefix is None
-                    else planned_shuffle_length(len(self))
-                )
-            yield from shuffle_index_groups(
+            prefix = active_shuffle_prefix()
+            sample_count = (
+                self._planning_length()
+                if prefix is None
+                else planned_shuffle_length(len(self))
+            )
+            yield from rank_local_shuffle_groups(
                 dataset.iter_index_groups(),
                 shuffle=shuffle,
+                sample_count=sample_count,
                 seed=seed,
                 epoch=epoch,
                 num_replicas=num_replicas,
                 rank=rank,
-                sample_count=sample_count,
             )
             return
         yield from super()._shuffle(

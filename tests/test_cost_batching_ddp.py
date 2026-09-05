@@ -9,7 +9,43 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
-from anydataset.dataset._ddp import synchronized_plans
+from anydataset.dataset import MapStyleABC
+from anydataset.dataset._ddp import synchronized_plan_identity, synchronized_plans
+from anydataset.dataset.batching import _BatchSampler
+
+
+class _RefreshCollectiveDataset(MapStyleABC):
+    """Dataset whose planning path would enter a collective after refresh."""
+
+    def __init__(self, rank: int) -> None:
+        self.rank = rank
+        self.planning_entered = False
+
+    def __len__(self) -> int:
+        return 1
+
+    def __getitem__(self, index: int) -> int:
+        return index
+
+    def refresh(self):
+        if self.rank == 0:
+            raise TimeoutError("rank 0 refresh failed")
+        return None
+
+    def _shuffle(
+        self,
+        *,
+        shuffle: bool,
+        seed: int,
+        epoch: int,
+        num_replicas: int,
+        rank: int,
+    ):
+        del shuffle, seed, epoch, num_replicas, rank
+        self.planning_entered = True
+        value = torch.tensor(1, dtype=torch.int64)
+        dist.all_reduce(value)
+        yield (0,)
 
 
 def _interleaved_collective_worker(
@@ -42,6 +78,698 @@ def _interleaved_collective_worker(
         assert value.item() == 3
     finally:
         dist.destroy_process_group()
+
+
+def _preflight_failure_worker(
+    rank: int,
+    world_size: int,
+    init_method: str,
+    result_queue: Any,
+) -> None:
+    """Exercise accepted-plan preflight without a post-yield collective."""
+
+    dist.init_process_group(
+        "gloo",
+        rank=rank,
+        world_size=world_size,
+        init_method=init_method,
+        timeout=timedelta(seconds=15),
+    )
+    try:
+        observed: list[int] = []
+
+        def observe(plan: int) -> None:
+            observed.append(plan)
+            if rank == 0 and plan == 1:
+                raise ValueError("observer failed on rank 0")
+
+        try:
+            yielded = list(
+                synchronized_plans(
+                    range(2),
+                    drop_tail=True,
+                    mode="epoch",
+                    before_yield=observe,
+                )
+            )
+        except BaseException as error:
+            result_queue.put((rank, type(error).__name__, str(error), tuple(observed)))
+        else:
+            result_queue.put((rank, "ok", tuple(yielded), tuple(observed)))
+    finally:
+        dist.destroy_process_group()
+
+
+def _mode_mismatch_worker(
+    rank: int,
+    world_size: int,
+    init_method: str,
+    result_queue: Any,
+) -> None:
+    dist.init_process_group(
+        "gloo",
+        rank=rank,
+        world_size=world_size,
+        init_method=init_method,
+        timeout=timedelta(seconds=15),
+    )
+    consumed: list[int] = []
+    try:
+
+        def plans():
+            consumed.append(rank)
+            yield rank
+
+        try:
+            next(
+                synchronized_plans(
+                    plans(),
+                    drop_tail=True,
+                    mode="epoch" if rank == 0 else "window",
+                )
+            )
+        except BaseException as error:
+            result_queue.put((rank, type(error).__name__, str(error), tuple(consumed)))
+        else:
+            result_queue.put((rank, "ok", tuple(consumed)))
+    finally:
+        dist.destroy_process_group()
+
+
+def _plan_identity_mismatch_worker(
+    rank: int,
+    world_size: int,
+    init_method: str,
+    result_queue: Any,
+) -> None:
+    dist.init_process_group(
+        "gloo",
+        rank=rank,
+        world_size=world_size,
+        init_method=init_method,
+        timeout=timedelta(seconds=15),
+    )
+    consumed: list[int] = []
+    try:
+
+        def plans():
+            consumed.append(rank)
+            yield rank
+
+        try:
+            next(
+                synchronized_plans(
+                    plans(),
+                    drop_tail=True,
+                    mode="epoch",
+                    plan_identity=f"train-loader:epoch:{rank}",
+                )
+            )
+        except BaseException as error:
+            result_queue.put((rank, type(error).__name__, str(error), tuple(consumed)))
+        else:
+            result_queue.put((rank, "ok", tuple(consumed)))
+    finally:
+        dist.destroy_process_group()
+
+
+def _fixed_sequence_worker(
+    rank: int,
+    world_size: int,
+    init_method: str,
+    scenario: str,
+    result_queue: Any,
+) -> None:
+    dist.init_process_group(
+        "gloo",
+        rank=rank,
+        world_size=world_size,
+        init_method=init_method,
+        timeout=timedelta(seconds=15),
+    )
+    entered: list[int] = []
+    try:
+
+        def plans():
+            entered.append(rank)
+            if scenario == "rank_failure" and rank == 0:
+                raise TimeoutError("rank 0 reader wait failed")
+            if scenario == "all_empty" or (scenario == "one_empty" and rank == 0):
+                return
+            yield rank
+
+        try:
+            yielded = tuple(
+                synchronized_plans(
+                    plans(),
+                    drop_tail=True,
+                    mode="epoch",
+                    plan_identity=f"fixed-sequence:{scenario}",
+                )
+            )
+        except BaseException as error:
+            result_queue.put((rank, type(error).__name__, str(error), tuple(entered)))
+        else:
+            result_queue.put((rank, "ok", yielded, tuple(entered)))
+    finally:
+        dist.destroy_process_group()
+
+
+def _window_validation_mismatch_worker(
+    rank: int,
+    world_size: int,
+    init_method: str,
+    result_queue: Any,
+) -> None:
+    dist.init_process_group(
+        "gloo",
+        rank=rank,
+        world_size=world_size,
+        init_method=init_method,
+        timeout=timedelta(seconds=15),
+    )
+    consumed: list[int] = []
+    try:
+
+        def plans():
+            consumed.append(rank)
+            yield rank
+
+        try:
+            next(
+                synchronized_plans(
+                    plans(),
+                    drop_tail=True,
+                    mode="epoch",
+                    plan_window=0 if rank == 0 else 1,
+                )
+            )
+        except BaseException as error:
+            result_queue.put((rank, type(error).__name__, str(error), tuple(consumed)))
+        else:
+            result_queue.put((rank, "ok", tuple(consumed)))
+    finally:
+        dist.destroy_process_group()
+
+
+def _tail_policy_mismatch_worker(
+    rank: int,
+    world_size: int,
+    init_method: str,
+    result_queue: Any,
+) -> None:
+    dist.init_process_group(
+        "gloo",
+        rank=rank,
+        world_size=world_size,
+        init_method=init_method,
+        timeout=timedelta(seconds=15),
+    )
+    consumed: list[int] = []
+    try:
+
+        def plans():
+            consumed.append(rank)
+            yield rank
+
+        try:
+            next(
+                synchronized_plans(
+                    plans(),
+                    drop_tail=rank == 0,
+                    mode="epoch",
+                )
+            )
+        except BaseException as error:
+            result_queue.put((rank, type(error).__name__, str(error), tuple(consumed)))
+        else:
+            result_queue.put((rank, "ok", tuple(consumed)))
+    finally:
+        dist.destroy_process_group()
+
+
+def _refresh_failure_worker(
+    rank: int,
+    world_size: int,
+    init_method: str,
+    result_queue: Any,
+) -> None:
+    dist.init_process_group(
+        "gloo",
+        rank=rank,
+        world_size=world_size,
+        init_method=init_method,
+        timeout=timedelta(seconds=15),
+    )
+    dataset = _RefreshCollectiveDataset(rank)
+    sampler = _BatchSampler(
+        dataset,
+        costs=None,
+        max_batch_memory=1,
+        sampler=None,
+        shuffle=False,
+        seed=0,
+        epoch=0,
+    )
+    try:
+        try:
+            next(iter(sampler))
+        except BaseException as error:
+            result_queue.put(
+                (rank, type(error).__name__, str(error), dataset.planning_entered)
+            )
+        else:
+            result_queue.put((rank, "ok", dataset.planning_entered))
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(
+    not dist.is_available() or not dist.is_gloo_available(),
+    reason="Gloo distributed backend is unavailable.",
+)
+def test_ddp_observer_failure_is_synchronized_before_first_yield(
+    tmp_path: Path,
+) -> None:
+    """A rank-local observer error cannot strand a peer in a later collective."""
+
+    context = mp.get_context("spawn")
+    result_queue = context.Queue()
+    init_method = f"file://{tmp_path / 'ddp-preflight-init'}"
+
+    mp.spawn(
+        _preflight_failure_worker,
+        args=(2, init_method, result_queue),
+        nprocs=2,
+        join=True,
+    )
+
+    results = sorted(result_queue.get(timeout=2.0) for _ in range(2))
+    assert results[0][0] == 0
+    assert results[0][1:] == (
+        "ValueError",
+        "observer failed on rank 0",
+        (0, 1),
+    )
+    assert results[1][0] == 1
+    assert results[1][1] == "RuntimeError"
+    assert "remote accepted-plan preflight failure" in results[1][2]
+    assert results[1][3] == (0, 1)
+
+
+def test_ddp_window_mode_is_rejected_before_consuming_plans(monkeypatch) -> None:
+    consumed: list[int] = []
+
+    def plans():
+        consumed.append(0)
+        yield 0
+
+    monkeypatch.setattr("anydataset.dataset._ddp.dist.is_available", lambda: True)
+    monkeypatch.setattr("anydataset.dataset._ddp.dist.is_initialized", lambda: True)
+    monkeypatch.setattr("anydataset.dataset._ddp.dist.get_world_size", lambda: 2)
+    monkeypatch.setattr("anydataset.dataset._ddp.plan_mode_codes", lambda *_: (1, 1))
+
+    with pytest.raises(RuntimeError, match="window.*unsafe.*default process group"):
+        next(
+            synchronized_plans(
+                plans(),
+                drop_tail=True,
+                mode="window",
+                plan_window=1,
+            )
+        )
+
+    assert consumed == []
+
+
+@pytest.mark.skipif(
+    not dist.is_available() or not dist.is_gloo_available(),
+    reason="Gloo distributed backend is unavailable.",
+)
+def test_ddp_mode_mismatch_is_reported_before_planning(tmp_path: Path) -> None:
+    context = mp.get_context("spawn")
+    result_queue = context.Queue()
+    init_method = f"file://{tmp_path / 'ddp-mode-init'}"
+
+    mp.spawn(
+        _mode_mismatch_worker,
+        args=(2, init_method, result_queue),
+        nprocs=2,
+        join=True,
+    )
+
+    results = sorted(result_queue.get(timeout=2.0) for _ in range(2))
+    assert all(result[1] == "RuntimeError" for result in results)
+    assert all("disagree on planner configuration" in result[2] for result in results)
+    assert all(result[3] == () for result in results)
+
+
+@pytest.mark.skipif(
+    not dist.is_available() or not dist.is_gloo_available(),
+    reason="Gloo distributed backend is unavailable.",
+)
+def test_ddp_plan_identity_mismatch_is_reported_before_planning(
+    tmp_path: Path,
+) -> None:
+    context = mp.get_context("spawn")
+    result_queue = context.Queue()
+    init_method = f"file://{tmp_path / 'ddp-plan-identity-init'}"
+
+    mp.spawn(
+        _plan_identity_mismatch_worker,
+        args=(2, init_method, result_queue),
+        nprocs=2,
+        join=True,
+    )
+
+    results = sorted(result_queue.get(timeout=2.0) for _ in range(2))
+    assert all(result[1] == "RuntimeError" for result in results)
+    assert all("disagree on planner configuration" in result[2] for result in results)
+    assert all(
+        "local_plan_identity='train-loader:epoch:" in result[2] for result in results
+    )
+    assert all(result[3] == () for result in results)
+
+
+@pytest.mark.parametrize("plan_identity", ["", 7])
+def test_plan_identity_requires_a_non_empty_string(plan_identity: object) -> None:
+    with pytest.raises(TypeError, match="plan_identity must be a non-empty string"):
+        next(
+            synchronized_plans(
+                (1,),
+                drop_tail=True,
+                plan_identity=plan_identity,  # type: ignore[arg-type]
+            )
+        )
+
+
+def test_invalid_plan_identity_uses_configuration_sentinel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    consumed: list[int] = []
+    agreement_codes: list[int] = []
+
+    def plans():
+        consumed.append(0)
+        yield 0
+
+    def gather(code: int, world_size: int) -> tuple[int, ...]:
+        agreement_codes.append(code)
+        assert world_size == 2
+        return (-1, 0)
+
+    monkeypatch.setattr("anydataset.dataset._ddp.dist.is_available", lambda: True)
+    monkeypatch.setattr("anydataset.dataset._ddp.dist.is_initialized", lambda: True)
+    monkeypatch.setattr("anydataset.dataset._ddp.dist.get_world_size", lambda: 2)
+    monkeypatch.setattr("anydataset.dataset._ddp.plan_mode_codes", gather)
+
+    with pytest.raises(RuntimeError, match="disagree on planner configuration"):
+        next(
+            synchronized_plans(
+                plans(),
+                drop_tail=True,
+                plan_identity="",
+            )
+        )
+
+    assert agreement_codes == [-1]
+    assert consumed == []
+
+
+def test_callable_plan_identity_failure_uses_configuration_sentinel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A fallible identity declaration cannot strand peers before planning."""
+
+    consumed: list[int] = []
+    agreement_codes: list[int] = []
+
+    def plans():
+        consumed.append(0)
+        yield 0
+
+    def failed_identity() -> str:
+        raise ValueError("identity construction failed")
+
+    def gather(code: int, world_size: int) -> tuple[int, ...]:
+        agreement_codes.append(code)
+        assert world_size == 2
+        return (code, code)
+
+    monkeypatch.setattr("anydataset.dataset._ddp.dist.is_available", lambda: True)
+    monkeypatch.setattr("anydataset.dataset._ddp.dist.is_initialized", lambda: True)
+    monkeypatch.setattr("anydataset.dataset._ddp.dist.get_world_size", lambda: 2)
+    monkeypatch.setattr("anydataset.dataset._ddp.plan_mode_codes", gather)
+
+    with pytest.raises(ValueError, match="identity construction failed"):
+        next(
+            synchronized_plans(
+                plans(),
+                drop_tail=True,
+                plan_identity=failed_identity,
+            )
+        )
+
+    assert agreement_codes == [-1]
+    assert consumed == []
+
+
+def test_live_plan_identity_rejects_callable_none_locally() -> None:
+    with pytest.raises(TypeError, match="plan_identity must be a non-empty string"):
+        synchronized_plan_identity(lambda: None)  # type: ignore[arg-type,return-value]
+
+
+def test_live_plan_identity_callable_none_uses_ddp_sentinel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    agreement_codes: list[int] = []
+
+    def gather(code: int, world_size: int) -> tuple[int, ...]:
+        agreement_codes.append(code)
+        return (code,) * world_size
+
+    monkeypatch.setattr("anydataset.dataset._ddp.dist.is_available", lambda: True)
+    monkeypatch.setattr("anydataset.dataset._ddp.dist.is_initialized", lambda: True)
+    monkeypatch.setattr("anydataset.dataset._ddp.dist.get_world_size", lambda: 2)
+    monkeypatch.setattr("anydataset.dataset._ddp.plan_mode_codes", gather)
+
+    with pytest.raises(TypeError, match="plan_identity must be a non-empty string"):
+        synchronized_plan_identity(lambda: None)  # type: ignore[arg-type,return-value]
+
+    assert agreement_codes == [-1]
+
+
+def test_invalid_plan_count_output_uses_configuration_sentinel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A malformed output box fails all ranks before plan-count collectives."""
+
+    consumed: list[int] = []
+    agreement_codes: list[int] = []
+
+    def plans():
+        consumed.append(0)
+        yield 0
+
+    def gather(code: int, world_size: int) -> tuple[int, ...]:
+        agreement_codes.append(code)
+        assert world_size == 2
+        return (code, code)
+
+    monkeypatch.setattr("anydataset.dataset._ddp.dist.is_available", lambda: True)
+    monkeypatch.setattr("anydataset.dataset._ddp.dist.is_initialized", lambda: True)
+    monkeypatch.setattr("anydataset.dataset._ddp.dist.get_world_size", lambda: 2)
+    monkeypatch.setattr("anydataset.dataset._ddp.plan_mode_codes", gather)
+
+    with pytest.raises(TypeError, match="plan_count_out must be a list or None"):
+        next(
+            synchronized_plans(
+                plans(),
+                drop_tail=True,
+                plan_count_out=object(),  # type: ignore[arg-type]
+            )
+        )
+
+    assert agreement_codes == [-1]
+    assert consumed == []
+
+
+def test_plan_identity_agreement_code_is_stable_and_int64_bounded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    agreement_codes: list[int] = []
+
+    def gather(code: int, world_size: int) -> tuple[int, ...]:
+        agreement_codes.append(code)
+        return (code,) * world_size
+
+    monkeypatch.setattr("anydataset.dataset._ddp.dist.is_available", lambda: True)
+    monkeypatch.setattr("anydataset.dataset._ddp.dist.is_initialized", lambda: True)
+    monkeypatch.setattr("anydataset.dataset._ddp.dist.get_world_size", lambda: 2)
+    monkeypatch.setattr("anydataset.dataset._ddp.plan_mode_codes", gather)
+
+    for drop_tail, identity in (
+        (True, "train-loader:epoch:9"),
+        (False, "train-loader:epoch:9"),
+        (True, "train-loader:epoch:9"),
+        (True, None),
+    ):
+        with pytest.raises(RuntimeError, match="window.*unsafe.*default process group"):
+            next(
+                synchronized_plans(
+                    (),
+                    drop_tail=drop_tail,
+                    mode="window",
+                    plan_identity=identity,
+                )
+            )
+
+    assert 4 <= agreement_codes[0] <= torch.iinfo(torch.int64).max
+    assert agreement_codes[1] == agreement_codes[0] + 2
+    assert agreement_codes[2] == agreement_codes[0]
+    assert agreement_codes[3] == 1
+
+
+@pytest.mark.skipif(
+    not dist.is_available() or not dist.is_gloo_available(),
+    reason="Gloo distributed backend is unavailable.",
+)
+def test_ddp_local_plan_failure_is_synchronized_before_first_yield(
+    tmp_path: Path,
+) -> None:
+    context = mp.get_context("spawn")
+    result_queue = context.Queue()
+    init_method = f"file://{tmp_path / 'ddp-local-plan-failure-init'}"
+
+    mp.spawn(
+        _fixed_sequence_worker,
+        args=(2, init_method, "rank_failure", result_queue),
+        nprocs=2,
+        join=True,
+    )
+
+    results = sorted(result_queue.get(timeout=2.0) for _ in range(2))
+    assert results[0][1:3] == ("TimeoutError", "rank 0 reader wait failed")
+    assert results[1][1] == "RuntimeError"
+    assert "remote planning failure" in results[1][2]
+    assert all(result[3] == (result[0],) for result in results)
+
+
+@pytest.mark.skipif(
+    not dist.is_available() or not dist.is_gloo_available(),
+    reason="Gloo distributed backend is unavailable.",
+)
+def test_ddp_all_empty_plans_finish_on_every_rank(tmp_path: Path) -> None:
+    context = mp.get_context("spawn")
+    result_queue = context.Queue()
+    init_method = f"file://{tmp_path / 'ddp-all-empty-init'}"
+
+    mp.spawn(
+        _fixed_sequence_worker,
+        args=(2, init_method, "all_empty", result_queue),
+        nprocs=2,
+        join=True,
+    )
+
+    results = sorted(result_queue.get(timeout=2.0) for _ in range(2))
+    assert all(result[1] == "ok" for result in results)
+    assert all(result[2] == () for result in results)
+    assert all(result[3] == (result[0],) for result in results)
+
+
+@pytest.mark.skipif(
+    not dist.is_available() or not dist.is_gloo_available(),
+    reason="Gloo distributed backend is unavailable.",
+)
+def test_ddp_one_empty_rank_fails_before_first_yield(tmp_path: Path) -> None:
+    context = mp.get_context("spawn")
+    result_queue = context.Queue()
+    init_method = f"file://{tmp_path / 'ddp-one-empty-init'}"
+
+    mp.spawn(
+        _fixed_sequence_worker,
+        args=(2, init_method, "one_empty", result_queue),
+        nprocs=2,
+        join=True,
+    )
+
+    results = sorted(result_queue.get(timeout=2.0) for _ in range(2))
+    assert all(result[1] == "RuntimeError" for result in results)
+    assert all("produced zero batches" in result[2] for result in results)
+    assert all(result[3] == (result[0],) for result in results)
+
+
+@pytest.mark.skipif(
+    not dist.is_available() or not dist.is_gloo_available(),
+    reason="Gloo distributed backend is unavailable.",
+)
+def test_ddp_window_validation_mismatch_is_reported_before_planning(
+    tmp_path: Path,
+) -> None:
+    context = mp.get_context("spawn")
+    result_queue = context.Queue()
+    init_method = f"file://{tmp_path / 'ddp-window-validation-init'}"
+
+    mp.spawn(
+        _window_validation_mismatch_worker,
+        args=(2, init_method, result_queue),
+        nprocs=2,
+        join=True,
+    )
+
+    results = sorted(result_queue.get(timeout=2.0) for _ in range(2))
+    assert all(result[1] == "RuntimeError" for result in results)
+    assert all("disagree on planner configuration" in result[2] for result in results)
+    assert all(result[3] == () for result in results)
+
+
+@pytest.mark.skipif(
+    not dist.is_available() or not dist.is_gloo_available(),
+    reason="Gloo distributed backend is unavailable.",
+)
+def test_ddp_tail_policy_mismatch_is_reported_before_planning(
+    tmp_path: Path,
+) -> None:
+    context = mp.get_context("spawn")
+    result_queue = context.Queue()
+    init_method = f"file://{tmp_path / 'ddp-tail-policy-init'}"
+
+    mp.spawn(
+        _tail_policy_mismatch_worker,
+        args=(2, init_method, result_queue),
+        nprocs=2,
+        join=True,
+    )
+
+    results = sorted(result_queue.get(timeout=2.0) for _ in range(2))
+    assert all(result[1] == "RuntimeError" for result in results)
+    assert all("disagree on planner configuration" in result[2] for result in results)
+    assert all(result[3] == () for result in results)
+
+
+@pytest.mark.skipif(
+    not dist.is_available() or not dist.is_gloo_available(),
+    reason="Gloo distributed backend is unavailable.",
+)
+def test_ddp_refresh_failure_stops_all_ranks_before_planning_collective(
+    tmp_path: Path,
+) -> None:
+    context = mp.get_context("spawn")
+    result_queue = context.Queue()
+    init_method = f"file://{tmp_path / 'ddp-refresh-failure-init'}"
+
+    mp.spawn(
+        _refresh_failure_worker,
+        args=(2, init_method, result_queue),
+        nprocs=2,
+        join=True,
+    )
+
+    results = sorted(result_queue.get(timeout=2.0) for _ in range(2))
+    assert results[0][1:3] == ("TimeoutError", "rank 0 refresh failed")
+    assert results[1][1] == "RuntimeError"
+    assert "remote cost planner setup failure" in results[1][2]
+    assert not any(result[3] for result in results)
 
 
 @pytest.mark.skipif(
