@@ -319,9 +319,7 @@ class StoreDataset(MapStyleABC):
                         len(self.samples),
                         self.views,
                         prefix=(
-                            None
-                            if sample_count == len(self.samples)
-                            else sample_count
+                            None if sample_count == len(self.samples) else sample_count
                         ),
                     )
                 )
@@ -338,9 +336,7 @@ class StoreDataset(MapStyleABC):
                 # progression into a tuple here makes a first shuffled batch
                 # wait for an O(N) Python allocation even though the persisted
                 # sidecar already provides a streaming locality plan.
-                indexes = (
-                    group.indexes() for bucket in groups for group in bucket
-                )
+                indexes = (group.indexes() for bucket in groups for group in bucket)
         if not shuffle:
             yield from contiguous_rank_groups(
                 indexes,
@@ -597,6 +593,7 @@ def read_store_dataset(
     legacy_policy: str = "reject",
     unsafe_pickle_payloads: bool = False,
     file_mode: FileMode = "bytes",
+    max_cached_groups: int = 2,
     cache_permissions: WritePermissions | None = None,
 ) -> StoreDataset:
     permissions = validate_permissions(cache_permissions)
@@ -608,6 +605,7 @@ def read_store_dataset(
             legacy_policy=legacy_policy,
             unsafe_pickle_payloads=unsafe_pickle_payloads,
             file_mode=file_mode,
+            max_cached_groups=max_cached_groups,
             cache_permissions=permissions,
         )
 
@@ -620,11 +618,16 @@ def _read_store_dataset(
     legacy_policy: str,
     unsafe_pickle_payloads: bool,
     file_mode: FileMode,
+    max_cached_groups: int,
     cache_permissions: WritePermissions | None,
 ) -> StoreDataset:
     if type(unsafe_pickle_payloads) is not bool:
         raise TypeError("unsafe_pickle_payloads must be a boolean.")
     file_mode = _validate_file_mode(file_mode)
+    if isinstance(max_cached_groups, bool) or not isinstance(max_cached_groups, int):
+        raise TypeError("max_cached_groups must be an integer.")
+    if max_cached_groups <= 0:
+        raise ValueError("max_cached_groups must be positive.")
     root = Path(root).expanduser().resolve()
     _validate_dataset_root(root)
     manifest = read_store_manifest(root, legacy_policy=legacy_policy)
@@ -658,6 +661,7 @@ def _read_store_dataset(
             count=manifest.sample_count,
             row_groups=row_groups,
             fingerprint=fingerprint,
+            max_cached_groups=max_cached_groups,
             manifest_cache=manifest_cache,
         )
 
@@ -667,6 +671,7 @@ def _read_store_dataset(
             samples,
             selected_views,
             manifest_cache=manifest_cache,
+            max_cached_groups=max_cached_groups,
         )
         if preload:
             store_views.preload()

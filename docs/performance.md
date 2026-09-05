@@ -35,6 +35,36 @@
   懒加载 sample/view manifest 的完整行。`preload=True` 仍表示显式加载并校验所有 view
   manifest。
 
+## Cost producer 与分桶边界
+
+这是 cost-aware batching 的运行时约束，独立于具体的 DataLoader worker
+配置：
+
+- 每个 DDP rank 只有一个显式的 `CostProducer`，负责整个 rank-local
+  local-shard，而不是当前 epoch 的 sampler 子集。producer 持续执行
+  `cost_row -> cost_fn -> publish`，即使暂时没有 reader 请求也继续向前；首步
+  等待是可接受的，但等待必须有界并可观测。producer 生命周期由训练/工作流
+  orchestrator 管理，不随 DataLoader 创建、销毁或 worker 重启而隐式启停。
+- `CostManifest` 是跨 epoch、跨 loader 和跨运行复用的 durable per-index cost
+  结果。identity 至少包含 `rank_id`、`world_size`、`sharding_version`、数据
+  revision、cost/schema/version，以及会改变数值的 model/codec/tokenizer/runtime
+  标识；identity 不变时直接复用，变化时必须新建 namespace。epoch、shuffle seed
+  和 bucket membership 不进入 cost identity。
+- planner/DataLoader 只发送 scope/epoch 声明、批量 pool 请求、consumption
+  watermark 和 `cancel`/`close`。它们不发送 per-index demand lane，不 request-on-read，
+  不在 foreground 执行 `cost_row`/`cost_fn`，也不因 manifest 尚未完整而静默改变
+  shuffle、ordered、drop 或 sample membership。
+- cost 与 length-bucket 共享 runtime 的 lifecycle、keyed completion、backpressure、
+  bounded wait、cancel 和错误传播能力，但保持两个阶段和两个结果契约。bucket
+  是在已发布 cost 上做 epoch/seed-dependent keyed read-side join，再排序和做
+  memory-budget batching；其 key 至少是
+  `(rank_id, epoch, order_id/seed, pool_id, bucket_config_version)`。
+  bucket 不重复执行 `cost_row`/`cost_fn`，也不写入 `CostManifest`；未来若需要
+  持久化，使用独立的 derived-manifest namespace。
+- bucket 与 cost 都保持 rank-local。DDP step count、尾部 drop/pad 和跨 rank shape
+  agreement 仍由 orchestrator 负责，不能由 cost producer 或 DataLoader worker
+  猜测或隐式修正。
+
 ## 运行时验证结论
 
 - 真实 LongCat 请求中，一次 Unix socket `PING` 的中位数是 0.135 ms；persistent
@@ -76,6 +106,10 @@
   缓存，后续打开不再重复扫描，同时仍会拒绝打开过程中发生变化的 manifest。
 - store view manifest 先加载 `sample_index` 轻量列建立查找索引，具体 shard/key 行按
   row group 懒加载；随机读单个样本不需要把整个 view manifest 转成对象。
+- store sample 和 view manifest 的 row-group LRU 默认各保留 2 个 group；访问模式明显
+  打散、且进程内内存允许时，可通过 `read_store_dataset(...,
+  max_cached_groups=N)` 或 `AnyDataset.from_store(..., max_cached_groups=N)` 增大该
+  容量。该选项只影响进程内读取缓存，不改变 store identity 或 manifest 格式。
 - store 的 shuffle 计划按已选择 view 的 payload shard 组合分组，并在每个 group 内跨 rank
   切分，不再把完整 group 只交给一个 rank；非 shuffle 计划按固定 ceil 宽度分配连续 rank
   块，同时保留 payload group 边界。group 扫描结果按 sample/view manifest fingerprint
@@ -87,16 +121,14 @@
   DataLoader worker 重复解析全部 CSV，也不构造全数据集 Python index list。
 - cost-aware planner 接受稳定 cost sequence、callable metadata cost 或单位 cost，并以
   bounded lookahead 流式生成 batch；候选删除和 batch cost 更新不再随全量 pending list
-  或当前 batch size 重复放大。callable cost 默认按 planning window 惰性读取；
-  `locality_aware` 也保持该默认，并以 `distributed_plan_sync="window"` 避免多卡首 batch
-  消费完整 plan。只有显式 `materialize_callable_costs=True` 才会按全局 index 顺序一次物化，
-  以顺序 manifest 扫描替代 shuffle 后的随机 row-group 读取，并明确承担 `O(N)` 首批延迟
-  和 cost 存储。持久化的 `CostManifest` 可由多个任务共享；loader 绑定
-  `ManifestCostSource` 后自动启动有界内存 producer，planner 只随机读取已发布 cost，miss
-  时执行有界等待，不在 foreground 重复运行 `cost_fn`。producer queue 是训练期临时状态，
-  manifest 是跨运行持久状态，等待耗时和 warmup 决策进入独立的持久运行日志。请求 shuffle
-  但 manifest coverage 不完整时，整轮强制 `shuffle=False`、`ordered=True`，只在后续 epoch
-  边界确认完整后恢复请求的顺序策略，避免随机消费先于 producer 或在 epoch 中途改变顺序。
+  或当前 batch size 重复放大。planner 的 lookahead 只限制 batch 规划内存，不限制
+  `CostProducer` 的进度。显式 rank-local producer 连续计算整个 local-shard，
+  `CostManifest` 持久化 per-index 结果并可跨 epoch/运行复用；planner 只随机读取已发布
+  cost，miss 时执行有界等待，不在 foreground 重复运行 `cost_fn`。producer 会把连续完成
+  的 cost 合并为一次 durable publish，减少 JSONL/SQLite 提交次数；producer session state
+  是训练期临时状态，manifest 是跨运行持久状态。等待耗时、stage attribution 和慢 rank
+  告警进入独立的持久运行日志。manifest 不完整时保持用户请求的 shuffle/order 语义，
+  只等待或显式失败，不自动切换到 ordered warmup。
   batch budget 默认按 cost 求和，
   也可显式按 `count * max(cost)` 约束 padded tensor 的硬上限。单样本超过 budget 时默认
   报错；普通 DataLoader 可通过 `CostBatching(drop_oversized=True)` 选择告警并丢弃，
@@ -184,6 +216,23 @@ materializer/filter 的性能报告同时记录 `reader_wait_seconds`、
 时，run-summary 会写入 `performance_warnings`，日志也会发出带建议的结构化
 `*_performance_warning` 事件。少于 1 秒的短观测不告警。
 
+cost producer 使用同一套结构化事件，但把瓶颈拆成可归因的阶段：
+`cost_row_seconds`、`cost_fn_seconds`、`publish_seconds` 和
+`schedule_wait_seconds`，并记录各阶段吞吐、p50/p95/p99、当前 cursor/frontier、
+in-flight 数、publish batch size 以及 reader consumption watermark。bucket 派生阶段
+另外记录 pool-join wait 和 sort time；失败事件必须带 `rank_id`、`pool_id` 与具体
+sample index。超时事件带 producer state、published frontier、queue depth、最后进展
+阶段和最后错误，等待到期后显式失败，不改变 shuffle/order、不丢样本，也不在 reader
+线程重算 cost。
+
+当 consumption watermark 在配置的观察窗口内持续领先 published frontier、reader 等待
+超过阈值，或 producer 吞吐低于 reader 消费速率时，发出带 dominant stage
+(`cost_row`、`cost_fn`、`publish` 或 `schedule`) 的 warning。DDP 汇总按 rank 中位数
+比较 frontier lag 和阶段延迟；显著偏离的 rank 发出 rank-outlier warning，并附带比较
+窗口和 local-shard identity，使用户能定位慢在某个 rank 或某个阶段。producer 不满足
+“快于 DataLoader”的假设时必须保留这些告警和累计指标，不能静默退化为 loader-bound
+或 ordered warmup 模式。
+
 公开生产入口为 map-style 数据读取提供两个 reader worker，并把每个 worker 的预取批数
 设为 4；调用方仍应根据任务、硬件和存储显式调优其他吞吐参数。启用默认 reader worker
 意味着 dataset factory 必须满足所选 reader start method 的进程传递约束。
@@ -194,7 +243,7 @@ materializer/filter 的性能报告同时记录 `reader_wait_seconds`、
 | `DatasetWriter` | `num_shards=1`、`num_workers=0`、`prefetch_factor=None`、`max_shard_bytes=None` | 默认串行写，支持任意 iterable，避免默认要求 dataset factory 可 pickle；不猜物理容量上限 | 大数据集显式传 `dataset_factory`，按数据源和存储调 `num_shards`、`num_workers`、`prefetch_factor`、`max_shard_samples` 和 `max_shard_bytes` |
 | `FilterRule.apply` / `DecisionView.produce` | `device="auto"`、`batch_size=1`、`num_workers=2`、`prefetch_factor=4`、`commit_samples=100_000`、`write_workers=1` | 用两个 reader worker 和四批预取覆盖常见 map-style 扫描，并用后台 writer 重叠 partition cache 落盘 | predicate 支持 `call_batch` 时显式增大 `batch_size`；CPU decode 或特征读取重时调 `num_workers`/`prefetch_factor`；不可进程传递的 factory 显式使用 `num_workers=0`；落盘慢时调 `write_workers`/`write_prefetch` |
 | materialization bindings / `machine_translation` | `batch_size=1`、`num_workers=2`、`prefetch_factor=4`、`fragment_samples=max(batch_size, 1024)`、`write_workers=1`、`max_shard_bytes=None` | 用两个 reader worker 和四批预取向 provider 供数，以有界 checkpoint 内存让 provider 执行与落盘重叠；durable fragment 完成后立即尝试推进在线稠密前缀 | GPU/provider 生产任务在 workflow/job wrapper 中继续按设备、source 和 provider 显式调参；不可进程传递的 factory 显式使用 `num_workers=0` |
-| `AnyDataset.from_store(...)` | `views=None` 读取完整 store 语义 | 默认保留数据集语义，不猜训练只需要哪些 view | 训练、过滤或物化只需要部分 payload 时显式传 `views=...`，减少 manifest 和 payload 读取 |
+| `AnyDataset.from_store(...)` | `views=None`、`max_cached_groups=2` | 默认保留数据集语义，并限制 manifest row-group 常驻内存 | 只需要部分 payload 时显式传 `views=...`；随机访问较多时调大 `max_cached_groups` |
 
 如果某个 workflow 已经有稳定 benchmark，例如固定 A100、固定 provider、固定 store 后端，
 应在对应 workspace/job wrapper 文档中记录推荐组合，并由 wrapper 显式传参。

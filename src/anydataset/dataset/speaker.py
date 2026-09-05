@@ -112,7 +112,11 @@ class SpeakerIdDataset(MapStyleABC):
         method = getattr(self.dataset, "cost_row", None)
         if callable(method):
             return method(index)
-        return self.dataset[index]
+        raise NotImplementedError(
+            f"{type(self).__qualname__} cannot provide cost_row() because "
+            f"wrapped dataset {type(self.dataset).__qualname__} has no explicit "
+            "cost_row capability"
+        )
 
     def refresh(self) -> DatasetGrowth | None:
         self._require_ready()

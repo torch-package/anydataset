@@ -200,6 +200,10 @@ Hugging Face `streaming=True` 在 `Source.HF` 入口显式拒绝；需要可索�
 tabular Parquet，并显式启用 store validation marker。canonical store 默认读取只使用
 进程内 validation cache，`AudioView.FILE` 默认返回 `FileBytes`，两者都不创建持久文件。
 只有显式 `file_mode="path"` 才创建解包 cache 和 lease/lock。
+Store manifest 的 sample/view row-group 读取缓存默认各保留 2 个 group；访问 index 明显
+打散时可按内存预算显式调大 `AnyDataset.from_store(...,
+max_cached_groups=N)`（底层 `read_store_dataset` 也接受该参数）。它是进程内运行时选项，
+不进入 `Spec.id`，也不改变物理 manifest。
 显式值是创建 syscall 的 requested mode，effective mode 仍受进程 `umask`、default ACL
 和文件系统语义约束；`None` 使用各操作的默认 requested mode。流程不会仅因选择该策略而
 chmod 既有路径。
@@ -220,7 +224,15 @@ Map-style `AnyDataset` 可以从轻量 index-level cost 规划动态 batch，不
 - callable：把 `parse_fn` 使用的轻量 row 映射成整数 cost（标量 int 不接受，因为常量
   cost 不携带额外信息）。
 - `ManifestCostSource`：按稳定 sample ID 把昂贵 callable cost 持久化为可随机访问的
-  manifest；planner 只消费已发布值，loader 自动在有界内存队列中生产缺失值。
+  manifest；planner 只消费已发布值，显式启动的 rank-local `CostProducer` 在独立运行时
+  连续计算整个 local shard。producer 不以当前 epoch 的 sampler 子集为 scope，也不因请求队列
+  暂时为空而停止；已发布的 cost 可在 identity 不变时跨 epoch、loader 和训练运行复用。
+
+cost 的 identity 至少包含 dataset revision、稳定 sample identity、cost 函数/row schema
+版本、会影响结果的 tokenizer/codec/model/runtime 版本，以及 `rank_id`、`world_size` 和
+`sharding_version`。这里的 cost 语义是 rank-local：即使两个 rank 的样本 cost 数值相同，也
+不能省略 rank scope 后跨 shard 复用。epoch 和 shuffle seed 不是 cost identity 的一部分，前提
+是 cost 函数本身不依赖它们。
 
 ```python
 dataset = AnyDataset(spec, parse_fn=parse)
@@ -229,7 +241,6 @@ dataloader = (
     .costs(
         lambda row: row["frames"],
         max_batch_memory=64_000,
-        materialize_callable_costs=True,
     )
     .batching(
         cost_aggregation="padded_max",
@@ -267,25 +278,39 @@ config = plan.effective_config()
 dataloader = plan.build()
 ```
 
-`locality_aware` 当前使用 2,048-sample planning 和 locality windows，并保持 callable
-cost 惰性读取；首批只读取当前 bounded planning window。多卡时该 preset 默认使用
-`distributed_plan_sync="window"`，避免在首 batch 前消费完整 rank-local plan。需要复用跨任务
-cost 时，可把相同 `CostManifest` / `CostContext` 的 `ManifestCostSource` 传给多个 loader，
-loader 会为绑定后的 source 自动启动 producer，并用有界、进程内的 work queue 异步填充
-缺失值。小数据集且明确接受首批延迟时，仍可显式设置
-`materialize_callable_costs=True`。
+`locality_aware` 当前使用 2,048-sample planning 和 locality windows；这些窗口只限制 planner
+的内存、排序和请求粒度，不限制 producer 的进度。显式启动的 producer 会独立向前扫描完整
+rank-local shard，首批只需等待当前计划所需的 cost；调用方可以接受这段首步延迟。多卡时该
+preset 默认使用 `distributed_plan_sync="window"`，只分批同步 rank-local batch plans，不会
+改变 producer 的 whole-shard scope。需要复用跨任务 cost 时，同一 rank 的多个 loader 应共享
+相同 identity 的 `CostManifest` / `CostContext`；不同 rank 使用各自的 rank-local shard。
+创建或销毁 DataLoader 不会隐式启动或停止 producer。小数据集可显式设置
+`materialize_callable_costs=True` 作为一次性前台扫描，但这不是默认的异步 producer 路径。
 
-`CostManifest` 是跨 epoch、loader 和训练运行复用的持久随机访问层；loader 的 work queue
-只是训练期中间状态，source 关闭、producer 空闲或进程退出后可以消失。producer 发布成功的 cost 已进入
-manifest，不依赖该 queue 继续存在。等待时长、超时和 warmup 决策写入
-`$ANYDATASET_HOME/logs/<run>/` 的持久运行日志，不混入 manifest 或中间队列。
+`CostManifest` 是跨 epoch、loader 和训练运行复用的持久随机访问层；producer 的进程内
+in-flight 状态、claim 和控制队列可以在 producer 重启后重建，已发布的 cost 不依赖 producer
+或 DataLoader 继续存在。manifest 只保存 per-index cost，不保存 epoch-specific shuffle 或
+bucket 结果。producer 与 reader 的等待、超时、重启和调度状态写入
+`$ANYDATASET_HOME/logs/<run>/` 的持久运行日志，不混入 manifest。
 
 `ManifestCostSource.cost_for()` 是 consumer-only：cache miss 时等待 producer 发布，等待受
-`wait_timeout` 限制，不在 planner 线程调用 `cost_fn`。如果调用方请求 `shuffle=True` 但
-manifest coverage 尚未完整，loader 会发出 warning，并把该 epoch 的有效配置改为
-`shuffle=False`、`ordered=True`。producer 按稳定 dataset index 顺序向前填充；即使本轮中途
-完成，也不会在 epoch 内改变顺序。下一个 epoch 边界确认 coverage 完整后，loader 恢复调用方
-请求的 shuffle 和 ordered 配置；未完成或中断的 warmup 则继续使用顺序模式。
+`wait_timeout` 限制，绝不在 planner 或 DataLoader worker 中调用 `cost_row`、`cost_fn`，也不
+隐式启动 producer。请求尚未发布的 index 时，reader 报告 index、producer state、published
+frontier、请求 watermark 和等待阶段；超时、producer 失败或 manifest publish 失败都显式
+抛错。不能用 `shuffle=False`、`ordered=True` 或跳过样本来静默掩盖 coverage 缺口；若需要
+顺序 warmup，必须由调用方显式声明独立策略，并保留原有失败语义。
+
+producer 假设吞吐高于 DataLoader 的 cost 消费吞吐。若 reader 经常等待、published frontier
+落后消费 watermark、控制队列出现 backpressure，或某个 rank 显著落后，必须发出带 stage
+归因的 warning。至少区分 `cost_row`、`cost_fn`、manifest publish、producer 调度和
+DataLoader reader wait 的耗时，并记录 p50/p95/p99、超时数、每 rank 发布速率和 frontier
+lag，让用户能定位慢点而不是看到静默退化。
+
+请求边界保持单向且批量化：planner 主进程向 producer/reader 发送 index pool、epoch/order
+声明和消费进度（watermark），不为每个 index 发 IPC 请求。DataLoader worker 只读取已规划的
+payload sample，不创建 producer、不 claim 或写入 cost manifest；worker 重启不会触发 cost
+重算。producer 的生命周期由训练或 workflow orchestrator 管理，DataLoader 的创建、销毁和
+worker 数量变化都不会隐式启动、停止或改变 producer 的 whole-shard scope。
 
 ### Planner 语义
 
@@ -315,16 +340,20 @@ manifest coverage 尚未完整，loader 会发出 warning，并把该 epoch 的�
   不预读 payload，也不改变 rank sample ownership 或 batch 内部顺序。
 - `length_bucket`：可选的 `anydataset.dataset.LengthBucketOrder`。它先把每个 rank-local、
   source-local（以及配置后 locality-local）的 index stream 切成至多 `pool_size` 个样本的
-  pool，读取这些样本的 cost 并按 cost 降序排列，再交给原有 budget planner。它改变样本顺序，
-  但不改变 `cost_aggregation`、padding、collate 或任何 sample/source 契约；pool 是有界排序
-  窗口而不是 batch 硬边界，planner 仍可在相邻 pool 交界处按原规则 packing。
+  pool，等待对应 cost 发布后按 cost 降序排列，再交给原有 budget planner。它是同一个
+  rank-local `CostProducer` runtime 上的派生 keyed join/sort stage，不会再次执行 `cost_row`
+  或 `cost_fn`。pool 的 key 至少包含 `rank_id`、`epoch`、shuffle `seed`、locality window
+  和 `pool_id`；它改变样本顺序，但不改变 `cost_aggregation`、padding、collate 或任何
+  sample/source 契约。pool 是有界排序窗口而不是 batch 硬边界，planner 仍可在相邻 pool
+  交界处按原规则 packing。
+  bucket pool membership 和排序结果依赖 epoch/order，不写入 per-index `CostManifest`；需要
+  持久化派生结果时使用独立、版本化的 bucket manifest。
 - `materialize_callable_costs=True`：callable cost 默认惰性；该选项让第一个 iterator
-  一次性顺序扫描全局 index `0..N-1`，保存整数 cost sequence，并在后续 iterator/epoch
-  复用。训练 payload 顺序仍遵循 sampler/shuffle plan，只有 metadata cost lookup 是顺序
-  的。它只适合 cost row 很轻、数据集会复用多个 epoch 且调用方能接受首批延迟的场景；一次性
-  物化或超大数据集应保持默认惰性模式。代价是 `O(N)` cost 存储和更高的首个 batch 延迟。
-  昂贵、需要跨运行复用的 cost 使用 `ManifestCostSource`，由持久 manifest 和顺序 warmup
-  承担覆盖，不依赖这个进程内 tuple。
+  一次性顺序扫描声明的 rank-local cost scope，保存整数 cost sequence，并在后续
+  iterator/epoch 复用。训练 payload 顺序仍遵循 sampler/shuffle plan，只有 metadata cost
+  lookup 是顺序的。它只适合 cost row 很轻、数据集会复用多个 epoch 且调用方明确接受首步
+  延迟的同步兼容路径；昂贵、需要跨运行复用的 cost 应使用 `ManifestCostSource` 和独立的
+  whole-shard `CostProducer`，而不是依赖这个进程内 tuple。
 
 长度分桶适合原顺序中长短样本交错、`padded_max` 无法把 padding 压进 budget 而频繁产生
 singleton 的场景：
@@ -346,11 +375,13 @@ loader = (
 )
 ```
 
-分桶不会为了首批排序扫描整个 epoch。它固定使用单个后台线程，最多排队当前 pool 加
-`prefetch_pools` 个未来 pool，并在 planner 消费当前 pool 时计算后续 cost。首个 pool 的长度
-是排序首批所必需的，因此首批仍需等待该 pool；
-`materialize_callable_costs=True` 仍会显式触发全量扫描。`shuffle_ties=True` 只在相同 cost
-之间用 `seed` 和 `epoch` 做确定性打散。
+分桶不再拥有独立的 producer 或 executor。rank-local `CostProducer` 持续向前计算整个 local
+shard；bucket stage 在同一 runtime 中按 pool key 等待已发布的 cost，完成 keyed join 和
+排序，再把有序记录交给 planner。`prefetch_pools` 只限制派生 pool 结果的有界队列和内存，
+不限制 whole-shard cost 计算，也不触发重复的 `cost_row` / `cost_fn`。首个 pool 的 cost
+必须先可用，因此首步仍可能等待；之后 producer、bucket stage 和 DataLoader 可以并行推进。
+`materialize_callable_costs=True` 仍会显式触发同步的 scope 扫描。`shuffle_ties=True` 只在
+相同 cost 之间用 `seed` 和 `epoch` 做确定性打散。
 
 普通 `cost_aware` 的 DDP 默认使用 `distributed_plan_sync="window"`，首个 batch 前只消费有限
 rank-local plan；需要一次性完成整轮规划时，可显式选择 `distributed_plan_sync="epoch"`，并承担
@@ -361,7 +392,9 @@ rank-local plan；需要一次性完成整轮规划时，可显式选择 `distri
 `anydataset.dataset.CostBatching`；它只包含 `cost_aggregation`、`planning_window`、
 `max_padding_ratio`、`ordered` 和 `drop_oversized`，不开放 sampler、collate 或
 tail-drop 所有权。
-`LengthBucketOrder` 是独立的 ordering 配置，不属于 budget planner 参数。
+`LengthBucketOrder` 在配置层是独立的 ordering 参数，不属于 budget planner 参数；运行时它
+复用 `CostProducer` 的 keyed completion、backpressure、取消和错误传播，不拥有独立的
+producer 或 cost manifest。
 
 ### DDP 分布式规划
 
@@ -370,6 +403,8 @@ tail-drop 所有权。
 `[r * ceil(N / W), min((r + 1) * ceil(N / W), N))`；当 `N` 较小时，尾部 rank
 可以为空。source-owned group 仍作为批读取边界保留，只在 rank 块的首尾裁剪。
 `shuffle=True` 则保留 shuffled group 内按扁平位置 stride 的 rank 分配。
+这些规则只描述当前 epoch 的 rank-local read order；cost producer 的 scope 始终是该 rank
+声明的整个 local shard，不随 epoch sampler 子集、shuffle seed 或 planner window 改变。
 分布式规划从不把 planned batch 重新分配给其他 rank。`StoreDataset` 覆盖该私有 plan：
 `shuffle=True` 时先 shuffle payload shard group，再在 group 内 shuffle sample index；每个
 group 跨 rank 切分，所以单 payload shard 的 store 也能喂给每个 rank，同时 planned batch 保持

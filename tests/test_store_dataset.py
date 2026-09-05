@@ -228,6 +228,47 @@ class StoreSourceTest(unittest.TestCase):
         self.assertEqual(base.id, extracted.id)
         self.assertNotIn("file_mode", extracted.to_dict()["load_options"])
 
+    def test_store_manifest_row_group_cache_is_configurable(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            output = Path(tmpdir) / "dataset"
+            DatasetWriter(output, dataset_id="cache-config").write(
+                [_audio_sample(waveform=torch.tensor([[1.0]]))]
+            )
+
+            dataset = read_store_dataset(output, max_cached_groups=7)
+
+            self.assertEqual(dataset.samples._max_cached_groups, 7)
+            view = (Role.DEFAULT, Modality.AUDIO, AudioView.WAVEFORM)
+            self.assertEqual(
+                dataset.views[view].entries_by_index._max_cached_groups,
+                7,
+            )
+            restored = pickle.loads(pickle.dumps(dataset))
+            self.assertEqual(restored.samples._max_cached_groups, 7)
+            self.assertEqual(
+                restored.views[view].entries_by_index._max_cached_groups,
+                7,
+            )
+            wrapper = AnyDataset.from_store(output, max_cached_groups=7)
+            self.assertEqual(wrapper.dataset.samples._max_cached_groups, 7)
+            self.assertEqual(
+                wrapper.dataset.views[view].entries_by_index._max_cached_groups,
+                7,
+            )
+
+    def test_store_manifest_row_group_cache_option_is_operational(self):
+        with self.assertRaisesRegex(TypeError, "max_cached_groups must be an integer"):
+            read_store_dataset("unused", max_cached_groups=True)  # type: ignore[arg-type]
+        with self.assertRaisesRegex(ValueError, "max_cached_groups must be positive"):
+            read_store_dataset("unused", max_cached_groups=0)
+
+        dataset = AnyDataset.from_store("/data/store", max_cached_groups=9)
+        self.assertEqual(dataset.spec.load_options["max_cached_groups"], 9)
+        self.assertEqual(
+            dataset.spec.id,
+            AnyDataset.from_store("/data/store").spec.id,
+        )
+
     def test_store_dataset_cost_row_is_manifest_entry(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             output = Path(tmpdir) / "dataset"

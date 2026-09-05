@@ -78,7 +78,7 @@ def _register_builtin_sources() -> None:
     register_source(
         Source.STORE,
         _LazySourceFactory(".store", "StoreSource"),
-        operational_load_options=("file_mode",),
+        operational_load_options=("file_mode", "max_cached_groups"),
     )
     register_source(
         "sharded_csv",

@@ -53,20 +53,25 @@ The following names are no longer emitted or exposed: `MissingSampleIdsError.mis
 `ManifestCostSource.busy_policy` and the public `CostFallbackStats` counters are
 removed. Delete the `busy_policy` argument rather than translating its value.
 `cost_for(index, row)` is now a consumer-only operation: it performs bounded
-point-lookup polling until the producer durably publishes the cost, and it
-never invokes `cost_fn` as a foreground fallback. A loader-bound source owns an
-automatic bounded in-memory producer; an incomplete manifest with requested
-shuffle runs an ordered, non-shuffled warmup epoch and restores the requested
-ordering at a later epoch boundary after coverage is complete.
+point-lookup polling until the explicit rank-local whole-shard producer durably
+publishes the cost, and it never invokes `cost_row` or `cost_fn` as a foreground
+fallback. The producer is owned by the training/workflow orchestrator and is
+independent of `DataLoader` lifetime; it continuously advances through the
+whole local shard and its durable rows are reusable across epochs when the
+identity is unchanged. An incomplete manifest preserves the requested shuffle
+and ordering semantics and either waits within the configured bound or fails
+explicitly; it does not silently enter an ordered warmup or drop samples.
 
 `ManifestCostSource.compute_if_missing(index, row)` remains the synchronous
-producer boundary. Background producers that can move on to independent work
-should use `try_compute_if_missing(index, row)` instead. It returns `None`
-without polling when another process owns the sample, when a bounded lock/index
+producer-side boundary for the implementation transition. It must be called
+only by the producer, never by the planner or a `DataLoader` worker. Background
+producer code that can move on to independent work should use
+`try_compute_if_missing(index, row)` instead. It returns `None` without
+polling when another process owns the sample, when a bounded lock/index
 operation is busy, or when the caller loses its lease before publication; an
 integer means the cost is durable or was published concurrently. Operational
-wait durations are in persistent run logs rather than a public fallback-stats
-object.
+wait durations and stage attribution are in persistent run logs rather than a
+public fallback-stats object.
 
 Compatibility that protects an external or persisted contract stays at its
 boundary: scalar `sample_id(index)` implementations are expanded only by

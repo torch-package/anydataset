@@ -111,7 +111,11 @@ class OrderedIndexView(MapStyleABC):
         position = self._indices[index]
         method = getattr(self.dataset, "cost_row", None)
         if not callable(method):
-            return self.dataset[position]
+            raise NotImplementedError(
+                f"{type(self).__qualname__} cannot provide cost_row() because "
+                f"wrapped dataset {type(self.dataset).__qualname__} has no "
+                "explicit cost_row capability"
+            )
         return cast(Callable[[int], Any], method)(position)
 
     def global_index(self, index: int) -> int:
@@ -483,8 +487,10 @@ def _extend_sample_id_positions(
                 continue
             positions[sample_id] = position
         scanned = batch_stop
-        if stop_when_found and requested_set is not None and requested_set.issubset(
-            positions
+        if (
+            stop_when_found
+            and requested_set is not None
+            and requested_set.issubset(positions)
         ):
             break
     if duplicates:
@@ -605,6 +611,7 @@ def _sample_id_lookup(
     for name in _SAMPLE_ID_SINGLE_LOOKUP_METHODS:
         method = getattr(dataset, name, None)
         if callable(method):
+
             def single_lookup(
                 requested: Sequence[str],
                 lookup: Callable[[str], object] = method,

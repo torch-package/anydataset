@@ -1,4 +1,9 @@
-"""Cost-aware batching for map-style dataset inputs."""
+"""Cost-aware batching for map-style dataset inputs.
+
+The planner is a consumer of index-level costs.  When a cost source exposes
+the reader protocol, it waits for batches of durable values and reports a
+rank-local consumption watermark; it never starts or feeds a producer.
+"""
 
 from __future__ import annotations
 
@@ -8,7 +13,7 @@ import time
 import warnings
 from bisect import bisect_left
 from collections import OrderedDict, deque
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from itertools import islice
@@ -26,12 +31,10 @@ from typing import (
 )
 from torch.utils.data import Dataset, Sampler
 
-from .._runtime.logging import write_info, write_warning
 from ._ddp import (
     debug_plans_enabled,
     log_debug_plan,
     rank,
-    synchronized_flag,
     synchronized_plans,
 )
 from ._map_style import _BatchDataset
@@ -43,9 +46,11 @@ from .audit import (
     audit_event,
     audit_flush,
 )
+from .._runtime.logging import write_warning
+from .cost import CostBucketError, CostReader, CostSpec, _write_cost_diagnostic
 
 
-_CostFn = Callable[[Any], int]
+_CostFn = Callable[[Any], int] | CostSpec
 _Costs = Optional[Sequence[int]]
 _DistributedPlanSync = Literal["epoch", "window"]
 CostAggregation = Literal["sum", "padded_max"]
@@ -57,21 +62,6 @@ _MAX_CALLABLE_COST_CACHE = 4096
 # iterable.  Callers that need unrestricted random access should provide a
 # ``Sequence`` (or a callable/indexed ``CostSource``) instead.
 _MAX_ITERABLE_COST_CATCH_UP = 4096
-
-
-def _write_cost_diagnostic(
-    writer: Callable[..., None],
-    message: str,
-    *,
-    event: str,
-    fields: dict[str, object],
-) -> None:
-    """Write warmup diagnostics without interrupting batch planning."""
-
-    try:
-        writer("cost", message, event=event, fields=fields)
-    except Exception:
-        return
 
 
 @runtime_checkable
@@ -86,6 +76,36 @@ class _IndexedCostSource(Protocol):
     """Cost source that can use the stable dataset index for cache lookup."""
 
     def cost_for(self, index: int, row: Any) -> int: ...
+
+
+_CostSource = _IndexedCostSource | CostReader
+
+
+def _is_indexed_cost_source(value: object) -> bool:
+    """Recognize both the legacy ``cost_for`` and strict reader surfaces."""
+
+    # ``Mapping.get`` is a container lookup, not the indexed cost protocol.
+    # Keep mappings on the normal iterable/sequence path instead of trying to
+    # coerce a missing key's ``None`` into an integer cost.
+    if isinstance(value, Mapping):
+        return False
+    return (
+        isinstance(value, _IndexedCostSource)
+        or callable(getattr(value, "get", None))
+        or callable(getattr(value, "cost_for", None))
+    )
+
+
+def _is_reader_cost_source(value: object) -> bool:
+    """Return whether ``value`` exposes the strict read-only ``get`` API.
+
+    ``cost_for(index, row)`` is an older producer-capable protocol.  It is
+    intentionally kept separate from a reader so a source that only exposes
+    ``cost_for`` cannot accidentally be treated as a consumer-only surface.
+    In particular, reader paths must never synthesize a row from the dataset.
+    """
+
+    return not isinstance(value, Mapping) and callable(getattr(value, "get", None))
 
 
 @dataclass(frozen=True)
@@ -134,10 +154,11 @@ class LengthBucketOrder:
     """Bounded sortish ordering for variable-length samples.
 
     Each rank-local index stream is split into ``pool_size`` samples, sorted by
-    their indexed cost in descending order, and then handed to the normal
-    budget planner.  This is deliberately bounded: it never scans the complete
-    dataset just to order the first batch.  Future pools are always computed on
-    a background thread while the current pool is being packed.
+    their published indexed cost in descending order, and then handed to the
+    normal budget planner.  This is deliberately bounded: it never scans the
+    complete dataset just to order the first batch.  A CostReader wait covers
+    each whole pool, so bucketing never invokes ``cost_row``/``cost_fn`` or
+    opens a second producer lane.
     """
 
     pool_size: int = 2048
@@ -161,27 +182,32 @@ class LengthBucketOrder:
 
 
 class _CallableCosts(Sequence[int]):
-    def __init__(
-        self, dataset: _BatchDataset, cost_fn: _CostFn | _IndexedCostSource
-    ) -> None:
+    def __init__(self, dataset: _BatchDataset, cost_fn: _CostFn | _CostSource) -> None:
         self.dataset = dataset
         self.cost_fn = cost_fn
         self._sample_count = len(dataset)
         self._cache: OrderedDict[int, int] = OrderedDict()
         self._materialized: tuple[int, ...] | None = None
         self._lock = RLock()
-        if isinstance(cost_fn, _IndexedCostSource):
-            bind = getattr(cost_fn, "bind", None)
-            if callable(bind):
-                typed_bind = cast(Callable[[Callable[[int], Any]], None], bind)
-                typed_bind(dataset.cost_row)
+        # A CostReader is deliberately not bound to the dataset.  Binding a
+        # ``cost_row`` callback here used to create a loader-owned producer;
+        # the explicit CostProducer now owns that callback and may outlive any
+        # number of loaders.  Keep all reader interaction on the read-only
+        # methods below.
+        self._consumed_watermark = -1
 
     def __len__(self) -> int:
         return self._sample_count
 
     @property
     def prefetch_window(self) -> int:
-        """Return the optional source-owned lookahead distance."""
+        """Return a legacy lookahead hint (never used for production).
+
+        This property remains readable for third-party ``CostSource``
+        implementations, but the planner no longer submits per-index
+        prefetch requests.  Whole-shard production is an explicit lifecycle
+        owned by :class:`CostProducer`.
+        """
 
         value = getattr(self.cost_fn, "prefetch_window", 0)
         if isinstance(value, bool) or not isinstance(value, int) or value < 0:
@@ -190,7 +216,11 @@ class _CallableCosts(Sequence[int]):
 
     @property
     def prefetch_supported(self) -> bool:
-        """Return whether the indexed source accepts prefetch submissions."""
+        """Return whether a legacy source exposes a prefetch method.
+
+        The value is retained for source compatibility and diagnostics only;
+        no planner path calls :meth:`prefetch_indexes` anymore.
+        """
 
         prefetch = getattr(self.cost_fn, "prefetch_indexes", None)
         if not callable(prefetch):
@@ -201,13 +231,89 @@ class _CallableCosts(Sequence[int]):
         return bool(getattr(self.cost_fn, "prefetch_enabled", True))
 
     def prefetch_indexes(self, indexes: Iterable[int]) -> int:
-        """Submit actual planner-order indexes to an indexed cost source."""
+        """Compatibility shim for old callers.
 
-        prefetch = getattr(self.cost_fn, "prefetch_indexes", None)
-        if not callable(prefetch):
-            return 0
-        typed_prefetch = cast(Callable[[Iterable[int]], SupportsIndex], prefetch)
-        return operator.index(typed_prefetch(indexes))
+        New planners must not use a demand lane.  Calling this method directly
+        is therefore rejected instead of silently starting producer work.
+        """
+
+        del indexes
+        raise RuntimeError(
+            "per-index cost prefetch is not supported; start an explicit "
+            "CostProducer for the rank-local shard"
+        )
+
+    @property
+    def reader_supported(self) -> bool:
+        """Whether this source exposes the consumer-only reader protocol."""
+
+        return _is_reader_cost_source(self.cost_fn) and callable(
+            getattr(self.cost_fn, "wait_for", None)
+        )
+
+    def wait_for(
+        self,
+        indexes: Iterable[int],
+        *,
+        timeout: float | None = None,
+    ) -> None:
+        """Wait for a batch of durable costs without computing any row.
+
+        A reader may implement ``wait_for`` to coalesce manifest polling or an
+        IPC completion notification.  The method is intentionally called once
+        per planner window (or bucket pool), never once per index.
+        """
+
+        values = tuple(operator.index(index) for index in indexes)
+        if not values:
+            return
+        wait_for = getattr(self.cost_fn, "wait_for", None)
+        if not callable(wait_for):
+            # A minimal reader may only expose ``get``.  Looking up each value
+            # still remains read-only; no cost callback is available here.
+            for index in values:
+                self._reader_get(index, timeout=timeout)
+            return
+        typed_wait = cast(Callable[..., object], wait_for)
+        typed_wait(values, timeout=timeout)
+
+    def declare_epoch(self, epoch: int, *, order_id: str, seed: int) -> None:
+        """Declare read-side epoch/order state when the reader supports it."""
+
+        declare = getattr(self.cost_fn, "declare_epoch", None)
+        if not callable(declare):
+            return
+        typed_declare = cast(Callable[..., object], declare)
+        typed_declare(epoch, order_id=order_id, seed=seed)
+
+    def report_consumed(self, watermark: int) -> None:
+        """Publish a monotonic consumer watermark to the reader."""
+
+        resolved = operator.index(watermark)
+        if resolved < self._consumed_watermark:
+            return
+        report = getattr(self.cost_fn, "report_consumed", None)
+        if callable(report):
+            typed_report = cast(Callable[[int], object], report)
+            typed_report(resolved)
+        self._consumed_watermark = resolved
+
+    def _reader_get(self, index: int, *, timeout: float | None = None) -> int:
+        """Read one cost from a consumer-only indexed source."""
+
+        getter = getattr(self.cost_fn, "get", None)
+        if not callable(getter):
+            raise TypeError(
+                "strict indexed cost readers must expose get(index); "
+                "a cost_for-only source is producer-capable and cannot use "
+                "the reader path"
+            )
+        typed_get = cast(Callable[..., SupportsIndex], getter)
+        if timeout is None:
+            value = typed_get(index)
+        else:
+            value = typed_get(index, timeout=timeout)
+        return operator.index(value)
 
     @property
     def readiness_supported(self) -> bool:
@@ -244,20 +350,40 @@ class _CallableCosts(Sequence[int]):
                 resolved += len(self)
             if resolved < 0 or resolved >= len(self):
                 raise IndexError("cost index out of range.")
+            if _is_reader_cost_source(self.cost_fn):
+                # Reader-backed values are cheap durable lookups, and their
+                # identity/manifest generation can change independently of
+                # this planner object (for example after a producer restart
+                # or an explicit shard replacement).  Do not let the
+                # planner's callable-cost LRU turn a later reader miss or
+                # generation change into a stale in-memory hit.
+                return self._reader_get(resolved)
             if self._materialized is not None:
                 return self._materialized[resolved]
             cached = self._cache.get(resolved)
             if cached is None:
-                if isinstance(self.cost_fn, _IndexedCostSource):
+                if _is_indexed_cost_source(self.cost_fn):
+                    # Keep the legacy indexed ``cost_for`` protocol explicit:
+                    # it is not a reader and may request the dataset's
+                    # declared lightweight cost row.  Crucially this branch
+                    # is never reached for a source exposing ``get``.
                     row = (
                         self.dataset.cost_row(resolved)
                         if bool(getattr(self.cost_fn, "cost_row_required", True))
                         else None
                     )
-                    cached = operator.index(self.cost_fn.cost_for(resolved, row))
+                    indexed = cast(_IndexedCostSource, self.cost_fn)
+                    cached = operator.index(indexed.cost_for(resolved, row))
                 else:
                     row = self.dataset.cost_row(resolved)
-                    cached = operator.index(self.cost_fn(row))
+                    # ``_is_indexed_cost_source`` is a structural runtime
+                    # check, so basedpyright cannot narrow the remaining
+                    # union to a plain callable on its own.  The branch is
+                    # only reachable for the callable form accepted by
+                    # ``_costs``; keep that contract explicit for static
+                    # checkers as well.
+                    typed_cost_fn = cast(Callable[[Any], int], self.cost_fn)
+                    cached = operator.index(typed_cost_fn(row))
                 self._cache[resolved] = cached
                 if len(self._cache) > _MAX_CALLABLE_COST_CACHE:
                     self._cache.popitem(last=False)
@@ -267,6 +393,16 @@ class _CallableCosts(Sequence[int]):
 
     def materialize(self) -> tuple[int, ...]:
         with self._lock:
+            # A reader is a live identity-checked view.  Retaining a
+            # materialized tuple across epochs would turn a later reader
+            # lookup into a cache hit and could bypass a persisted
+            # scope/identity generation check.  The caller still receives a
+            # tuple for the current planning pass; only the planner-owned
+            # cache is disabled for reader-backed sources.
+            if self.reader_supported:
+                self._materialized = None
+                self._cache.clear()
+                return self._materialize_range(0, len(self))
             if self._materialized is not None:
                 return self._materialized
             try:
@@ -310,15 +446,27 @@ class _CallableCosts(Sequence[int]):
         records = _records(
             self,
             range(start, stop),
-            planning_window=max(1, self.prefetch_window),
+            # Materialization is an explicit O(N) compatibility mode.  Keep
+            # reader waits batched even when a strict CostReader does not
+            # expose the legacy prefetch_window hint.
+            planning_window=max(1, self.prefetch_window or 256),
         )
         return tuple(record.cost for record in records)
 
     def _compute(self, index: int) -> int:
+        if _is_reader_cost_source(self.cost_fn):
+            return self._reader_get(index)
+        if _is_indexed_cost_source(self.cost_fn):
+            row = (
+                self.dataset.cost_row(index)
+                if bool(getattr(self.cost_fn, "cost_row_required", True))
+                else None
+            )
+            indexed = cast(_IndexedCostSource, self.cost_fn)
+            return operator.index(indexed.cost_for(index, row))
         row = self.dataset.cost_row(index)
-        if isinstance(self.cost_fn, _IndexedCostSource):
-            return operator.index(self.cost_fn.cost_for(index, row))
-        return operator.index(self.cost_fn(row))
+        typed_cost_fn = cast(Callable[[Any], int], self.cost_fn)
+        return operator.index(typed_cost_fn(row))
 
 
 class _IterableCosts(Sequence[int]):
@@ -427,9 +575,7 @@ class _IterableCosts(Sequence[int]):
                 value = next(self._iterator())
             except StopIteration as error:
                 self._source_exhausted = True
-                raise ValueError(
-                    "costs and dataset must have equal length."
-                ) from error
+                raise ValueError("costs and dataset must have equal length.") from error
             self._values.append(value)
 
     def _iterator(self) -> Iterator[int]:
@@ -496,7 +642,7 @@ class _BatchSampler(Sampler[list[int]]):
         self,
         dataset: _BatchDataset,
         *,
-        costs: None | Iterable[int] | _CostFn | _IndexedCostSource,
+        costs: None | Iterable[int] | _CostFn | _CostSource,
         max_batch_memory: int,
         cost_aggregation: CostAggregation = "sum",
         sampler: Sampler[int] | None,
@@ -578,7 +724,6 @@ class _BatchSampler(Sampler[list[int]]):
         self.audit_name = audit_name
         self.audit_sink = audit_sink
         self._cost_materialization_warning_emitted = False
-        self._cost_warmup_active = False
         self._audit_iteration = 0
         self.sampler: Sampler[int] = (
             sampler if sampler is not None else _DatasetSampler(self)
@@ -646,8 +791,11 @@ class _BatchSampler(Sampler[list[int]]):
                                 "dataset refresh returned inconsistent growth lengths."
                             )
                         self._advance_costs(sample_count)
-                        cost_warmup = self._cost_warmup(sample_count)
-                        plans = self._iter_plans(cost_warmup=cost_warmup)
+                        # Epoch/order declarations are read-side metadata.  A
+                        # CostProducer is started by the orchestrator and is
+                        # intentionally never created or nudged here.
+                        self._declare_cost_epoch()
+                        plans = self._iter_plans()
                         synchronized = iter(
                             synchronized_plans(
                                 plans,
@@ -714,6 +862,7 @@ class _BatchSampler(Sampler[list[int]]):
                         )
                         return
                     indexes = tuple(record.index for record in plan.records)
+                    self._report_consumed(indexes)
                     if self.plan_observer is not None:
                         self.plan_observer(
                             indexes,
@@ -808,68 +957,30 @@ class _BatchSampler(Sampler[list[int]]):
                 "use callable costs or an appendable sequence."
             )
 
-    def _cost_warmup(self, sample_count: int) -> bool:
+    def _declare_cost_epoch(self) -> None:
         costs = self.costs
-        if (
-            not self.shuffle
-            or self._source_sampler is not None
-            or not isinstance(costs, _CallableCosts)
-            or not costs.readiness_supported
-        ):
-            return False
-        ready = synchronized_flag(
-            lambda: costs.ready(sample_count),
-            context="cost readiness",
-            audit_name=self.audit_name,
-            audit_sink=self.audit_sink,
-            audit_operation_id=(
+        if not isinstance(costs, _CallableCosts):
+            return
+        costs.declare_epoch(
+            self.epoch,
+            order_id=(
                 f"{self.audit_name or type(self.dataset).__qualname__}:"
-                f"epoch:{self.epoch}:cost-readiness"
+                f"seed:{self.seed}:shuffle:{int(self.shuffle)}"
             ),
-            audit_fields={
-                "epoch": self.epoch,
-                "sample_count": sample_count,
-                "shuffle": self.shuffle,
-            },
+            seed=self.seed,
         )
-        if ready:
-            if self._cost_warmup_active:
-                _write_cost_diagnostic(
-                    write_info,
-                    "durable costs are complete; restored requested shuffle",
-                    event="cost_shuffle_restored",
-                    fields={
-                        "epoch": self.epoch,
-                        "sample_count": sample_count,
-                        "requested_shuffle": True,
-                        "effective_shuffle": True,
-                    },
-                )
-            self._cost_warmup_active = False
-            return False
-        message = (
-            "cost manifest is incomplete; shuffle=True is disabled and ordered "
-            "batching is forced for this epoch while the producer fills costs"
-        )
-        if not self._cost_warmup_active:
-            warnings.warn(message, RuntimeWarning, stacklevel=3)
-        _write_cost_diagnostic(
-            write_warning,
-            message,
-            event="cost_ordered_warmup",
-            fields={
-                "epoch": self.epoch,
-                "sample_count": sample_count,
-                "requested_shuffle": True,
-                "effective_shuffle": False,
-                "requested_ordered": self.ordered,
-                "effective_ordered": True,
-            },
-        )
-        self._cost_warmup_active = True
-        return True
 
-    def _iter_plans(self, *, cost_warmup: bool = False) -> Iterator[_Plan]:
+    def _report_consumed(self, indexes: Sequence[int]) -> None:
+        """Report a rank-local high-water mark after a plan is accepted."""
+
+        if not indexes or not isinstance(self.costs, _CallableCosts):
+            return
+        # The reader's watermark is a rank-local index frontier.  Shuffle and
+        # bucket order may make it jump forward; the reader itself keeps the
+        # value monotonic and uses it for lag diagnostics only.
+        self.costs.report_consumed(max(operator.index(index) for index in indexes) + 1)
+
+    def _iter_plans(self) -> Iterator[_Plan]:
         costs = self.costs
         if self.materialize_callable_costs and isinstance(costs, _CallableCosts):
             if not self._cost_materialization_warning_emitted:
@@ -882,16 +993,20 @@ class _BatchSampler(Sampler[list[int]]):
                 )
                 self._cost_materialization_warning_emitted = True
             costs = costs.materialize()
-        for indexes in self._index_groups(cost_warmup=cost_warmup):
+        # A singleton-batch planner has no useful lookahead.  Keep its reader
+        # request stream equally bounded; otherwise a large planning_window
+        # would make the first step wait for unrelated costs.
+        record_window = 1 if self.max_batch_samples == 1 else self.planning_window
+        for indexes in self._index_groups():
             for local_indexes in _locality_index_groups(
                 indexes,
                 self.locality_window,
             ):
-                if self.length_bucket is None or cost_warmup:
+                if self.length_bucket is None:
                     records = _records(
                         costs,
                         local_indexes,
-                        planning_window=self.planning_window,
+                        planning_window=record_window,
                     )
                 else:
                     records = _length_bucket_records(
@@ -908,7 +1023,7 @@ class _BatchSampler(Sampler[list[int]]):
                     planning_window=self.planning_window,
                     max_batch_samples=self.max_batch_samples,
                     max_padding_ratio=self.max_padding_ratio,
-                    ordered=self.ordered or cost_warmup,
+                    ordered=self.ordered,
                     drop_oversized=self.drop_oversized,
                 )
         if isinstance(costs, _IterableCosts):
@@ -926,14 +1041,16 @@ class _BatchSampler(Sampler[list[int]]):
         if callable(set_epoch):
             set_epoch(epoch)
 
-    def _index_groups(self, *, cost_warmup: bool = False) -> Iterator[Iterable[int]]:
+    def _index_groups(self) -> Iterator[Iterable[int]]:
         if self._source_sampler is not None:
             if isinstance(self._source_sampler, _IndexGroupSampler):
                 yield from self._source_sampler.index_groups()
             else:
                 yield self._source_sampler
             return
-        yield from self._dataset_index_groups(shuffle=not cost_warmup)
+        # The requested shuffle/order is never changed because a manifest is
+        # incomplete.  Reader waits are explicit and bounded instead.
+        yield from self._dataset_index_groups()
 
     def _dataset_index_groups(
         self,
@@ -999,56 +1116,32 @@ def _records(
     *,
     planning_window: int,
 ) -> Iterator[_Record]:
-    if (
-        not isinstance(costs, _CallableCosts)
-        or costs.prefetch_window == 0
-        or not costs.prefetch_supported
-    ):
-        yield from (_record(costs, index) for index in indexes)
+    # A reader-backed source is consumer-only.  Coalesce the requested index
+    # window into one bounded wait, then perform cheap point lookups from the
+    # durable manifest.  In particular, do not call ``prefetch_indexes`` or
+    # any other per-index demand API: production is an explicit whole-shard
+    # CostProducer lifecycle owned by the orchestrator.
+    if isinstance(costs, _CallableCosts) and costs.reader_supported:
+        source = iter(indexes)
+        # ``planning_window=0`` is used by the length-bucket stage, whose
+        # caller has already materialized one bounded pool.  Treat that as a
+        # single batch request rather than degrading to one reader wait per
+        # index.
+        if planning_window <= 0:
+            group = tuple(source)
+            if group:
+                costs.wait_for(group)
+                yield from (_record(costs, index) for index in group)
+            return
+        window = planning_window
+        while True:
+            group = tuple(islice(source, window))
+            if not group:
+                return
+            costs.wait_for(group)
+            yield from (_record(costs, index) for index in group)
         return
-
-    # Prime the producer with the actual head before the first cost read, then
-    # keep the bounded queue full in planner order. This is also what makes a
-    # cold ordered warmup safe: the foreground never has to execute cost_fn.
-    source = iter(indexes)
-    buffered: deque[int] = deque(
-        islice(source, planning_window + costs.prefetch_window)
-    )
-    max_buffered = planning_window + 2 * costs.prefetch_window
-
-    if buffered:
-        accepted = costs.prefetch_indexes(iter(buffered))
-        replacements = 0
-        while (
-            accepted < costs.prefetch_window
-            and replacements < costs.prefetch_window
-            and len(buffered) < max_buffered
-        ):
-            try:
-                future = next(source)
-            except StopIteration:
-                break
-            buffered.append(future)
-            replacements += 1
-            accepted += int(costs.prefetch_indexes((future,)) > 0)
-    while buffered:
-        index = buffered.popleft()
-        yield _record(costs, index)
-        try:
-            future = next(source)
-        except StopIteration:
-            pass
-        else:
-            buffered.append(future)
-            if len(buffered) > planning_window:
-                accepted = costs.prefetch_indexes((future,))
-                while accepted == 0 and len(buffered) < max_buffered:
-                    try:
-                        replacement = next(source)
-                    except StopIteration:
-                        break
-                    buffered.append(replacement)
-                    accepted = costs.prefetch_indexes((replacement,))
+    yield from (_record(costs, index) for index in indexes)
 
 
 def _length_bucket_records(
@@ -1065,6 +1158,7 @@ def _length_bucket_records(
         thread_name_prefix="anydataset-length-bucket",
     )
     pending: deque[Future[tuple[_Record, ...]]] = deque()
+    active: Future[tuple[_Record, ...]] | None = None
     pool_number = 0
 
     def submit_next() -> bool:
@@ -1072,6 +1166,11 @@ def _length_bucket_records(
         pool = tuple(islice(source, order.pool_size))
         if not pool:
             return False
+        if len(set(pool)) != len(pool):
+            raise ValueError(
+                "length bucket pool indexes must be unique: "
+                f"pool_number={pool_number}, indexes={pool!r}"
+            )
         pending.append(
             executor.submit(
                 _sort_length_bucket,
@@ -1081,6 +1180,7 @@ def _length_bucket_records(
                 seed=seed,
                 epoch=epoch,
                 pool_number=pool_number,
+                pool_id=f"epoch={epoch}/seed={seed}/pool={pool_number}",
             )
         )
         pool_number += 1
@@ -1092,12 +1192,118 @@ def _length_bucket_records(
                 break
         while pending:
             future = pending.popleft()
-            yield from future.result()
+            active = future
+            try:
+                yield from future.result()
+            except BaseException:
+                # Keep the failed/dequeued future visible to cleanup so its
+                # exception is explicitly settled along with queued sibling
+                # pools before the executor is shut down.
+                raise
+            else:
+                # The worker has returned a complete tuple and its exception
+                # has been consumed. A consumer may still close the generator
+                # while yielding that tuple, in which case ``active`` remains
+                # visible until the outer cleanup below.
+                active = None
             submit_next()
     finally:
-        for future in pending:
+        to_settle: list[Future[tuple[_Record, ...]]] = []
+        if active is not None:
+            to_settle.append(active)
+        to_settle.extend(pending)
+        for future in to_settle:
             future.cancel()
-        executor.shutdown(wait=False, cancel_futures=True)
+        # There is one worker per bucket stream, so after the current future
+        # has yielded or failed all remaining futures are queued.  Wait for
+        # that worker to observe cancellation before returning; otherwise a
+        # failed pool can leave a live executor thread that continues polling
+        # the producer after the planner has already raised.
+        executor.shutdown(wait=True, cancel_futures=True)
+        # Consume every sibling outcome explicitly. ``Future.result`` is
+        # idempotent for already-consumed futures and prevents an exception
+        # from a concurrently started pool from remaining unobserved.
+        for future in to_settle:
+            try:
+                future.result()
+            except BaseException:
+                pass
+
+
+def _bucket_scope_fields(costs: _Costs) -> dict[str, object]:
+    """Return rank-local context for bucket diagnostics without doing I/O."""
+
+    if not isinstance(costs, _CallableCosts):
+        return {}
+    source = costs.cost_fn
+    manifest = getattr(source, "manifest", None)
+    rank_id = getattr(source, "rank_id", None)
+    if rank_id is None and manifest is not None:
+        rank_id = getattr(manifest, "rank", None)
+    scope = getattr(source, "scope", None)
+    if scope is None:
+        scope = getattr(source, "_scope", None)
+    fields: dict[str, object] = {
+        "rank": rank_id,
+        "rank_id": rank_id,
+        "world_size": getattr(scope, "world_size", None),
+        "scope_digest": getattr(scope, "digest", None),
+    }
+    return fields
+
+
+def _bucket_warn_after(costs: _Costs) -> float:
+    """Return the producer/read-side warning budget for bucket work."""
+
+    if not isinstance(costs, _CallableCosts):
+        return 0.0
+    source = costs.cost_fn
+    producer = getattr(source, "producer", None)
+    if producer is None:
+        producer = getattr(source, "producer_session", None)
+    value = getattr(producer, "warn_after", None)
+    if value is None:
+        value = getattr(source, "warn_after", None)
+    if value is None:
+        return 0.0
+    try:
+        resolved = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    return resolved if isfinite(resolved) and resolved > 0.0 else 0.0
+
+
+def _report_bucket_stage_slow(
+    costs: _Costs,
+    *,
+    pool_id: str,
+    epoch: int,
+    pool_number: int,
+    indexes: Sequence[int],
+    stage: str,
+    elapsed: float,
+) -> None:
+    """Emit a diagnostic when read-side bucket work exceeds its budget."""
+
+    threshold = _bucket_warn_after(costs)
+    if threshold <= 0.0 or elapsed < threshold:
+        return
+    _write_cost_diagnostic(
+        write_warning,
+        "length bucket stage is slow",
+        event="bucket_stage_slow",
+        fields={
+            "reason": "stage_latency",
+            "pool_id": pool_id,
+            "epoch": epoch,
+            "pool_number": pool_number,
+            "indexes": tuple(indexes),
+            "stage": stage,
+            "elapsed_seconds": elapsed,
+            "warn_after_seconds": threshold,
+            **_bucket_scope_fields(costs),
+        },
+    )
 
 
 def _sort_length_bucket(
@@ -1108,14 +1314,110 @@ def _sort_length_bucket(
     seed: int,
     epoch: int,
     pool_number: int,
+    pool_id: str,
 ) -> tuple[_Record, ...]:
-    # Sorting needs every cost in the pool, so source-owned prefetch can begin
-    # at the pool head instead of staying ahead of a planner window.
-    records = list(_records(costs, indexes, planning_window=0))
-    if shuffle_ties:
-        random.Random(f"{seed}:{epoch}:{pool_number}:{indexes[0]}").shuffle(records)
-    records.sort(key=lambda record: record.cost, reverse=True)
-    return tuple(records)
+    if len(set(indexes)) != len(indexes):
+        raise ValueError(
+            "length bucket pool indexes must be unique: "
+            f"pool_id={pool_id!r}, indexes={tuple(indexes)!r}"
+        )
+    # A bucket is a keyed join over one complete pool.  Reader-backed costs
+    # therefore wait once for the whole pool, rather than issuing one wait per
+    # index (and, critically, never starting a producer from this executor).
+    join_started = time.monotonic()
+    try:
+        if isinstance(costs, _CallableCosts) and costs.reader_supported:
+            costs.wait_for(indexes)
+            records = [_record(costs, index) for index in indexes]
+        else:
+            records = list(_records(costs, indexes, planning_window=0))
+    except BaseException as error:
+        scope_fields = _bucket_scope_fields(costs)
+        bucket_error = CostBucketError(
+            pool_id=pool_id,
+            epoch=epoch,
+            indexes=indexes,
+            stage="join",
+            cause=error,
+            seed=seed,
+            rank_id=cast(int | None, scope_fields.get("rank_id")),
+            world_size=cast(int | None, scope_fields.get("world_size")),
+            scope_digest=cast(str | None, scope_fields.get("scope_digest")),
+        )
+        _write_cost_diagnostic(
+            # ``_write_cost_diagnostic`` swallows logging failures so the
+            # original producer/reader exception remains authoritative.
+            write_warning,
+            "length bucket join failed",
+            event="cost_bucket_error",
+            fields={
+                "pool_id": pool_id,
+                "epoch": epoch,
+                "seed": seed,
+                "pool_number": pool_number,
+                "indexes": tuple(indexes),
+                "stage": "join",
+                "error_type": type(error).__name__,
+                "error": str(error)[:1000],
+                **scope_fields,
+            },
+        )
+        raise bucket_error from error
+    _report_bucket_stage_slow(
+        costs,
+        pool_id=pool_id,
+        epoch=epoch,
+        pool_number=pool_number,
+        indexes=indexes,
+        stage="join",
+        elapsed=time.monotonic() - join_started,
+    )
+    sort_started = time.monotonic()
+    try:
+        if shuffle_ties:
+            random.Random(f"{seed}:{epoch}:{pool_number}:{indexes[0]}").shuffle(records)
+        records.sort(key=lambda record: record.cost, reverse=True)
+        result = tuple(records)
+    except BaseException as error:
+        scope_fields = _bucket_scope_fields(costs)
+        bucket_error = CostBucketError(
+            pool_id=pool_id,
+            epoch=epoch,
+            indexes=indexes,
+            stage="sort",
+            cause=error,
+            seed=seed,
+            rank_id=cast(int | None, scope_fields.get("rank_id")),
+            world_size=cast(int | None, scope_fields.get("world_size")),
+            scope_digest=cast(str | None, scope_fields.get("scope_digest")),
+        )
+        _write_cost_diagnostic(
+            write_warning,
+            "length bucket sort failed",
+            event="cost_bucket_error",
+            fields={
+                "pool_id": pool_id,
+                "epoch": epoch,
+                "seed": seed,
+                "pool_number": pool_number,
+                "indexes": tuple(indexes),
+                "stage": "sort",
+                "error_type": type(error).__name__,
+                "error": str(error)[:1000],
+                **scope_fields,
+            },
+        )
+        raise bucket_error from error
+    _report_bucket_stage_slow(
+        costs,
+        pool_id=pool_id,
+        epoch=epoch,
+        pool_number=pool_number,
+        indexes=indexes,
+        stage="sort",
+        elapsed=time.monotonic() - sort_started,
+    )
+    return result
 
 
 class _DataLoader(AuditedDataLoader):
@@ -1125,7 +1427,7 @@ class _DataLoader(AuditedDataLoader):
         self,
         dataset: _BatchDataset,
         *,
-        costs: None | Iterable[int] | _CostFn | _IndexedCostSource,
+        costs: None | Iterable[int] | _CostFn | _CostSource,
         max_batch_memory: int,
         materialize_callable_costs: bool = False,
         cost_aggregation: CostAggregation = "sum",
@@ -1245,9 +1547,7 @@ def _plans(
                     RuntimeWarning,
                     stacklevel=3,
                 )
-                pending = [
-                    item for item in pending if item.arrival != oldest.arrival
-                ]
+                pending = [item for item in pending if item.arrival != oldest.arrival]
                 continue
             raise ValueError(
                 "A sample exceeds max_batch_memory: "
@@ -1615,7 +1915,7 @@ def _distributed_plan_sync(value: object) -> _DistributedPlanSync:
 
 
 def _costs(
-    costs: None | Iterable[int] | _CostFn | _IndexedCostSource,
+    costs: None | Iterable[int] | _CostFn | _CostSource,
     *,
     dataset: _BatchDataset,
     sample_count: int,
@@ -1624,8 +1924,16 @@ def _costs(
         raise TypeError("costs must be None, an iterable of integers, or a callable.")
     if costs is None:
         return None
-    if callable(costs) or isinstance(costs, _IndexedCostSource):
-        return _CallableCosts(dataset, costs)
+    if isinstance(costs, CostSpec) and costs.domain == "sample":
+        raise TypeError(
+            "sample-domain CostSpec is producer-only; pass a CostReader or "
+            "row-domain CostSpec to the DataLoader"
+        )
+    if callable(costs) or _is_indexed_cost_source(costs):
+        return _CallableCosts(
+            dataset,
+            cast(_CostFn | _CostSource, costs),
+        )
     if isinstance(costs, (str, bytes, bytearray)) or not isinstance(costs, Iterable):
         raise TypeError("costs must be None, an iterable of integers, or a callable.")
     if isinstance(costs, Sequence):

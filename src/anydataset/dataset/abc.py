@@ -348,9 +348,7 @@ class IterableAnyDataset(_Base, IterableDataset):
             # when no native shard can ever be provided.
             if not isinstance(self.source, ShardingSource):
                 raise RuntimeError(
-                    self._runtime_shard_error(
-                        Shard(count=num_shards, index=shard_id)
-                    )
+                    self._runtime_shard_error(Shard(count=num_shards, index=shard_id))
                 )
         native = self._iter_native_source_shard(
             self.dataset,
@@ -364,9 +362,7 @@ class IterableAnyDataset(_Base, IterableDataset):
 
         if not allow_scan_fallback:
             raise RuntimeError(
-                self._runtime_shard_error(
-                    Shard(count=num_shards, index=shard_id)
-                )
+                self._runtime_shard_error(Shard(count=num_shards, index=shard_id))
             )
 
         for index, row in enumerate(self.iter_rows()):
@@ -389,9 +385,19 @@ class MapStyleABC(_DatasetOperations, Dataset, ABC):
         return LoadingPlan.create(self, preset=preset)
 
     def cost_row(self, index: int) -> Any:
-        """Return the lightweight row passed to callable dataloader costs."""
+        """Return the lightweight row passed to callable dataloader costs.
 
-        return self[index]
+        A cost row is an explicit capability.  Falling back to ``self[index]``
+        here is unsafe because ``__getitem__`` may decode a large payload (and
+        can even have side effects).  Dataset implementations that want
+        callable costs must provide a cheap, stable row accessor explicitly.
+        """
+
+        del index
+        raise NotImplementedError(
+            f"{type(self).__qualname__} does not provide cost_row(); "
+            "implement cost_row() or use an explicit indexed CostSource"
+        )
 
     def refresh(self) -> DatasetGrowth | None:
         """Refresh a dataset view before planning, returning append-only growth."""
@@ -621,6 +627,7 @@ class AnyDataset(_Base, MapStyleABC):
         legacy_policy: str = "reject",
         unsafe_pickle_payloads: bool = False,
         file_mode: Literal["path", "bytes"] = "bytes",
+        max_cached_groups: int = 2,
         cache_permissions: WritePermissions | None = None,
     ) -> AnyDataset:
         """Open a canonical store while loading only the selected views."""
@@ -633,6 +640,12 @@ class AnyDataset(_Base, MapStyleABC):
             raise TypeError("file_mode must be a string.")
         if file_mode not in {"path", "bytes"}:
             raise ValueError("file_mode must be 'path' or 'bytes'.")
+        if isinstance(max_cached_groups, bool) or not isinstance(
+            max_cached_groups, int
+        ):
+            raise TypeError("max_cached_groups must be an integer.")
+        if max_cached_groups <= 0:
+            raise ValueError("max_cached_groups must be positive.")
         from .source.registry import create_source
 
         load_options: dict[str, object] = {}
@@ -642,6 +655,8 @@ class AnyDataset(_Base, MapStyleABC):
             load_options["unsafe_pickle_payloads"] = True
         if file_mode != "bytes":
             load_options["file_mode"] = file_mode
+        if max_cached_groups != 2:
+            load_options["max_cached_groups"] = max_cached_groups
         dataset = cls(
             Spec(
                 source=Source.STORE,
@@ -887,7 +902,11 @@ class AnyDataset(_Base, MapStyleABC):
         cost_row = getattr(dataset, "cost_row", None)
         if callable(cost_row):
             return cost_row(index)
-        return dataset[index]
+        raise NotImplementedError(
+            f"{type(self).__qualname__} cannot provide cost_row() because "
+            f"wrapped dataset {type(dataset).__qualname__} has no explicit "
+            "cost_row capability"
+        )
 
     def refresh(self) -> DatasetGrowth | None:
         dataset = self.dataset

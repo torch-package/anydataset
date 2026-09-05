@@ -626,11 +626,16 @@ class AuditedMapDataset(Dataset[Any]):
 
     def cost_row(self, index: int) -> Any:
         method = getattr(self.dataset, "cost_row", None)
-        reader = (
-            (lambda: method(index))
-            if callable(method)
-            else (lambda: self.dataset[index])
-        )
+        if not callable(method):
+            raise NotImplementedError(
+                f"{type(self).__qualname__} cannot provide cost_row() because "
+                f"wrapped dataset {type(self.dataset).__qualname__} has no "
+                "explicit cost_row capability"
+            )
+
+        def reader() -> Any:
+            return method(index)
+
         return self._read("cost_row", (index,), reader)
 
     def sample_id(self, index: int) -> str:

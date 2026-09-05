@@ -2502,7 +2502,11 @@ class MaterializingViewDataset(MapStyleABC):
         cost_row = getattr(self._source, "cost_row", None)
         if callable(cost_row):
             return cost_row(normalized)
-        return self._source[normalized]
+        raise NotImplementedError(
+            f"{type(self).__qualname__} cannot provide cost_row() because "
+            f"materializer source {type(self._source).__qualname__} has no "
+            "explicit cost_row capability"
+        )
 
     def sample_id(self, index: int) -> str:
         normalized = self._index(index)

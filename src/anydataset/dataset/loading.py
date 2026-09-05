@@ -18,7 +18,7 @@ from .batching import (
     CostBatching,
     LengthBucketOrder,
 )
-from .cost import CostSource
+from .cost import CostReader, CostSource, CostSpec
 from ._guards import require_prepared
 
 if TYPE_CHECKING:
@@ -27,8 +27,8 @@ if TYPE_CHECKING:
 
 LoadingPreset = Literal["sequential", "cost_aware", "locality_aware"]
 DistributedPlanSync = Literal["epoch", "window"]
-CostFn = Callable[[Any], int]
-IndexedCostSource = CostSource
+CostFn = Callable[[Any], int] | CostSpec
+IndexedCostSource = CostSource | CostReader
 PlanObserver = Callable[[Sequence[int], Sequence[int], int, int], None]
 
 
@@ -297,7 +297,7 @@ class LoadingPlan:
 
         if self.cost_source is None:
             cost_source = None
-        elif isinstance(self.cost_source, CostSource):
+        elif isinstance(self.cost_source, (CostSource, CostReader)):
             cost_source = "indexed_cost_source"
         elif callable(self.cost_source):
             cost_source = "callable"

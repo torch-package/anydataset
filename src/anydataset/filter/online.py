@@ -276,7 +276,11 @@ class RejectReplaceDataset(MapStyleABC):
         method = getattr(self._dataset, "cost_row", None)
         if callable(method):
             return method(index)
-        return self._dataset[index]
+        raise NotImplementedError(
+            f"{type(self).__qualname__} cannot provide cost_row() because "
+            f"wrapped dataset {type(self._dataset).__qualname__} has no "
+            "explicit cost_row capability"
+        )
 
     def refresh(self) -> DatasetGrowth | None:
         self._require_ready()

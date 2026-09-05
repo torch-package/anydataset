@@ -28,6 +28,16 @@ from .io import (
 from .schema import SampleManifestEntry, ViewManifestEntry
 
 
+def _validate_max_cached_groups(value: object) -> int:
+    """Validate the per-index row-group LRU capacity."""
+
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError("max_cached_groups must be an integer.")
+    if value <= 0:
+        raise ValueError("max_cached_groups must be positive.")
+    return value
+
+
 class SampleManifestSequence(Sequence[SampleManifestEntry]):
     def __init__(
         self,
@@ -39,6 +49,7 @@ class SampleManifestSequence(Sequence[SampleManifestEntry]):
         max_cached_groups: int = 2,
         manifest_cache: ManifestParquetCache | None = None,
     ) -> None:
+        max_cached_groups = _validate_max_cached_groups(max_cached_groups)
         self.root = root
         self._count = count
         self._row_groups = tuple(row_groups)
@@ -143,6 +154,7 @@ class ViewEntryIndex:
         max_cached_groups: int = 2,
         manifest_cache: ManifestParquetCache | None = None,
     ) -> None:
+        max_cached_groups = _validate_max_cached_groups(max_cached_groups)
         self.root = root
         self.view = view
         self._sample_count = sample_count
@@ -185,7 +197,9 @@ class ViewEntryIndex:
         *,
         sample_count: int,
         manifest_cache: ManifestParquetCache | None = None,
+        max_cached_groups: int = 2,
     ) -> ViewEntryIndex:
+        max_cached_groups = _validate_max_cached_groups(max_cached_groups)
         if manifest_cache is None:
             manifest_cache = manifest_parquet_cache()
         path = view_manifest_parquet_path(root, view)
@@ -206,6 +220,7 @@ class ViewEntryIndex:
             sample_count=sample_count,
             row_groups=row_groups,
             row_group_bounds=row_group_bounds,
+            max_cached_groups=max_cached_groups,
             manifest_cache=manifest_cache,
         )
 
@@ -387,8 +402,11 @@ class StoreViews(Mapping[tuple[item.Role, item.Modality, item.View], StoreView])
         views: Iterable[tuple[item.Role, item.Modality, item.View]],
         *,
         manifest_cache: ManifestParquetCache | None = None,
+        max_cached_groups: int = 2,
     ) -> None:
+        max_cached_groups = _validate_max_cached_groups(max_cached_groups)
         self.root = root
+        self._max_cached_groups = max_cached_groups
         self.samples = samples
         self._manifest_cache = (
             samples._manifest_cache if manifest_cache is None else manifest_cache
@@ -418,6 +436,9 @@ class StoreViews(Mapping[tuple[item.Role, item.Modality, item.View], StoreView])
         state.pop("_lock", None)
         self._lock = threading.RLock()
         self.__dict__.update(state)
+        self._max_cached_groups = _validate_max_cached_groups(
+            state.get("_max_cached_groups", 2)
+        )
         cache = state.get("_manifest_cache", self.samples._manifest_cache)
         self.bind_manifest_cache(cache)
 
@@ -469,6 +490,7 @@ class StoreViews(Mapping[tuple[item.Role, item.Modality, item.View], StoreView])
                 view,
                 len(self.samples),
                 manifest_cache=self._manifest_cache,
+                max_cached_groups=getattr(self, "_max_cached_groups", 2),
             )
             self._cache[view] = cached
         if validate_coverage and view not in self._validated:
@@ -525,6 +547,7 @@ def load_view(
     sample_count: int,
     *,
     manifest_cache: ManifestParquetCache | None = None,
+    max_cached_groups: int = 2,
 ) -> StoreView:
     if not view_ready_path(root, view).exists():
         raise ValueError(f"Store dataset view is not ready: {view_path(view)}.")
@@ -535,6 +558,7 @@ def load_view(
             view,
             sample_count=sample_count,
             manifest_cache=manifest_cache,
+            max_cached_groups=max_cached_groups,
         ),
     )
 

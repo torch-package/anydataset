@@ -26,12 +26,18 @@ class StoreSource:
     def open(self, spec: Spec) -> StoreDataset:
         _validate_load_options(
             spec,
-            ("legacy_policy", "unsafe_pickle_payloads", "file_mode"),
+            (
+                "legacy_policy",
+                "unsafe_pickle_payloads",
+                "file_mode",
+                "max_cached_groups",
+            ),
             source="store",
         )
         legacy_policy = spec.load_options.get("legacy_policy", "reject")
         unsafe_pickle_payloads = spec.load_options.get("unsafe_pickle_payloads", False)
         file_mode = spec.load_options.get("file_mode", "bytes")
+        max_cached_groups = spec.load_options.get("max_cached_groups", 2)
         if type(unsafe_pickle_payloads) is not bool:
             raise TypeError(
                 "store unsafe_pickle_payloads load option must be a boolean."
@@ -42,6 +48,7 @@ class StoreSource:
             legacy_policy=legacy_policy,
             unsafe_pickle_payloads=unsafe_pickle_payloads,
             file_mode=file_mode,
+            max_cached_groups=max_cached_groups,
             cache_permissions=active_permissions(),
         )
         if spec.split is not None and dataset.manifest.split != spec.split:

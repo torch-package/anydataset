@@ -33,7 +33,8 @@ Use these paths for application code:
   planner configuration, index selection, explicit-order `OrderedIndexView`,
   ordered lineage lookup through `select_sample_ids(...)` /
   `MissingSampleIdsError`, `CostContext`, `CostManifest`,
-  and the consumer/producer `ManifestCostSource` contract; generic collate
+  and the read-only `ManifestCostSource` / explicit `CostProducer` contract (with
+  `CostBucketError` for pool join/sort failures); generic collate
   helpers, fixed `SelectionView`, and morphology
   collate/view contracts, plus `SegmentedDataset` / `DatasetSegment` for
   composing immutable dense segment prefixes. Focused universe and selection
@@ -94,21 +95,29 @@ manifest = CostManifest(
 
 `anydataset_cost_home()` reads `ANYDATASET_COST_HOME` when set and otherwise
 uses the cost subdirectory under `ANYDATASET_HOME`; all DDP ranks sharing a
-manifest must use the same override. A loader-bound `ManifestCostSource`
-automatically owns a bounded in-memory producer queue. `cost_for()` is a
-consumer-only point lookup: on a miss it waits up to `wait_timeout` for a
-durable producer publication and never computes in the planner thread. The
-queue is run-scoped intermediate state, while the manifest is reusable across
-runs and wait/warmup diagnostics remain in the persistent run logs under
+manifest must use the same override. The target contract has one explicit
+`CostProducer` per rank-local whole-shard scope. The training/workflow
+orchestrator starts and owns that producer independently of `DataLoader`
+creation; `ManifestCostSource` is the planner's read-only view. The producer
+continues through the complete local shard and its durable rows can be reused
+across epochs and runs when the cost identity is unchanged.
+
+`cost_for()` is a consumer-only point lookup: on a miss it waits up to
+`wait_timeout` for a durable producer publication and never computes in the
+planner or worker process. Producer session state is bounded and temporary;
+the manifest is durable. Planner control messages are limited to scope/epoch
+declarations, batched bucket-pool requests, consumption progress, and
+`cancel`/`close`; there is no implicit producer startup or per-index
+request-on-read path. An incomplete manifest preserves the requested shuffle
+and ordering semantics and either waits within the configured bound or fails
+explicitly; it does not silently enter an ordered warmup. Wait, stage, and
+rank-lag diagnostics remain in the persistent run logs under
 `$ANYDATASET_HOME/logs`.
 
-When shuffle is requested before manifest coverage is complete, the loader
-warns and runs an ordered, non-shuffled warmup epoch. It restores the requested
-shuffle and ordered settings only at a later epoch boundary after coverage is
-complete. Direct `CostManifest.lookup()`, `refresh()`, and `len()` calls remain
-blocking maintenance/read APIs and may replay an unindexed suffix; keep them
-off a latency-sensitive training path. Explicit legacy-log migration may also
-opt into a full replay with `allow_scan=True`; do not use that mode on a
+Direct `CostManifest.lookup()`, `refresh()`, and `len()` calls remain blocking
+maintenance/read APIs and may replay an unindexed suffix; keep them off a
+latency-sensitive training path. Explicit legacy-log migration may also opt
+into a full replay with `allow_scan=True`; do not use that mode on a
 foreground training path.
 
 Inspect a published canonical store without opening its sample payloads:
@@ -123,6 +132,12 @@ print(info.dataset_id, info.sample_count, info.views)
 `inspect_store(...)` accepts only sealed canonical stores. Legacy stores are
 rejected by default and require an explicit `legacy_policy="warn"` or
 `legacy_policy="allow"` opt-in.
+
+`read_store_dataset(...)` and `AnyDataset.from_store(...)` accept the operational
+`max_cached_groups` option (default `2`) to control the per-process LRU capacity
+for sample/view manifest Parquet row groups. Increase it for workloads with a
+larger random-access working set; it does not change `Spec.id`, the store
+manifest format, or persisted data.
 
 Built-in presets are map-style and are constructed through
 `AnyDataset.preset()`. `IterableAnyDataset` is constructed directly for custom

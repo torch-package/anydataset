@@ -3,6 +3,7 @@ from __future__ import annotations
 import inspect
 import json
 import random
+import threading
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -33,12 +34,21 @@ from anydataset.dataset.batching import (
     _MAX_ITERABLE_COST_CATCH_UP,
     _CallableCosts,
     _IterableCosts,
+    _length_bucket_records,
     _Plan,
     _plans,
     _Record,
     _records,
+    _sort_length_bucket,
 )
-from anydataset.dataset.cost import CostContext, CostManifest, ManifestCostSource
+from anydataset.dataset.cost import (
+    CostBucketError,
+    CostContext,
+    CostManifest,
+    CostProducer,
+    CostProducerPhase,
+    LocalShardScope,
+)
 
 
 class _RecordingAuditSink(AuditSink):
@@ -89,24 +99,14 @@ def test_loading_build_rejects_cold_dataset_without_preparing() -> None:
     assert dataset.prepare_calls == 0
 
     dataset.prepare()
-    loader = (
-        dataset.loading()
-        .batching(batch_size=1)
-        .runtime(collate_fn=list)
-        .build()
-    )
+    loader = dataset.loading().batching(batch_size=1).runtime(collate_fn=list).build()
     assert list(loader) == [[1]]
 
 
 def test_loading_build_allows_cold_store_prepare_without_scan() -> None:
     dataset = _ColdDataset(source=Source.STORE)
 
-    loader = (
-        dataset.loading()
-        .batching(batch_size=1)
-        .runtime(collate_fn=list)
-        .build()
-    )
+    loader = dataset.loading().batching(batch_size=1).runtime(collate_fn=list).build()
 
     assert list(loader) == [[1]]
     assert dataset.prepare_calls == 1
@@ -328,7 +328,17 @@ def test_cost_does_not_parse_sample() -> None:
         parsed.append(row)
         return row * 10
 
-    dataset = _dataset(rows, parse_fn=parse)
+    class RawRows:
+        def __len__(self) -> int:
+            return len(rows)
+
+        def __getitem__(self, index: int) -> int:
+            return rows[index]
+
+        def cost_row(self, index: int) -> int:
+            return rows[index]
+
+    dataset = _dataset(RawRows(), parse_fn=parse)
 
     loader = (
         dataset.loading("cost_aware")
@@ -347,16 +357,18 @@ def test_cost_does_not_parse_sample() -> None:
     assert batches == [[40, 30], [10, 20]]
 
 
-def test_indexed_cost_prefetch_primes_head_and_follows_planner_order() -> None:
+def test_indexed_cost_planner_does_not_submit_per_index_prefetch() -> None:
     class Source:
         prefetch_window = 2
+
+        cost_row_required = True
 
         def __init__(self) -> None:
             self.prefetched: list[int] = []
 
-        def cost_for(self, index: int, row: int) -> int:
+        def cost_for(self, index: int, row: dict[str, int]) -> int:
             del index
-            return row
+            return row["cost"]
 
         def prefetch_indexes(self, indexes) -> int:
             values = list(indexes)
@@ -364,24 +376,26 @@ def test_indexed_cost_prefetch_primes_head_and_follows_planner_order() -> None:
             return len(values)
 
     source = Source()
-    costs = _CallableCosts(_dataset([1, 2, 3, 4, 5]), source)
+    costs = _CallableCosts(_CostRowDataset([1, 2, 3, 4, 5]), source)
 
     records = list(_records(costs, [4, 1, 3, 0, 2], planning_window=2))
 
     assert [record.index for record in records] == [4, 1, 3, 0, 2]
-    assert source.prefetched == [4, 1, 3, 0, 2]
+    assert source.prefetched == []
 
 
-def test_indexed_cost_prefetch_primes_head_and_replaces_busy_candidates() -> None:
+def test_indexed_cost_planner_does_not_replace_busy_prefetch_candidates() -> None:
     class Source:
         prefetch_window = 2
+
+        cost_row_required = True
 
         def __init__(self) -> None:
             self.prefetched: list[int] = []
 
-        def cost_for(self, index: int, row: int) -> int:
+        def cost_for(self, index: int, row: dict[str, int]) -> int:
             del index
-            return row
+            return row["cost"]
 
         def prefetch_indexes(self, indexes) -> int:
             accepted = 0
@@ -394,103 +408,87 @@ def test_indexed_cost_prefetch_primes_head_and_replaces_busy_candidates() -> Non
             return accepted
 
     source = Source()
-    costs = _CallableCosts(_dataset([1, 2, 3, 4, 5, 6, 7]), source)
+    costs = _CallableCosts(_CostRowDataset([1, 2, 3, 4, 5, 6, 7]), source)
     indexes = [4, 1, 3, 0, 2, 5, 6]
 
     records = list(_records(costs, indexes, planning_window=2))
 
     assert [record.index for record in records] == indexes
-    assert source.prefetched == [4, 1, 2, 5, 6]
+    assert source.prefetched == []
 
 
-def test_manifest_without_prefetch_callback_uses_bounded_internal_producer(
+def test_explicit_producer_advances_the_complete_scope_without_loader_requests(
     tmp_path: Path,
 ) -> None:
     manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
-    source = ManifestCostSource(
+    dataset = _CostRowDataset(list(range(100)))
+    scope = LocalShardScope(range(100), rank_id=0, world_size=1)
+    producer = CostProducer(
         manifest,
-        lambda row: row + 1,
+        lambda row: row["cost"] + 1,
         lambda index: f"sample-{index}",
-        prefetch_window=2,
+        dataset.cost_row,
+        scope=scope,
         wait_timeout=1.0,
         poll_interval=0.001,
-    )
-    costs = _CallableCosts(_dataset(list(range(100))), source)
-    consumed: list[int] = []
+    ).start()
+    costs = _CallableCosts(dataset, producer.reader())
 
-    def indexes():
-        for index in range(100):
-            consumed.append(index)
-            yield index
-
-    records = _records(costs, indexes(), planning_window=2)
+    records = _records(costs, range(100), planning_window=2)
 
     try:
         first = next(records)
+        status = producer.wait(timeout=2.0)
     finally:
-        source.close()
+        producer.close(drain=False)
 
     assert first.index == 0
     assert first.cost == 1
-    assert consumed == list(range(len(consumed)))
-    assert 4 <= len(consumed) <= 6
+    assert status.phase is CostProducerPhase.COMPLETED
+    assert dataset.cost_rows == list(range(100))
     assert manifest.lookup("sample-0") == 1
 
 
-def test_internal_producer_retries_after_active_claim_is_released(
+def test_explicit_producer_retries_after_active_claim_is_released(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     path = tmp_path / "costs"
     consumer = CostManifest(path, CostContext("v1"), rank=0)
-    owner = CostManifest(path, CostContext("v1"), rank=1)
-    claim = owner._try_claim("sample-0", lease_seconds=5.0)
+    owner = CostManifest(path, CostContext("v1"), rank=0)
+    claim = owner._try_claim("sample-0", lease_seconds=5.0, local=True)
     assert claim is not None
 
-    source = ManifestCostSource(
+    attempted = Event()
+
+    def cost_row(_index: int) -> int:
+        attempted.set()
+        return 41
+
+    producer = CostProducer(
         consumer,
         lambda row: int(row) + 1,
         lambda index: f"sample-{index}",
-        prefetch_window=1,
+        cost_row,
+        scope=LocalShardScope((0,), rank_id=0, world_size=1),
         wait_timeout=1.0,
         poll_interval=0.001,
-    )
-    attempted = Event()
-    original_try_compute = source._try_compute
-
-    def observe_try_compute(
-        sample_id: str,
-        row: object,
-        *,
-        blocking: bool,
-        deadline: float | None = None,
-    ) -> int | None:
-        attempted.set()
-        return original_try_compute(
-            sample_id,
-            row,
-            blocking=blocking,
-            deadline=deadline,
-        )
-
-    monkeypatch.setattr(source, "_try_compute", observe_try_compute)
-    costs = _CallableCosts(_dataset([41]), source)
-    assert source._submit_internal(0)
+    ).start()
+    costs = _CallableCosts(_CostRowDataset([41]), producer.reader())
 
     try:
         with ThreadPoolExecutor(max_workers=1) as executor:
             result = executor.submit(costs.__getitem__, 0)
-            assert attempted.wait(timeout=1.0)
+            assert not attempted.wait(timeout=0.05)
             owner._release_claim(claim)
             assert result.result(timeout=1.0) == 42
     finally:
-        source.close()
+        producer.close(drain=False)
         owner.close()
 
     assert consumer.lookup("sample-0") == 42
 
 
-def test_manifest_shuffle_uses_ordered_warmup_then_restores_shuffle(
+def test_manifest_shuffle_uses_explicit_producer_from_first_epoch(
     tmp_path: Path,
 ) -> None:
     class WarmupDataset(_CostRowDataset):
@@ -516,15 +514,16 @@ def test_manifest_shuffle_uses_ordered_warmup_then_restores_shuffle(
 
     dataset = WarmupDataset()
     manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
-    measured: list[int] = []
-    source = ManifestCostSource(
+    producer = CostProducer(
         manifest,
-        lambda row: measured.append(row["cost"]) or row["cost"],
+        lambda row: row["cost"],
         lambda index: f"sample-{index}",
-        prefetch_window=4,
+        dataset.cost_row,
+        scope=LocalShardScope(range(4), rank_id=0, world_size=1),
         wait_timeout=1.0,
         poll_interval=0.001,
-    )
+    ).start()
+    source = producer.reader()
     loader = (
         dataset.loading("cost_aware")
         .costs(source, max_batch_memory=101)
@@ -538,74 +537,46 @@ def test_manifest_shuffle_uses_ordered_warmup_then_restores_shuffle(
     )
 
     try:
-        with pytest.warns(RuntimeWarning, match="shuffle=True is disabled"):
-            assert list(loader.batch_sampler) == [[0, 1], [2, 3]]
-        assert dataset.shuffle_calls == [(False, 0)]
-        assert measured == [100, 1, 1, 1]
+        assert list(loader.batch_sampler) == [[1, 0], [3, 2]]
+        assert dataset.shuffle_calls == [(True, 0)]
         assert len(manifest) == 4
 
         loader.set_epoch(1)
         assert list(loader.batch_sampler) == [[1, 0], [3, 2]]
         assert dataset.shuffle_calls[-1] == (True, 1)
     finally:
-        source.close()
+        producer.close(drain=False)
 
-    event_paths = list(
-        (tmp_path / "anydataset-home" / "logs").glob("*/events.jsonl")
-    )
+    event_paths = list((tmp_path / "anydataset-home" / "logs").glob("*/events.jsonl"))
     assert len(event_paths) == 1
     events = [
         json.loads(line)
         for line in event_paths[0].read_text(encoding="utf-8").splitlines()
     ]
-    warmup = next(event for event in events if event["event"] == "cost_ordered_warmup")
-    restored = next(
-        event for event in events if event["event"] == "cost_shuffle_restored"
-    )
-    assert warmup["fields"] == {
-        "effective_ordered": True,
-        "effective_shuffle": False,
-        "epoch": 0,
-        "message": warmup["fields"]["message"],
-        "requested_ordered": False,
-        "requested_shuffle": True,
-        "sample_count": 4,
-    }
-    assert restored["fields"] == {
-        "effective_shuffle": True,
-        "epoch": 1,
-        "message": restored["fields"]["message"],
-        "requested_shuffle": True,
-        "sample_count": 4,
-    }
+    assert not any(event["event"] == "cost_ordered_warmup" for event in events)
+    assert not any(event["event"] == "cost_shuffle_restored" for event in events)
 
 
-def test_manifest_warmup_prefetches_contiguous_rank_block_in_order(
+def test_manifest_producer_covers_contiguous_rank_block_in_order(
     tmp_path: Path,
 ) -> None:
     dataset = _CostRowDataset(list(range(10)))
-    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
-    submitted: list[int] = []
-
-    def publish(index: int) -> bool:
-        submitted.append(index)
-        manifest.put(f"sample-{index}", 1)
-        return True
-
-    source = ManifestCostSource(
+    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=1)
+    producer = CostProducer(
         manifest,
-        lambda row: row["cost"],
+        lambda _row: 1,
         lambda index: f"sample-{index}",
-        prefetch=publish,
-        prefetch_window=2,
+        dataset.cost_row,
+        scope=LocalShardScope((4, 5, 6, 7), rank_id=1, world_size=3),
         wait_timeout=1.0,
         poll_interval=0.001,
-    )
+    ).start()
+    source = producer.reader()
     loader = (
         dataset.loading("cost_aware")
         .costs(source, max_batch_memory=10)
         .batching(
-            shuffle=True,
+            shuffle=False,
             planning_window=2,
             max_batch_samples=2,
         )
@@ -613,18 +584,15 @@ def test_manifest_warmup_prefetches_contiguous_rank_block_in_order(
     )
 
     try:
-        with (
-            mock.patch.object(batching_module, "rank", return_value=(3, 1)),
-            pytest.warns(RuntimeWarning, match="shuffle=True is disabled"),
-        ):
+        with mock.patch.object(batching_module, "rank", return_value=(3, 1)):
             assert list(loader.batch_sampler) == [[4, 5], [6, 7]]
     finally:
-        source.close()
+        producer.close(drain=False)
 
-    assert submitted == [4, 5, 6, 7]
+    assert dataset.cost_rows == [4, 5, 6, 7]
 
 
-def test_manifest_builtin_warm_executes_cost_rows_serially_in_rank_order(
+def test_manifest_producer_executes_cost_rows_serially_in_rank_order(
     tmp_path: Path,
 ) -> None:
     class ObservedDataset(_CostRowDataset):
@@ -650,20 +618,22 @@ def test_manifest_builtin_warm_executes_cost_rows_serially_in_rank_order(
                     self.active -= 1
 
     dataset = ObservedDataset()
-    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
-    source = ManifestCostSource(
+    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=1)
+    producer = CostProducer(
         manifest,
         lambda row: row["cost"],
         lambda index: f"sample-{index}",
-        prefetch_window=2,
+        dataset.cost_row,
+        scope=LocalShardScope((4, 5, 6, 7), rank_id=1, world_size=3),
         wait_timeout=1.0,
         poll_interval=0.001,
-    )
+    ).start()
+    source = producer.reader()
     loader = (
         dataset.loading("cost_aware")
         .costs(source, max_batch_memory=10)
         .batching(
-            shuffle=True,
+            shuffle=False,
             planning_window=2,
             max_batch_samples=2,
         )
@@ -671,31 +641,30 @@ def test_manifest_builtin_warm_executes_cost_rows_serially_in_rank_order(
     )
 
     try:
-        with (
-            mock.patch.object(batching_module, "rank", return_value=(3, 1)),
-            pytest.warns(RuntimeWarning, match="shuffle=True is disabled"),
-        ):
+        with mock.patch.object(batching_module, "rank", return_value=(3, 1)):
             assert list(loader.batch_sampler) == [[4, 5], [6, 7]]
     finally:
-        source.close()
+        producer.close(drain=False)
 
     assert dataset.execution_order == [4, 5, 6, 7]
     assert dataset.max_active == 1
 
 
-def test_manifest_shuffle_warmup_log_failure_does_not_abort_epoch(
+def test_manifest_shuffle_does_not_depend_on_warmup_logging(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     dataset = _CostRowDataset([100, 1, 1, 1])
     manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
-    source = ManifestCostSource(
+    producer = CostProducer(
         manifest,
         lambda row: row["cost"],
         lambda index: f"sample-{index}",
-        prefetch_window=4,
+        dataset.cost_row,
+        scope=LocalShardScope(range(4), rank_id=0, world_size=1),
         wait_timeout=1.0,
         poll_interval=0.001,
-    )
+    ).start()
+    source = producer.reader()
     loader = (
         dataset.loading("cost_aware")
         .costs(source, max_batch_memory=101)
@@ -711,18 +680,16 @@ def test_manifest_shuffle_warmup_log_failure_does_not_abort_epoch(
     def fail_log(*_args: object, **_kwargs: object) -> None:
         raise OSError("run log is not writable")
 
-    monkeypatch.setattr(batching_module, "write_info", fail_log)
     monkeypatch.setattr(batching_module, "write_warning", fail_log)
     try:
-        with pytest.warns(RuntimeWarning, match="shuffle=True is disabled"):
-            batches = list(loader.batch_sampler)
+        batches = list(loader.batch_sampler)
         assert sum(len(batch) for batch in batches) == len(dataset)
 
         loader.set_epoch(1)
         batches = list(loader.batch_sampler)
         assert sum(len(batch) for batch in batches) == len(dataset)
     finally:
-        source.close()
+        producer.close(drain=False)
 
 
 def test_each_loader_cycle_refreshes_growing_dataset_and_callable_costs() -> None:
@@ -742,6 +709,9 @@ def test_each_loader_cycle_refreshes_growing_dataset_and_callable_costs() -> Non
             return len(self.rows)
 
         def __getitem__(self, index: int) -> int:
+            return self.rows[index]
+
+        def cost_row(self, index: int) -> int:
             return self.rows[index]
 
     dataset = GrowingDataset()
@@ -844,9 +814,22 @@ def test_live_planning_broadcasts_source_rank_prefix(
 
 
 def test_callable_cost_cache_is_bounded_and_reuses_small_epochs() -> None:
+    class ExplicitRows:
+        def __init__(self, values: Sequence[int]) -> None:
+            self.values = tuple(values)
+
+        def __len__(self) -> int:
+            return len(self.values)
+
+        def __getitem__(self, index: int) -> int:
+            return self.values[index]
+
+        def cost_row(self, index: int) -> int:
+            return self.values[index]
+
     small_calls: list[int] = []
     small = _CallableCosts(
-        _dataset(list(range(8))),
+        ExplicitRows(range(8)),
         lambda row: small_calls.append(row) or row + 1,
     )
     assert tuple(small) == tuple(range(1, 9))
@@ -856,7 +839,7 @@ def test_callable_cost_cache_is_bounded_and_reuses_small_epochs() -> None:
     sample_count = _MAX_CALLABLE_COST_CACHE + 1
     large_calls: list[int] = []
     large = _CallableCosts(
-        _dataset(list(range(sample_count))),
+        ExplicitRows(range(sample_count)),
         lambda row: large_calls.append(row) or row + 1,
     )
     for index in range(sample_count):
@@ -1211,6 +1194,262 @@ def test_callable_costs_use_map_style_cost_row() -> None:
 
     assert list(loader) == [[40, 30], [10, 20]]
     assert dataset.cost_rows == [0, 1, 2, 3]
+
+
+def test_reader_costs_wait_in_batches_without_binding_or_prefetching() -> None:
+    """A loader consumes a strict reader and never owns cost production."""
+
+    class Reader:
+        cost_row_required = False
+
+        def __init__(self) -> None:
+            self.waits: list[tuple[int, ...]] = []
+            self.gets: list[int] = []
+            self.prefetch_calls = 0
+            self.watermarks: list[int] = []
+
+        def wait_for(self, indexes, *, timeout=None) -> None:
+            del timeout
+            self.waits.append(tuple(indexes))
+
+        def get(self, index: int, *, timeout=None) -> int:
+            del timeout
+            self.gets.append(index)
+            return index + 1
+
+        def prefetch_indexes(self, indexes) -> int:
+            del indexes
+            self.prefetch_calls += 1
+            raise AssertionError("planner must not submit per-index prefetch")
+
+        def report_consumed(self, watermark: int) -> None:
+            self.watermarks.append(watermark)
+
+    dataset = _CostRowDataset([10, 20, 30, 40])
+    reader = Reader()
+    loader = (
+        dataset.loading("cost_aware")
+        .costs(reader, max_batch_memory=10)
+        .batching(planning_window=2, max_batch_samples=1)
+        .build()
+    )
+
+    assert list(loader.batch_sampler) == [[0], [1], [2], [3]]
+    assert reader.waits == [(0,), (1,), (2,), (3,)]
+    assert reader.gets == [0, 1, 2, 3]
+    assert reader.prefetch_calls == 0
+    assert reader.watermarks == [1, 2, 3, 4]
+    assert dataset.cost_rows == []
+
+
+def test_reader_costs_wait_for_planning_window_once() -> None:
+    class Reader:
+        cost_row_required = False
+
+        def __init__(self) -> None:
+            self.waits: list[tuple[int, ...]] = []
+
+        def wait_for(self, indexes, *, timeout=None) -> None:
+            del timeout
+            self.waits.append(tuple(indexes))
+
+        def get(self, index: int, *, timeout=None) -> int:
+            del timeout
+            return index + 1
+
+    reader = Reader()
+    costs = _CallableCosts(_CostRowDataset([1, 1, 1, 1, 1]), reader)
+    assert [
+        record.index for record in _records(costs, range(5), planning_window=3)
+    ] == [
+        0,
+        1,
+        2,
+        3,
+        4,
+    ]
+    assert reader.waits == [(0, 1, 2), (3, 4)]
+
+
+def test_reader_costs_do_not_reuse_planner_cache_after_a_new_read() -> None:
+    class Reader:
+        cost_row_required = False
+
+        def __init__(self) -> None:
+            self.value = 3
+            self.waits: list[tuple[int, ...]] = []
+
+        def wait_for(self, indexes, *, timeout=None) -> None:
+            del timeout
+            self.waits.append(tuple(indexes))
+
+        def get(self, index: int, *, timeout=None) -> int:
+            del timeout
+            assert index == 0
+            return self.value
+
+    reader = Reader()
+    costs = _CallableCosts(_CostRowDataset([object()]), reader)
+
+    assert costs[0] == 3
+    reader.value = 7
+    assert costs[0] == 7
+
+
+def test_reader_cost_materialization_does_not_survive_a_new_read() -> None:
+    class Reader:
+        cost_row_required = False
+
+        def __init__(self) -> None:
+            self.value = 3
+
+        def wait_for(self, indexes, *, timeout=None) -> None:
+            del indexes, timeout
+
+        def get(self, index: int, *, timeout=None) -> int:
+            del timeout
+            assert index == 0
+            return self.value
+
+    reader = Reader()
+    costs = _CallableCosts(_CostRowDataset([object()]), reader)
+
+    assert costs.materialize() == (3,)
+    # Even a stale tuple left by an older planner implementation must not
+    # bypass the live reader on a subsequent lookup.
+    costs._materialized = (99,)
+    reader.value = 7
+    assert costs.materialize() == (7,)
+    assert costs._materialized is None
+    assert costs[0] == 7
+
+
+def test_length_bucket_reader_waits_once_per_pool() -> None:
+    class Reader:
+        cost_row_required = False
+
+        def __init__(self) -> None:
+            self.waits: list[tuple[int, ...]] = []
+
+        def wait_for(self, indexes, *, timeout=None) -> None:
+            del timeout
+            self.waits.append(tuple(indexes))
+
+        def get(self, index: int, *, timeout=None) -> int:
+            del timeout
+            return (index % 2) + 1
+
+    reader = Reader()
+    dataset = _CostRowDataset(list(range(6)))
+    loader = (
+        dataset.loading("cost_aware")
+        .costs(reader, max_batch_memory=4)
+        .batching(
+            planning_window=1,
+            max_batch_samples=2,
+            length_bucket=LengthBucketOrder(
+                pool_size=3,
+                shuffle_ties=False,
+                prefetch_pools=1,
+            ),
+        )
+        .build()
+    )
+
+    assert sorted(index for batch in loader.batch_sampler for index in batch) == list(
+        range(6)
+    )
+    assert sorted(reader.waits) == [(0, 1, 2), (3, 4, 5)]
+    assert dataset.cost_rows == []
+
+
+def test_length_bucket_error_keeps_pool_context_and_cause() -> None:
+    class Reader:
+        cost_row_required = False
+
+        def wait_for(self, indexes, *, timeout=None) -> None:
+            del indexes, timeout
+            raise TimeoutError("producer did not publish the pool")
+
+        def get(self, index: int, *, timeout=None) -> int:
+            del index, timeout
+            raise AssertionError("get should not run after wait_for fails")
+
+    costs = _CallableCosts(_CostRowDataset([1, 1]), Reader())
+    with pytest.raises(CostBucketError) as raised:
+        _sort_length_bucket(
+            costs,
+            (0, 1),
+            shuffle_ties=False,
+            seed=11,
+            epoch=4,
+            pool_number=0,
+            pool_id="rank=0/epoch=4/pool=0",
+        )
+
+    error = raised.value
+    assert error.pool_id == "rank=0/epoch=4/pool=0"
+    assert error.epoch == 4
+    assert error.indexes == (0, 1)
+    assert error.stage == "join"
+    assert isinstance(error.cause, TimeoutError)
+    assert error.__cause__ is error.cause
+
+
+def test_length_bucket_rejects_duplicate_indexes() -> None:
+    costs = _CallableCosts(_CostRowDataset([1, 1]), [1, 2])
+
+    with pytest.raises(ValueError, match="pool indexes must be unique"):
+        _sort_length_bucket(
+            costs,
+            (0, 0),
+            shuffle_ties=False,
+            seed=11,
+            epoch=4,
+            pool_number=0,
+            pool_id="rank=0/epoch=4/pool=0",
+        )
+
+    records = _length_bucket_records(
+        costs,
+        (0, 0),
+        order=LengthBucketOrder(pool_size=2),
+        seed=11,
+        epoch=4,
+    )
+    with pytest.raises(ValueError, match="pool indexes must be unique"):
+        next(records)
+    records.close()
+
+
+def test_length_bucket_generator_close_shuts_down_executor() -> None:
+    class Reader:
+        cost_row_required = False
+
+        def wait_for(self, indexes, *, timeout=None) -> None:
+            del indexes, timeout
+
+        def get(self, index: int, *, timeout=None) -> int:
+            del timeout
+            return index + 1
+
+    costs = _CallableCosts(_CostRowDataset(list(range(8))), Reader())
+    records = _length_bucket_records(
+        costs,
+        range(8),
+        order=LengthBucketOrder(pool_size=2, prefetch_pools=2),
+        seed=7,
+        epoch=3,
+    )
+    try:
+        assert next(records).index in {0, 1}
+    finally:
+        records.close()
+
+    assert not any(
+        thread.name.startswith("anydataset-length-bucket")
+        for thread in threading.enumerate()
+    )
 
 
 def test_callable_costs_materialize_in_global_index_order_once() -> None:
@@ -1782,11 +2021,14 @@ def test_setup_collectives_emit_audited_spans(helper) -> None:
         mock.patch("anydataset.dataset._ddp.dist.get_backend", return_value="gloo"),
     ):
         if helper is dataset_ddp.minimum_rank_length:
+
             def reduce_min(value: torch.Tensor, *, op: object) -> None:
                 assert op == dataset_ddp.dist.ReduceOp.MIN
                 value.fill_(3)
 
-            with mock.patch("anydataset.dataset._ddp.dist.all_reduce", side_effect=reduce_min):
+            with mock.patch(
+                "anydataset.dataset._ddp.dist.all_reduce", side_effect=reduce_min
+            ):
                 result = helper(
                     7,
                     audit_name="live-loader",
@@ -1794,11 +2036,14 @@ def test_setup_collectives_emit_audited_spans(helper) -> None:
                     audit_operation_id="setup:length",
                 )
         else:
+
             def broadcast(value: torch.Tensor, *, src: int) -> None:
                 assert src == 0
                 value.fill_(3)
 
-            with mock.patch("anydataset.dataset._ddp.dist.broadcast", side_effect=broadcast):
+            with mock.patch(
+                "anydataset.dataset._ddp.dist.broadcast", side_effect=broadcast
+            ):
                 result = helper(
                     7,
                     audit_name="live-loader",
@@ -1908,11 +2153,14 @@ def test_setup_collective_audit_fields_cannot_duplicate_owned_fields() -> None:
         mock.patch("anydataset.dataset._ddp.dist.get_rank", return_value=0),
         mock.patch("anydataset.dataset._ddp.dist.get_backend", return_value="gloo"),
     ):
+
         def reduce_min(value: torch.Tensor, *, op: object) -> None:
             assert op == dataset_ddp.dist.ReduceOp.MIN
             value.fill_(3)
 
-        with mock.patch("anydataset.dataset._ddp.dist.all_reduce", side_effect=reduce_min):
+        with mock.patch(
+            "anydataset.dataset._ddp.dist.all_reduce", side_effect=reduce_min
+        ):
             assert (
                 dataset_ddp.minimum_rank_length(
                     7,
@@ -1930,9 +2178,7 @@ def test_setup_collective_audit_fields_cannot_duplicate_owned_fields() -> None:
                 == 3
             )
 
-        with mock.patch(
-            "anydataset.dataset._ddp.plan_counts", return_value=(1, 1)
-        ):
+        with mock.patch("anydataset.dataset._ddp.plan_counts", return_value=(1, 1)):
             assert dataset_ddp.synchronized_flag(
                 lambda: True,
                 context="cost readiness",
@@ -2012,7 +2258,11 @@ def test_synchronized_flag_collective_error_is_terminal() -> None:
     assert error["execution_scope"] == "foreground"
     assert error["blocks_train_loop"] is True
     inner_start, inner_done = inner
-    assert inner_start["operation_id"] == inner_done["operation_id"] == "setup:cost-ready:counts"
+    assert (
+        inner_start["operation_id"]
+        == inner_done["operation_id"]
+        == "setup:cost-ready:counts"
+    )
 
 
 def test_distributed_planning_syncs_once_before_first_yield() -> None:
@@ -2559,7 +2809,9 @@ def test_batch_sampler_default_sync_does_not_consume_full_plan() -> None:
         mock.patch("anydataset.dataset._ddp.dist.is_available", return_value=True),
         mock.patch("anydataset.dataset._ddp.dist.is_initialized", return_value=True),
         mock.patch("anydataset.dataset._ddp.dist.get_world_size", return_value=2),
-        mock.patch("anydataset.dataset._ddp.plan_counts", return_value=(4, 4)) as collective,
+        mock.patch(
+            "anydataset.dataset._ddp.plan_counts", return_value=(4, 4)
+        ) as collective,
     ):
         first = next(iter(sampler))
 
