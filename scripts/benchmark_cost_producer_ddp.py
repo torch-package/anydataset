@@ -553,6 +553,49 @@ def main() -> int:
             "setup_s": scope_setup_s,
         }
 
+        # Per-rank scope self-checks are insufficient evidence for DDP
+        # ownership: two ranks could independently report a valid-looking
+        # stream that overlaps or leaves a gap.  The benchmark uses the
+        # canonical contiguous partition, so exchange only boundaries (not
+        # the full index lists) and record the collective topology check.
+        local_bounds = (
+            (
+                int(active_scope.indexes.start),
+                int(active_scope.indexes.stop),
+            )
+            if isinstance(active_scope.indexes, range)
+            else (
+                int(active_scope.indexes[0]) if active_scope.indexes else 0,
+                int(active_scope.indexes[-1]) + 1 if active_scope.indexes else 0,
+            )
+        )
+        scope_bounds: list[tuple[int, int] | None] = [None] * world_size
+        if world_size > 1:
+            dist.all_gather_object(scope_bounds, local_bounds)
+        else:
+            scope_bounds[0] = local_bounds
+        ordered_bounds = [bound for bound in scope_bounds if bound is not None]
+        topology_ok = (
+            len(ordered_bounds) == world_size
+            and sorted(ordered_bounds) == ordered_bounds
+            and ordered_bounds[0][0] == 0
+            and ordered_bounds[-1][1] == prefix
+            and all(
+                left[1] == right[0]
+                for left, right in zip(ordered_bounds, ordered_bounds[1:])
+            )
+        )
+        report["scope_topology"] = {
+            "bounds": ordered_bounds,
+            "covers_prefix": topology_ok,
+            "non_overlapping": topology_ok,
+        }
+        if not topology_ok:
+            report["acceptance"]["passed"] = False
+            report["acceptance"]["reasons"].append(
+                f"rank-local scopes do not partition prefix: {ordered_bounds!r}"
+            )
+
         cold_loader = collective_call(
             "cold loader setup",
             lambda: (
