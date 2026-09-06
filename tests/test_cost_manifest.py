@@ -2195,6 +2195,44 @@ def test_producer_lookup_contention_retries_until_deadline(
     assert lookup_attempts >= 4
 
 
+def test_producer_combined_lookup_preserves_legacy_lookup_hook(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The combined fast path must not bypass an overridden old lookup hook."""
+
+    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
+    original_lookup = manifest._lookup_local
+    lookup_attempts = 0
+
+    def busy_once(sample_id: str, *, blocking: bool) -> int | None:
+        nonlocal lookup_attempts
+        lookup_attempts += 1
+        if lookup_attempts == 1:
+            raise cost_module._CostManifestBusy("simulated legacy hook contention")
+        return original_lookup(sample_id, blocking=blocking)
+
+    monkeypatch.setattr(manifest, "_lookup_local", busy_once)
+    producer = CostProducer(
+        manifest,
+        lambda row: int(row) + 1,
+        lambda index: f"sample-{index}",
+        lambda _index: 10,
+        scope=LocalShardScope((0,), rank_id=0, world_size=1),
+        wait_timeout=1.0,
+        poll_interval=0.001,
+        retry_delay=0.0,
+    ).start()
+
+    try:
+        assert producer.wait(timeout=2.0).phase is CostProducerPhase.COMPLETED
+    finally:
+        producer.close(drain=False)
+        manifest.close()
+
+    assert lookup_attempts >= 2
+
+
 def test_producer_publishes_configured_batches(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

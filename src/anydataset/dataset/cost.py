@@ -1941,6 +1941,34 @@ class CostManifest:
         sample_id = _nonempty_string(sample_id, "sample_id")
         if type(blocking) is not bool:
             raise TypeError("blocking must be a boolean.")
+
+        # Keep instance/subclass hooks observable. The normal class path uses
+        # the combined lock scope below; custom hooks retain the historical
+        # split calls so contention injection and test doubles do not silently
+        # stop exercising the producer lookup boundary.
+        lookup_method = self._lookup_local
+        failure_method = self._lookup_failure_local
+        if (
+            getattr(lookup_method, "__self__", None) is not self
+            or getattr(lookup_method, "__func__", None) is not CostManifest._lookup_local
+            or getattr(failure_method, "__self__", None) is not self
+            or getattr(failure_method, "__func__", None)
+            is not CostManifest._lookup_failure_local
+        ):
+            cached = _call_manifest_method(
+                lookup_method,
+                sample_id,
+                blocking=blocking,
+            )
+            if cached is not None:
+                return cached, None
+            failure = _call_manifest_method(
+                failure_method,
+                sample_id,
+                blocking=blocking,
+            )
+            return None, failure
+
         with self._local_lock(blocking=blocking):
             published = self._lookup_index(sample_id, shard=self._shard_path)
             if published is not None:

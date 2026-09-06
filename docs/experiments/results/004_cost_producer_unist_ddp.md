@@ -11,8 +11,9 @@ bounded smoke reader, not a full 19M-row dataset implementation.
 
 The run used two ranks on host 121 (`4x A100` host, Python 3.12, Torch
 2.5.1+cu124), with `batch_size=16`, planning window 256, distributed planning
-window 32, and `HF_DATASETS_OFFLINE=1`. Code was at `28f3fbb`; the subsequent
-identity-lineage fix is `7dba645`.
+window 32, and `HF_DATASETS_OFFLINE=1`. The initial adapter was at `28f3fbb`;
+the identity-lineage fix is `7dba645`, and the combined rank-local terminal
+lookup optimization is `cf9d93f`.
 
 ## Results
 
@@ -21,8 +22,10 @@ identity-lineage fix is `7dba645`.
 | `unist-4096-28f3fbb` | 256 | 0 ms | 1109 samples/s | 145 / 144 rows/s | No | 1.0 | 0 | plan 1.179, full 0.942 |
 | `unist-4096-batch2048-28f3fbb` | 2048 | 0 ms | 1156 samples/s | 158 / 154 rows/s | No | 1.0 | 0 | plan 1.043, full 1.030 |
 | `unist-4096-delay100ms-7dba645` | 2048 | 100 ms/batch | 123 samples/s | 152 / 158 rows/s | Yes | 1.0 | 0 | plan 0.972, full 0.883 |
+| `unist-4096-combinedlookup-cf9d93f` | 2048 | 0 ms | 1127 samples/s | 195 / 196 rows/s | No | 1.0 | 0 | plan 0.887, full 1.044 |
+| `unist-4096-delay100ms-cf9d93f` | 2048 | 100 ms/batch | 125 samples/s | 216 / 206 rows/s | Yes | 1.0 | 0 | plan 0.916, full 1.053 |
 
-In all three runs:
+In all five runs:
 
 - `shuffle=False` emitted exactly the expected rank-local scope (`2048/2048`
   samples per rank), with no ownership mismatch.
@@ -40,6 +43,12 @@ batch from 256 to 2,048 improved the warm full-loader ratio and removed most
 publication overhead, but did not remove the lookup bottleneck. The delayed
 run satisfies the producer-faster assumption and emits no speed warning.
 
+The combined lookup change in `cf9d93f` reads local cost and local failure
+state under one SQLite handle lock. It raised producer throughput from roughly
+154--158 to 195--196 rows/s with no consumer delay, and to 206--216 rows/s in
+the delayed run. The delayed run again completed the whole local shard before
+the cold consumer finished and emitted no speed warning.
+
 ## Conclusion
 
 The semantic contract is validated on real cached UniST data under DDP:
@@ -50,6 +59,8 @@ than the consumer, the system does not silently degrade; it reports the rate
 gap and stage attribution while eventually completing strict coverage.
 
 The smoke does not establish that the producer is faster for this workload.
-The measured shared-sidecar lookup rate is the current performance ceiling and
-needs a larger-scale benchmark (or a combined local cost/failure lookup) before
-claiming that the no-wait steady-state target holds without model-step delay.
+The measured shared-sidecar lookup rate is still the current performance
+ceiling. The small 4,096-row warm plan-only samples fluctuate below the 0.95
+comparison gate, while full-loader ratios are about 1.04--1.05 after the
+lookup optimization; a larger prefix and repeated trials are required before
+claiming a stable warm throughput ratio.
