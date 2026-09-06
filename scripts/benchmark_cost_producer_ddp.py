@@ -29,6 +29,7 @@ from anydataset.dataset import (
     CostProducerPhase,
     CostReader,
     CostSpec,
+    LengthBucketOrder,
     LocalShardScope,
     OrderedIndexView,
 )
@@ -92,13 +93,31 @@ def args_parser() -> argparse.ArgumentParser:
         default=0.0,
         help="sleep before each benchmark sample cost (negative control)",
     )
-    parser.add_argument(
+    cold_group = parser.add_mutually_exclusive_group()
+    cold_group.add_argument(
         "--cold-cost-aware",
         action="store_true",
+        help="make the first epoch an ordered cost-aware full loader",
+    )
+    cold_group.add_argument(
+        "--cold-bucket",
+        action="store_true",
         help=(
-            "make the first epoch an ordered cost-aware full loader; "
-            "mutually exclusive with the plain cold epoch"
+            "make the first epoch a cost-aware length-bucket loader; requires "
+            "--length-bucket-pool-size"
         ),
+    )
+    parser.add_argument(
+        "--length-bucket-pool-size",
+        type=int,
+        default=0,
+        help="enable CostReader-backed length bucketing with this pool size",
+    )
+    parser.add_argument(
+        "--length-bucket-prefetch-pools",
+        type=int,
+        default=1,
+        help="number of length-bucket pools prefetched by the bounded executor",
     )
     parser.add_argument("--manifest-root", type=Path, default=Path("debug/cost-ddp"))
     parser.add_argument("--report-root", type=Path, default=Path("debug/cost-ddp"))
@@ -106,6 +125,17 @@ def args_parser() -> argparse.ArgumentParser:
     parser.add_argument("--acceptance-ratio", type=float, default=0.95)
     parser.add_argument("--seed", type=int, default=17)
     parser.add_argument("--random-seed", type=int, default=101)
+    parser.add_argument(
+        "--warm-trials",
+        type=int,
+        default=1,
+        help="number of warm ordered/shuffled trials to run",
+    )
+    parser.add_argument(
+        "--warm-reverse",
+        action="store_true",
+        help="alternate trials starting with shuffled then ordered",
+    )
     parser.add_argument("--producer-publish-batch-size", type=int, default=256)
     parser.add_argument("--producer-warn-after", type=float, default=1.0)
     parser.add_argument("--progress-interval", type=float, default=10.0)
@@ -123,6 +153,8 @@ def parse_args() -> argparse.Namespace:
         "planning_window",
         "distributed_plan_window",
         "producer_publish_batch_size",
+        "length_bucket_prefetch_pools",
+        "warm_trials",
     ):
         if getattr(args, name) <= 0:
             parser.error(f"--{name.replace('_', '-')} must be positive")
@@ -131,6 +163,10 @@ def parse_args() -> argparse.Namespace:
             parser.error(f"--{name.replace('_', '-')} must be non-negative")
     if args.progress_interval <= 0:
         parser.error("--progress-interval must be positive")
+    if args.length_bucket_pool_size < 0:
+        parser.error("--length-bucket-pool-size must be non-negative")
+    if args.cold_bucket and args.length_bucket_pool_size <= 0:
+        parser.error("--cold-bucket requires --length-bucket-pool-size")
     if args.ddp_timeout <= 0:
         parser.error("--ddp-timeout must be positive")
     if not 0.0 < args.acceptance_ratio <= 1.0:
@@ -623,6 +659,14 @@ def main() -> int:
         active_scope = cast(LocalShardScope, scope)
         active_reader = cast(CostReader, reader)
         active_producer = cast(CostProducer, producer)
+        length_bucket = (
+            None
+            if args.length_bucket_pool_size == 0
+            else LengthBucketOrder(
+                pool_size=args.length_bucket_pool_size,
+                prefetch_pools=args.length_bucket_prefetch_pools,
+            )
+        )
         scope_setup_s = max_elapsed(time.perf_counter() - scope_setup_started)
         report["dataset"] = {
             "factory": args.factory,
@@ -688,7 +732,7 @@ def main() -> int:
         first_pass: Measurement | None = None
         first_pass_status: Any = None
         first_pass_requests: dict[str, int | float | None] | None = None
-        if args.cold_cost_aware:
+        if args.cold_cost_aware or args.cold_bucket:
             first_pass_samples = 0
             first_pass_batches = 0
             first_pass_matches_scope = True
@@ -712,8 +756,13 @@ def main() -> int:
                     first_pass_samples += 1
 
             requests_before = reader_requests(active_reader)
+            first_pass_label = (
+                "first-pass bucket loader"
+                if args.cold_bucket
+                else "first-pass cost-aware loader"
+            )
             first_pass_loader = collective_call(
-                "first-pass cost-aware loader setup",
+                f"{first_pass_label} setup",
                 lambda: (
                     active_view.loading("cost_aware")
                     .costs(active_reader, max_batch_memory=_MAX_BATCH_MEMORY)
@@ -725,6 +774,7 @@ def main() -> int:
                         cost_aggregation="sum",
                         ordered=True,
                         shuffle=False,
+                        length_bucket=length_bucket if args.cold_bucket else None,
                         distributed_plan_sync="window",
                         planner_process_group=planner_group,
                         drop_distributed_tail=False,
@@ -737,7 +787,7 @@ def main() -> int:
                 ),
             )
             first_pass = measured_collective(
-                "first-pass cost-aware full loader",
+                first_pass_label,
                 first_pass_loader,
                 active_reader,
                 plan_only=False,
@@ -752,10 +802,15 @@ def main() -> int:
                 "batches": first_pass_batches,
                 "samples": first_pass_samples,
                 "expected_samples": len(active_scope),
-                "matches_scope": first_pass_matches_scope,
+                "matches_scope": (
+                    None if args.cold_bucket else first_pass_matches_scope
+                ),
+                "ordering": "length_bucket" if args.cold_bucket else "canonical",
             }
             first_pass_requests = request_delta(requests_before, requests_after)
-            report["phases"]["first_pass_cost_aware"] = {
+            report["phases"][
+                "first_pass_bucket" if args.cold_bucket else "first_pass_cost_aware"
+            ] = {
                 **asdict(first_pass),
                 "producer_at_epoch_end": status_dict(first_pass_status),
                 "index_reference": first_pass_reference,
@@ -766,7 +821,7 @@ def main() -> int:
             if count_warning:
                 report["acceptance"]["passed"] = False
                 report["acceptance"]["reasons"].append(count_warning)
-            if not first_pass_reference["matches_scope"]:
+            if not args.cold_bucket and not first_pass_reference["matches_scope"]:
                 report["acceptance"]["passed"] = False
                 report["acceptance"]["reasons"].append(
                     "first-pass cost-aware shuffle=False batch index stream differs "
@@ -942,68 +997,96 @@ def main() -> int:
                 "random access hit ratio is below 1.0"
             )
 
-        warm: dict[str, Any] = {}
-        for epoch, (mode, shuffle) in enumerate(
-            (("ordered", False), ("shuffled", True)), 1
-        ):
-            loader = collective_call(
-                f"{mode} loader setup",
-                lambda shuffle=shuffle, epoch=epoch: (
-                    active_view.loading("cost_aware")
-                    .costs(active_reader, max_batch_memory=_MAX_BATCH_MEMORY)
-                    .batching(
-                        planning_window=args.planning_window,
-                        distributed_plan_window=args.distributed_plan_window,
-                        max_batch_samples=args.batch_size,
-                        max_padding_ratio=1.0,
-                        cost_aggregation="sum",
-                        ordered=True,
-                        shuffle=shuffle,
-                        distributed_plan_sync="window",
-                        planner_process_group=planner_group,
-                        drop_distributed_tail=False,
-                        epoch=epoch,
-                        seed=args.seed,
+        warm_trials: list[dict[str, Any]] = []
+        for trial in range(args.warm_trials):
+            reverse = args.warm_reverse and trial % 2 == 0
+            sequence = (
+                (("shuffled", True), ("ordered", False))
+                if reverse
+                else (("ordered", False), ("shuffled", True))
+            )
+            warm: dict[str, Any] = {}
+            trial_epoch = 1 + trial * 2
+            for offset, (mode, shuffle) in enumerate(sequence):
+                epoch = trial_epoch + offset
+                loader = collective_call(
+                    f"warm trial={trial} {mode} loader setup",
+                    lambda shuffle=shuffle, epoch=epoch: (
+                        active_view.loading("cost_aware")
+                        .costs(active_reader, max_batch_memory=_MAX_BATCH_MEMORY)
+                        .batching(
+                            planning_window=args.planning_window,
+                            distributed_plan_window=args.distributed_plan_window,
+                            max_batch_samples=args.batch_size,
+                            max_padding_ratio=1.0,
+                            cost_aggregation="sum",
+                            ordered=True,
+                            shuffle=shuffle,
+                            length_bucket=length_bucket,
+                            distributed_plan_sync="window",
+                            planner_process_group=planner_group,
+                            drop_distributed_tail=False,
+                            epoch=epoch,
+                            seed=args.seed,
+                        )
+                        .runtime(num_workers=0, collate_fn=top_level_count_collate)
+                        .build()
+                    ),
+                )
+                plan = measured_collective(
+                    f"warm trial={trial} {mode} plan-only",
+                    loader,
+                    active_reader,
+                    plan_only=True,
+                )
+                full = measured_collective(
+                    f"warm trial={trial} {mode} full-loader",
+                    loader,
+                    active_reader,
+                    plan_only=False,
+                )
+                for name, result in (("plan_only", plan), ("full_loader", full)):
+                    count_warning = equal_phase_counts(
+                        f"warm trial={trial} {mode} {name}", result
                     )
-                    .runtime(num_workers=0, collate_fn=top_level_count_collate)
-                    .build()
-                ),
-            )
-            plan = measured_collective(
-                f"{mode} plan-only", loader, active_reader, plan_only=True
-            )
-            full = measured_collective(
-                f"{mode} full-loader", loader, active_reader, plan_only=False
-            )
-            for name, result in (("plan_only", plan), ("full_loader", full)):
-                count_warning = equal_phase_counts(f"{mode} {name}", result)
-                if count_warning:
-                    report["acceptance"]["passed"] = False
-                    report["acceptance"]["reasons"].append(count_warning)
-            warm[mode] = {
-                "shuffle": shuffle,
-                "plan_only": asdict(plan),
-                "full_loader": asdict(full),
-            }
-            for name, result in (("plan_only", plan), ("full_loader", full)):
-                if result.wait_count_delta or result.wait_seconds_delta > 1e-9:
+                    if count_warning:
+                        report["acceptance"]["passed"] = False
+                        report["acceptance"]["reasons"].append(count_warning)
+                warm[mode] = {
+                    "shuffle": shuffle,
+                    "plan_only": asdict(plan),
+                    "full_loader": asdict(full),
+                }
+                for name, result in (("plan_only", plan), ("full_loader", full)):
+                    if result.wait_count_delta or result.wait_seconds_delta > 1e-9:
+                        report["acceptance"]["passed"] = False
+                        report["acceptance"]["reasons"].append(
+                            f"warm trial={trial} {mode} {name} waited for costs"
+                        )
+            ratios = {}
+            for name in ("plan_only", "full_loader"):
+                ordered_rate = warm["ordered"][name]["samples_per_s"]
+                shuffled_rate = warm["shuffled"][name]["samples_per_s"]
+                ratio = None if ordered_rate <= 0 else shuffled_rate / ordered_rate
+                ratios[name] = ratio
+                if ratio is None or ratio < args.acceptance_ratio:
                     report["acceptance"]["passed"] = False
                     report["acceptance"]["reasons"].append(
-                        f"{mode} {name} waited for costs"
+                        f"warm trial={trial} {name} shuffled/ordered ratio "
+                        f"{ratio!r} < {args.acceptance_ratio}"
                     )
-        report["phases"]["warm"] = warm
-        ratios = {}
-        for name in ("plan_only", "full_loader"):
-            ordered_rate = warm["ordered"][name]["samples_per_s"]
-            shuffled_rate = warm["shuffled"][name]["samples_per_s"]
-            ratio = None if ordered_rate <= 0 else shuffled_rate / ordered_rate
-            ratios[name] = ratio
-            if ratio is None or ratio < args.acceptance_ratio:
-                report["acceptance"]["passed"] = False
-                report["acceptance"]["reasons"].append(
-                    f"{name} shuffled/ordered ratio {ratio!r} < {args.acceptance_ratio}"
-                )
-        report["phases"]["warm_throughput_ratios"] = ratios
+            warm_trials.append(
+                {
+                    "trial": trial,
+                    "reverse": reverse,
+                    "phases": warm,
+                    "throughput_ratios": ratios,
+                }
+            )
+        report["phases"]["warm_trials"] = warm_trials
+        # Preserve the original single-trial report shape for downstream tools.
+        report["phases"]["warm"] = warm_trials[0]["phases"]
+        report["phases"]["warm_throughput_ratios"] = warm_trials[0]["throughput_ratios"]
     except BaseException as exc:
         report["acceptance"]["passed"] = False
         report["acceptance"]["reasons"].append(f"fatal: {type(exc).__name__}: {exc}")
