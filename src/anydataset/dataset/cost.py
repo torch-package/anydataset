@@ -5938,6 +5938,7 @@ class CostReader:
         producer = self.producer
         producer_status = None if producer is None else producer.status()
         sample_ids = tuple(self._sample_id(index) for index in normalized)
+        cached: dict[str, int] = {}
         if self._identity_ready_for_read(producer_status):
             with self._lock:
                 local = self.scope is not None
@@ -5961,7 +5962,12 @@ class CostReader:
                 }
         deadline = time.monotonic() + wait_timeout
         published: dict[int, int] = {}
-        for index in normalized:
+        for index, sample_id in zip(normalized, sample_ids, strict=True):
+            value = cached.get(sample_id)
+            if value is not None:
+                published[index] = value
+                self._record_request(waited=False, elapsed=0.0)
+                continue
             remaining = max(0.0, deadline - time.monotonic())
             published[index] = self.get(
                 index,

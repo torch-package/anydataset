@@ -1820,6 +1820,65 @@ def test_reader_counts_batched_warm_requests_as_immediate_hits(tmp_path: Path) -
         manifest.close()
 
 
+def test_reader_wait_for_reuses_partial_batch_hits(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
+    scope = LocalShardScope(range(2), rank_id=0, world_size=1)
+    identity = manifest._ensure_identity(_identity_for_scope(scope))
+    manifest._publish_local_many((("sample-0", 1),), blocking=True)
+    started = threading.Event()
+    release = threading.Event()
+
+    def cost_row(index: int) -> int:
+        assert index == 1
+        started.set()
+        assert release.wait(timeout=2.0)
+        return index
+
+    producer = CostProducer(
+        manifest,
+        lambda row: int(row) + 1,
+        lambda index: f"sample-{index}",
+        cost_row,
+        scope=scope,
+        identity=identity,
+        publish_batch_size=1,
+        poll_interval=0.001,
+    ).start()
+    reader = producer.reader()
+    point_lookups: list[tuple[str, str]] = []
+    original_lookup = manifest._lookup_local
+
+    def count_point_lookup(sample_id: str, *, blocking: bool) -> int | None:
+        point_lookups.append((threading.current_thread().name, sample_id))
+        return original_lookup(sample_id, blocking=blocking)
+
+    monkeypatch.setattr(manifest, "_lookup_local", count_point_lookup)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        result = executor.submit(reader.wait_for, range(2), timeout=1.0)
+        assert started.wait(timeout=1.0)
+        assert not result.done()
+        release.set()
+        assert result.result(timeout=1.0) == {0: 1, 1: 2}
+    status = reader.status()
+    reader_lookups = [
+        sample_id
+        for thread_name, sample_id in point_lookups
+        if thread_name.startswith("ThreadPoolExecutor")
+    ]
+    assert "sample-0" not in reader_lookups
+    assert "sample-1" in reader_lookups
+    assert status.request_count == 2
+    assert status.immediate_hit_count == 1
+    assert status.waited_miss_count == 1
+    assert status.first_immediate_hit_request == 1
+    assert status.first_wait_request == 2
+    producer.close(drain=False)
+    manifest.close()
+
+
 def test_manifest_cost_source_persists_cost_wait_timing(tmp_path: Path) -> None:
     path = tmp_path / "costs"
     manifest = CostManifest(path, CostContext("v1"), rank=0)
