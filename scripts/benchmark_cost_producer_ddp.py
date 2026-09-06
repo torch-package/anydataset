@@ -87,6 +87,12 @@ def args_parser() -> argparse.ArgumentParser:
     parser.add_argument("--distributed-plan-window", type=int, default=32)
     parser.add_argument("--consumer-delay", type=float, default=0.0)
     parser.add_argument(
+        "--producer-cost-delay",
+        type=float,
+        default=0.0,
+        help="sleep before each benchmark sample cost (negative control)",
+    )
+    parser.add_argument(
         "--cold-cost-aware",
         action="store_true",
         help="measure an ordered cost-aware cold plan before producer completion",
@@ -117,7 +123,7 @@ def parse_args() -> argparse.Namespace:
     ):
         if getattr(args, name) <= 0:
             parser.error(f"--{name.replace('_', '-')} must be positive")
-    for name in ("consumer_delay", "producer_warn_after"):
+    for name in ("consumer_delay", "producer_cost_delay", "producer_warn_after"):
         if getattr(args, name) < 0:
             parser.error(f"--{name.replace('_', '-')} must be non-negative")
     if args.progress_interval <= 0:
@@ -495,7 +501,16 @@ def main() -> int:
                 world_size=world_size,
                 dataset_revision=revision,
             )
-            spec = CostSpec.from_sample(sample_cost, version="unist-sample-elements-v1")
+
+            def producer_sample_cost(sample: Any) -> int:
+                if args.producer_cost_delay:
+                    time.sleep(args.producer_cost_delay)
+                return sample_cost(sample)
+
+            spec = CostSpec.from_sample(
+                producer_sample_cost,
+                version="unist-sample-elements-v1",
+            )
             context = CostContext(
                 "unist-sample-elements-v1",
                 universe_id or revision,
