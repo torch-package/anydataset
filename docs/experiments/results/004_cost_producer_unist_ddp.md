@@ -185,7 +185,7 @@ and ordered-first phases three times. Both rank processes used one host-local
 `/tmp` manifest directory (not NAS); rank identity and result logs remained
 separate within that sidecar.
 
-| Rank | Bucket samples | First pass (s) | Requests / immediate hits / waited misses | Post-first-yield waits | Producer rows/s | Dominant stage | Completion | Random hit ratio |
+| Rank | Bucket samples | First pass (s) | Requests / immediate hits / waited misses | Post-first-yield reader waits | Producer rows/s | Dominant stage | Completion | Random hit ratio |
 | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- | ---: |
 | 0 | 50,016 | 181.79 | 50,016 / 49,985 / 31 | 30 | 283.1 | `cost_row` | strict `COMPLETED` | 1.0 |
 | 1 | 50,016 | 181.79 | 50,016 / 49,995 / 21 | 20 | 432.3 | `cost_row` | strict `COMPLETED` | 1.0 |
@@ -194,15 +194,42 @@ The bucket pass consumed the complete rank-local scope (bucket ordering is
 intentionally not compared with canonical ordered scope), published all
 50,016 costs per rank with zero failures and `degraded=false`, and the later
 random probe hit every cost. The producer was faster than the measured
-consumer on both ranks, but publication bursts still caused 30 and 20
-waited misses after the first yield; the producer-faster zero-wait gate therefore remains
-open and the warning correctly identifies `cost_row` as dominant.
+consumer on both ranks. This run originally treated 30 and 20 reader waits
+completed after the first yield as DataLoader stalls. That interpretation is
+superseded: the bucket executor starts future pool reads speculatively, so the
+reader timestamp alone cannot establish whether the foreground planner later
+blocked. The requests remain valid publication-cadence diagnostics, and
+`cost_row` remains the dominant producer stage, but this historical run cannot
+pass or fail the corrected loader-edge gate because it predates bucket demand
+telemetry.
 
 Warm bucket planning had zero cost waits in all six plan/full-loader phases.
 Across the three reverse-order trials, shuffled/ordered plan-only ratios were
 `0.971`, `0.977`, and `0.955`; full-loader ratios were `1.297`, `1.242`, and
-`1.285`. Thus this run meets the configured `>=0.95` warm ratio gate, while the
-first-pass producer headroom requirement is still not accepted.
+`1.285`. Thus this run meets the configured `>=0.95` warm ratio gate. The
+corrected first-pass producer-headroom requirement needs a new run.
+
+### Foreground-gate correction
+
+Run `unist-arrow-faster-4096-7091c1b` used the real Arrow snapshot, two-rank
+Gloo, 4,096 rows, and a 50 ms consumer delay per batch. The measured consumer
+rate was about 189 samples/s while producer rates were about 593--718 rows/s.
+Despite that headroom, reader telemetry still reported misses for later
+prefetched pools. Inspection showed that these waits ran in the bucket executor
+while the foreground continued consuming already prepared records; the old
+benchmark therefore rejected a producer-faster regime without evidence of a
+DataLoader stall.
+
+The benchmark now snapshots loader-local bucket status before iteration, after
+the first returned batch, and at epoch end. The cold bucket gate allows all
+pre-first-yield blocked demands and requires the post-first-yield
+`blocked_at_demand_count` delta to be zero. CostReader events and counters remain
+in the report as publication/prefetch diagnostics. Ready, blocked, failed, and
+cancelled demand outcomes are mutually exclusive; acceptance also requires no
+failed/cancelled demand and complete outcome accounting. Non-bucket ordered
+cost-aware runs retain the reader-wait gate because that path performs no
+executor read-ahead. A post-change real-data run is still required before the
+producer-faster gate is marked accepted.
 
 ## Conclusion
 
@@ -215,10 +242,11 @@ rate-gap warnings, and stage attribution; there is no silent coverage
 downgrade.
 
 The asynchronous performance contract is not yet accepted. The revised
-4,096-row and 100,032-row first-pass runs show bounded initial waiting with
-`cost_row` dominant, plus additional waits after the first yield even though the
-producer is faster on average. Producer-faster zero-wait behavior remains open:
-the real bucket run still observed later waits despite higher average producer
-rates. Repeated warm bucket ratios now meet the configured `>=0.95` gate, and
-the lookup A/B establishes a large isolated lookup-stage benefit, but neither
-closes the producer-faster or end-to-end throughput gates.
+4,096-row and 100,032-row runs establish strict coverage and show `cost_row` as
+the dominant producer stage, but their post-first-yield reader waits cannot be
+used as bucket foreground-stall counts. The producer-faster 4,096-row control
+confirmed this measurement flaw. The loader-edge gate now distinguishes a
+speculative miss from an unready pool at foreground demand; a real two-rank
+rerun remains open. Repeated warm bucket ratios meet the configured `>=0.95`
+gate, and the lookup A/B establishes a large isolated lookup-stage benefit, but
+neither closes the corrected producer-faster or end-to-end throughput gates.

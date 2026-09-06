@@ -39,7 +39,7 @@ from .dataset.cost import (
     LocalShardScope,
     ManifestCostSource,
 )
-from .dataset.batching import PlanShortfall
+from .dataset.batching import LengthBucketStatus, LengthBucketTelemetry, PlanShortfall
 from .dataset.source.registry import register_source
 from .filter import FilterRule
 from .types import Lang, Preset, Source, Spec, remap_lang
@@ -77,6 +77,8 @@ __all__ = [
     "FilterRule",
     "IterableAnyDataset",
     "Lang",
+    "LengthBucketStatus",
+    "LengthBucketTelemetry",
     "ManifestCostSource",
     "PlanShortfall",
     "LocalShardScope",

@@ -5914,6 +5914,8 @@ class CostReader:
                             self.scope is not None and not identity_ready
                         ),
                         "reader_mode": ("detached" if producer is None else "attached"),
+                        "execution_scope": "background_or_foreground_reader",
+                        "blocks_train_loop": None,
                         "producer_phase": (
                             None
                             if producer_status is None
@@ -6572,6 +6574,8 @@ class CostReader:
                     "reason": "reader_wait",
                     "stage": "schedule",
                     "dominant_stage": "schedule",
+                    "execution_scope": "background_or_foreground_reader",
+                    "blocks_train_loop": None,
                     "index": index,
                     "wait_seconds": elapsed,
                     "wait_timeout_seconds": wait_timeout,
@@ -6613,6 +6617,8 @@ class CostReader:
                 "rank": self.manifest.rank,
                 "rank_id": self.manifest.rank,
                 "index": index,
+                "execution_scope": "background_or_foreground_reader",
+                "blocks_train_loop": None,
                 "scope_digest": None if self.scope is None else self.scope.digest,
                 "producer_phase": (
                     None if producer_status is None else producer_status.phase.value
@@ -6728,7 +6734,7 @@ class CostReader:
         request_number: int,
         elapsed: float,
     ) -> None:
-        """Warn once when publication falls behind after the startup ramp."""
+        """Warn once about a background reader wait after an earlier hit."""
 
         producer = self.producer
         status = None if producer is None else producer.status()
@@ -6754,7 +6760,7 @@ class CostReader:
             )[0]
         _write_cost_diagnostic(
             write_warning,
-            "cost producer fell behind after the startup ramp",
+            "cost reader waited for publication after an earlier immediate hit",
             event="cost_producer_steady_state_wait",
             fields={
                 "reason": "steady_state_wait",
@@ -6774,6 +6780,8 @@ class CostReader:
                 "rate_gap_rows_per_second": producer_rate - consumer_rate,
                 "dominant_stage": dominant_stage,
                 "current_stage": None if status is None else status.current_stage,
+                "execution_scope": "background_or_foreground_reader",
+                "blocks_train_loop": None,
             },
         )
 
@@ -8714,6 +8722,12 @@ class CostProducer:
             rank_id = self.manifest.rank if scope is None else scope.rank_id
             warning_fields = {
                 "reason": ("coverage_lag" if lag_due else "reader_wait"),
+                "execution_scope": (
+                    "rank_local_producer"
+                    if lag_due
+                    else "background_or_foreground_reader"
+                ),
+                "blocks_train_loop": None,
                 "stage": dominant_stage,
                 "dominant_stage": dominant_stage,
                 "last_progress_stage": (
@@ -8766,9 +8780,14 @@ class CostProducer:
                 ),
             }
         assert warning_fields is not None
+        message = (
+            "cost producer is behind reported rank-local consumption"
+            if warning_fields["reason"] == "coverage_lag"
+            else "cost publication did not satisfy a reader wait within the warning budget"
+        )
         _write_cost_diagnostic(
             write_warning,
-            "cost producer is slower than the rank-local consumer",
+            message,
             event="cost_producer_slow",
             fields=warning_fields,
         )

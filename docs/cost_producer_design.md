@@ -368,6 +368,14 @@ main process. DataLoader worker lifecycle is independent of producer
 lifecycle; worker restart must not cause cost recomputation or claim-table
 mutation.
 
+The shipped producer is thread-backed, so a rank must not fork DataLoader
+workers after that producer is active: inherited Python/SQLite locks are not a
+valid process boundary. The runtime rejects an effective `fork` context while
+any `CostProducer` worker is live. Concurrent training must use
+`multiprocessing_context="spawn"` or `"forkserver"` (or `num_workers=0`), and
+every rank must make the same choice. A dedicated producer-process deployment
+keeps the same rule inside the process that owns its manifest handle.
+
 ## Observability and slow-producer diagnostics
 
 Producer and bucket events carry the identifiers applicable to that event:
@@ -380,7 +388,16 @@ work, and `index` for per-index failures. The implemented runtime records:
   manifest publication, bucket join, and bucket sort;
 - published and consumer rates for the current rank-local producer lifecycle;
 - reader wait count, cumulative wait time, timeout diagnostics, and bucket-pool
-  wait time;
+  wait time; a bucket executor can wait speculatively while earlier pools are
+  still ready, so reader waits are publication/prefetch diagnostics rather
+  than bucket foreground-stall counters;
+- loader-local length-bucket demand, ready-at-demand, blocked-at-demand,
+  failed-demand, cancelled-demand, and synchronous demand-wait counters. The
+  four outcomes are mutually exclusive, so an already-failed future is never
+  reported as ready and cancellation cannot pollute the foreground-stall gate.
+  Bucket join/sort stage totals are recorded on the same collector, while each
+  pool keeps a unique rank/scope/consumer/epoch/stream/config identity across
+  sibling loaders, audit, and failure events;
 - non-lossy request/hit/wait counters, split at the first yielded batch into
   waits completed before and after that observable boundary; a bounded
   256-event diagnostic ring additionally records the requested index and its
@@ -399,12 +416,15 @@ work, and `index` for per-index failures. The implemented runtime records:
 The producer emits a `cost_producer_slow` warning when a reader wait or sustained
 coverage lag exceeds the configured threshold. The warning includes the
 dominant stage, aggregate stage counters, waiting/current index, producer and
-consumer rates, and local frontier lag. A separate `bucket_stage_slow` warning
-identifies join/sort bottlenecks. Producers deliberately perform no cross-rank
-collective, so rank-median/outlier aggregation belongs to the orchestrator over
-these rank-tagged events. These warnings are diagnostic only; they do not enable
-a fallback, skip rows, or alter shuffle semantics. Terminal timeouts remain
-errors.
+consumer rates, and local frontier lag. A reader wait is explicitly marked as
+having unknown foreground/background scope. `bucket_stage_slow` identifies
+background join/sort work, while `bucket_demand_slow` identifies the narrower
+case where the foreground planner actually blocks waiting for that work.
+Warnings are throttled per epoch/reason/stage. Producers deliberately perform no
+cross-rank collective, so rank-median/outlier aggregation belongs to the
+orchestrator over these rank-tagged events. These warnings are diagnostic only;
+they do not enable a fallback, skip rows, or alter shuffle semantics. Terminal
+timeouts remain errors.
 
 The wait-event ring is diagnostic, not an acceptance counter: eviction is
 reported, and timeouts still fail the benchmark directly. A wait event's
@@ -420,6 +440,19 @@ first publication batch run concurrently with planner/DataLoader setup. A
 reader may wait until the batch containing its index commits. The irreducible
 cost-function latency is measured separately from IPC, batched manifest
 publication, bucket, and worker startup time.
+
+For a cold length-bucket pass, the strict performance boundary is the first
+batch returned to the caller on each rank. Any pool demand that blocked before
+that boundary is startup latency. After that boundary,
+`blocked_at_demand_count` must not increase when the producer is expected to
+stay ahead. A speculative executor wait may still complete after the first
+yield without failing this gate if its future is ready when the foreground
+planner demands it. Failed or cancelled pool demands always fail acceptance,
+and the outcome counters must partition the total demand count. Non-bucket
+ordered cost-aware planning has no executor read-ahead and continues to use
+post-first-yield reader waits as its foreground signal. Every rank evaluates
+its own first-yield boundary; the producer and bucket paths introduce no new
+collective.
 
 ## Cross-Process Session Handshake
 

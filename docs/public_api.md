@@ -108,6 +108,22 @@ at the cost of more JSONL flushes and SQLite transactions.
 `CostReaderStatus` exposes non-lossy wait counters plus a bounded tuple of
 `CostReaderWaitEvent` diagnostics; event eviction is counted separately, so
 the event tuple must not be used as the acceptance counter.
+`LengthBucketTelemetry` is a loader-local collector that can be passed through
+`LoadingPlan.batching(length_bucket_telemetry=...)` when callers need stable
+before/after snapshots. `LengthBucketStatus` separates executor work from the
+foreground delivery edge with monotonic demand, ready-at-demand,
+blocked-at-demand, failed-demand, cancelled-demand, demand-wait, and join/sort
+stage counters. Ready, blocked, failed, and cancelled are mutually exclusive
+outcomes whose sum equals the demand count. The built loader also exposes
+`length_bucket_status()`; it returns `None` when length bucketing is disabled.
+`LoadingPlan.effective_config()` reports this ownership as `loader_local` or
+`injected` (and `None` when bucketing is disabled).
+Reader waits remain useful publication/prefetch diagnostics, but they do not
+prove that a prefetched bucket blocked the caller.
+
+An active thread-backed `CostProducer` is incompatible with forking DataLoader
+workers. The loader rejects that combination; use a `spawn`/`forkserver`
+multiprocessing context or `num_workers=0` on every rank.
 
 An unresolved durable per-index failure makes the producer terminally
 `FAILED` by default; this prevents a successful marker from hiding missing

@@ -30,6 +30,8 @@ from anydataset.dataset import (
     CostReader,
     CostSpec,
     LengthBucketOrder,
+    LengthBucketStatus,
+    LengthBucketTelemetry,
     LocalShardScope,
     OrderedIndexView,
 )
@@ -79,6 +81,99 @@ class Measurement:
     first_yield_request_count: int | None = None
     first_yield_wait_count: int | None = None
     first_yield_waited_miss_count: int | None = None
+    bucket_telemetry_available: bool = False
+    bucket_pool_demand_count_delta: int = 0
+    bucket_pool_ready_at_demand_count_delta: int = 0
+    bucket_pool_blocked_at_demand_count_delta: int = 0
+    bucket_pool_failed_demand_count_delta: int = 0
+    bucket_pool_cancelled_demand_count_delta: int = 0
+    bucket_pool_demand_wait_seconds_delta: float = 0.0
+    bucket_pool_demand_wait_max_seconds: float | None = 0.0
+    pre_first_yield_bucket_demand_count: int = 0
+    pre_first_yield_bucket_blocked_at_demand_count: int = 0
+    pre_first_yield_bucket_demand_wait_seconds: float = 0.0
+    pre_first_yield_bucket_demand_wait_max_seconds: float | None = 0.0
+    post_first_yield_bucket_demand_count: int = 0
+    post_first_yield_bucket_blocked_at_demand_count: int = 0
+    post_first_yield_bucket_demand_wait_seconds: float = 0.0
+    post_first_yield_bucket_demand_wait_max_seconds: float | None = 0.0
+    bucket_status_before: LengthBucketStatus | None = None
+    bucket_status_at_first_yield: LengthBucketStatus | None = None
+    bucket_status_after: LengthBucketStatus | None = None
+
+
+class FirstPassIndexAudit:
+    """Validate one first-pass index stream against a contiguous local shard."""
+
+    def __init__(self, scope_start: int, expected_samples: int) -> None:
+        if expected_samples < 0:
+            raise ValueError("expected_samples must be non-negative")
+        self.scope_start = scope_start
+        self.expected_samples = expected_samples
+        self.batches = 0
+        self.samples = 0
+        self.duplicate_count = 0
+        self.out_of_scope_count = 0
+        self._unique_count = 0
+        self._canonical_order = True
+        self._seen = bytearray(expected_samples)
+
+    @classmethod
+    def from_scope(cls, scope: LocalShardScope) -> FirstPassIndexAudit:
+        indexes = scope.indexes
+        if not isinstance(indexes, range) or indexes.step != 1:
+            raise RuntimeError(
+                "first-pass benchmark index auditing requires a contiguous "
+                "rank-local scope"
+            )
+        return cls(indexes.start, len(indexes))
+
+    def observe(
+        self,
+        indexes: Sequence[int],
+        _costs: Sequence[int],
+        _plan_cost: int,
+        _max_batch_memory: int,
+    ) -> None:
+        self.batches += 1
+        for raw_index in indexes:
+            index = int(raw_index)
+            if (
+                self.samples >= self.expected_samples
+                or index != self.scope_start + self.samples
+            ):
+                self._canonical_order = False
+            position = index - self.scope_start
+            if position < 0 or position >= self.expected_samples:
+                self.out_of_scope_count += 1
+            elif self._seen[position]:
+                self.duplicate_count += 1
+            else:
+                self._seen[position] = 1
+                self._unique_count += 1
+            self.samples += 1
+
+    def reference(self, *, bucketed: bool) -> dict[str, Any]:
+        missing_count = self.expected_samples - self._unique_count
+        membership_complete = (
+            missing_count == 0
+            and self.duplicate_count == 0
+            and self.out_of_scope_count == 0
+            and self.samples == self.expected_samples
+        )
+        matches_scope = self._canonical_order and self.samples == self.expected_samples
+        return {
+            "batches": self.batches,
+            "samples": self.samples,
+            "expected_samples": self.expected_samples,
+            "unique_samples": self._unique_count,
+            "missing_count": missing_count,
+            "duplicate_count": self.duplicate_count,
+            "out_of_scope_count": self.out_of_scope_count,
+            "membership_complete": membership_complete,
+            "matches_scope": None if bucketed else matches_scope,
+            "ordering": "length_bucket" if bucketed else "canonical",
+        }
 
 
 def args_parser() -> argparse.ArgumentParser:
@@ -438,6 +533,198 @@ def request_delta(
     }
 
 
+def _bucket_delta(
+    before: LengthBucketStatus,
+    after: LengthBucketStatus,
+    field: str,
+) -> int | float:
+    previous = getattr(before, field)
+    current = getattr(after, field)
+    if current < previous:
+        raise RuntimeError(
+            "length-bucket telemetry counter regressed: "
+            f"field={field!r}, before={previous!r}, after={current!r}"
+        )
+    return current - previous
+
+
+def _bucket_interval_max(
+    before: LengthBucketStatus,
+    after: LengthBucketStatus,
+    *,
+    blocked_count: int,
+) -> float | None:
+    """Resolve an interval maximum from cumulative telemetry when possible.
+
+    ``LengthBucketStatus`` is intentionally a compact cumulative snapshot and
+    does not retain every demand latency.  A larger maximum after the boundary
+    proves the new value belongs to this interval.  If an earlier maximum still
+    dominates a non-empty interval, return ``None`` rather than reporting a
+    misleading zero.
+    """
+
+    previous = before.demand_wait_max_seconds
+    current = after.demand_wait_max_seconds
+    if current < previous:
+        raise RuntimeError(
+            "length-bucket telemetry counter regressed: "
+            "field='demand_wait_max_seconds', "
+            f"before={previous!r}, after={current!r}"
+        )
+    if blocked_count == 0:
+        return 0.0
+    if previous == 0.0 or current > previous:
+        return current
+    return None
+
+
+def first_pass_wait_gate(
+    *,
+    cold_bucket: bool,
+    measurement: Measurement,
+    request_telemetry: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Select the consumer-visible wait signal for first-pass acceptance."""
+
+    if cold_bucket:
+        if not measurement.bucket_telemetry_available:
+            raise RuntimeError(
+                "cold-bucket acceptance requires foreground bucket telemetry"
+            )
+        post_count = measurement.post_first_yield_bucket_blocked_at_demand_count
+        demand_count = measurement.bucket_pool_demand_count_delta
+        pre_demand_count = measurement.pre_first_yield_bucket_demand_count
+        post_demand_count = measurement.post_first_yield_bucket_demand_count
+        failed_count = measurement.bucket_pool_failed_demand_count_delta
+        cancelled_count = measurement.bucket_pool_cancelled_demand_count_delta
+        classified_count = (
+            measurement.bucket_pool_ready_at_demand_count_delta
+            + measurement.bucket_pool_blocked_at_demand_count_delta
+            + failed_count
+            + cancelled_count
+        )
+        outcomes_complete = classified_count == demand_count
+        boundary_complete = pre_demand_count + post_demand_count == demand_count
+        first_yield_observed = measurement.first_yield_s is not None
+        steady_state_observed = first_yield_observed and post_demand_count > 0
+        return {
+            "source": "length_bucket_foreground_demand",
+            "first_yield_observed": first_yield_observed,
+            "demand_count": demand_count,
+            "pre_first_yield_demand_count": pre_demand_count,
+            "post_first_yield_demand_count": post_demand_count,
+            "pre_first_yield_count": (
+                measurement.pre_first_yield_bucket_blocked_at_demand_count
+            ),
+            "post_first_yield_count": post_count,
+            "post_first_yield_wait_seconds": (
+                measurement.post_first_yield_bucket_demand_wait_seconds
+            ),
+            "post_first_yield_wait_max_seconds": (
+                measurement.post_first_yield_bucket_demand_wait_max_seconds
+            ),
+            "failed_count": failed_count,
+            "cancelled_count": cancelled_count,
+            "outcomes_complete": outcomes_complete,
+            "boundary_complete": boundary_complete,
+            "steady_state_observed": steady_state_observed,
+            "passed": (
+                steady_state_observed
+                and boundary_complete
+                and post_count == 0
+                and failed_count == 0
+                and cancelled_count == 0
+                and outcomes_complete
+            ),
+        }
+
+    first_yield_observed = measurement.first_yield_s is not None
+    request_count = int(request_telemetry["requests"])
+    first_yield_request_count = request_telemetry["first_yield_request_count"]
+    boundary_complete = (
+        isinstance(first_yield_request_count, int)
+        and 0 <= first_yield_request_count <= request_count
+    )
+    post_request_count = (
+        request_count - first_yield_request_count if boundary_complete else 0
+    )
+    steady_state_observed = (
+        first_yield_observed and boundary_complete and post_request_count > 0
+    )
+    post_count = int(request_telemetry["post_first_yield_waited_misses"])
+    return {
+        "source": "reader_request",
+        "first_yield_observed": first_yield_observed,
+        "request_count": request_count,
+        "post_first_yield_request_count": post_request_count,
+        "pre_first_yield_count": int(
+            request_telemetry["pre_first_yield_waited_misses"]
+        ),
+        "post_first_yield_count": post_count,
+        "post_first_yield_wait_seconds": None,
+        "boundary_complete": boundary_complete,
+        "steady_state_observed": steady_state_observed,
+        "passed": steady_state_observed and post_count == 0,
+    }
+
+
+def warm_wait_gate(
+    *,
+    bucketed: bool,
+    measurement: Measurement,
+) -> dict[str, Any]:
+    """Validate warm cost reads without confusing bucket prefetch with stalls."""
+
+    if not bucketed:
+        passed = (
+            measurement.wait_count_delta == 0 and measurement.wait_seconds_delta <= 1e-9
+        )
+        return {
+            "source": "reader_request",
+            "wait_count": measurement.wait_count_delta,
+            "wait_seconds": measurement.wait_seconds_delta,
+            "passed": passed,
+        }
+    if not measurement.bucket_telemetry_available:
+        raise RuntimeError("warm bucket acceptance requires bucket telemetry")
+    demand_count = measurement.bucket_pool_demand_count_delta
+    failed_count = measurement.bucket_pool_failed_demand_count_delta
+    cancelled_count = measurement.bucket_pool_cancelled_demand_count_delta
+    classified_count = (
+        measurement.bucket_pool_ready_at_demand_count_delta
+        + measurement.bucket_pool_blocked_at_demand_count_delta
+        + failed_count
+        + cancelled_count
+    )
+    outcomes_complete = classified_count == demand_count
+    demand_coverage = measurement.samples == 0 or demand_count > 0
+    return {
+        "source": "length_bucket_foreground_demand",
+        "demand_count": demand_count,
+        "ready_at_demand_count": (measurement.bucket_pool_ready_at_demand_count_delta),
+        "blocked_at_demand_count": (
+            measurement.bucket_pool_blocked_at_demand_count_delta
+        ),
+        "demand_wait_total_seconds": (
+            measurement.bucket_pool_demand_wait_seconds_delta
+        ),
+        "demand_wait_max_seconds": (measurement.bucket_pool_demand_wait_max_seconds),
+        "failed_count": failed_count,
+        "cancelled_count": cancelled_count,
+        "outcomes_complete": outcomes_complete,
+        "demand_coverage": demand_coverage,
+        # Warm throughput captures bucket join/sort overhead. Reader waits in
+        # the executor are speculative and cannot establish a foreground
+        # stall; only malformed terminal outcomes are a correctness failure.
+        "passed": (
+            demand_coverage
+            and outcomes_complete
+            and failed_count == 0
+            and cancelled_count == 0
+        ),
+    }
+
+
 def ordered_reference(loader: Any, scope: LocalShardScope) -> dict[str, Any]:
     """Capture the sequential batch-sampler index stream for cold-path validation."""
 
@@ -477,8 +764,13 @@ def measure_loader(
     *,
     plan_only: bool,
     consumer_delay: float = 0.0,
+    bucket_telemetry: LengthBucketTelemetry | None = None,
 ) -> Measurement:
     before = reader_waits(reader) if reader is not None else (0, 0.0)
+    bucket_before = (
+        LengthBucketStatus() if bucket_telemetry is None else bucket_telemetry.status()
+    )
+    bucket_at_first_yield = bucket_before
     barrier()
     started = time.perf_counter()
     first: float | None = None
@@ -495,12 +787,17 @@ def measure_loader(
                 first_yield_request_count = first_status.request_count
                 first_yield_wait_count = first_status.wait_count
                 first_yield_waited_miss_count = first_status.waited_miss_count
+            if bucket_telemetry is not None:
+                bucket_at_first_yield = bucket_telemetry.status()
         samples += len(value) if plan_only else int(value)
         batches += 1
         if consumer_delay:
             time.sleep(consumer_delay)
     elapsed = time.perf_counter() - started
     after = reader_waits(reader) if reader is not None else (0, 0.0)
+    bucket_after = (
+        LengthBucketStatus() if bucket_telemetry is None else bucket_telemetry.status()
+    )
     return Measurement(
         elapsed_s=elapsed,
         first_yield_s=first,
@@ -512,6 +809,109 @@ def measure_loader(
         first_yield_request_count=first_yield_request_count,
         first_yield_wait_count=first_yield_wait_count,
         first_yield_waited_miss_count=first_yield_waited_miss_count,
+        bucket_telemetry_available=bucket_telemetry is not None,
+        bucket_pool_demand_count_delta=int(
+            _bucket_delta(bucket_before, bucket_after, "demand_count")
+        ),
+        bucket_pool_ready_at_demand_count_delta=int(
+            _bucket_delta(bucket_before, bucket_after, "ready_at_demand_count")
+        ),
+        bucket_pool_blocked_at_demand_count_delta=int(
+            _bucket_delta(bucket_before, bucket_after, "blocked_at_demand_count")
+        ),
+        bucket_pool_failed_demand_count_delta=int(
+            _bucket_delta(bucket_before, bucket_after, "failed_demand_count")
+        ),
+        bucket_pool_cancelled_demand_count_delta=int(
+            _bucket_delta(bucket_before, bucket_after, "cancelled_demand_count")
+        ),
+        bucket_pool_demand_wait_seconds_delta=float(
+            _bucket_delta(
+                bucket_before,
+                bucket_after,
+                "demand_wait_total_seconds",
+            )
+        ),
+        bucket_pool_demand_wait_max_seconds=_bucket_interval_max(
+            bucket_before,
+            bucket_after,
+            blocked_count=int(
+                _bucket_delta(
+                    bucket_before,
+                    bucket_after,
+                    "blocked_at_demand_count",
+                )
+            ),
+        ),
+        pre_first_yield_bucket_demand_count=int(
+            _bucket_delta(
+                bucket_before,
+                bucket_at_first_yield,
+                "demand_count",
+            )
+        ),
+        pre_first_yield_bucket_blocked_at_demand_count=int(
+            _bucket_delta(
+                bucket_before,
+                bucket_at_first_yield,
+                "blocked_at_demand_count",
+            )
+        ),
+        pre_first_yield_bucket_demand_wait_seconds=float(
+            _bucket_delta(
+                bucket_before,
+                bucket_at_first_yield,
+                "demand_wait_total_seconds",
+            )
+        ),
+        pre_first_yield_bucket_demand_wait_max_seconds=_bucket_interval_max(
+            bucket_before,
+            bucket_at_first_yield,
+            blocked_count=int(
+                _bucket_delta(
+                    bucket_before,
+                    bucket_at_first_yield,
+                    "blocked_at_demand_count",
+                )
+            ),
+        ),
+        post_first_yield_bucket_demand_count=int(
+            _bucket_delta(
+                bucket_at_first_yield,
+                bucket_after,
+                "demand_count",
+            )
+        ),
+        post_first_yield_bucket_blocked_at_demand_count=int(
+            _bucket_delta(
+                bucket_at_first_yield,
+                bucket_after,
+                "blocked_at_demand_count",
+            )
+        ),
+        post_first_yield_bucket_demand_wait_seconds=float(
+            _bucket_delta(
+                bucket_at_first_yield,
+                bucket_after,
+                "demand_wait_total_seconds",
+            )
+        ),
+        post_first_yield_bucket_demand_wait_max_seconds=_bucket_interval_max(
+            bucket_at_first_yield,
+            bucket_after,
+            blocked_count=int(
+                _bucket_delta(
+                    bucket_at_first_yield,
+                    bucket_after,
+                    "blocked_at_demand_count",
+                )
+            ),
+        ),
+        bucket_status_before=(None if bucket_telemetry is None else bucket_before),
+        bucket_status_at_first_yield=(
+            None if bucket_telemetry is None else bucket_at_first_yield
+        ),
+        bucket_status_after=(None if bucket_telemetry is None else bucket_after),
     )
 
 
@@ -522,6 +922,7 @@ def measured_collective(
     *,
     plan_only: bool,
     consumer_delay: float = 0.0,
+    bucket_telemetry: LengthBucketTelemetry | None = None,
 ) -> Measurement:
     result = collective_call(
         label,
@@ -530,6 +931,7 @@ def measured_collective(
             reader,
             plan_only=plan_only,
             consumer_delay=consumer_delay,
+            bucket_telemetry=bucket_telemetry,
         ),
     )
     result.elapsed_s = max_elapsed(result.elapsed_s)
@@ -775,29 +1177,12 @@ def main() -> int:
         first_pass_status: Any = None
         first_pass_requests: dict[str, Any] | None = None
         if args.cold_cost_aware or args.cold_bucket:
-            first_pass_samples = 0
-            first_pass_batches = 0
-            first_pass_matches_scope = True
-
-            def observe_first_pass(
-                indexes: Sequence[int],
-                _costs: Sequence[int],
-                _plan_cost: int,
-                _max_batch_memory: int,
-            ) -> None:
-                nonlocal \
-                    first_pass_batches, \
-                    first_pass_matches_scope, \
-                    first_pass_samples
-                first_pass_batches += 1
-                for index in indexes:
-                    if first_pass_samples >= len(active_scope):
-                        first_pass_matches_scope = False
-                    elif int(index) != int(active_scope.indexes[first_pass_samples]):
-                        first_pass_matches_scope = False
-                    first_pass_samples += 1
+            first_pass_index_audit = FirstPassIndexAudit.from_scope(active_scope)
 
             requests_before = reader_requests(active_reader)
+            first_pass_bucket_telemetry = (
+                LengthBucketTelemetry() if args.cold_bucket else None
+            )
             first_pass_label = (
                 "first-pass bucket loader"
                 if args.cold_bucket
@@ -817,12 +1202,13 @@ def main() -> int:
                         ordered=True,
                         shuffle=False,
                         length_bucket=length_bucket if args.cold_bucket else None,
+                        length_bucket_telemetry=first_pass_bucket_telemetry,
                         distributed_plan_sync="window",
                         planner_process_group=planner_group,
                         drop_distributed_tail=False,
                         epoch=0,
                         seed=args.seed,
-                        plan_observer=observe_first_pass,
+                        plan_observer=first_pass_index_audit.observe,
                     )
                     .runtime(num_workers=0, collate_fn=top_level_count_collate)
                     .build()
@@ -834,21 +1220,13 @@ def main() -> int:
                 active_reader,
                 plan_only=False,
                 consumer_delay=args.consumer_delay,
+                bucket_telemetry=first_pass_bucket_telemetry,
             )
             requests_after = reader_requests(active_reader)
             first_pass_status = active_producer.status()
-            first_pass_matches_scope = (
-                first_pass_matches_scope and first_pass_samples == len(active_scope)
+            first_pass_reference = first_pass_index_audit.reference(
+                bucketed=args.cold_bucket
             )
-            first_pass_reference = {
-                "batches": first_pass_batches,
-                "samples": first_pass_samples,
-                "expected_samples": len(active_scope),
-                "matches_scope": (
-                    None if args.cold_bucket else first_pass_matches_scope
-                ),
-                "ordering": "length_bucket" if args.cold_bucket else "canonical",
-            }
             first_pass_requests = request_delta(
                 requests_before,
                 requests_after,
@@ -857,6 +1235,11 @@ def main() -> int:
                     first_pass.first_yield_waited_miss_count
                 ),
             )
+            wait_gate = first_pass_wait_gate(
+                cold_bucket=args.cold_bucket,
+                measurement=first_pass,
+                request_telemetry=first_pass_requests,
+            )
             report["phases"][
                 "first_pass_bucket" if args.cold_bucket else "first_pass_cost_aware"
             ] = {
@@ -864,12 +1247,24 @@ def main() -> int:
                 "producer_at_epoch_end": status_dict(first_pass_status),
                 "index_reference": first_pass_reference,
                 "matches_scope": first_pass_reference["matches_scope"],
+                "membership_complete": first_pass_reference["membership_complete"],
                 "request_telemetry": first_pass_requests,
+                "wait_gate": wait_gate,
             }
-            count_warning = equal_phase_counts("first-pass cost-aware", first_pass)
+            count_warning = equal_phase_counts(first_pass_label, first_pass)
             if count_warning:
                 report["acceptance"]["passed"] = False
                 report["acceptance"]["reasons"].append(count_warning)
+            if not first_pass_reference["membership_complete"]:
+                report["acceptance"]["passed"] = False
+                report["acceptance"]["reasons"].append(
+                    "first-pass index stream does not cover the rank-local scope "
+                    "exactly: "
+                    f"missing={first_pass_reference['missing_count']}, "
+                    f"duplicates={first_pass_reference['duplicate_count']}, "
+                    "out_of_scope="
+                    f"{first_pass_reference['out_of_scope_count']}"
+                )
             if not args.cold_bucket and not first_pass_reference["matches_scope"]:
                 report["acceptance"]["passed"] = False
                 report["acceptance"]["reasons"].append(
@@ -881,11 +1276,35 @@ def main() -> int:
                 report["acceptance"]["reasons"].append(
                     "first-pass request telemetry does not cover the rank-local scope"
                 )
-            if int(first_pass_requests["post_first_yield_waited_misses"]) > 0:
-                warning = (
-                    "producer did not remain ahead after the allowed initial "
-                    "publication wait"
-                )
+            if not wait_gate["passed"]:
+                if args.cold_bucket:
+                    warning = (
+                        "length-bucket foreground demand gate failed: "
+                        "first_yield_observed="
+                        f"{wait_gate['first_yield_observed']}, "
+                        "post_first_yield_demands="
+                        f"{wait_gate['post_first_yield_demand_count']}, "
+                        "post_first_yield_blocked="
+                        f"{wait_gate['post_first_yield_count']}, "
+                        "post_first_yield_wait_seconds="
+                        f"{wait_gate['post_first_yield_wait_seconds']:.6f}, "
+                        "post_first_yield_wait_max_seconds="
+                        f"{wait_gate['post_first_yield_wait_max_seconds']!r}, "
+                        f"failed={wait_gate['failed_count']}, "
+                        f"cancelled={wait_gate['cancelled_count']}, "
+                        "outcomes_complete="
+                        f"{wait_gate['outcomes_complete']}, "
+                        "boundary_complete="
+                        f"{wait_gate['boundary_complete']}"
+                    )
+                else:
+                    warning = (
+                        "producer did not remain ahead after the allowed initial "
+                        "publication wait"
+                        if wait_gate["steady_state_observed"]
+                        else "first-pass reader wait gate has no post-first-yield "
+                        "request coverage"
+                    )
                 LOGGER.warning("rank=%s %s", rank, warning)
                 report["acceptance"]["passed"] = False
                 report["acceptance"]["reasons"].append(warning)
@@ -1006,14 +1425,26 @@ def main() -> int:
         if speed_warning:
             LOGGER.warning("rank=%s %s", rank, speed_warning)
             report["acceptance"]["warnings"].append(speed_warning)
+        if first_pass_requests is not None and first_pass is not None:
+            wait_gate = first_pass_wait_gate(
+                cold_bucket=args.cold_bucket,
+                measurement=first_pass,
+                request_telemetry=first_pass_requests,
+            )
+        else:
+            wait_gate = None
         if (
-            first_pass_requests is not None
-            and int(first_pass_requests["post_first_yield_waited_misses"]) > 0
+            wait_gate is not None
+            and not wait_gate["passed"]
+            and int(wait_gate["post_first_yield_count"]) > 0
         ):
             dominant = report["phases"]["producer_rates"]["dominant_stage"]
             lag_warning = (
-                "first-pass cost requests outran producer publication: "
-                f"waited_misses={first_pass_requests['waited_misses']}, "
+                "first-pass consumer-visible cost demand outran producer: "
+                f"source={wait_gate['source']}, "
+                f"post_first_yield_count={wait_gate['post_first_yield_count']}, "
+                f"failed_count={wait_gate.get('failed_count', 0)}, "
+                f"cancelled_count={wait_gate.get('cancelled_count', 0)}, "
                 f"dominant_stage={dominant}"
             )
             LOGGER.warning("rank=%s %s", rank, lag_warning)
@@ -1058,9 +1489,12 @@ def main() -> int:
             trial_epoch = 1 + trial * 2
             for offset, (mode, shuffle) in enumerate(sequence):
                 epoch = trial_epoch + offset
+                warm_bucket_telemetry = (
+                    LengthBucketTelemetry() if length_bucket is not None else None
+                )
                 loader = collective_call(
                     f"warm trial={trial} {mode} loader setup",
-                    lambda shuffle=shuffle, epoch=epoch: (
+                    lambda shuffle=shuffle, epoch=epoch, telemetry=warm_bucket_telemetry: (
                         active_view.loading("cost_aware")
                         .costs(active_reader, max_batch_memory=_MAX_BATCH_MEMORY)
                         .batching(
@@ -1072,6 +1506,7 @@ def main() -> int:
                             ordered=True,
                             shuffle=shuffle,
                             length_bucket=length_bucket,
+                            length_bucket_telemetry=telemetry,
                             distributed_plan_sync="window",
                             planner_process_group=planner_group,
                             drop_distributed_tail=False,
@@ -1087,12 +1522,14 @@ def main() -> int:
                     loader,
                     active_reader,
                     plan_only=True,
+                    bucket_telemetry=warm_bucket_telemetry,
                 )
                 full = measured_collective(
                     f"warm trial={trial} {mode} full-loader",
                     loader,
                     active_reader,
                     plan_only=False,
+                    bucket_telemetry=warm_bucket_telemetry,
                 )
                 for name, result in (("plan_only", plan), ("full_loader", full)):
                     count_warning = equal_phase_counts(
@@ -1101,16 +1538,33 @@ def main() -> int:
                     if count_warning:
                         report["acceptance"]["passed"] = False
                         report["acceptance"]["reasons"].append(count_warning)
+                phase_results = {
+                    "plan_only": plan,
+                    "full_loader": full,
+                }
+                wait_gates = {
+                    name: warm_wait_gate(
+                        bucketed=length_bucket is not None,
+                        measurement=result,
+                    )
+                    for name, result in phase_results.items()
+                }
                 warm[mode] = {
                     "shuffle": shuffle,
-                    "plan_only": asdict(plan),
-                    "full_loader": asdict(full),
+                    "plan_only": {
+                        **asdict(plan),
+                        "wait_gate": wait_gates["plan_only"],
+                    },
+                    "full_loader": {
+                        **asdict(full),
+                        "wait_gate": wait_gates["full_loader"],
+                    },
                 }
-                for name, result in (("plan_only", plan), ("full_loader", full)):
-                    if result.wait_count_delta or result.wait_seconds_delta > 1e-9:
+                for name in ("plan_only", "full_loader"):
+                    if not wait_gates[name]["passed"]:
                         report["acceptance"]["passed"] = False
                         report["acceptance"]["reasons"].append(
-                            f"warm trial={trial} {mode} {name} waited for costs"
+                            f"warm trial={trial} {mode} {name} cost wait gate failed"
                         )
             ratios = {}
             for name in ("plan_only", "full_loader"):

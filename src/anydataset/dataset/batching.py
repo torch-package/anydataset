@@ -18,8 +18,8 @@ import warnings
 from bisect import bisect_left
 from collections import OrderedDict, deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass
+from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
+from dataclasses import dataclass, field
 from itertools import islice
 from math import isfinite
 from threading import Event, RLock
@@ -33,6 +33,7 @@ from typing import (
     overload,
     runtime_checkable,
 )
+from uuid import uuid4
 import torch.distributed as dist
 from torch.utils.data import Dataset, Sampler
 
@@ -66,6 +67,7 @@ from .cost import (
     CostProducerCancelled,
     CostReader,
     CostSpec,
+    CostStageStats,
     _planner_group_identity,
     _write_cost_diagnostic,
 )
@@ -79,6 +81,7 @@ _Costs = Optional[Sequence[int]]
 _DistributedPlanSync = Literal["epoch", "window"]
 CostAggregation = Literal["sum", "padded_max"]
 _MAX_CALLABLE_COST_CACHE = 4096
+_LENGTH_BUCKET_CONFIG_VERSION = 1
 # A plain iterable only exposes values in arrival order.  Looking up a later
 # index therefore requires advancing the iterator through the missing prefix.
 # Keep that implicit catch-up bounded so an accidentally shuffled/sparse index
@@ -275,6 +278,109 @@ class LengthBucketOrder:
             "shuffle_ties": self.shuffle_ties,
             "prefetch_pools": self.prefetch_pools,
         }
+
+
+@dataclass(frozen=True)
+class LengthBucketStatus:
+    """Monotonic rank-local counters for one bucket planning consumer.
+
+    A reader wait can run in the bucket executor while prefetched records are
+    still available to the DataLoader. ``blocked_at_demand_count`` instead
+    counts the narrower event where the foreground planner asks for a pool
+    whose future was not ready at that instant and then completed successfully.
+    It is a logical prefetch miss; the corresponding ``demand_wait_*`` counters
+    measure the actual synchronous wait. Failed and cancelled demands are
+    classified separately, so these four outcome counters partition
+    ``demand_count``. This status is kept separate from
+    :class:`CostReaderStatus` and is never shared implicitly by sibling loaders.
+    """
+
+    demand_count: int = 0
+    ready_at_demand_count: int = 0
+    blocked_at_demand_count: int = 0
+    failed_demand_count: int = 0
+    cancelled_demand_count: int = 0
+    demand_wait_total_seconds: float = 0.0
+    demand_wait_max_seconds: float = 0.0
+    stage_metrics: Mapping[str, CostStageStats] = field(default_factory=dict)
+
+
+class LengthBucketTelemetry:
+    """Thread-safe telemetry explicitly owned by one bucket consumer."""
+
+    def __init__(self) -> None:
+        self._lock = RLock()
+        self._demand_count = 0
+        self._ready_at_demand_count = 0
+        self._blocked_at_demand_count = 0
+        self._failed_demand_count = 0
+        self._cancelled_demand_count = 0
+        self._demand_wait_total_seconds = 0.0
+        self._demand_wait_max_seconds = 0.0
+        self._stage_metrics: dict[str, CostStageStats] = {}
+        self._warning_epochs: dict[tuple[str, str], int] = {}
+
+    def status(self) -> LengthBucketStatus:
+        """Return a detached counter snapshot without waiting for bucket work."""
+
+        with self._lock:
+            return LengthBucketStatus(
+                demand_count=self._demand_count,
+                ready_at_demand_count=self._ready_at_demand_count,
+                blocked_at_demand_count=self._blocked_at_demand_count,
+                failed_demand_count=self._failed_demand_count,
+                cancelled_demand_count=self._cancelled_demand_count,
+                demand_wait_total_seconds=self._demand_wait_total_seconds,
+                demand_wait_max_seconds=self._demand_wait_max_seconds,
+                stage_metrics=dict(self._stage_metrics),
+            )
+
+    def _record_demand(
+        self,
+        *,
+        ready_at_demand: bool,
+        elapsed: float,
+        failed: bool,
+        cancelled: bool,
+    ) -> None:
+        if failed and cancelled:
+            raise ValueError("bucket demand cannot be both failed and cancelled.")
+        waited = max(0.0, float(elapsed))
+        with self._lock:
+            self._demand_count += 1
+            if cancelled:
+                self._cancelled_demand_count += 1
+            elif failed:
+                self._failed_demand_count += 1
+            elif ready_at_demand:
+                self._ready_at_demand_count += 1
+            else:
+                self._blocked_at_demand_count += 1
+                self._demand_wait_total_seconds += waited
+                self._demand_wait_max_seconds = max(
+                    self._demand_wait_max_seconds,
+                    waited,
+                )
+
+    def _record_stage(self, stage: str, elapsed: float) -> None:
+        measured = max(0.0, float(elapsed))
+        with self._lock:
+            previous = self._stage_metrics.get(stage, CostStageStats())
+            self._stage_metrics[stage] = CostStageStats(
+                count=previous.count + 1,
+                total_seconds=previous.total_seconds + measured,
+                last_seconds=measured,
+            )
+
+    def _claim_warning(self, *, epoch: int, reason: str, stage: str = "") -> bool:
+        """Return whether this is the first matching warning in an epoch."""
+
+        key = (reason, stage)
+        with self._lock:
+            if self._warning_epochs.get(key) == epoch:
+                return False
+            self._warning_epochs[key] = epoch
+            return True
 
 
 class _CallableCosts(Sequence[int]):
@@ -1321,6 +1427,7 @@ class _BatchSampler(Sampler[list[int]]):
         drop_distributed_tail: bool = True,
         plan_observer: Callable[[Sequence[int], Sequence[int], int, int], None]
         | None = None,
+        length_bucket_telemetry: LengthBucketTelemetry | None = None,
         sampler_identity: str | None = None,
         audit_name: str | None = None,
         audit_sink: AuditSink | None = None,
@@ -1391,8 +1498,27 @@ class _BatchSampler(Sampler[list[int]]):
             raise TypeError("drop_distributed_tail must be a bool.")
         if plan_observer is not None and not callable(plan_observer):
             raise TypeError("plan_observer must be callable or None.")
+        if length_bucket_telemetry is not None and not isinstance(
+            length_bucket_telemetry,
+            LengthBucketTelemetry,
+        ):
+            raise TypeError(
+                "length_bucket_telemetry must be a LengthBucketTelemetry or None."
+            )
+        if length_bucket_telemetry is not None and length_bucket is None:
+            raise ValueError("length_bucket_telemetry requires length_bucket.")
         self.drop_distributed_tail = drop_distributed_tail
         self.plan_observer = plan_observer
+        self.length_bucket_telemetry = (
+            None
+            if length_bucket is None
+            else (
+                LengthBucketTelemetry()
+                if length_bucket_telemetry is None
+                else length_bucket_telemetry
+            )
+        )
+        self._length_bucket_consumer_id = None if length_bucket is None else uuid4().hex
         self.audit_name = audit_name
         self.audit_sink = audit_sink
         self._audit_iteration = 0
@@ -1572,7 +1698,7 @@ class _BatchSampler(Sampler[list[int]]):
                                 # second count collective after setup stops.
                                 raise PlannerSetupError(error) from error
                             plan_audit_fields["plan_identity"] = plan_identity
-                            yield from self._iter_plans()
+                            yield from self._iter_plans(iteration=iteration)
 
                         def observe_accepted_plan(plan: _Plan) -> None:
                             observer = self.plan_observer
@@ -1813,12 +1939,13 @@ class _BatchSampler(Sampler[list[int]]):
             seed=self.seed,
         )
 
-    def _iter_plans(self) -> Iterator[_Plan]:
+    def _iter_plans(self, *, iteration: int) -> Iterator[_Plan]:
         costs = self.costs
         # A singleton-batch planner has no useful lookahead.  Keep its reader
         # request stream equally bounded; otherwise a large planning_window
         # would make the first step wait for unrelated costs.
         record_window = 1 if self.max_batch_samples == 1 else self.planning_window
+        bucket_stream_number = 0
         for indexes in self._index_groups():
             for local_indexes in _locality_index_groups(
                 indexes,
@@ -1837,7 +1964,12 @@ class _BatchSampler(Sampler[list[int]]):
                         order=self.length_bucket,
                         seed=self.seed,
                         epoch=self.epoch,
+                        iteration=iteration,
+                        stream_number=bucket_stream_number,
+                        consumer_id=self._length_bucket_consumer_id,
+                        telemetry=self.length_bucket_telemetry,
                     )
+                    bucket_stream_number += 1
                 yield from _plans(
                     records,
                     max_batch_memory=self.max_batch_memory,
@@ -1862,6 +1994,14 @@ class _BatchSampler(Sampler[list[int]]):
         set_epoch = getattr(self._source_sampler, "set_epoch", None)
         if callable(set_epoch):
             set_epoch(epoch)
+
+    def length_bucket_status(self) -> LengthBucketStatus | None:
+        """Return this sampler's local bucket-delivery counters, if enabled."""
+
+        telemetry = self.length_bucket_telemetry
+        if telemetry is None:
+            return None
+        return telemetry.status()
 
     def _set_epoch_from_sampler(self, epoch: int) -> None:
         """Mirror a direct ``batch_sampler.sampler.set_epoch`` call."""
@@ -1988,15 +2128,21 @@ def _length_bucket_records(
     order: LengthBucketOrder,
     seed: int,
     epoch: int,
+    iteration: int = 0,
+    stream_number: int = 0,
+    consumer_id: str | None = None,
+    telemetry: LengthBucketTelemetry | None = None,
 ) -> Iterator[_Record]:
     source = iter(indexes)
     executor = ThreadPoolExecutor(
         max_workers=1,
         thread_name_prefix="anydataset-length-bucket",
     )
-    pending: deque[Future[tuple[_Record, ...]]] = deque()
+    bucket_telemetry = LengthBucketTelemetry() if telemetry is None else telemetry
+    pending: deque[tuple[int, str, Future[tuple[_Record, ...]]]] = deque()
     active: Future[tuple[_Record, ...]] | None = None
     pool_number = 0
+    bucket_consumer_id = uuid4().hex if consumer_id is None else consumer_id
     cancel_event = Event()
 
     def submit_next() -> bool:
@@ -2009,17 +2155,33 @@ def _length_bucket_records(
                 "length bucket pool indexes must be unique: "
                 f"pool_number={pool_number}, indexes={pool!r}"
             )
+        current_pool_number = pool_number
+        pool_id = _bucket_pool_id(
+            costs,
+            order=order,
+            seed=seed,
+            epoch=epoch,
+            iteration=iteration,
+            stream_number=stream_number,
+            consumer_id=bucket_consumer_id,
+            pool_number=current_pool_number,
+        )
         pending.append(
-            executor.submit(
-                _sort_length_bucket,
-                costs,
-                pool,
-                shuffle_ties=order.shuffle_ties,
-                seed=seed,
-                epoch=epoch,
-                pool_number=pool_number,
-                pool_id=f"epoch={epoch}/seed={seed}/pool={pool_number}",
-                cancel_event=cancel_event,
+            (
+                current_pool_number,
+                pool_id,
+                executor.submit(
+                    _sort_length_bucket,
+                    costs,
+                    pool,
+                    shuffle_ties=order.shuffle_ties,
+                    seed=seed,
+                    epoch=epoch,
+                    pool_number=current_pool_number,
+                    pool_id=pool_id,
+                    cancel_event=cancel_event,
+                    telemetry=bucket_telemetry,
+                ),
             )
         )
         pool_number += 1
@@ -2030,20 +2192,56 @@ def _length_bucket_records(
             if not submit_next():
                 break
         while pending:
-            future = pending.popleft()
+            current_pool_number, current_pool_id, future = pending.popleft()
             active = future
+            future_done_at_demand = future.done()
+            demand_started = time.perf_counter()
+            failed = False
+            cancelled = False
             try:
-                yield from future.result()
+                records = future.result()
+            except (CancelledError, CostProducerCancelled):
+                cancelled = True
+                raise
             except BaseException:
+                failed = True
                 # Keep the failed/dequeued future visible to cleanup so its
                 # exception is explicitly settled along with queued sibling
                 # pools before the executor is shut down.
                 raise
-            else:
+            finally:
+                elapsed = time.perf_counter() - demand_started
+                bucket_telemetry._record_demand(
+                    ready_at_demand=future_done_at_demand,
+                    elapsed=elapsed,
+                    failed=failed,
+                    cancelled=cancelled,
+                )
+                _report_bucket_demand(
+                    costs,
+                    pool_id=current_pool_id,
+                    epoch=epoch,
+                    pool_number=current_pool_number,
+                    future_done_at_demand=future_done_at_demand,
+                    elapsed=elapsed,
+                    failed=failed,
+                    cancelled=cancelled,
+                )
+            if not failed and not cancelled:
+                if not future_done_at_demand:
+                    _report_bucket_demand_slow(
+                        costs,
+                        telemetry=bucket_telemetry,
+                        pool_id=current_pool_id,
+                        epoch=epoch,
+                        pool_number=current_pool_number,
+                        elapsed=elapsed,
+                    )
                 # The worker has returned a complete tuple and its exception
                 # has been consumed. A consumer may still close the generator
                 # while yielding that tuple, in which case ``active`` remains
                 # visible until the outer cleanup below.
+                yield from records
                 active = None
             submit_next()
     finally:
@@ -2054,7 +2252,7 @@ def _length_bucket_records(
         to_settle: list[Future[tuple[_Record, ...]]] = []
         if active is not None:
             to_settle.append(active)
-        to_settle.extend(pending)
+        to_settle.extend(future for _, _, future in pending)
         for future in to_settle:
             future.cancel()
         # There is one worker per bucket stream, so after the current future
@@ -2076,23 +2274,61 @@ def _length_bucket_records(
 def _bucket_scope_fields(costs: _Costs) -> dict[str, object]:
     """Return rank-local context for bucket diagnostics without doing I/O."""
 
+    try:
+        world_size, rank_id = rank()
+    except (TypeError, ValueError, RuntimeError):
+        world_size = rank_id = None
     if not isinstance(costs, _CallableCosts):
-        return {}
+        return {
+            "rank": rank_id,
+            "rank_id": rank_id,
+            "world_size": world_size,
+            "scope_digest": None,
+        }
     source = costs.cost_fn
     manifest = getattr(source, "manifest", None)
-    rank_id = getattr(source, "rank_id", None)
-    if rank_id is None and manifest is not None:
-        rank_id = getattr(manifest, "rank", None)
+    source_rank_id = getattr(source, "rank_id", None)
+    if source_rank_id is None and manifest is not None:
+        source_rank_id = getattr(manifest, "rank", None)
+    if source_rank_id is not None:
+        rank_id = source_rank_id
     scope = getattr(source, "scope", None)
     if scope is None:
         scope = getattr(source, "_scope", None)
+    scope_world_size = getattr(scope, "world_size", None)
+    if scope_world_size is not None:
+        world_size = scope_world_size
     fields: dict[str, object] = {
         "rank": rank_id,
         "rank_id": rank_id,
-        "world_size": getattr(scope, "world_size", None),
+        "world_size": world_size,
         "scope_digest": getattr(scope, "digest", None),
     }
     return fields
+
+
+def _bucket_pool_id(
+    costs: _Costs,
+    *,
+    order: LengthBucketOrder,
+    seed: int,
+    epoch: int,
+    iteration: int,
+    stream_number: int,
+    consumer_id: str,
+    pool_number: int,
+) -> str:
+    """Build one unique rank-local identity shared by all pool events."""
+
+    scope = _bucket_scope_fields(costs)
+    return (
+        f"rank={scope.get('rank_id')}/scope={scope.get('scope_digest')}/"
+        f"consumer={consumer_id}/"
+        f"epoch={epoch}/iteration={iteration}/seed={seed}/"
+        f"stream={stream_number}/pool={pool_number}/"
+        f"config=v{_LENGTH_BUCKET_CONFIG_VERSION}:size={order.pool_size}:"
+        f"shuffle_ties={int(order.shuffle_ties)}:prefetch={order.prefetch_pools}"
+    )
 
 
 def _bucket_warn_after(costs: _Costs) -> float:
@@ -2119,6 +2355,7 @@ def _bucket_warn_after(costs: _Costs) -> float:
 def _report_bucket_stage_slow(
     costs: _Costs,
     *,
+    telemetry: LengthBucketTelemetry | None,
     pool_id: str,
     epoch: int,
     pool_number: int,
@@ -2130,6 +2367,12 @@ def _report_bucket_stage_slow(
 
     threshold = _bucket_warn_after(costs)
     if threshold <= 0.0 or elapsed < threshold:
+        return
+    if telemetry is not None and not telemetry._claim_warning(
+        epoch=epoch,
+        reason="stage_latency",
+        stage=stage,
+    ):
         return
     _write_cost_diagnostic(
         write_warning,
@@ -2144,8 +2387,89 @@ def _report_bucket_stage_slow(
             "stage": stage,
             "elapsed_seconds": elapsed,
             "warn_after_seconds": threshold,
+            "execution_scope": "background",
+            "blocks_train_loop": False,
             **_bucket_scope_fields(costs),
         },
+    )
+
+
+def _report_bucket_demand_slow(
+    costs: _Costs,
+    *,
+    telemetry: LengthBucketTelemetry | None,
+    pool_id: str,
+    epoch: int,
+    pool_number: int,
+    elapsed: float,
+) -> None:
+    """Warn when the foreground planner waits for a bucket future."""
+
+    threshold = _bucket_warn_after(costs)
+    if threshold <= 0.0 or elapsed < threshold:
+        return
+    if telemetry is not None and not telemetry._claim_warning(
+        epoch=epoch,
+        reason="consumer_visible_wait",
+    ):
+        return
+    _write_cost_diagnostic(
+        write_warning,
+        "length bucket was not ready when demanded by the planner",
+        event="bucket_demand_slow",
+        fields={
+            "reason": "consumer_visible_wait",
+            "pool_id": pool_id,
+            "epoch": epoch,
+            "pool_number": pool_number,
+            "elapsed_seconds": elapsed,
+            "warn_after_seconds": threshold,
+            "execution_scope": "foreground",
+            "blocks_train_loop": True,
+            **_bucket_scope_fields(costs),
+        },
+    )
+
+
+def _report_bucket_demand(
+    costs: _Costs,
+    *,
+    pool_id: str,
+    epoch: int,
+    pool_number: int,
+    future_done_at_demand: bool,
+    elapsed: float,
+    failed: bool,
+    cancelled: bool,
+) -> None:
+    """Record the foreground bucket-delivery edge independently of reads."""
+
+    scope = _bucket_scope_fields(costs)
+    ready_at_demand = future_done_at_demand and not failed and not cancelled
+    blocked_at_demand = not future_done_at_demand and not failed and not cancelled
+    status = "cancelled" if cancelled else "error" if failed else "ready"
+    _safe_audit_event(
+        "bucket_pool_demand_done",
+        pool_id=pool_id,
+        epoch=epoch,
+        pool_number=pool_number,
+        future_done_at_demand=future_done_at_demand,
+        ready_at_demand=ready_at_demand,
+        blocked_at_demand=blocked_at_demand,
+        failed_at_demand=failed,
+        cancelled_at_demand=cancelled,
+        latency_ms=elapsed * 1000.0,
+        status=status,
+        execution_scope="foreground",
+        # Only a successful future that was not ready at the demand boundary
+        # proves a foreground planner stall.  A failed or cancelled future can
+        # be observed after the caller has already unwound and must not be
+        # mislabeled as having blocked the training loop.
+        blocks_train_loop=blocked_at_demand,
+        rank=scope.get("rank"),
+        rank_id=scope.get("rank_id"),
+        world_size=scope.get("world_size"),
+        scope_digest=scope.get("scope_digest"),
     )
 
 
@@ -2159,6 +2483,7 @@ def _sort_length_bucket(
     pool_number: int,
     pool_id: str,
     cancel_event: Event | None = None,
+    telemetry: LengthBucketTelemetry | None = None,
 ) -> tuple[_Record, ...]:
     if cancel_event is not None and not isinstance(cancel_event, Event):
         raise TypeError("cancel_event must be a threading.Event or None.")
@@ -2185,8 +2510,12 @@ def _sort_length_bucket(
         # Producer/session cancellation is a lifecycle signal, not a bucket
         # derivation failure. Preserve the typed exception so teardown can
         # distinguish it from a join timeout or malformed pool.
+        if telemetry is not None:
+            telemetry._record_stage("join", time.monotonic() - join_started)
         raise
     except BaseException as error:
+        if telemetry is not None:
+            telemetry._record_stage("join", time.monotonic() - join_started)
         scope_fields = _bucket_scope_fields(costs)
         bucket_error = CostBucketError(
             pool_id=pool_id,
@@ -2218,14 +2547,18 @@ def _sort_length_bucket(
             },
         )
         raise bucket_error from error
+    join_elapsed = time.monotonic() - join_started
+    if telemetry is not None:
+        telemetry._record_stage("join", join_elapsed)
     _report_bucket_stage_slow(
         costs,
+        telemetry=telemetry,
         pool_id=pool_id,
         epoch=epoch,
         pool_number=pool_number,
         indexes=indexes,
         stage="join",
-        elapsed=time.monotonic() - join_started,
+        elapsed=join_elapsed,
     )
     sort_started = time.monotonic()
     try:
@@ -2235,8 +2568,12 @@ def _sort_length_bucket(
         result = tuple(records)
     except CostProducerCancelled:
         # Do not turn producer cancellation into a misleading sort failure.
+        if telemetry is not None:
+            telemetry._record_stage("sort", time.monotonic() - sort_started)
         raise
     except BaseException as error:
+        if telemetry is not None:
+            telemetry._record_stage("sort", time.monotonic() - sort_started)
         scope_fields = _bucket_scope_fields(costs)
         bucket_error = CostBucketError(
             pool_id=pool_id,
@@ -2266,14 +2603,18 @@ def _sort_length_bucket(
             },
         )
         raise bucket_error from error
+    sort_elapsed = time.monotonic() - sort_started
+    if telemetry is not None:
+        telemetry._record_stage("sort", sort_elapsed)
     _report_bucket_stage_slow(
         costs,
+        telemetry=telemetry,
         pool_id=pool_id,
         epoch=epoch,
         pool_number=pool_number,
         indexes=indexes,
         stage="sort",
-        elapsed=time.monotonic() - sort_started,
+        elapsed=sort_elapsed,
     )
     return result
 
@@ -2306,6 +2647,7 @@ class _DataLoader(AuditedDataLoader):
         drop_distributed_tail: bool = True,
         plan_observer: Callable[[Sequence[int], Sequence[int], int, int], None]
         | None = None,
+        length_bucket_telemetry: LengthBucketTelemetry | None = None,
         sampler_identity: str | None = None,
         audit_name: str | None = None,
         audit_sink: AuditSink | None = None,
@@ -2345,6 +2687,7 @@ class _DataLoader(AuditedDataLoader):
             drop_oversized=drop_oversized,
             drop_distributed_tail=drop_distributed_tail,
             plan_observer=plan_observer,
+            length_bucket_telemetry=length_bucket_telemetry,
             sampler_identity=sampler_identity,
             audit_name=effective_audit_name,
             audit_sink=audit_sink,
@@ -2368,6 +2711,11 @@ class _DataLoader(AuditedDataLoader):
     def set_epoch(self, epoch: int) -> None:
         """Advance the underlying distributed sampler before the next iteration."""
         self._batch_sampler.set_epoch(epoch)
+
+    def length_bucket_status(self) -> LengthBucketStatus | None:
+        """Return rank-local foreground bucket wait counters, if enabled."""
+
+        return self._batch_sampler.length_bucket_status()
 
 
 def _plans(

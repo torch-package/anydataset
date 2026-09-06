@@ -2058,12 +2058,12 @@ def test_reader_wait_for_reuses_partial_batch_hits(
 
     def capture(
         _writer: Any,
-        _message: str,
+        message: str,
         *,
         event: str,
         fields: Any,
     ) -> None:
-        events.append((event, dict(fields)))
+        events.append((event, {"message": message, **dict(fields)}))
 
     monkeypatch.setattr(cost_module, "_write_cost_diagnostic", capture)
     manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
@@ -2128,6 +2128,8 @@ def test_reader_wait_for_reuses_partial_batch_hits(
     assert warnings[0]["scope_digest"] == scope.digest
     assert warnings[0]["dominant_stage"] in {"cost_row", "publish"}
     assert warnings[0]["wait_seconds"] > 0.0
+    assert warnings[0]["execution_scope"] == "background_or_foreground_reader"
+    assert warnings[0]["blocks_train_loop"] is None
     producer.close(drain=False)
     manifest.close()
 
@@ -2169,6 +2171,8 @@ def test_manifest_cost_source_persists_cost_wait_timing(tmp_path: Path) -> None:
     assert fields["wait_count"] == 1
     assert fields["manifest_path"] == str(path)
     assert fields["rank"] == 0
+    assert fields["execution_scope"] == "background_or_foreground_reader"
+    assert fields["blocks_train_loop"] is None
     assert not (path / "events.jsonl").exists()
 
 
@@ -3510,12 +3514,12 @@ def test_cost_producer_warns_when_consumer_frontier_leads(
 
     def capture(
         _writer: Any,
-        _message: str,
+        message: str,
         *,
         event: str,
         fields: Any,
     ) -> None:
-        events.append((event, dict(fields)))
+        events.append((event, {"message": message, **dict(fields)}))
 
     monkeypatch.setattr(cost_module, "_write_cost_diagnostic", capture)
     manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
@@ -3559,6 +3563,11 @@ def test_cost_producer_warns_when_consumer_frontier_leads(
         assert fields["frontier_lag"] == 2
         assert fields["consumer_watermark"] == 2
         assert fields["published_coverage"] == 0
+        assert fields["message"] == (
+            "cost producer is behind reported rank-local consumption"
+        )
+        assert fields["execution_scope"] == "rank_local_producer"
+        assert fields["blocks_train_loop"] is None
     finally:
         release.set()
         producer.wait(timeout=2.0)
@@ -3572,12 +3581,12 @@ def test_cost_reader_wait_warning_identifies_active_stage(
 
     def capture(
         _writer: Any,
-        _message: str,
+        message: str,
         *,
         event: str,
         fields: Any,
     ) -> None:
-        events.append((event, dict(fields)))
+        events.append((event, {"message": message, **dict(fields)}))
 
     monkeypatch.setattr(cost_module, "_write_cost_diagnostic", capture)
     manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
@@ -3614,6 +3623,11 @@ def test_cost_reader_wait_warning_identifies_active_stage(
         assert fields["index"] == 0
         assert fields["stage"] == "cost_row"
         assert fields["wait_seconds"] >= 0.02
+        assert fields["message"] == (
+            "cost publication did not satisfy a reader wait within the warning budget"
+        )
+        assert fields["execution_scope"] == "background_or_foreground_reader"
+        assert fields["blocks_train_loop"] is None
     finally:
         release.set()
         producer.wait(timeout=2.0)

@@ -17,6 +17,7 @@ from .batching import (
     CostAggregation,
     CostBatching,
     LengthBucketOrder,
+    LengthBucketTelemetry,
 )
 from .cost import CostReader, CostSource, CostSpec
 from ._guards import require_prepared
@@ -70,6 +71,7 @@ class LoadingPlan:
     locality_window: int | None = None
     max_batch_samples: int | None = None
     length_bucket: LengthBucketOrder | None = None
+    length_bucket_telemetry: LengthBucketTelemetry | None = None
     drop_distributed_tail: bool = True
     plan_observer: PlanObserver | None = None
     loader_kwargs: Mapping[str, Any] = field(default_factory=dict)
@@ -131,6 +133,7 @@ class LoadingPlan:
         locality_window: int | None = None,
         max_batch_samples: int | None = None,
         length_bucket: LengthBucketOrder | None = None,
+        length_bucket_telemetry: LengthBucketTelemetry | None = None,
         max_padding_ratio: float | None = None,
         cost_aggregation: CostAggregation | None = None,
         ordered: bool | None = None,
@@ -156,6 +159,23 @@ class LoadingPlan:
             length_bucket, LengthBucketOrder
         ):
             raise TypeError("length_bucket must be a LengthBucketOrder or None.")
+        if length_bucket_telemetry is not None and not isinstance(
+            length_bucket_telemetry,
+            LengthBucketTelemetry,
+        ):
+            raise TypeError(
+                "length_bucket_telemetry must be a LengthBucketTelemetry or None."
+            )
+        selected_length_bucket = (
+            self.length_bucket if length_bucket is None else length_bucket
+        )
+        selected_bucket_telemetry = (
+            self.length_bucket_telemetry
+            if length_bucket_telemetry is None
+            else length_bucket_telemetry
+        )
+        if selected_bucket_telemetry is not None and selected_length_bucket is None:
+            raise ValueError("length_bucket_telemetry requires length_bucket.")
         selected_sampler = self.sampler if sampler is None else sampler
         selected_sampler_identity = (
             self.sampler_identity
@@ -215,9 +235,8 @@ class LoadingPlan:
                 if max_batch_samples is None
                 else _positive_int("max_batch_samples", max_batch_samples)
             ),
-            length_bucket=(
-                self.length_bucket if length_bucket is None else length_bucket
-            ),
+            length_bucket=selected_length_bucket,
+            length_bucket_telemetry=selected_bucket_telemetry,
             distributed_plan_window=(
                 self.distributed_plan_window
                 if distributed_plan_window is None
@@ -303,6 +322,7 @@ class LoadingPlan:
             locality_window=self.locality_window,
             max_batch_samples=self.max_batch_samples,
             length_bucket=self.length_bucket,
+            length_bucket_telemetry=self.length_bucket_telemetry,
             max_padding_ratio=self.cost_batching.max_padding_ratio,
             ordered=self.cost_batching.ordered,
             drop_oversized=self.cost_batching.drop_oversized,
@@ -351,6 +371,15 @@ class LoadingPlan:
             "max_batch_samples": self.max_batch_samples,
             "length_bucket": (
                 None if self.length_bucket is None else self.length_bucket.fields()
+            ),
+            "length_bucket_telemetry": (
+                None
+                if self.length_bucket is None
+                else (
+                    "injected"
+                    if self.length_bucket_telemetry is not None
+                    else "loader_local"
+                )
             ),
             "drop_distributed_tail": self.drop_distributed_tail,
             "plan_observer": _describe(self.plan_observer),

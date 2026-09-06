@@ -13,19 +13,29 @@
 - **Completed runs:** three reverse-phase ordered/shuffled warm trials and a
   real 100,032-row bucket-planner wait/throughput run (commit `3416f12`;
   pool size 2,048; two prefetched pools).
-- **Remaining run:** producer-faster steady-state zero-wait acceptance under a
-  declared sidecar topology.
+- **Remaining run:** producer-faster steady-state zero-foreground-block
+  acceptance with the loader-edge bucket gate under a declared sidecar
+  topology.
+- **Remaining baseline:** pin same-host/config warm plan-only and full-loader
+  throughput from an accepted revision, then gate both ordered and shuffled
+  absolute throughput against that baseline. The shuffled/ordered ratio alone
+  cannot detect a regression shared by both modes.
 - **Required telemetry:** request-time immediate hits versus waited misses,
   waits completed before versus after the first yielded batch, non-lossy wait
   count/total/max, and bounded per-wait index/scope-position, miss/resolve
   producer cursor/publication, publication-buffer and stage diagnostics;
-  producer rows/s, consumer samples/s, producer stage totals/dominant stage,
-  and exact rank-local scope/completion status.
+  loader-local bucket demand/ready/blocked/failed/cancelled counts and demand
+  wait total/max; producer rows/s, consumer samples/s, producer stage
+  totals/dominant stage, and exact rank-local scope/completion status.
 - **Acceptance:** the ordered first pass completes the exact whole local shard
   without coverage downgrade; after the allowed first-batch delay, a producer
-  that is faster than the consumer has no waits completing after the first
-  yield across repeated trials (average-rate comparison alone is insufficient);
-  warm shuffled/ordered throughput is at least 0.95 of the ordered reference;
+  that is faster than the consumer causes no bucket future to be unready when
+  demanded by the foreground planner across repeated trials (background
+  speculative reader waits remain diagnostic; average-rate comparison alone
+  is insufficient); failed/cancelled demand counts are zero and all demand
+  outcomes are accounted for;
+  warm shuffled/ordered throughput is at least 0.95 of the ordered reference,
+  and neither warm mode falls below the declared same-host absolute baseline;
   and lookup batching or its rejection is supported by the recorded isolated
   A/B result.
 

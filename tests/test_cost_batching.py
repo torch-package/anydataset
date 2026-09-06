@@ -7,6 +7,7 @@ import threading
 import time
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict
 from pathlib import Path
 from threading import Event, Lock
 from time import sleep
@@ -25,6 +26,8 @@ from anydataset.dataset import (
     AuditSink,
     CostBatching,
     LengthBucketOrder,
+    LengthBucketStatus,
+    LengthBucketTelemetry,
     LoadingPlan,
     MapStyleABC,
 )
@@ -308,6 +311,7 @@ def test_loading_effective_config_records_preset_and_overrides() -> None:
     assert config["cost_batching"]["cost_aggregation"] == "padded_max"
     assert config["cost_batching"]["max_padding_ratio"] == 0.1
     assert config["cost_batching"]["ordered"] is True
+    assert config["length_bucket_telemetry"] is None
     assert config["loader_kwargs"] == {
         "collate_fn": "builtins.list",
         "num_workers": 2,
@@ -1624,6 +1628,630 @@ def test_length_bucket_generator_close_shuts_down_executor() -> None:
     )
 
 
+def test_length_bucket_background_wait_hidden_by_prefetch_is_not_a_consumer_block(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    second_entered = Event()
+    release_second = Event()
+    second_done = Event()
+    submitted = []
+
+    class RecordingExecutor(ThreadPoolExecutor):
+        def submit(self, fn, /, *args, **kwargs):
+            future = super().submit(fn, *args, **kwargs)
+            submitted.append(future)
+            return future
+
+    monkeypatch.setattr(batching_module, "ThreadPoolExecutor", RecordingExecutor)
+
+    class Reader:
+        cost_row_required = False
+
+        def wait_for(self, indexes, *, timeout=None):
+            del timeout
+            values = tuple(indexes)
+            if values == (2, 3):
+                second_entered.set()
+                assert release_second.wait(timeout=2.0)
+            return {index: index + 1 for index in values}
+
+        def _wait_for_cancelable(self, indexes, *, timeout=None, cancel_event=None):
+            del cancel_event
+            return self.wait_for(indexes, timeout=timeout)
+
+        def get(self, index: int, *, timeout=None) -> int:
+            del index, timeout
+            raise AssertionError("bucket join must reuse the wait result")
+
+    telemetry = LengthBucketTelemetry()
+    records = _length_bucket_records(
+        _CallableCosts(_CostRowDataset([0, 1, 2, 3]), Reader()),
+        range(4),
+        order=LengthBucketOrder(pool_size=2, prefetch_pools=1),
+        seed=7,
+        epoch=3,
+        telemetry=telemetry,
+    )
+    try:
+        next(records)
+        next(records)
+        assert second_entered.wait(timeout=1.0)
+        assert len(submitted) == 2
+        submitted[1].add_done_callback(lambda _: second_done.set())
+        before_background_completion = telemetry.status()
+
+        release_second.set()
+        assert second_done.wait(timeout=1.0)
+        before_demand = telemetry.status()
+        next(records)
+        after = telemetry.status()
+    finally:
+        release_second.set()
+        records.close()
+
+    assert before_background_completion.stage_metrics["join"].count == 1
+    assert before_demand.stage_metrics["join"].count == 2
+    assert (
+        before_demand.stage_metrics["join"].total_seconds
+        > before_background_completion.stage_metrics["join"].total_seconds
+    )
+    assert after.demand_count == before_demand.demand_count + 1
+    assert after.ready_at_demand_count == before_demand.ready_at_demand_count + 1
+    assert after.blocked_at_demand_count == before_demand.blocked_at_demand_count
+
+
+def test_length_bucket_records_consumer_visible_pool_wait() -> None:
+    second_entered = Event()
+    release_second = Event()
+
+    class Reader:
+        cost_row_required = False
+
+        def wait_for(self, indexes, *, timeout=None):
+            del timeout
+            values = tuple(indexes)
+            if values == (2, 3):
+                second_entered.set()
+                assert release_second.wait(timeout=2.0)
+            return {index: index + 1 for index in values}
+
+        def _wait_for_cancelable(self, indexes, *, timeout=None, cancel_event=None):
+            del cancel_event
+            return self.wait_for(indexes, timeout=timeout)
+
+        def get(self, index: int, *, timeout=None) -> int:
+            del index, timeout
+            raise AssertionError("bucket join must reuse the wait result")
+
+    telemetry = LengthBucketTelemetry()
+    records = _length_bucket_records(
+        _CallableCosts(_CostRowDataset([0, 1, 2, 3]), Reader()),
+        range(4),
+        order=LengthBucketOrder(pool_size=2, prefetch_pools=1),
+        seed=7,
+        epoch=3,
+        telemetry=telemetry,
+    )
+    result: list[_Record] = []
+
+    try:
+        next(records)
+        next(records)
+        assert second_entered.wait(timeout=1.0)
+
+        demand = threading.Thread(target=lambda: result.append(next(records)))
+        started = time.monotonic()
+        demand.start()
+        time.sleep(0.05)
+        release_second.set()
+        demand.join(timeout=1.0)
+
+        assert not demand.is_alive()
+        assert len(result) == 1
+        status = telemetry.status()
+        assert status.demand_count == 2
+        assert status.blocked_at_demand_count >= 1
+        assert status.demand_wait_total_seconds >= 0.04
+        assert status.demand_wait_max_seconds >= 0.04
+        assert status.stage_metrics["join"].count == 2
+        assert status.stage_metrics["sort"].count == 2
+        assert time.monotonic() - started >= 0.04
+    finally:
+        release_second.set()
+        records.close()
+
+
+def test_length_bucket_failed_future_counts_one_failed_demand_and_join() -> None:
+    second_entered = Event()
+    release_second = Event()
+    demand_entered = Event()
+    demand_done = Event()
+    sentinel = TimeoutError("producer did not publish the second pool")
+
+    class Reader:
+        cost_row_required = False
+
+        def wait_for(self, indexes, *, timeout=None):
+            del timeout
+            values = tuple(indexes)
+            if values == (2, 3):
+                second_entered.set()
+                assert release_second.wait(timeout=2.0)
+                raise sentinel
+            return {index: index + 1 for index in values}
+
+        def _wait_for_cancelable(self, indexes, *, timeout=None, cancel_event=None):
+            del cancel_event
+            return self.wait_for(indexes, timeout=timeout)
+
+        def get(self, index: int, *, timeout=None) -> int:
+            del index, timeout
+            raise AssertionError("bucket join must reuse the wait result")
+
+    telemetry = LengthBucketTelemetry()
+    records = _length_bucket_records(
+        _CallableCosts(_CostRowDataset([0, 1, 2, 3]), Reader()),
+        range(4),
+        order=LengthBucketOrder(pool_size=2, prefetch_pools=1),
+        seed=7,
+        epoch=3,
+        telemetry=telemetry,
+    )
+    errors: list[BaseException] = []
+
+    def demand_second_pool() -> None:
+        demand_entered.set()
+        try:
+            next(records)
+        except BaseException as error:
+            errors.append(error)
+        finally:
+            demand_done.set()
+
+    try:
+        next(records)
+        next(records)
+        assert second_entered.wait(timeout=1.0)
+        before = telemetry.status()
+
+        demand = threading.Thread(target=demand_second_pool)
+        demand.start()
+        assert demand_entered.wait(timeout=1.0)
+        assert not demand_done.wait(timeout=0.05)
+        release_second.set()
+        demand.join(timeout=1.0)
+
+        assert not demand.is_alive()
+        assert len(errors) == 1
+        error = errors[0]
+        assert isinstance(error, CostBucketError)
+        assert error.cause is sentinel
+        after = telemetry.status()
+        assert after.demand_count == before.demand_count + 1
+        assert after.failed_demand_count == before.failed_demand_count + 1
+        assert after.ready_at_demand_count == before.ready_at_demand_count
+        assert after.blocked_at_demand_count == before.blocked_at_demand_count
+        assert after.cancelled_demand_count == before.cancelled_demand_count
+        assert after.stage_metrics["join"].count == 2
+        assert after.stage_metrics["sort"].count == 1
+
+        records.close()
+        assert telemetry.status() == after
+    finally:
+        release_second.set()
+        records.close()
+
+
+def test_length_bucket_audit_failure_does_not_change_success() -> None:
+    class RaisingSink(AuditSink):
+        def __init__(self) -> None:
+            self.records: list[dict[str, object]] = []
+
+        def emit(self, event: str, **fields: object) -> None:
+            self.records.append({"event": event, **fields})
+            if event == "bucket_pool_demand_done":
+                raise RuntimeError("audit sink failed")
+
+    sink = RaisingSink()
+    records = _length_bucket_records(
+        [1, 2],
+        range(2),
+        order=LengthBucketOrder(pool_size=2),
+        seed=7,
+        epoch=3,
+    )
+
+    with batching_module._use_audit_sink(sink):
+        result = list(records)
+
+    assert [(record.index, record.cost) for record in result] == [(1, 2), (0, 1)]
+    demand_events = [
+        record
+        for record in sink.records
+        if record["event"] == "bucket_pool_demand_done"
+    ]
+    assert len(demand_events) == 1
+    assert demand_events[0]["status"] == "ready"
+
+
+def test_length_bucket_audit_failure_preserves_original_bucket_error() -> None:
+    sentinel = TimeoutError("producer did not publish the pool")
+
+    class Reader:
+        cost_row_required = False
+
+        def wait_for(self, indexes, *, timeout=None):
+            del indexes, timeout
+            raise sentinel
+
+        def _wait_for_cancelable(self, indexes, *, timeout=None, cancel_event=None):
+            del cancel_event
+            return self.wait_for(indexes, timeout=timeout)
+
+        def get(self, index: int, *, timeout=None) -> int:
+            del index, timeout
+            raise AssertionError("get should not run after wait_for fails")
+
+    class RaisingSink(AuditSink):
+        def __init__(self) -> None:
+            self.records: list[dict[str, object]] = []
+
+        def emit(self, event: str, **fields: object) -> None:
+            self.records.append({"event": event, **fields})
+            if event == "bucket_pool_demand_done":
+                raise RuntimeError("audit sink failed")
+
+    sink = RaisingSink()
+    telemetry = LengthBucketTelemetry()
+    records = _length_bucket_records(
+        _CallableCosts(_CostRowDataset([0, 1]), Reader()),
+        range(2),
+        order=LengthBucketOrder(pool_size=2),
+        seed=7,
+        epoch=3,
+        telemetry=telemetry,
+    )
+
+    with batching_module._use_audit_sink(sink):
+        with pytest.raises(CostBucketError) as raised:
+            next(records)
+
+    assert raised.value.cause is sentinel
+    after = telemetry.status()
+    records.close()
+    assert telemetry.status() == after
+    demand_events = [
+        record
+        for record in sink.records
+        if record["event"] == "bucket_pool_demand_done"
+    ]
+    assert len(demand_events) == 1
+    assert demand_events[0]["status"] == "error"
+    assert demand_events[0]["ready_at_demand"] is False
+    assert demand_events[0]["blocked_at_demand"] is False
+    assert demand_events[0]["failed_at_demand"] is True
+    assert demand_events[0]["cancelled_at_demand"] is False
+    assert demand_events[0]["blocks_train_loop"] is False
+
+
+def test_length_bucket_cancelled_future_has_distinct_demand_outcome() -> None:
+    class Reader:
+        cost_row_required = False
+
+        def wait_for(self, indexes, *, timeout=None):
+            del indexes, timeout
+            raise CostProducerCancelled("producer stopped")
+
+        def _wait_for_cancelable(self, indexes, *, timeout=None, cancel_event=None):
+            del cancel_event
+            return self.wait_for(indexes, timeout=timeout)
+
+        def get(self, index: int, *, timeout=None) -> int:
+            del index, timeout
+            raise AssertionError("get should not run after cancellation")
+
+    sink = _RecordingAuditSink()
+    telemetry = LengthBucketTelemetry()
+    records = _length_bucket_records(
+        _CallableCosts(_CostRowDataset([0, 1]), Reader()),
+        range(2),
+        order=LengthBucketOrder(pool_size=2),
+        seed=7,
+        epoch=3,
+        telemetry=telemetry,
+    )
+
+    with batching_module._use_audit_sink(sink):
+        with pytest.raises(CostProducerCancelled, match="producer stopped"):
+            next(records)
+    records.close()
+
+    status = telemetry.status()
+    assert status.demand_count == 1
+    assert status.ready_at_demand_count == 0
+    assert status.blocked_at_demand_count == 0
+    assert status.failed_demand_count == 0
+    assert status.cancelled_demand_count == 1
+    demand_event = next(
+        record
+        for record in sink.records
+        if record["event"] == "bucket_pool_demand_done"
+    )
+    assert demand_event["status"] == "cancelled"
+    assert demand_event["ready_at_demand"] is False
+    assert demand_event["blocked_at_demand"] is False
+    assert demand_event["failed_at_demand"] is False
+    assert demand_event["cancelled_at_demand"] is True
+    assert demand_event["blocks_train_loop"] is False
+
+
+def test_length_bucket_error_and_demand_audit_share_pool_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sentinel = TimeoutError("producer did not publish the pool")
+    diagnostics: list[dict[str, object]] = []
+
+    class Reader:
+        cost_row_required = False
+
+        def wait_for(self, indexes, *, timeout=None):
+            del indexes, timeout
+            raise sentinel
+
+        def _wait_for_cancelable(self, indexes, *, timeout=None, cancel_event=None):
+            del cancel_event
+            return self.wait_for(indexes, timeout=timeout)
+
+        def get(self, index: int, *, timeout=None) -> int:
+            del index, timeout
+            raise AssertionError("get should not run after wait_for fails")
+
+    def record_diagnostic(writer, message, *, event, fields) -> None:
+        del writer, message
+        diagnostics.append({"event": event, **fields})
+
+    monkeypatch.setattr(
+        batching_module,
+        "_write_cost_diagnostic",
+        record_diagnostic,
+    )
+    sink = _RecordingAuditSink()
+    records = _length_bucket_records(
+        _CallableCosts(_CostRowDataset([0, 1]), Reader()),
+        range(2),
+        order=LengthBucketOrder(pool_size=2),
+        seed=7,
+        epoch=3,
+    )
+
+    with batching_module._use_audit_sink(sink):
+        with pytest.raises(CostBucketError) as raised:
+            next(records)
+    records.close()
+
+    error_diagnostic = next(
+        record for record in diagnostics if record["event"] == "cost_bucket_error"
+    )
+    demand_event = next(
+        record
+        for record in sink.records
+        if record["event"] == "bucket_pool_demand_done"
+    )
+    assert error_diagnostic["pool_id"] == raised.value.pool_id
+    assert demand_event["pool_id"] == raised.value.pool_id
+    assert "/stream=0/pool=0/config=v1:size=2:shuffle_ties=1:prefetch=1" in str(
+        raised.value.pool_id
+    )
+
+
+def test_length_bucket_status_is_asdict_compatible() -> None:
+    telemetry = LengthBucketTelemetry()
+    telemetry._record_stage("join", 0.25)
+
+    payload = asdict(telemetry.status())
+
+    assert payload["stage_metrics"]["join"] == {
+        "count": 1,
+        "total_seconds": 0.25,
+        "last_seconds": 0.25,
+    }
+
+
+def test_length_bucket_slow_warnings_are_throttled_and_scoped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    diagnostics: list[dict[str, object]] = []
+
+    class Source:
+        warn_after = 0.01
+
+    def record_diagnostic(writer, message, *, event, fields) -> None:
+        del writer, message
+        diagnostics.append({"event": event, **fields})
+
+    monkeypatch.setattr(
+        batching_module,
+        "_write_cost_diagnostic",
+        record_diagnostic,
+    )
+    costs = _CallableCosts(_CostRowDataset([]), Source())
+    telemetry = LengthBucketTelemetry()
+    for _ in range(2):
+        batching_module._report_bucket_stage_slow(
+            costs,
+            telemetry=telemetry,
+            pool_id="pool-0",
+            epoch=3,
+            pool_number=0,
+            indexes=(0,),
+            stage="join",
+            elapsed=0.02,
+        )
+        batching_module._report_bucket_stage_slow(
+            costs,
+            telemetry=telemetry,
+            pool_id="pool-0",
+            epoch=3,
+            pool_number=0,
+            indexes=(0,),
+            stage="sort",
+            elapsed=0.02,
+        )
+        batching_module._report_bucket_demand_slow(
+            costs,
+            telemetry=telemetry,
+            pool_id="pool-0",
+            epoch=3,
+            pool_number=0,
+            elapsed=0.02,
+        )
+    batching_module._report_bucket_demand_slow(
+        costs,
+        telemetry=telemetry,
+        pool_id="pool-1",
+        epoch=4,
+        pool_number=1,
+        elapsed=0.02,
+    )
+
+    assert [record["event"] for record in diagnostics] == [
+        "bucket_stage_slow",
+        "bucket_stage_slow",
+        "bucket_demand_slow",
+        "bucket_demand_slow",
+    ]
+    assert diagnostics[0]["execution_scope"] == "background"
+    assert diagnostics[0]["blocks_train_loop"] is False
+    assert diagnostics[2]["execution_scope"] == "foreground"
+    assert diagnostics[2]["blocks_train_loop"] is True
+
+
+def test_length_bucket_pool_ids_are_unique_across_loader_iterations() -> None:
+    sink = _RecordingAuditSink()
+    loader = (
+        _dataset([0, 1, 2, 3])
+        .loading("cost_aware")
+        .costs([1, 2, 3, 4], max_batch_memory=10)
+        .batching(
+            planning_window=1,
+            max_batch_samples=1,
+            length_bucket=LengthBucketOrder(
+                pool_size=2,
+                shuffle_ties=False,
+                prefetch_pools=1,
+            ),
+        )
+        .runtime(audit_sink=sink)
+        .build()
+    )
+
+    list(loader.batch_sampler)
+    list(loader.batch_sampler)
+
+    pool_ids = [
+        record["pool_id"]
+        for record in sink.records
+        if record["event"] == "bucket_pool_demand_done"
+    ]
+    assert len(pool_ids) == 4
+    assert len(set(pool_ids)) == len(pool_ids)
+    assert any("/iteration=0/" in str(pool_id) for pool_id in pool_ids)
+    assert any("/iteration=1/" in str(pool_id) for pool_id in pool_ids)
+
+
+def test_length_bucket_pool_ids_are_unique_across_sibling_loaders() -> None:
+    sink = _RecordingAuditSink()
+    order = LengthBucketOrder(pool_size=2, shuffle_ties=False, prefetch_pools=1)
+
+    def build_loader():
+        return (
+            _dataset([0, 1, 2, 3])
+            .loading("cost_aware")
+            .costs([1, 2, 3, 4], max_batch_memory=10)
+            .batching(
+                planning_window=1,
+                max_batch_samples=1,
+                length_bucket=order,
+            )
+            .runtime(audit_sink=sink)
+            .build()
+        )
+
+    first_loader = build_loader()
+    second_loader = build_loader()
+    list(first_loader.batch_sampler)
+    list(second_loader.batch_sampler)
+
+    pool_ids = [
+        str(record["pool_id"])
+        for record in sink.records
+        if record["event"] == "bucket_pool_demand_done"
+    ]
+    consumer_ids = {
+        pool_id.split("/consumer=", 1)[1].split("/", 1)[0] for pool_id in pool_ids
+    }
+    assert len(pool_ids) == 4
+    assert len(set(pool_ids)) == len(pool_ids)
+    assert len(consumer_ids) == 2
+
+
+def test_length_bucket_telemetry_is_loader_local_and_public() -> None:
+    order = LengthBucketOrder(pool_size=2, prefetch_pools=1)
+    first_plan = (
+        _dataset([0, 1, 2, 3])
+        .loading("cost_aware")
+        .costs([1, 2, 3, 4], max_batch_memory=10)
+        .batching(length_bucket=order)
+    )
+    first_loader = first_plan.build()
+    second_loader = (
+        _dataset([0, 1, 2, 3])
+        .loading("cost_aware")
+        .costs([1, 2, 3, 4], max_batch_memory=10)
+        .batching(length_bucket=order)
+        .build()
+    )
+
+    list(first_loader.batch_sampler)
+
+    first_status = first_loader.length_bucket_status()
+    second_status = second_loader.length_bucket_status()
+    assert isinstance(first_status, LengthBucketStatus)
+    assert isinstance(second_status, LengthBucketStatus)
+    assert first_status.demand_count == 2
+    assert second_status.demand_count == 0
+    assert first_plan.effective_config()["length_bucket_telemetry"] == "loader_local"
+
+
+def test_injected_length_bucket_telemetry_matches_loader_status() -> None:
+    telemetry = LengthBucketTelemetry()
+    plan = (
+        _dataset([0, 1])
+        .loading("cost_aware")
+        .costs([1, 2], max_batch_memory=10)
+        .batching(
+            length_bucket=LengthBucketOrder(pool_size=2),
+            length_bucket_telemetry=telemetry,
+        )
+    )
+    loader = plan.build()
+
+    list(loader.batch_sampler)
+
+    assert loader.length_bucket_status() == telemetry.status()
+    assert plan.effective_config()["length_bucket_telemetry"] == "injected"
+
+
+def test_length_bucket_telemetry_requires_bucket_order() -> None:
+    with pytest.raises(ValueError, match="telemetry requires length_bucket"):
+        (
+            _dataset([0])
+            .loading("cost_aware")
+            .costs([1], max_batch_memory=1)
+            .batching(length_bucket_telemetry=LengthBucketTelemetry())
+        )
+
+
 def test_cost_reader_wait_for_cancel_event_interrupts_large_poll_interval(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1926,8 +2554,9 @@ def test_batch_sampler_close_closes_owned_synchronized_planner(
         epoch=0,
     )
 
-    def plans():
+    def plans(*, iteration: int):
         nonlocal closed
+        assert iteration == 0
         try:
             yield _Plan(records=(_Record(index=0, cost=1),), cost=1)
             yield _Plan(records=(_Record(index=1, cost=1),), cost=1)
