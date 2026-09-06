@@ -98,7 +98,9 @@ class LocalUnistSelection(Dataset[Any]):
         return [self[index] for index in indexes]
 
     def sample_id(self, index: int) -> str:
-        return f"unist:{self._raw(index)['id']}"
+        # Match AnyDataset's source-position identity so this offline reader
+        # has the same lineage as the published selection view.
+        return f"spec:{_SOURCE_SPEC_ID}:{self._source_index(index)}"
 
     def universe_id(self) -> str:
         return _UNIVERSE_ID
