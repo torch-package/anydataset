@@ -338,10 +338,8 @@ def request_delta(
         raise ValueError("first-pass request telemetry must start before any cost read")
     result = {
         "requests": int(after["requests"]) - int(before["requests"]),
-        "immediate_hits": int(after["immediate_hits"])
-        - int(before["immediate_hits"]),
-        "waited_misses": int(after["waited_misses"])
-        - int(before["waited_misses"]),
+        "immediate_hits": int(after["immediate_hits"]) - int(before["immediate_hits"]),
+        "waited_misses": int(after["waited_misses"]) - int(before["waited_misses"]),
     }
     result["max_wait_seconds"] = float(after["max_wait_seconds"] or 0.0)
     result["first_wait_request"] = after["first_wait_request"]
