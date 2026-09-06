@@ -138,9 +138,11 @@
   报错；普通 DataLoader 可通过 `CostBatching(drop_oversized=True)` 选择告警并丢弃，
   materializer 仍要求严格模式。DDP loader 默认使用
   `distributed_plan_sync="window"`；训练 orchestrator 必须在进入 DataLoader 前创建独立
-  planner process group 并通过 `planner_process_group` 注入。首个 batch 只等待首个有限
-  window，后续窗口在 planner group 上同步，不会把 planner collective 与 default model
-  group 混用。显式 `"epoch"` 仍可作为保守模式，但会在首个 batch 前完整生成 rank-local
+  planner process group 并通过 `planner_process_group` 注入。每次 iterator 开始时会先在
+  静止的 default group 上执行一次 planner group 声明握手；各 rank 必须按相同顺序完成该
+  preflight，且不能与模型 collective 并发。首个 batch 只等待首个有限 window，后续窗口在
+  planner group 上同步，不会把 planner collective 与 default model group 混用。显式
+  `"epoch"` 仍可作为保守模式，但会在首个 batch 前完整生成 rank-local
   plans，并发出全量首步延迟警告；window 没有 planner group 时直接报错，绝不静默退化。
   对 `padded_max`，保留的 plans 会在同步后按 padded cost 稳定排序，使相同 cost 分位在跨 rank
   同步执行。

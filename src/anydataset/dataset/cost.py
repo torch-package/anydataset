@@ -5350,6 +5350,7 @@ class CostReader:
         self._max_wait_seconds = 0.0
         self._first_wait_request: int | None = None
         self._first_immediate_hit_request: int | None = None
+        self._steady_state_warning_emitted = False
         self._consumer_watermark = -1
         self._epoch = -1
         self._order_id: str | None = None
@@ -5924,12 +5925,15 @@ class CostReader:
         if cancel_event is not None and not isinstance(cancel_event, threading.Event):
             raise TypeError("cancel_event must be a threading.Event or None.")
         self._validate_open()
+        if cancel_event is not None and cancel_event.is_set():
+            raise CostProducerCancelled("cost reader wait was cancelled")
+        wait_timeout = self.wait_timeout if timeout is None else _timeout(timeout)
+        deadline = time.monotonic() + wait_timeout
         normalized = tuple(self._validate_index(index) for index in indexes)
         if len(set(normalized)) != len(normalized):
             raise ValueError("cost reader wait_for requires unique indexes.")
         if not normalized:
             return {}
-        wait_timeout = self.wait_timeout if timeout is None else _timeout(timeout)
         # Warm manifests are the steady-state training path. Resolve a whole
         # planning window under one lock and bounded SQL IN queries before
         # falling back to the existing per-index wait state machine. The
@@ -5938,6 +5942,9 @@ class CostReader:
         producer = self.producer
         producer_status = None if producer is None else producer.status()
         sample_ids = tuple(self._sample_id(index) for index in normalized)
+        if cancel_event is not None and cancel_event.is_set():
+            raise CostProducerCancelled("cost reader wait was cancelled")
+        self._validate_open()
         cached: dict[str, int] = {}
         if self._identity_ready_for_read(producer_status):
             with self._lock:
@@ -5952,15 +5959,20 @@ class CostReader:
                 )
             except _CostManifestBusy:
                 cached = {}
+            if cancel_event is not None and cancel_event.is_set():
+                raise CostProducerCancelled("cost reader wait was cancelled")
+            self._validate_open()
             if len(cached) == len(sample_ids) and all(
                 sample_id in cached for sample_id in sample_ids
             ):
                 self._record_request_batch(len(normalized))
+                if cancel_event is not None and cancel_event.is_set():
+                    raise CostProducerCancelled("cost reader wait was cancelled")
+                self._validate_open()
                 return {
                     index: cached[sample_id]
                     for index, sample_id in zip(normalized, sample_ids, strict=True)
                 }
-        deadline = time.monotonic() + wait_timeout
         published: dict[int, int] = {}
         for index, sample_id in zip(normalized, sample_ids, strict=True):
             value = cached.get(sample_id)
@@ -6542,6 +6554,7 @@ class CostReader:
         """Record request-time hit classification for benchmark telemetry."""
 
         elapsed = max(0.0, float(elapsed))
+        warn_steady_state = False
         with self._lock:
             request_number = self._request_count + 1
             self._request_count += 1
@@ -6550,10 +6563,72 @@ class CostReader:
                 self._max_wait_seconds = max(self._max_wait_seconds, elapsed)
                 if self._first_wait_request is None:
                     self._first_wait_request = request_number
+                if (
+                    self._first_immediate_hit_request is not None
+                    and not self._steady_state_warning_emitted
+                ):
+                    self._steady_state_warning_emitted = True
+                    warn_steady_state = True
             else:
                 self._immediate_hit_count += 1
                 if self._first_immediate_hit_request is None:
                     self._first_immediate_hit_request = request_number
+        if warn_steady_state:
+            self._report_steady_state_wait(request_number, elapsed)
+
+    def _report_steady_state_wait(
+        self,
+        request_number: int,
+        elapsed: float,
+    ) -> None:
+        """Warn once when publication falls behind after the startup ramp."""
+
+        producer = self.producer
+        status = None if producer is None else producer.status()
+        now = time.monotonic()
+        producer_elapsed = (
+            0.0
+            if status is None or status.started_at is None
+            else max(0.0, now - status.started_at)
+        )
+        producer_rate = (
+            0.0
+            if status is None or producer_elapsed <= 0.0
+            else status.published_count / producer_elapsed
+        )
+        consumer_rate = (
+            0.0 if producer_elapsed <= 0.0 else request_number / producer_elapsed
+        )
+        dominant_stage = None
+        if status is not None and status.stage_metrics:
+            dominant_stage = max(
+                status.stage_metrics.items(),
+                key=lambda item: item[1].total_seconds,
+            )[0]
+        _write_cost_diagnostic(
+            write_warning,
+            "cost producer fell behind after the startup ramp",
+            event="cost_producer_steady_state_wait",
+            fields={
+                "reason": "steady_state_wait",
+                "request_number": request_number,
+                "wait_seconds": elapsed,
+                "rank": self.manifest.rank,
+                "rank_id": self.manifest.rank,
+                "scope_digest": None if self.scope is None else self.scope.digest,
+                "manifest_path": self.manifest.path,
+                "producer_phase": None if status is None else status.phase.value,
+                "published_coverage": (
+                    None if status is None else status.published_coverage
+                ),
+                "consumer_requests": request_number,
+                "producer_rate_rows_per_second": producer_rate,
+                "consumer_rate_requests_per_second": consumer_rate,
+                "rate_gap_rows_per_second": producer_rate - consumer_rate,
+                "dominant_stage": dominant_stage,
+                "current_stage": None if status is None else status.current_stage,
+            },
+        )
 
     def _record_request_batch(self, count: int) -> None:
         """Record an all-hit ``wait_for`` batch without per-index fallback."""

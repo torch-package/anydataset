@@ -287,8 +287,10 @@ dataloader = plan.build()
 的内存、排序和请求粒度，不限制 producer 的进度。显式启动的 producer 会独立向前扫描完整
 rank-local shard；调用方需要接受首个窗口的 cost 等待。多卡时该 preset 默认使用
 `distributed_plan_sync="window"`；训练 orchestrator 需要先创建独立的 planner process
-group 并传入 plan，在首个 batch 前只同步首个有限窗口，不会改变 producer 的 whole-shard
-scope。需要复用跨任务 cost 时，同一 rank 的多个 loader 应共享
+group 并传入 plan。每次 iterator 开始时，各 rank 需要在模型 collective 尚未开始或已静止的
+协调点按相同顺序进入 preflight；一次 default-group 声明握手验证 planner group 身份，之后
+只在 planner group 上同步首个有限窗口，不会改变 producer 的 whole-shard scope。需要复用
+跨任务 cost 时，同一 rank 的多个 loader 应共享
 相同 identity 的 `CostManifest` / `CostContext`；不同 rank 使用各自的 rank-local shard。
 创建或销毁 DataLoader 不会隐式启动或停止 producer。
 
@@ -393,9 +395,11 @@ whole-shard cost 计算，也不触发重复的 `cost_row` / `cost_fn`。首个 
 普通 `cost_aware` 和 `locality_aware` 的 DDP 默认都使用
 `distributed_plan_sync="window"`。训练 orchestrator 在正式训练开始前创建独立 planner
 process group（不能在第一次 DataLoader iteration 中隐式 `new_group()`），并通过
-`planner_process_group=...` 注入。每个窗口只消费有限数量的 rank-local plans，再在 planner
-group 上完成 count/preflight；因此首步不会遍历整个 local-shard，后续 planner collective
-也不会占用 default model group。缺少 planner group 时直接报错，不会退化到 epoch 全量扫描。
+`planner_process_group=...` 注入。每次 iterator preflight 会在静止的 default group 上执行一次
+跨 rank 声明握手，因此多个 loader 必须在所有 rank 上按相同顺序启动，且该握手不能与模型
+collective 并发。每个窗口只消费有限数量的 rank-local plans，再在 planner group 上完成
+count/preflight；因此首步不会遍历整个 local-shard，后续 planner collective 不占用 default
+model group。缺少 planner group 时直接报错，不会退化到 epoch 全量扫描。
 
 显式设置 `distributed_plan_sync="epoch"` 仍可用于保守运行；它会在首个 batch 前生成完整
 rank-local plans，并以 warning/audit 标出“full rank-local planning”。

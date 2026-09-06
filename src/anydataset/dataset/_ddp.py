@@ -78,6 +78,10 @@ def synchronized_plans(
     ``epoch`` mode may use either group and materializes the complete local
     plan before its first yield.  ``before_yield`` is covered by a synchronized
     failure sentinel, and ``plan_identity`` joins the configuration handshake.
+    Before consuming ``plans``, one declaration handshake on the default group
+    verifies that every rank selected the same planner group.  Callers must
+    therefore enter iterator preflight in the same rank order while the default
+    group is quiescent; all later window collectives use the planner group.
     This function never creates a process group.
     """
 
@@ -99,10 +103,15 @@ def synchronized_plans(
         )
         return
 
-    world_size = _world_size(process_group)
-    if process_group is not None:
-        _validate_process_group(process_group, world_size)
+    # Negotiate the planner-group declaration on the default training group
+    # before entering a caller-supplied group.  Otherwise one rank can reject a
+    # subgroup locally while a peer blocks forever in a different group's
+    # first collective.  This is an iterator-start control-plane rendezvous;
+    # all later window/count/preflight collectives remain on the planner group.
+    world_size = dist.get_world_size()
     if world_size == 1:
+        if process_group is not None:
+            _validate_process_group(process_group, _world_size(process_group))
         sync_mode = _plan_sync_mode(mode)
         _positive_plan_window(plan_window)
         _plan_drop_tail(drop_tail)
@@ -115,6 +124,12 @@ def synchronized_plans(
             process_group=process_group,
         )
         return
+    process_group_error: BaseException | None = None
+    process_group_identity: str | None = None
+    try:
+        process_group_identity = _planner_process_group_identity(process_group)
+    except BaseException as error:
+        process_group_error = error
     local_mode_error: ValueError | None = None
     try:
         sync_mode = _plan_sync_mode(mode)
@@ -147,6 +162,7 @@ def synchronized_plans(
         plan_count_error = error
     if (
         local_mode_error is not None
+        or process_group_error is not None
         or window_error is not None
         or drop_tail_error is not None
         or identity_error is not None
@@ -160,12 +176,12 @@ def synchronized_plans(
             synchronized_identity,
             world_size=world_size,
             plan_window=plan_window,
+            process_group_identity=process_group_identity,
         )
     try:
-        mode_codes = _call_plan_mode_codes(
+        mode_codes = _call_default_plan_mode_codes(
             agreement_code,
             world_size,
-            process_group,
         )
     except ValueError as error:
         # Some unit callers mock the availability probes without creating a
@@ -178,14 +194,18 @@ def synchronized_plans(
         mode_codes = (agreement_code,) * world_size
     if len(set(mode_codes)) != 1:
         raise RuntimeError(
-            "DDP ranks disagree on planner configuration before planning: "
-            f"rank={_rank_id(process_group)} local_mode={mode!r} "
+            "DDP ranks disagree on planner configuration or planner process group "
+            "before planning: "
+            f"rank={_rank_id()} local_mode={mode!r} "
             f"local_window={plan_window!r} "
             f"local_drop_tail={drop_tail!r} "
             f"local_plan_identity={plan_identity!r} "
+            f"local_process_group={process_group_identity!r} "
             f"codes={mode_codes}; configure every rank with the same valid mode "
-            "plan window, tail policy, and plan identity."
+            "plan window, tail policy, plan identity, and planner process group."
         )
+    if process_group_error is not None:
+        raise process_group_error
     if local_mode_error is not None:
         raise local_mode_error
     if window_error is not None:
@@ -660,7 +680,7 @@ def _synchronized_windows(
             )
         else:
             kept = min(counts)
-            if kept == 0 and chunk == 0 and any(count > 0 for count in counts):
+            if kept == 0 and any(count > 0 for count in counts):
                 failure = (
                     "rank_balance",
                     RuntimeError(
@@ -1047,6 +1067,7 @@ def _plan_agreement_code(
     *,
     world_size: int | None = None,
     plan_window: int | None = None,
+    process_group_identity: str | None = None,
 ) -> int:
     """Pack a stable identity digest and four-way config into signed int64."""
 
@@ -1061,6 +1082,13 @@ def _plan_agreement_code(
             window_identity
             if plan_identity is None
             else f"{window_identity}\x00identity={plan_identity}"
+        )
+    if process_group_identity is not None:
+        group_identity = f"process_group={process_group_identity}"
+        plan_identity = (
+            group_identity
+            if plan_identity is None
+            else f"{group_identity}\x00identity={plan_identity}"
         )
     if plan_identity is None:
         # Preserve historical mode/tail codes for callers that do not opt into
@@ -1150,6 +1178,20 @@ def _call_plan_mode_codes(
     if process_group is None:
         return plan_mode_codes(mode_code, world_size)
     return plan_mode_codes(mode_code, world_size, group=process_group)
+
+
+def _call_default_plan_mode_codes(
+    mode_code: int,
+    world_size: int,
+) -> tuple[int, ...]:
+    """Gather planner declarations on the immutable training group."""
+
+    default_group = getattr(getattr(dist, "group", None), "WORLD", None)
+    if default_group is None:
+        # Preserve lightweight unit-test doubles that mock initialized state
+        # without constructing a real default process group.
+        return plan_mode_codes(mode_code, world_size)
+    return plan_mode_codes(mode_code, world_size, group=default_group)
 
 
 def plan_counts(
@@ -1681,6 +1723,82 @@ def _world_size(process_group: object | None = None) -> int:
     if process_group is None:
         return dist.get_world_size()
     return dist.get_world_size(group=_torch_process_group(process_group))
+
+
+def _planner_process_group_identity(
+    process_group: object | None,
+) -> str | None:
+    """Return a rank-stable planner-group name after local validation.
+
+    Validation itself is intentionally non-collective.  The caller hashes this
+    declaration into a default-group handshake before it is safe to enter the
+    supplied process group.
+    """
+
+    default_group = getattr(getattr(dist, "group", None), "WORLD", None)
+    if process_group is None or (
+        default_group is not None and process_group is default_group
+    ):
+        return None
+    non_member = getattr(
+        getattr(dist, "GroupMember", None),
+        "NON_GROUP_MEMBER",
+        None,
+    )
+    if non_member is not None and process_group == non_member:
+        raise ValueError(
+            "planner_process_group must contain the current training rank; "
+            "received GroupMember.NON_GROUP_MEMBER."
+        )
+    # A few focused unit tests use an opaque object while mocking all torch
+    # collectives. Keep that test-double path stable; a real distributed call
+    # rejects the invalid handle before any planner-group collective.
+    if not isinstance(process_group, dist.ProcessGroup):
+        if default_group is not None:
+            raise TypeError(
+                "planner_process_group must be a torch.distributed.ProcessGroup."
+            )
+        kind = type(process_group)
+        return f"opaque:{kind.__module__}.{kind.__qualname__}"
+
+    planner_world_size = _world_size(process_group)
+    _validate_process_group(process_group, planner_world_size)
+    get_name = getattr(dist, "_get_process_group_name", None)
+    name: object = None
+    if callable(get_name):
+        try:
+            name = get_name(_torch_process_group(process_group))
+        except (KeyError, RuntimeError, ValueError, TypeError):
+            name = None
+    if not isinstance(name, str) or not name or name == "None":
+        name = getattr(process_group, "group_name", None)
+    if not isinstance(name, str) or not name or name == "None":
+        raise ValueError(
+            "planner_process_group does not expose a stable distributed group "
+            "identity; refusing to enter an unverifiable planner collective."
+        )
+    ranks: tuple[int, ...] | None = None
+    get_group_ranks = getattr(dist, "get_process_group_ranks", None)
+    if callable(get_group_ranks):
+        try:
+            get_group_ranks_fn = cast(
+                Callable[[dist.ProcessGroup], Iterable[int]],
+                get_group_ranks,
+            )
+            ranks = tuple(
+                int(rank_id)
+                for rank_id in get_group_ranks_fn(_torch_process_group(process_group))
+            )
+        except (KeyError, RuntimeError, ValueError, TypeError):
+            ranks = None
+    backend: object = None
+    get_backend = getattr(dist, "get_backend", None)
+    if callable(get_backend):
+        try:
+            backend = get_backend(group=_torch_process_group(process_group))
+        except (KeyError, RuntimeError, ValueError, TypeError):
+            backend = None
+    return f"name={name};ranks={ranks!r};backend={backend!s}"
 
 
 def _validate_process_group(

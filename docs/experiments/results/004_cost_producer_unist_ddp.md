@@ -85,6 +85,24 @@ rank. The producer was faster on average than the 383.0 samples/s consumer,
 but it did not maintain enough publication headroom to avoid all steady-state
 waits. This is a bounded-wait warning, not a coverage miss or silent fallback.
 
+### Current-head regression run
+
+Run: `unist-first-pass-7feab7a-20260906-205341` (commit `7feab7a`), using the
+same 100,032-row, two-rank, local-`/tmp` sidecar setup after the reader retained
+partial batch-lookup hits.
+
+| Rank | Requests | Immediate hits | Startup / steady waits | Wait time (s) | Producer rows/s | Consumer samples/s | Random hit ratio | Completion |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 0 | 50,016 | 50,003 | 1 / 12 | 9.343 | 388.3 | 380.4 | 1.0 | strict `COMPLETED` |
+| 1 | 50,016 | 50,009 | 1 / 6 | 7.153 | 472.2 | 380.4 | 1.0 | strict `COMPLETED` |
+
+The first-pass wall time was 131.484 seconds. Warm plan-only and full-loader
+phases had zero waits; the single shuffled/ordered ratios were 0.9895 and
+0.9981 respectively. This confirms no functional, coverage, warm-read, or
+end-to-end throughput regression, but it does not establish a real-data wait
+reduction from retaining partial batch hits: this run had 18 total steady waits
+versus 17 in each earlier batching-on run. `cost_row` remained dominant.
+
 ## Post-completion correctness evidence
 
 The following measurements are historical pre-revision controls. They used the

@@ -239,6 +239,90 @@ def _fixed_sequence_worker(
         dist.destroy_process_group()
 
 
+def _window_rank_exhaustion_worker(
+    rank: int,
+    world_size: int,
+    init_method: str,
+    result_queue: Any,
+) -> None:
+    dist.init_process_group(
+        "gloo",
+        rank=rank,
+        world_size=world_size,
+        init_method=init_method,
+        timeout=timedelta(seconds=15),
+    )
+    planner_group = dist.new_group(backend="gloo")
+    yielded: list[int] = []
+    try:
+        try:
+            for plan in synchronized_plans(
+                range(2 + rank),
+                drop_tail=True,
+                mode="window",
+                plan_window=2,
+                plan_identity="window-rank-exhaustion",
+                process_group=planner_group,
+            ):
+                yielded.append(plan)
+        except BaseException as error:
+            result_queue.put((rank, type(error).__name__, str(error), tuple(yielded)))
+        else:
+            result_queue.put((rank, "ok", tuple(yielded)))
+    finally:
+        dist.destroy_process_group(planner_group)
+        dist.destroy_process_group()
+
+
+def _planner_group_mismatch_worker(
+    rank: int,
+    world_size: int,
+    init_method: str,
+    scenario: str,
+    result_queue: Any,
+) -> None:
+    dist.init_process_group(
+        "gloo",
+        rank=rank,
+        world_size=world_size,
+        init_method=init_method,
+        timeout=timedelta(seconds=15),
+    )
+    first_group = dist.new_group(backend="gloo")
+    second_group = dist.new_group(
+        ranks=None if scenario == "different_full_groups" else [0],
+        backend="gloo",
+    )
+    selected_group = first_group if rank == 0 else second_group
+    consumed: list[int] = []
+    try:
+
+        def plans():
+            consumed.append(rank)
+            yield rank
+
+        try:
+            next(
+                synchronized_plans(
+                    plans(),
+                    drop_tail=True,
+                    mode="window",
+                    plan_window=1,
+                    plan_identity=f"planner-group-mismatch:{scenario}",
+                    process_group=selected_group,
+                )
+            )
+        except BaseException as error:
+            result_queue.put((rank, type(error).__name__, str(error), tuple(consumed)))
+        else:
+            result_queue.put((rank, "ok", tuple(consumed)))
+    finally:
+        if second_group != dist.GroupMember.NON_GROUP_MEMBER:
+            dist.destroy_process_group(second_group)
+        dist.destroy_process_group(first_group)
+        dist.destroy_process_group()
+
+
 def _window_validation_mismatch_worker(
     rank: int,
     world_size: int,
@@ -664,7 +748,10 @@ def test_plan_window_participates_in_configuration_agreement(
     ) -> tuple[int, ...]:
         agreement_codes.append(code)
         assert world_size == 2
-        assert "group" in kwargs
+        # The real runtime supplies WORLD explicitly. This lightweight test
+        # has no initialized default group, so the helper uses its legacy
+        # implicit-default call shape.
+        assert kwargs == {}
         return (code, code)
 
     monkeypatch.setattr("anydataset.dataset._ddp.dist.is_available", lambda: True)
@@ -777,6 +864,58 @@ def test_ddp_one_empty_rank_fails_before_first_yield(tmp_path: Path) -> None:
     assert all(result[1] == "RuntimeError" for result in results)
     assert all("produced zero batches" in result[2] for result in results)
     assert all(result[3] == (result[0],) for result in results)
+
+
+@pytest.mark.skipif(
+    not dist.is_available() or not dist.is_gloo_available(),
+    reason="Gloo distributed backend is unavailable.",
+)
+def test_ddp_window_rank_exhaustion_after_first_chunk_fails_loudly(
+    tmp_path: Path,
+) -> None:
+    context = mp.get_context("spawn")
+    result_queue = context.Queue()
+    init_method = f"file://{tmp_path / 'ddp-window-rank-exhaustion-init'}"
+
+    mp.spawn(
+        _window_rank_exhaustion_worker,
+        args=(2, init_method, result_queue),
+        nprocs=2,
+        join=True,
+    )
+
+    results = sorted(result_queue.get(timeout=2.0) for _ in range(2))
+    assert all(result[1] == "RuntimeError" for result in results)
+    assert all("produced zero batches" in result[2] for result in results)
+    assert all("chunk=1" in result[2] for result in results)
+    assert all(result[3] == (0, 1) for result in results)
+
+
+@pytest.mark.parametrize("scenario", ["different_full_groups", "non_member"])
+@pytest.mark.skipif(
+    not dist.is_available() or not dist.is_gloo_available(),
+    reason="Gloo distributed backend is unavailable.",
+)
+def test_ddp_mismatched_planner_groups_fail_before_group_collective(
+    tmp_path: Path,
+    scenario: str,
+) -> None:
+    context = mp.get_context("spawn")
+    result_queue = context.Queue()
+    init_method = f"file://{tmp_path / f'ddp-planner-group-{scenario}-init'}"
+
+    mp.spawn(
+        _planner_group_mismatch_worker,
+        args=(2, init_method, scenario, result_queue),
+        nprocs=2,
+        join=True,
+    )
+
+    results = sorted(result_queue.get(timeout=2.0) for _ in range(2))
+    assert all(result[1] == "RuntimeError" for result in results)
+    assert all("planner process group" in result[2] for result in results)
+    assert all("before planning" in result[2] for result in results)
+    assert all(result[3] == () for result in results)
 
 
 @pytest.mark.skipif(

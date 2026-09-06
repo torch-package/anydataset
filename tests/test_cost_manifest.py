@@ -1619,6 +1619,149 @@ def test_reader_wait_for_uses_one_batch_lookup_when_manifest_is_warm(
         manifest.close()
 
 
+def test_reader_wait_for_preset_cancel_skips_sample_ids_and_lookup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
+    sample_id_calls: list[int] = []
+    lookup_calls = 0
+    reader = CostReader(
+        manifest,
+        lambda index: sample_id_calls.append(index) or f"sample-{index}",
+    )
+
+    def count_lookup(*_args: Any, **_kwargs: Any) -> dict[str, int]:
+        nonlocal lookup_calls
+        lookup_calls += 1
+        return {}
+
+    monkeypatch.setattr(manifest, "_lookup_many", count_lookup)
+    cancel_event = threading.Event()
+    cancel_event.set()
+    try:
+        with pytest.raises(CostProducerCancelled, match="wait was cancelled"):
+            reader.wait_for((0,), cancel_event=cancel_event)
+        assert sample_id_calls == []
+        assert lookup_calls == 0
+    finally:
+        reader.close()
+        manifest.close()
+
+
+@pytest.mark.parametrize("interruption", ["cancel", "close"])
+def test_reader_wait_for_rechecks_interruption_after_batch_lookup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    interruption: str,
+) -> None:
+    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
+    reader = CostReader(manifest, lambda index: f"sample-{index}")
+    cancel_event = threading.Event()
+
+    def interrupt_lookup(
+        _sample_ids: Sequence[str],
+        *,
+        blocking: bool,
+        local: bool,
+    ) -> dict[str, int]:
+        assert not blocking
+        assert not local
+        if interruption == "cancel":
+            cancel_event.set()
+        else:
+            reader.close()
+        return {"sample-0": 1}
+
+    monkeypatch.setattr(manifest, "_lookup_many", interrupt_lookup)
+    try:
+        error = (
+            pytest.raises(CostProducerCancelled, match="wait was cancelled")
+            if interruption == "cancel"
+            else pytest.raises(RuntimeError, match="CostReader is closed")
+        )
+        with error:
+            reader.wait_for((0,), cancel_event=cancel_event)
+        assert reader.status().request_count == 0
+    finally:
+        reader.close()
+        manifest.close()
+
+
+@pytest.mark.parametrize("interruption", ["cancel", "close"])
+def test_reader_wait_for_rechecks_interruption_after_warm_hit_accounting(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    interruption: str,
+) -> None:
+    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
+    manifest.put("sample-0", 1)
+    reader = CostReader(manifest, lambda index: f"sample-{index}")
+    cancel_event = threading.Event()
+    original_record = reader._record_request_batch
+
+    def interrupt_after_accounting(count: int) -> None:
+        original_record(count)
+        if interruption == "cancel":
+            cancel_event.set()
+        else:
+            reader.close()
+
+    monkeypatch.setattr(reader, "_record_request_batch", interrupt_after_accounting)
+    try:
+        error = (
+            pytest.raises(CostProducerCancelled, match="wait was cancelled")
+            if interruption == "cancel"
+            else pytest.raises(RuntimeError, match="CostReader is closed")
+        )
+        with error:
+            reader.wait_for((0,), cancel_event=cancel_event)
+        assert reader.status().request_count == 1
+    finally:
+        reader.close()
+        manifest.close()
+
+
+def test_reader_wait_for_batch_lookup_uses_remaining_group_deadline(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
+    reader = CostReader(manifest, lambda index: f"sample-{index}")
+    fallback_timeouts: list[float | None] = []
+
+    def slow_miss(
+        _sample_ids: Sequence[str],
+        *,
+        blocking: bool,
+        local: bool,
+    ) -> dict[str, int]:
+        assert not blocking
+        assert not local
+        time.sleep(0.02)
+        return {}
+
+    def capture_timeout(
+        _index: int,
+        *,
+        timeout: float | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> int:
+        del cancel_event
+        fallback_timeouts.append(timeout)
+        raise TimeoutError("expected fallback timeout")
+
+    monkeypatch.setattr(manifest, "_lookup_many", slow_miss)
+    monkeypatch.setattr(reader, "get", capture_timeout)
+    try:
+        with pytest.raises(TimeoutError, match="expected fallback timeout"):
+            reader.wait_for((0,), timeout=0.01)
+        assert fallback_timeouts == [0.0]
+    finally:
+        reader.close()
+        manifest.close()
+
+
 def test_manifest_batch_lookup_keeps_rank_local_shards_isolated(tmp_path: Path) -> None:
     path = tmp_path / "costs"
     rank_zero = CostManifest(path, CostContext("v1"), rank=0)
@@ -1824,6 +1967,18 @@ def test_reader_wait_for_reuses_partial_batch_hits(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    events: list[tuple[str, dict[str, object]]] = []
+
+    def capture(
+        _writer: Any,
+        _message: str,
+        *,
+        event: str,
+        fields: Any,
+    ) -> None:
+        events.append((event, dict(fields)))
+
+    monkeypatch.setattr(cost_module, "_write_cost_diagnostic", capture)
     manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
     scope = LocalShardScope(range(2), rank_id=0, world_size=1)
     identity = manifest._ensure_identity(_identity_for_scope(scope))
@@ -1846,6 +2001,7 @@ def test_reader_wait_for_reuses_partial_batch_hits(
         identity=identity,
         publish_batch_size=1,
         poll_interval=0.001,
+        warn_after=10.0,
     ).start()
     reader = producer.reader()
     point_lookups: list[tuple[str, str]] = []
@@ -1875,6 +2031,16 @@ def test_reader_wait_for_reuses_partial_batch_hits(
     assert status.waited_miss_count == 1
     assert status.first_immediate_hit_request == 1
     assert status.first_wait_request == 2
+    warnings = [
+        fields for event, fields in events if event == "cost_producer_steady_state_wait"
+    ]
+    assert len(warnings) == 1
+    assert warnings[0]["reason"] == "steady_state_wait"
+    assert warnings[0]["request_number"] == 2
+    assert warnings[0]["rank_id"] == 0
+    assert warnings[0]["scope_digest"] == scope.digest
+    assert warnings[0]["dominant_stage"] in {"cost_row", "publish"}
+    assert warnings[0]["wait_seconds"] > 0.0
     producer.close(drain=False)
     manifest.close()
 

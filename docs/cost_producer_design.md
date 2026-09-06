@@ -337,8 +337,12 @@ the global sample order.
 For the default windowed planner, the orchestrator creates a dedicated planner
 process group containing the same training ranks, in the same rank order, before
 any DataLoader iterator is entered. `LoadingPlan.batching` receives that group
-as `planner_process_group`; planner count and preflight collectives use it, while
-the default process group remains reserved for model collectives. The loader
+as `planner_process_group`. At each iterator start, one declaration handshake on
+the quiescent default group verifies that every rank selected the same planner
+group before any rank enters it. The orchestrator must complete this iterator
+preflight in the same order on every rank and before model collectives resume.
+All subsequent planner count and preflight collectives use the planner group;
+the default process group then remains reserved for model collectives. The loader
 never calls `dist.new_group()` lazily: group creation is itself collective and
 would be vulnerable to rank-dependent DataLoader entry order. If a multi-rank
 window plan has no explicit planner group, it fails before planning rather than
