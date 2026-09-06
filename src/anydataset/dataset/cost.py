@@ -1924,6 +1924,52 @@ class CostManifest:
             # satisfy (or invalidate) a lookup in this rank's namespace.
             return self._lookup_index(sample_id, shard=self._shard_path)
 
+    def _lookup_many(
+        self,
+        sample_ids: Sequence[str],
+        *,
+        blocking: bool,
+        local: bool,
+    ) -> dict[str, int]:
+        """Return the currently published subset in bounded SQLite queries."""
+
+        if type(blocking) is not bool:
+            raise TypeError("blocking must be a boolean.")
+        if type(local) is not bool:
+            raise TypeError("local must be a boolean.")
+        normalized = tuple(
+            _nonempty_string(sample_id, "sample_id") for sample_id in sample_ids
+        )
+        if not normalized:
+            return {}
+        shard_name = self._shard_path.name if local else None
+        found: dict[str, int] = {}
+        with self._local_lock(blocking=blocking):
+            if not local:
+                self._refresh_unlocked(blocking=blocking)
+            for start in range(0, len(normalized), _INDEX_BATCH_ROWS):
+                chunk = normalized[start : start + _INDEX_BATCH_ROWS]
+                placeholders = ",".join("?" for _ in chunk)
+                query = (
+                    "SELECT sample_id, cost FROM cost_rows "
+                    f"WHERE sample_id IN ({placeholders})"
+                )
+                parameters: tuple[object, ...] = chunk
+                if shard_name is not None:
+                    query += " AND shard = ?"
+                    parameters = (*chunk, shard_name)
+                for row in self._index.execute(query, parameters):
+                    sample_id = str(row[0])
+                    cost = int(row[1])
+                    previous = found.get(sample_id)
+                    if previous is not None and previous != cost:
+                        raise ValueError(
+                            "manifest contains conflicting costs for "
+                            f"sample_id={sample_id!r}."
+                        )
+                    found[sample_id] = cost
+        return found
+
     def _lookup_local_result(
         self,
         sample_id: str,
@@ -1950,7 +1996,8 @@ class CostManifest:
         failure_method = self._lookup_failure_local
         if (
             getattr(lookup_method, "__self__", None) is not self
-            or getattr(lookup_method, "__func__", None) is not CostManifest._lookup_local
+            or getattr(lookup_method, "__func__", None)
+            is not CostManifest._lookup_local
             or getattr(failure_method, "__self__", None) is not self
             or getattr(failure_method, "__func__", None)
             is not CostManifest._lookup_failure_local
@@ -5797,6 +5844,34 @@ class CostReader:
         if not normalized:
             return {}
         wait_timeout = self.wait_timeout if timeout is None else _timeout(timeout)
+        # Warm manifests are the steady-state training path. Resolve a whole
+        # planning window under one lock and bounded SQL IN queries before
+        # falling back to the existing per-index wait state machine. The
+        # fallback keeps cold publication, terminal failures, cancellation,
+        # and deadline diagnostics byte-for-byte on their established path.
+        producer = self.producer
+        producer_status = None if producer is None else producer.status()
+        sample_ids = tuple(self._sample_id(index) for index in normalized)
+        if self._identity_ready_for_read(producer_status):
+            with self._lock:
+                local = self.scope is not None
+            try:
+                cached = _manifest_call(
+                    lambda: self.manifest._lookup_many(
+                        sample_ids,
+                        blocking=False,
+                        local=local,
+                    )
+                )
+            except _CostManifestBusy:
+                cached = {}
+            if len(cached) == len(sample_ids) and all(
+                sample_id in cached for sample_id in sample_ids
+            ):
+                return {
+                    index: cached[sample_id]
+                    for index, sample_id in zip(normalized, sample_ids, strict=True)
+                }
         deadline = time.monotonic() + wait_timeout
         published: dict[int, int] = {}
         for index in normalized:
@@ -6518,9 +6593,14 @@ class CostProducer:
         self._consumer_watermark = -1
         self._legacy_consumer_watermark = -1
         self._consumer_coverage = 0
-        # Exact consumption does not need a sorted scope. Build this lazily
-        # only for callers of the legacy contiguous-prefix protocol.
+        # Keep arbitrary/pre-start reports in a set, then use a compact bitset
+        # for the common increasing whole-shard scope once production starts.
+        # A Python set of 19M sample indexes is hundreds of MB; the equivalent
+        # bitset is roughly 2.4 MB and preserves exact shuffled coverage.
         self._consumed_indexes: set[int] = set()
+        self._consumed_bits: bytearray | None = None
+        self._consumed_bit_count = 0
+        self._exact_bit_floor_position = 0
         self._scope_index_order: Sequence[int] | None = None
         # Resolve sample IDs in the worker as its cursor advances.  Eagerly
         # materializing them in start() delays the first publication by O(N)
@@ -6716,11 +6796,34 @@ class CostProducer:
             self._scope = selected_scope
             self._identity = normalized_identity
             self._scope_sample_id_set.clear()
-            self._scope_index_order = None
-            if self._legacy_consumer_watermark >= 0:
+            self._scope_index_order = (
+                selected_scope.indexes if selected_scope._strictly_increasing else None
+            )
+            pending_consumed = self._consumed_indexes
+            self._consumed_indexes = set()
+            self._consumed_bits = None
+            self._consumed_bit_count = 0
+            self._exact_bit_floor_position = 0
+            if selected_scope._strictly_increasing:
+                self._consumed_bits = bytearray((len(selected_scope) + 7) // 8)
+                for index in pending_consumed:
+                    position = bisect_left(selected_scope.indexes, index)
+                    if (
+                        position < len(selected_scope)
+                        and selected_scope.indexes[position] == index
+                    ):
+                        self._mark_consumed_position_locked(position)
+                if self._legacy_consumer_watermark >= 0:
+                    self._clear_exact_bits_before_locked(
+                        bisect_left(
+                            selected_scope.indexes,
+                            self._legacy_consumer_watermark,
+                        )
+                    )
+            else:
                 self._consumed_indexes = {
                     index
-                    for index in self._consumed_indexes
+                    for index in pending_consumed
                     if index >= self._legacy_consumer_watermark
                 }
             self._consumer_coverage = self._consumer_coverage_locked()
@@ -7913,7 +8016,13 @@ class CostProducer:
                 self._legacy_consumer_watermark = watermark
                 # Exact indexes below the legacy watermark are already
                 # covered by that prefix. Keep a set union, not two counters.
-                if self._consumed_indexes:
+                if (
+                    self._consumed_bits is not None
+                    and self._scope_index_order is not None
+                ):
+                    boundary = bisect_left(self._scope_index_order, watermark)
+                    self._clear_exact_bits_before_locked(boundary)
+                elif self._consumed_indexes:
                     self._consumed_indexes = {
                         index for index in self._consumed_indexes if index >= watermark
                     }
@@ -7952,11 +8061,21 @@ class CostProducer:
                         f"indexes={outside[:8]!r}, "
                         f"scope_digest={scope.digest}."
                     )
-            self._consumed_indexes.update(
-                index
-                for index in normalized
-                if index >= self._legacy_consumer_watermark
-            )
+            if self._consumed_bits is not None and scope is not None:
+                for index in normalized:
+                    position = bisect_left(scope.indexes, index)
+                    if (
+                        position < len(scope)
+                        and scope.indexes[position] == index
+                        and position >= self._exact_bit_floor_position
+                    ):
+                        self._mark_consumed_position_locked(position)
+            else:
+                self._consumed_indexes.update(
+                    index
+                    for index in normalized
+                    if index >= self._legacy_consumer_watermark
+                )
             self._consumer_coverage = self._consumer_coverage_locked()
             now = time.monotonic()
             if self._first_consumed_at is None:
@@ -7988,7 +8107,50 @@ class CostProducer:
                 )
                 self._scope_index_order = order
             legacy_coverage = bisect_left(order, legacy_watermark)
+        if self._consumed_bits is not None:
+            return legacy_coverage + self._consumed_bit_count
         return legacy_coverage + len(self._consumed_indexes)
+
+    def _mark_consumed_position_locked(self, position: int) -> None:
+        """Set one exact-coverage bit; caller holds ``self._condition``."""
+
+        bits = self._consumed_bits
+        if bits is None:
+            return
+        byte_index, bit_index = divmod(position, 8)
+        mask = 1 << bit_index
+        if not bits[byte_index] & mask:
+            bits[byte_index] |= mask
+            self._consumed_bit_count += 1
+
+    def _clear_exact_bits_before_locked(self, boundary: int) -> None:
+        """Drop exact bits subsumed by a legacy prefix watermark."""
+
+        bits = self._consumed_bits
+        if bits is None:
+            return
+        boundary = min(len(bits) * 8, max(self._exact_bit_floor_position, boundary))
+        position = self._exact_bit_floor_position
+        while position < boundary and position % 8:
+            byte_index, bit_index = divmod(position, 8)
+            mask = 1 << bit_index
+            if bits[byte_index] & mask:
+                bits[byte_index] &= ~mask
+                self._consumed_bit_count -= 1
+            position += 1
+        full_byte_stop = boundary // 8
+        for byte_index in range(position // 8, full_byte_stop):
+            self._consumed_bit_count -= bits[byte_index].bit_count()
+            bits[byte_index] = 0
+        position = full_byte_stop * 8
+        while position < boundary:
+            byte_index, bit_index = divmod(position, 8)
+            mask = 1 << bit_index
+            if bits[byte_index] & mask:
+                bits[byte_index] &= ~mask
+                self._consumed_bit_count -= 1
+            position += 1
+        self._exact_bit_floor_position = boundary
 
     def _report_reader_wait(self, elapsed: float, *, index: int | None) -> None:
         """Report a reader wait that crossed the producer's warning budget."""

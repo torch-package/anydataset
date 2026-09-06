@@ -1427,6 +1427,43 @@ def test_shuffled_consumption_does_not_inflate_consumer_coverage(
         manifest.close()
 
 
+def test_shuffled_consumption_uses_scope_bounded_bitset(tmp_path: Path) -> None:
+    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
+    entered = threading.Event()
+    release = threading.Event()
+    scope = LocalShardScope(range(1_000_000), rank_id=0, world_size=1)
+
+    def cost_row(_index: int) -> object:
+        entered.set()
+        assert release.wait(timeout=2.0)
+        return object()
+
+    producer = CostProducer(
+        manifest,
+        lambda _row: 1,
+        lambda index: f"sample-{index}",
+        cost_row,
+        scope=scope,
+        poll_interval=0.001,
+    ).start()
+    try:
+        assert entered.wait(timeout=1.0)
+        reader = producer.reader()
+        reader.report_consumed_indexes((999_999, 17, 500_000, 17))
+
+        assert producer.status().consumer_coverage == 3
+        assert producer._consumed_indexes == set()
+        assert producer._consumed_bits is not None
+        assert len(producer._consumed_bits) == 125_000
+
+        reader.report_consumed(18)
+        assert producer.status().consumer_coverage == 20
+    finally:
+        release.set()
+        producer.close(drain=False)
+        manifest.close()
+
+
 def test_exact_and_legacy_consumption_reports_form_a_monotonic_union(
     tmp_path: Path,
 ) -> None:
@@ -1545,6 +1582,65 @@ def test_manifest_cost_source_unbound_miss_requires_a_producer(
 
     assert calls == []
     assert manifest.lookup("sample") is None
+
+
+def test_reader_wait_for_uses_one_batch_lookup_when_manifest_is_warm(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
+    scope = LocalShardScope(range(3), rank_id=0, world_size=1)
+    producer = CostProducer(
+        manifest,
+        lambda row: int(row) + 1,
+        lambda index: f"sample-{index}",
+        lambda index: index,
+        scope=scope,
+        poll_interval=0.001,
+    ).start()
+    try:
+        assert producer.wait(timeout=2.0).phase is CostProducerPhase.COMPLETED
+        reader = producer.reader()
+        point_lookups = 0
+        original_lookup = manifest._lookup_local
+
+        def count_point_lookup(sample_id: str, *, blocking: bool) -> int | None:
+            nonlocal point_lookups
+            point_lookups += 1
+            return original_lookup(sample_id, blocking=blocking)
+
+        monkeypatch.setattr(manifest, "_lookup_local", count_point_lookup)
+
+        assert reader.wait_for((2, 0, 1)) == {2: 3, 0: 1, 1: 2}
+        assert point_lookups == 0
+    finally:
+        producer.close(drain=False)
+        manifest.close()
+
+
+def test_manifest_batch_lookup_keeps_rank_local_shards_isolated(tmp_path: Path) -> None:
+    path = tmp_path / "costs"
+    rank_zero = CostManifest(path, CostContext("v1"), rank=0)
+    rank_one = CostManifest(path, CostContext("v1"), rank=1)
+    try:
+        assert rank_zero._publish_local_many((("shared", 3),), blocking=True) == {
+            "shared": 3
+        }
+        assert rank_one._publish_local_many((("shared", 5),), blocking=True) == {
+            "shared": 5
+        }
+
+        assert rank_zero._lookup_many(("shared",), blocking=True, local=True) == {
+            "shared": 3
+        }
+        assert rank_one._lookup_many(("shared",), blocking=True, local=True) == {
+            "shared": 5
+        }
+        with pytest.raises(ValueError, match="conflicting costs"):
+            rank_zero._lookup_many(("shared",), blocking=True, local=False)
+    finally:
+        rank_one.close()
+        rank_zero.close()
 
 
 def test_manifest_cost_source_waits_for_concurrent_publication_without_computing(
