@@ -110,7 +110,7 @@ open any worker-local read handles explicitly after process startup.
 
 The explicit whole-shard `CostProducer` does not use `claims.jsonl` or a
 per-sample token. It owns the rank lane with an exclusive producer lease,
-walks its scope, and publishes each durable result directly. Claims are
+walks its scope, and publishes computed costs in rank-local batches. Claims are
 retained for the legacy `ManifestCostSource.compute_if_missing()`,
 `try_compute_if_missing()`, and explicit prefetch worker APIs. Those
 producer-side compatibility entrances claim one sample, run `cost_fn` outside
@@ -158,17 +158,16 @@ must pass an explicit complete scope whose logical indexes exactly match the
 loader's stable rank ownership. An out-of-scope read raises `CostScopeError`;
 the reader never widens or repartitions the producer scope.
 
-Producer parallelism and publication batching are independent concerns. The
-explicit rank-local `CostProducer` currently calculates and durably publishes
-one row at a time; its cursor remains monotonic and each successful return from
-the publish stage is already a durable success boundary. The manifest also
-exposes a batched publication primitive for claim-based/legacy writers, but it
-is not implicitly used by the explicit producer (which has no per-row claims).
-This distinction is intentional: grouping explicit rows would widen the
-cancellation and failure-visibility window and therefore requires a separate
-commit protocol. A producer can serve multiple readers on the same identity,
-and closing one reader does not stop it. Only an explicit orchestrator
-`cancel`/`close` ends production.
+Producer calculation and publication batching are independent concerns. The
+explicit rank-local `CostProducer` calculates monotonically, buffers at most
+`publish_batch_size` computed costs (default 256), and appends/indexes the
+complete buffer under one shard lock and one SQLite transaction. The final
+partial batch is flushed before completion. Its JSONL append precedes the
+SQLite commit, so a failed commit leaves a replayable suffix rather than
+silently losing computed rows. `queue_depth` reports this unpublished buffer;
+it is not a reader-demand queue. A producer can serve multiple readers on the
+same identity, and closing one reader does not stop it. Only an explicit
+orchestrator `cancel`/`close` ends production.
 
 `cancel()` is a prompt cancellation request: it wakes readers immediately but
 cannot forcibly interrupt an arbitrary `cost_row` or `cost_fn` callback. The
@@ -349,8 +348,9 @@ Every producer run records count, total, average, and latest elapsed time for
 current cursor/frontier and reader waits. `CostReader.report_consumed()` remains
 optional coordinator telemetry for a proven monotonic raw-index prefix; the
 planner never derives it from shuffled or bucketed batches. The explicit FIFO
-producer has no request queue and currently publishes one row per transaction,
-so its reported queue depth is zero and its publication batch size is one.
+producer has no request queue. Its reported `queue_depth` is the number of
+computed costs waiting for the next durable batch commit, bounded by
+`publish_batch_size`; the default publication batch size is 256.
 Bucket reports add pool-join wait, sort time, and the index/pool for any
 failure. A timeout includes the rank, identity, index or pool, producer state,
 published frontier, last-progress stage, and last error; it never changes

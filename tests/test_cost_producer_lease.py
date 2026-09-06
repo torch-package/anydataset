@@ -5,6 +5,7 @@ import json
 import threading
 import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -284,19 +285,18 @@ def test_cancel_does_not_wait_on_blocked_publication(
     manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
     publication_started = threading.Event()
     release_publication = threading.Event()
-    original_publish = manifest._publish_local
+    original_publish = manifest._publish_local_many
 
     def blocked_publish(
-        sample_id: str,
-        cost: int,
+        costs: Any,
         *,
         blocking: bool = True,
-    ) -> int:
+    ) -> dict[str, int]:
         publication_started.set()
         assert release_publication.wait(timeout=2.0)
-        return original_publish(sample_id, cost, blocking=blocking)
+        return original_publish(costs, blocking=blocking)
 
-    monkeypatch.setattr(manifest, "_publish_local", blocked_publish)
+    monkeypatch.setattr(manifest, "_publish_local_many", blocked_publish)
     producer = CostProducer(
         manifest,
         lambda row: int(row),
@@ -696,7 +696,11 @@ def test_producer_does_not_mark_completed_when_durable_row_is_missing(
     # Simulate a broken publication implementation that reports success but
     # leaves no durable row.  The terminal whole-shard coverage check must
     # convert that inconsistency into a producer failure.
-    monkeypatch.setattr(manifest, "_publish_local", lambda *_args, **_kwargs: 7)
+    monkeypatch.setattr(
+        manifest,
+        "_publish_local_many",
+        lambda *_args, **_kwargs: {"sample-0": 7},
+    )
     producer = CostProducer(
         manifest,
         lambda _row: 7,

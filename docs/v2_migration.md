@@ -65,7 +65,10 @@ independent of `DataLoader` lifetime; it continuously advances through the
 whole local shard and its durable rows are reusable across epochs when the
 identity is unchanged. An incomplete manifest preserves the requested shuffle
 and ordering semantics and either waits within the configured bound or fails
-explicitly; it does not silently enter an ordered warmup or drop samples.
+explicitly; it does not silently enter an ordered warmup or drop samples. The
+producer now commits computed costs in batches (`publish_batch_size=256` by
+default); configure a smaller value only when lower first-publication latency
+outweighs durable write throughput.
 
 `ManifestCostSource.compute_if_missing(index, row)` remains the synchronous
 legacy producer-side boundary for the implementation transition. It must be

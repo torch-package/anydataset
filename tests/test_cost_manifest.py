@@ -24,6 +24,7 @@ from anydataset.dataset import (
     CostManifestMismatch,
     CostProducer,
     CostProducerCancelled,
+    CostProducerError,
     CostProducerPhase,
     CostProductionError,
     CostReader,
@@ -1922,21 +1923,20 @@ def test_producer_retries_publication_without_recomputing(
     """Manifest contention retries the computed value, not user callbacks."""
 
     manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
-    original_publish = manifest._publish_local
+    original_publish = manifest._publish_local_many
     publish_attempts = 0
 
     def busy_once(
-        sample_id: str,
-        cost: int,
+        costs: Any,
         **kwargs: Any,
-    ) -> int:
+    ) -> dict[str, int]:
         nonlocal publish_attempts
         publish_attempts += 1
         if publish_attempts == 1:
             raise cost_module._CostManifestBusy("simulated publication contention")
-        return original_publish(sample_id, cost, **kwargs)
+        return original_publish(costs, **kwargs)
 
-    monkeypatch.setattr(manifest, "_publish_local", busy_once)
+    monkeypatch.setattr(manifest, "_publish_local_many", busy_once)
     rows: list[int] = []
     producer = CostProducer(
         manifest,
@@ -1969,23 +1969,22 @@ def test_producer_publication_retry_budget_is_not_a_silent_failure_cap(
     """Cross-rank-style busy publication keeps retrying past the hint budget."""
 
     manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
-    original_publish = manifest._publish_local
+    original_publish = manifest._publish_local_many
     publish_attempts = 0
     row_calls: list[int] = []
     fn_calls: list[int] = []
 
     def busy_three_times(
-        sample_id: str,
-        cost: int,
+        costs: Any,
         **kwargs: Any,
-    ) -> int:
+    ) -> dict[str, int]:
         nonlocal publish_attempts
         publish_attempts += 1
         if publish_attempts <= 3:
             raise cost_module._CostManifestBusy("simulated cross-rank contention")
-        return original_publish(sample_id, cost, **kwargs)
+        return original_publish(costs, **kwargs)
 
-    monkeypatch.setattr(manifest, "_publish_local", busy_three_times)
+    monkeypatch.setattr(manifest, "_publish_local_many", busy_three_times)
     producer = CostProducer(
         manifest,
         lambda row: fn_calls.append(int(row)) or int(row) + 1,
@@ -2010,6 +2009,241 @@ def test_producer_publication_retry_budget_is_not_a_silent_failure_cap(
     assert publish_attempts == 4
     assert row_calls == [0]
     assert fn_calls == [10]
+
+
+def test_producer_publishes_configured_batches(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
+    original_publish = manifest._publish_local_many
+    batches: list[tuple[tuple[str, int], ...]] = []
+
+    def capture_batch(
+        costs: Any,
+        **kwargs: Any,
+    ) -> dict[str, int]:
+        batch = tuple(costs)
+        batches.append(batch)
+        return original_publish(batch, **kwargs)
+
+    monkeypatch.setattr(manifest, "_publish_local_many", capture_batch)
+    producer = CostProducer(
+        manifest,
+        lambda row: int(row) + 1,
+        lambda index: f"sample-{index}",
+        lambda index: index,
+        scope=LocalShardScope(range(7), rank_id=0, world_size=1),
+        publish_batch_size=3,
+        poll_interval=0.001,
+    ).start()
+
+    try:
+        status = producer.wait(timeout=2.0)
+        assert status.phase is CostProducerPhase.COMPLETED
+        assert status.published_count == 7
+        assert status.queue_depth == 0
+        assert [len(batch) for batch in batches] == [3, 3, 1]
+        assert len(manifest) == 7
+        assert [manifest.lookup(f"sample-{index}") for index in range(7)] == [
+            index + 1 for index in range(7)
+        ]
+    finally:
+        producer.close(drain=False)
+        manifest.close()
+
+
+def test_rank_local_batch_conflict_does_not_partially_append(tmp_path: Path) -> None:
+    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
+    manifest._publish_local("sample-1", 7)
+
+    try:
+        with pytest.raises(ValueError, match="manifest cost conflict"):
+            manifest._publish_local_many(
+                (("sample-0", 3), ("sample-1", 9)),
+            )
+        assert manifest._lookup_local("sample-0", blocking=True) is None
+        assert manifest._lookup_local("sample-1", blocking=True) == 7
+        assert (
+            len((tmp_path / "costs" / "costs.rank-0.jsonl").read_text().splitlines())
+            == 1
+        )
+    finally:
+        manifest.close()
+
+
+def test_rank_local_batch_replays_jsonl_suffix_after_index_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
+    original_index_rows = manifest._index_rows
+    attempts = 0
+
+    def fail_first_index(costs: Any, shard: Path) -> None:
+        nonlocal attempts
+        attempts += 1
+        original_index_rows(costs, shard)
+        if attempts == 1:
+            raise RuntimeError("simulated index commit failure")
+
+    monkeypatch.setattr(manifest, "_index_rows", fail_first_index)
+    batch = (("sample-0", 3), ("sample-1", 5), ("sample-2", 7))
+    shard = tmp_path / "costs" / "costs.rank-0.jsonl"
+
+    try:
+        with pytest.raises(RuntimeError, match="simulated index commit failure"):
+            manifest._publish_local_many(batch)
+        assert len(shard.read_text().splitlines()) == 3
+        assert manifest._lookup_local("sample-0", blocking=False) is None
+    finally:
+        manifest.close()
+
+    with CostManifest(tmp_path / "costs", CostContext("v1"), rank=0) as reopened:
+        assert reopened._publish_local_many(batch) == dict(batch)
+        assert len(shard.read_text().splitlines()) == 3
+        assert [
+            reopened._lookup_local(sample_id, blocking=True) for sample_id, _ in batch
+        ] == [
+            3,
+            5,
+            7,
+        ]
+        assert len(reopened) == 3
+
+
+def test_concurrent_rank_local_batches_count_overlapping_ids_once(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "costs"
+    manifests = (
+        CostManifest(path, CostContext("v1"), rank=0),
+        CostManifest(path, CostContext("v1"), rank=1),
+    )
+    batches = (
+        (("shared", 3), ("rank-0", 5)),
+        (("shared", 3), ("rank-1", 7)),
+    )
+    barrier = threading.Barrier(2)
+
+    def publish(rank: int) -> dict[str, int]:
+        barrier.wait(timeout=2.0)
+        return manifests[rank]._publish_local_many(batches[rank])
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            results = tuple(executor.map(publish, range(2)))
+        assert results == tuple(dict(batch) for batch in batches)
+        assert len(manifests[0]) == 3
+        assert manifests[0].lookup("shared") == 3
+        assert manifests[0].lookup("rank-0") == 5
+        assert manifests[0].lookup("rank-1") == 7
+    finally:
+        for manifest in manifests:
+            manifest.close()
+
+
+def test_producer_reports_pending_batch_depth_and_cancellation_discards_it(
+    tmp_path: Path,
+) -> None:
+    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
+    second_started = threading.Event()
+    release_second = threading.Event()
+
+    def cost_row(index: int) -> int:
+        if index == 1:
+            second_started.set()
+            assert release_second.wait(timeout=2.0)
+        return index
+
+    producer = CostProducer(
+        manifest,
+        lambda row: int(row) + 1,
+        lambda index: f"sample-{index}",
+        cost_row,
+        scope=LocalShardScope(range(3), rank_id=0, world_size=1),
+        publish_batch_size=3,
+        poll_interval=0.001,
+    ).start()
+
+    try:
+        assert second_started.wait(timeout=1.0)
+        status = producer.status()
+        assert status.queue_depth == 1
+        assert status.processed_count == 0
+        assert status.next_position == 0
+        assert status.published_count == 0
+        producer.cancel()
+        release_second.set()
+        with pytest.raises(CostProducerCancelled):
+            producer.wait(timeout=2.0)
+        status = producer.status()
+        assert status.queue_depth == 0
+        assert status.processed_count == 0
+        assert status.next_position == 0
+        assert manifest._lookup_local("sample-0", blocking=True) is None
+        session = manifest._read_producer_session()
+        assert session is not None
+        assert session[0]["phase"] == CostProducerPhase.CANCELLED.value
+    finally:
+        release_second.set()
+        producer.close(drain=False)
+        manifest.close()
+
+
+def test_producer_batch_failure_keeps_terminal_session_counters_consistent(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
+
+    def fail_publish(*_args: Any, **_kwargs: Any) -> dict[str, int]:
+        raise RuntimeError("simulated batch publication failure")
+
+    monkeypatch.setattr(manifest, "_publish_local_many", fail_publish)
+    producer = CostProducer(
+        manifest,
+        lambda row: int(row) + 1,
+        lambda index: f"sample-{index}",
+        lambda index: index,
+        scope=LocalShardScope(range(2), rank_id=0, world_size=1),
+        publish_batch_size=2,
+        poll_interval=0.001,
+    ).start()
+
+    try:
+        with pytest.raises(CostProducerError, match="batch publication failed"):
+            producer.wait(timeout=2.0)
+        status = producer.status()
+        assert status.phase is CostProducerPhase.FAILED
+        assert status.processed_count == 0
+        assert status.published_count == 0
+        assert status.next_position == 0
+        session = manifest._read_producer_session()
+        assert session is not None
+        assert session[0]["phase"] == CostProducerPhase.FAILED.value
+    finally:
+        producer.close(drain=False)
+        manifest.close()
+
+
+@pytest.mark.parametrize("publish_batch_size", [0, -1, True, 1.5])
+def test_producer_rejects_invalid_publish_batch_size(
+    tmp_path: Path,
+    publish_batch_size: Any,
+) -> None:
+    manifest = CostManifest(tmp_path / str(publish_batch_size), CostContext("v1"))
+    try:
+        with pytest.raises((TypeError, ValueError), match="publish_batch_size"):
+            CostProducer(
+                manifest,
+                lambda _row: 1,
+                lambda index: f"sample-{index}",
+                lambda index: index,
+                publish_batch_size=publish_batch_size,
+            )
+    finally:
+        manifest.close()
 
 
 def test_producer_reader_is_singleton_under_concurrency(tmp_path: Path) -> None:
@@ -2325,7 +2559,7 @@ def test_producer_cancel_interrupts_publication_contention(
     def busy(*_args: Any, **_kwargs: Any) -> None:
         raise cost_module._CostManifestBusy("simulated publication contention")
 
-    monkeypatch.setattr(manifest, "_publish_local", busy)
+    monkeypatch.setattr(manifest, "_publish_local_many", busy)
     producer = CostProducer(
         manifest,
         lambda row: int(row),

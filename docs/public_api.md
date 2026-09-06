@@ -104,7 +104,9 @@ creation; the planner uses only the read-only `ManifestCostSource` facade. The
 class also retains separately named legacy producer-side methods, but the
 planner never calls them. The producer continues through the complete local
 shard and its durable rows can be reused across epochs and runs when the cost
-identity is unchanged.
+identity is unchanged. The producer batches rank-local publication by default
+(`publish_batch_size=256`); lower values reduce first-result visibility latency
+at the cost of more JSONL flushes and SQLite transactions.
 
 An unresolved durable per-index failure makes the producer terminally
 `FAILED` by default; this prevents a successful marker from hiding missing

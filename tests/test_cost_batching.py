@@ -1655,6 +1655,7 @@ def test_length_bucket_close_cancels_pool_without_closing_shared_producer(
         lambda index: f"sample-{index}",
         cost_row,
         scope=LocalShardScope((0, 1, 2, 3), rank_id=0, world_size=1),
+        publish_batch_size=2,
         wait_timeout=5.0,
         poll_interval=5.0,
     ).start()

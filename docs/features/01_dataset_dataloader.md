@@ -297,6 +297,9 @@ DataLoader 一致的连续 rank ownership，并以 immutable `range` 保存，�
 cursor 和 in-flight 状态可以在 producer 重启后重建，已发布的 cost 不依赖 producer
 或 DataLoader 继续存在。显式 producer 不使用 per-row claim；manifest 只保存 durable
 per-index 状态和 rank-local session marker，不保存 epoch-specific shuffle 或 bucket 结果。
+producer 默认将 256 个已计算 cost 合并为一次 JSONL/SQLite durable transaction，调用方可
+用 `publish_batch_size` 在首批可见延迟与持久化吞吐之间显式取舍；最终不足一批的结果会在
+完成前提交。
 producer 与 reader 的等待、超时、重启和调度状态写入
 `$ANYDATASET_HOME/logs/<run>/` 的持久运行日志，不混入 manifest。
 

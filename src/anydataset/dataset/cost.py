@@ -50,6 +50,7 @@ _GROUP_IDENTITY_SCHEMA_VERSION = 1
 _PRODUCER_SESSION_SCHEMA_VERSION = 1
 _PRODUCER_QUEUE_POLL_SECONDS = 0.1
 _PRODUCER_BATCH_SIZE = 32
+_DEFAULT_PUBLISH_BATCH_SIZE = 256
 _SCOPE_DIGEST_INDEX_CHUNK = 4096
 # A caller-owned cancellation Event cannot notify the producer condition
 # directly.  Bound condition waits while a cancel hook is present so bucket
@@ -2301,40 +2302,86 @@ class CostManifest:
         *,
         blocking: bool = True,
     ) -> int:
-        """CAS-publish one row in this rank's producer-owned shard.
+        """CAS-publish one row in this rank's producer-owned shard."""
+
+        published = self._publish_local_many(
+            ((sample_id, cost),),
+            blocking=blocking,
+        )
+        return published[_nonempty_string(sample_id, "sample_id")]
+
+    def _publish_local_many(
+        self,
+        costs: Iterable[tuple[str, int]],
+        *,
+        blocking: bool = True,
+    ) -> dict[str, int]:
+        """CAS-publish a rank-local batch in one shard/SQLite transaction.
 
         The explicit ``CostProducer`` holds ``producer_lease_path`` for its
         complete lifetime, so it does not need a per-sample claim.  The short
         shard lock remains the cross-process CAS boundary with legacy writers:
-        an equal row is reused, a conflicting row is rejected, and only this
-        rank's unindexed suffix is recovered before an append.
+        equal rows are reused, conflicting rows reject the complete batch, and
+        only this rank's unindexed suffix is recovered before the append.
+
+        The JSONL append precedes the SQLite transaction. If SQLite fails, the
+        complete appended suffix remains the recovery source of truth and is
+        replayed before a retry can append anything else.
         """
 
-        sample_id = _nonempty_string(sample_id, "sample_id")
-        cost = _positive_int(cost, "cost")
         if type(blocking) is not bool:
             raise TypeError("blocking must be a boolean.")
+        normalized: list[tuple[str, int]] = []
+        seen: set[str] = set()
+        for entry in costs:
+            if not isinstance(entry, tuple) or len(entry) != 2:
+                raise TypeError("cost publish batch entries must be (sample_id, cost).")
+            sample_id = _nonempty_string(entry[0], "sample_id")
+            cost = _positive_int(entry[1], "cost")
+            if sample_id in seen:
+                raise ValueError("cost publish batch requires unique sample IDs.")
+            seen.add(sample_id)
+            normalized.append((sample_id, cost))
+        if not normalized:
+            return {}
+
         with self._local_lock(blocking=blocking):
             with self._shard_lock(blocking=blocking):
                 self._refresh_owned_shard_for_append(blocking=blocking)
-                existing = self._lookup_index(sample_id, shard=self._shard_path)
-                if existing is not None:
-                    if existing != cost:
+                published: dict[str, int] = {}
+                to_append: list[tuple[str, int]] = []
+                cleanup_failures: list[tuple[str, str]] = []
+                for sample_id, cost in normalized:
+                    existing = self._lookup_index(
+                        sample_id,
+                        shard=self._shard_path,
+                    )
+                    if existing is not None and existing != cost:
                         raise ValueError(
                             "manifest cost conflict for rank-local sample_id="
                             f"{sample_id!r}: existing={existing}, new={cost}."
                         )
-                    # A durable cost is authoritative over an earlier local
-                    # failure even when this call did not append a new row.
-                    self._index.execute(
+                    published[sample_id] = cost
+                    if existing is None:
+                        to_append.append((sample_id, cost))
+                    else:
+                        # A durable cost is authoritative over an earlier local
+                        # failure even when this batch reuses an existing row.
+                        cleanup_failures.append((self._shard_path.name, sample_id))
+
+                if to_append:
+                    self._append_costs_unlocked(
+                        to_append,
+                        cleanup_failures=cleanup_failures,
+                    )
+                elif cleanup_failures:
+                    self._index.executemany(
                         "DELETE FROM local_failure_rows "
                         "WHERE shard = ? AND sample_id = ?",
-                        (self._shard_path.name, sample_id),
+                        cleanup_failures,
                     )
                     self._index.commit()
-                    return existing
-                self._append_cost_unlocked(sample_id, cost)
-                return cost
+                return published
 
     def _try_claim(
         self,
@@ -4195,11 +4242,18 @@ class CostManifest:
             self._load_active_claim(sample_id, local=local, shard=shard)
 
     def _append_cost_unlocked(self, sample_id: str, cost: int) -> None:
-        payload = json.dumps(
-            {"sample_id": sample_id, "cost": cost},
-            ensure_ascii=False,
-            separators=(",", ":"),
-        )
+        self._append_costs_unlocked(((sample_id, cost),))
+
+    def _append_costs_unlocked(
+        self,
+        costs: Sequence[tuple[str, int]],
+        *,
+        cleanup_failures: Sequence[tuple[str, str]] = (),
+    ) -> None:
+        """Append and index a validated batch while the shard lock is held."""
+
+        if not costs:
+            return
         _repair_incomplete_tail(self._shard_path)
         # Reload the durable cursor while the caller still owns the shard
         # lock.  A sibling process may have appended a row after this object
@@ -4212,17 +4266,33 @@ class CostManifest:
         before = _file_state(self._shard_path)
         cursor_current = _cursor_matches(previous, before)
         with self._shard_path.open("a", encoding="utf-8") as handle:
-            handle.write(payload + "\n")
+            for sample_id, cost in costs:
+                handle.write(
+                    json.dumps(
+                        {"sample_id": sample_id, "cost": cost},
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                    )
+                    + "\n"
+                )
             handle.flush()
         fingerprint = _file_state(self._shard_path)
         if fingerprint is not None:
             state = _ShardState(
                 fingerprint=fingerprint,
                 offset=fingerprint[2],
-                line_number=1 if previous is None else previous.line_number + 1,
+                line_number=(0 if previous is None else previous.line_number)
+                + len(costs),
             )
             try:
-                self._index_row(sample_id, self._shard_path, cost)
+                self._index.execute("BEGIN")
+                self._index_rows(costs, self._shard_path)
+                if cleanup_failures:
+                    self._index.executemany(
+                        "DELETE FROM local_failure_rows "
+                        "WHERE shard = ? AND sample_id = ?",
+                        cleanup_failures,
+                    )
                 if cursor_current:
                     self._save_shard_state(self._shard_path, state)
                 self._index.commit()
@@ -4238,6 +4308,47 @@ class CostManifest:
             if cursor_current:
                 self._shard_state[self._shard_path] = state
             self._revision += 1
+
+    def _index_rows(self, costs: Sequence[tuple[str, int]], shard: Path) -> None:
+        """Index one newly appended batch in the active SQLite transaction."""
+
+        shard_name = shard.name
+        self._index.executemany(
+            """
+            INSERT INTO cost_rows(sample_id, shard, cost)
+            VALUES (?, ?, ?)
+            ON CONFLICT(sample_id, shard) DO UPDATE SET cost = excluded.cost
+            """,
+            ((sample_id, shard_name, cost) for sample_id, cost in costs),
+        )
+        self._index.executemany(
+            "DELETE FROM local_failure_rows WHERE shard = ? AND sample_id = ?",
+            ((shard_name, sample_id) for sample_id, _cost in costs),
+        )
+
+        # The inserts above acquire SQLite's write lock before the global
+        # distinct-count probe.  Concurrent ranks therefore cannot both count
+        # the same newly introduced sample ID.
+        introduced = 0
+        sample_ids = tuple(sample_id for sample_id, _cost in costs)
+        for start in range(0, len(sample_ids), _INDEX_BATCH_ROWS):
+            chunk = sample_ids[start : start + _INDEX_BATCH_ROWS]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = self._index.execute(
+                "SELECT sample_id, COUNT(*) FROM cost_rows "
+                f"WHERE sample_id IN ({placeholders}) GROUP BY sample_id",
+                chunk,
+            ).fetchall()
+            introduced += sum(1 for _sample_id, count in rows if int(count) == 1)
+        if introduced:
+            self._index.execute(
+                """
+                UPDATE manifest_stats
+                SET cost_count = cost_count + ?
+                WHERE singleton = 1
+                """,
+                (introduced,),
+            )
 
     def _append_claim_event_unlocked(self, event: Mapping[str, object]) -> None:
         self._append_claim_events_unlocked((event,))
@@ -6091,6 +6202,7 @@ class CostProducer:
         cost_spec: CostSpec | None = None,
         retries: int = 2,
         publish_retries: int = 2,
+        publish_batch_size: int = _DEFAULT_PUBLISH_BATCH_SIZE,
         retry_delay: float = 0.05,
         wait_timeout: float = _DEFAULT_WAIT_TIMEOUT,
         claim_timeout: float | None = None,
@@ -6165,6 +6277,10 @@ class CostProducer:
             retries = max_retries
         retries = _non_negative_int(retries, "retries")
         publish_retries = _non_negative_int(publish_retries, "publish_retries")
+        publish_batch_size = _positive_int(
+            publish_batch_size,
+            "publish_batch_size",
+        )
         retry_delay = _finite_non_negative_float(retry_delay, "retry_delay")
         wait_timeout = positive_float("wait_timeout", wait_timeout)
         if claim_timeout is None:
@@ -6183,6 +6299,7 @@ class CostProducer:
         self._initial_identity = identity
         self.retries = retries
         self.publish_retries = publish_retries
+        self.publish_batch_size = publish_batch_size
         self.retry_delay = retry_delay
         self.wait_timeout = wait_timeout
         self.claim_timeout = claim_timeout
@@ -6222,6 +6339,7 @@ class CostProducer:
         self._processed_count = 0
         self._published_count = 0
         self._failed_count = 0
+        self._pending_publication_count = 0
         self._current_index: int | None = None
         self._current_stage: str | None = None
         self._consumer_watermark = -1
@@ -6601,7 +6719,7 @@ class CostProducer:
                 next_position=self._position,
                 current_index=self._current_index,
                 current_stage=self._current_stage,
-                queue_depth=0,
+                queue_depth=self._pending_publication_count,
                 consumer_watermark=self._consumer_watermark,
                 first_published_at=self._first_published_at,
                 started_at=self._started_at,
@@ -6655,7 +6773,7 @@ class CostProducer:
         """Cancel production while retaining already durable rows."""
 
         # Publish cancellation before touching the publication gate.  A
-        # manifest backend can block while committing one row; cancellation
+        # manifest backend can block while committing one batch; cancellation
         # must still become visible to readers immediately instead of waiting
         # behind that arbitrary I/O.  A publication that already acquired the
         # gate is allowed to finish; the worker observes this event before
@@ -7061,12 +7179,12 @@ class CostProducer:
         if scope is None:
             self._fail_terminal(RuntimeError("producer scope was lost"))
             return
+        pending: list[tuple[int, str, int]] = []
         try:
-            while self._position < len(scope):
+            while self._position + len(pending) < len(scope):
                 if self._cancel_event.is_set():
-                    self._set_cancelled()
-                    return
-                index = scope.indexes[self._position]
+                    raise CostProducerCancelled("cost producer cancelled")
+                index = scope.indexes[self._position + len(pending)]
                 with self._condition:
                     self._current_index = index
                     self._current_stage = "lookup"
@@ -7086,20 +7204,46 @@ class CostProducer:
                         )
                     self._scope_sample_id_set.add(sample_id)
                 result = self._produce_index(index, sample_id)
-                if result == "published":
-                    with self._condition:
+                if (
+                    result != "published"
+                    and result != "failed"
+                    and (isinstance(result, bool) or not isinstance(result, int))
+                ):
+                    raise RuntimeError(
+                        "cost producer index preparation returned an invalid result: "
+                        f"index={index}, result={result!r}."
+                    )
+                if pending and result in {"published", "failed"}:
+                    # Keep the unpublished batch as a contiguous suffix of the
+                    # durable cursor. This lets cancellation or publication
+                    # failure retain a valid resumable session frontier even
+                    # when later indexes were already cached or failed.
+                    self._publish_prepared_batch(pending)
+                    pending.clear()
+                with self._condition:
+                    if result == "published":
                         self._published_count += 1
                         if self._first_published_at is None:
                             self._first_published_at = time.monotonic()
-                elif result == "failed":
-                    with self._condition:
+                    elif result == "failed":
                         self._failed_count += 1
-                with self._condition:
-                    self._processed_count += 1
-                    self._position += 1
+                    elif isinstance(result, int) and not isinstance(result, bool):
+                        pending.append((index, sample_id, result))
+                        self._pending_publication_count = len(pending)
+                    else:
+                        raise AssertionError("validated cost preparation result lost")
+                    if result in {"published", "failed"}:
+                        self._processed_count += 1
+                        self._position += 1
                     self._current_index = None
                     self._current_stage = None
                     self._notify_change_locked()
+                if pending and (
+                    len(pending) >= self.publish_batch_size
+                    or self._position + len(pending) >= len(scope)
+                ):
+                    self._publish_prepared_batch(pending)
+                    pending.clear()
             self._validate_completion()
             with self._condition:
                 terminal_phase = (
@@ -7116,8 +7260,12 @@ class CostProducer:
             # failure.  Keep the explicit phase so readers can distinguish a
             # requested stop from an unexpected structural error, and wake
             # every reader waiting on the producer condition.
+            with self._condition:
+                self._pending_publication_count = 0
             self._set_cancelled()
         except BaseException as error:
+            with self._condition:
+                self._pending_publication_count = 0
             self._fail_terminal(error)
 
     def _validate_completion(self) -> None:
@@ -7176,8 +7324,8 @@ class CostProducer:
                 f"scope_digest={scope.digest}."
             )
 
-    def _produce_index(self, index: int, sample_id: str) -> str:
-        """Compute one cursor entry on the producer-owned rank-local lane."""
+    def _produce_index(self, index: int, sample_id: str) -> str | int:
+        """Resolve one cursor entry or return a cost for batched publication."""
 
         cached = self._run_manifest_stage(
             "lookup",
@@ -7255,35 +7403,66 @@ class CostProducer:
                 return "published"
             self._remember_error(index, failure)
             return "failed"
+        return cost
+
+    def _publish_prepared_batch(
+        self,
+        pending: Sequence[tuple[int, str, int]],
+    ) -> None:
+        """Durably publish computed costs without recomputing on contention."""
+
+        if not pending:
+            return
+        indexes = tuple(index for index, _sample_id, _cost in pending)
+        costs = tuple((sample_id, cost) for _index, sample_id, cost in pending)
+        with self._condition:
+            self._current_index = indexes[0]
+            self._pending_publication_count = len(pending)
+            self._notify_change_locked()
         try:
-            self._run_manifest_stage(
+            published = self._run_manifest_stage(
                 "publish",
-                lambda: self._publish_with_cancellation_boundary(
-                    sample_id,
-                    cost,
-                ),
+                lambda: self._publish_batch_with_cancellation_boundary(costs),
             )
         except CostProducerCancelled:
             raise
         except BaseException as error:
-            # Publication is the only durable success boundary.  Keep the
-            # already-computed cost across retries, then fail the producer
-            # explicitly rather than recomputing or silently degrading.
+            # Publication is the durable success boundary. Keep the complete
+            # computed batch across retries and fail explicitly if its deadline
+            # expires rather than recomputing or silently degrading.
             raise CostProducerError(
-                f"manifest publication failed for index={index}: {error}"
+                f"manifest batch publication failed for indexes={indexes!r}: {error}"
             ) from error
-        return "published"
+        missing = tuple(
+            sample_id for sample_id, _cost in costs if sample_id not in published
+        )
+        if missing:
+            raise CostProducerError(
+                "manifest batch publication returned incomplete results for "
+                f"sample_ids={missing!r}."
+            )
+        with self._condition:
+            self._published_count += len(pending)
+            self._processed_count += len(pending)
+            self._position += len(pending)
+            self._pending_publication_count = 0
+            self._current_index = None
+            if self._first_published_at is None:
+                self._first_published_at = time.monotonic()
+            self._notify_change_locked()
 
-    def _publish_with_cancellation_boundary(self, sample_id: str, cost: int) -> Any:
-        """Run one durable publication after a linearized cancel check."""
+    def _publish_batch_with_cancellation_boundary(
+        self,
+        costs: Sequence[tuple[str, int]],
+    ) -> dict[str, int]:
+        """Run one durable batch publication after a linearized cancel check."""
 
         with self._publication_gate:
             if self._cancel_event.is_set():
                 raise CostProducerCancelled("cost producer cancelled")
             return _call_manifest_method(
-                self.manifest._publish_local,
-                sample_id,
-                cost,
+                self.manifest._publish_local_many,
+                costs,
                 # Publication is the durable success boundary. It must
                 # reconcile any JSONL suffix left by a prior failed SQLite
                 # commit before trying the append again.
@@ -7514,6 +7693,7 @@ class CostProducer:
                 "published_count": status.published_count,
                 "failed_count": status.failed_count,
                 "total_count": status.total_count,
+                "publish_batch_size": self.publish_batch_size,
                 "scope_digest": status.scope_digest,
                 "elapsed_seconds": (
                     None
@@ -7710,7 +7890,8 @@ class CostProducer:
                 "producer_rate_rows_per_second": published_rate,
                 "published_rate_rows_per_second": published_rate,
                 "consumer_rate_rows_per_second": consumer_rate,
-                "queue_depth": 0,
+                "queue_depth": self._pending_publication_count,
+                "publish_batch_size": self.publish_batch_size,
                 "stage_metrics": stage_metrics,
                 "last_error": (
                     None

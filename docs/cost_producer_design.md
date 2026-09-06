@@ -110,11 +110,13 @@ contract.
 rank r
   rank process: CostProducer + background thread
     canonical local-shard cursor
-      -> cost_row -> cost_fn -> publish
-             |                    |
-             |          rank-r CostManifest shard
-             |                    |
-             +----------> CostReader (read-only)
+      -> cost_row -> cost_fn -> bounded publication buffer
+                                  |
+                         batched JSONL + SQLite commit
+                                  |
+                         rank-r CostManifest shard
+                                  |
+                         CostReader (read-only)
                                   |
                 epoch order + bounded pool waits
                                   |
@@ -143,10 +145,12 @@ queue is empty and exits only after all indexes are durably published or
 durably marked failed. Production has no lookahead quota, priority lane,
 non-sequential jump, or read-triggered computation.
 
-The producer may use an internal bounded work queue to cap memory and payload
-decoding concurrency. This is an implementation backpressure limit, not a
-semantic limit on how far production may advance. Queue saturation is
-observable and must never drop an index.
+The producer keeps a bounded publication buffer to amortize JSONL and SQLite
+durability overhead. `publish_batch_size` defaults to 256 and may be reduced
+when lower visibility latency matters more than write throughput. The buffer
+does not add payload-decoding concurrency and is not a semantic limit on how
+far production may advance. Its current depth is observable and no index is
+dropped on saturation.
 
 Already published rows and durable failures are skipped after identity
 verification. A restart traverses the declared scope again and advances past
@@ -399,7 +403,7 @@ work, and `index` for per-index failures. The implemented runtime records:
   monotonic watermark is valid;
 - reader wait count, cumulative wait time, timeout diagnostics, and bucket-pool
   wait time;
-- optional watermark-derived coverage lag, in-flight queue depth, and producer
+- optional watermark-derived coverage lag, pending publication depth, and producer
   coverage; watermark fields are unset or advisory when no coordinator report
   is available;
 - failed-index and failed-pool coverage.
@@ -415,10 +419,11 @@ belongs to the orchestrator over these rank-tagged events. These warnings are
 diagnostic only; they do not enable a fallback, skip rows, or alter shuffle
 semantics. Terminal timeouts remain errors.
 
-The first-batch target is overlap, not zero latency: producer startup and first
-window computation run concurrently with planner/DataLoader setup, and the
-irreducible cost-function latency is measured separately from IPC, manifest,
-bucket, and worker startup time.
+The first-batch target is overlap, not zero latency: producer startup and its
+first publication batch run concurrently with planner/DataLoader setup. A
+reader may wait until the batch containing its index commits. The irreducible
+cost-function latency is measured separately from IPC, batched manifest
+publication, bucket, and worker startup time.
 
 ## Cross-Process Session Handshake
 
@@ -449,9 +454,7 @@ acquire exclusive rank lease
 
 The marker is not updated for every row. Startup and terminal writes are
 bounded, atomic snapshots, so the hot path remains cost-row calculation plus
-the per-row durable publication used by the explicit producer. (The manifest's
-batched publication helper is retained for claim-based/legacy writers and is
-not implicitly applied here.) The terminal marker is published while the
+one durable publication per bounded cost batch. The terminal marker is published while the
 producer lease is still held. A crash can therefore leave only an old
 `STARTING`/`RUNNING` marker; once the process dies, the OS releases the lease
 and a detached reader can distinguish that stale owner from a healthy, slow
@@ -495,9 +498,10 @@ hidden DataLoader behavior:
    bounded waits.
 3. **Completed:** continuous traversal of the declared whole local shard,
    restart by rescanning the scope and skipping durable coverage, cancellation,
-   retries, and stage-specific diagnostics. The explicit producer does not use
-   per-row claims. The shipped producer is thread-backed; a process-per-rank
-   launcher remains the orchestrator's responsibility.
+   retries, batched rank-local publication, and stage-specific diagnostics. The
+   explicit producer does not use per-row claims. The shipped producer is
+   thread-backed; a process-per-rank launcher remains the orchestrator's
+   responsibility.
 4. **Completed:** length bucketing reuses the reader and waits
    once per pool before its independent join/sort work. Bucket output remains
    separate from the cost manifest and execution remains in the bounded

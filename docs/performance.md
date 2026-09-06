@@ -132,9 +132,8 @@
   `CostProducer` 的进度。显式 rank-local producer 连续计算整个 local-shard，
   `CostManifest` 持久化 per-index 结果并可跨 epoch/运行复用；planner 只随机读取已发布
   cost，miss 时执行有界等待，不在 foreground 重复运行 `cost_fn`。当前显式 producer
-  按行执行 durable publish（每行一次 JSONL flush/SQLite 提交）；manifest 的批量 publish
-  原语仍供 claim-based/legacy 路径使用，尚未用于显式 producer，因此不能据此假设批量
-  提交吞吐。等待耗时、stage attribution 和慢 rank
+  按 `publish_batch_size` 聚合已计算 cost（默认 256），每批只执行一次 JSONL flush 和
+  SQLite transaction；末尾不足一批仍会提交。等待耗时、stage attribution 和慢 rank
   告警进入独立的持久运行日志。manifest 不完整时保持用户请求的 shuffle/order 语义，
   只等待或显式失败，不自动切换到 ordered warmup。
   batch budget 默认按 cost 求和，
@@ -232,8 +231,8 @@ cost producer 使用同一套结构化事件，把瓶颈归因到 `cost_row`、`
 last，并通过 cursor/reader 等待状态识别 schedule lag；同时记录当前
 cursor/frontier、producer rate 和 reader wait。外部 coordinator 显式提供有效单调
 watermark 时，状态还会包含 advisory consumer rate/frontier；默认 planner 不上报。显式 FIFO
-producer 没有 request queue，按单行事务发布，因此 queue depth 为 0、publish batch size 为
-1。bucket 派生阶段另外记录 pool-join wait 和 sort time；失败事件带适用的 `rank_id`、
+producer 没有 request queue；`queue_depth` 表示等待下一次 durable commit 的已计算 cost 数，
+并受 `publish_batch_size` 限制。bucket 派生阶段另外记录 pool-join wait 和 sort time；失败事件带适用的 `rank_id`、
 `pool_id` 与 sample index。超时事件带 producer state、published frontier、最后进展阶段
 和最后错误，等待到期后显式失败，不改变 shuffle/order、不丢样本，也不在 reader 线程
 重算 cost。
