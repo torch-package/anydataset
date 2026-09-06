@@ -30,8 +30,8 @@ sidecar) must be recorded before extrapolating throughput numbers.
 | Evidence class | Status | What it proves |
 | --- | --- | --- |
 | Rank-local semantics and strict completion | Established | Exact local scopes, no overlap/gap, durable `COMPLETED`, zero failures, and post-completion random reads on 4,096 and 100,032-row prefixes. |
-| First-pass concurrent loader | Measured, not accepted for zero-wait performance | The first cost-aware full loader starts from sample 0 while the producer runs. The 4,096-row run exposed startup waits and stage attribution. |
-| Warm shuffle throughput and producer lookup A/B | Open performance gate | The old warm numbers are sequencing-sensitive diagnostics. A revised 100,032-row first-pass run and an on/off lookup A/B are still required for a stable throughput claim. |
+| First-pass concurrent loader | Measured, not accepted for zero-wait performance | The first cost-aware full loader starts from sample 0 while the producer runs. Both 4,096 and 100,032-row runs exposed bounded post-startup waits and stage attribution. |
+| Warm shuffle throughput and producer lookup A/B | Open performance gate | The revised 100,032-row first-pass run is measured but still shows steady-state waits. The old warm numbers are sequencing-sensitive diagnostics; an on/off lookup A/B and repeated reverse-phase trials are still required for a stable throughput claim. |
 
 ## First-pass cost-aware run (current benchmark)
 
@@ -41,31 +41,49 @@ exclusive with the plain cold epoch and plan-only phases. Request telemetry is
 collected at reader call time; the post-completion random probe is reported
 separately as a correctness check.
 
-Run: `unist-4096-first-pass-308b668` (commit `308b668`), two-rank Gloo,
+Run: `unist-4096-first-pass-ed55087` (commit `ed55087`), two-rank Gloo,
 prefix 4,096, batch size 16, planning window 256, distributed planning window
 32, publish batch 256, no artificial producer or consumer delay.
 
 | Rank | First-pass samples | First yield (s) | Elapsed (s) | Requests | Immediate hits | Waited misses | Hit ratio | Wait time (s) | Producer rows/s | Dominant stage | Completion |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
-| 0 | 2,048 | 2.893 | 7.042 | 2,048 | 2,043 | 5 | 0.9976 | 1.501 | 310.2 | `cost_row` | `COMPLETED`, 2,048/2,048 |
-| 1 | 2,048 | 2.868 | 7.042 | 2,048 | 2,043 | 5 | 0.9976 | 1.277 | 428.4 | `cost_row` | `COMPLETED`, 2,048/2,048 |
+| 0 | 2,048 | 2.806 | 5.918 | 2,048 | 2,045 | 3 | 0.9985 | 1.684 | 392.1 | `cost_row` | `COMPLETED`, 2,048/2,048 |
+| 1 | 2,048 | 2.806 | 5.918 | 2,048 | 2,042 | 6 | 0.9971 | 1.481 | 403.7 | `cost_row` | `COMPLETED`, 2,048/2,048 |
 
 Both ranks matched their exact contiguous local scope (`matches_scope=true`),
-had `failed=0` and `degraded=false`, and reached strict `COMPLETED`. The run's
-acceptance flag was false only because its telemetry gate counted four of the
-five waits as steady-state after subtracting just one first wait. The report
-records `first_wait_request=1`, but this pre-metric-revision artifact does not
-record the first immediate-hit request, so it cannot prove that all five waits
-were confined to startup. The new telemetry records that boundary explicitly;
-the run must be repeated before treating the startup-ramp interpretation as a
-measured result. First-step latency is allowed, but a wait after the startup
-prefix remains a performance warning.
+had `failed=0` and `degraded=false`, and reached strict `COMPLETED`. The new
+telemetry reports `first_wait_request=1` and
+`first_immediate_hit_request=2` on both ranks: one wait is startup ramp-up, but
+the remaining 2/5 waits are steady-state. Average producer rates are above the
+consumer rate, yet publication bursts still let the reader catch up briefly.
+First-step latency is allowed; later waits remain a performance warning and
+keep the zero-wait performance gate false.
 
 The producer stage totals identify `cost_row` as the dominant stage in this
 first-pass run, not `cost_fn` or publication. The result therefore exposes a
 real producer-side row-loading/lookup ceiling rather than demonstrating that
 the producer stays ahead for every workload. The acceptance gate for strict
 coverage is independent of the zero-wait performance gate.
+
+### Cross-shard first pass
+
+Run: `unist-100032-first-pass-ed55087`, the same two-rank Gloo setup with
+prefix 100,032 and publish batch 2,048. The bounded offline adapter used a
+temporary uint32 index containing the first 100,032 source positions; those
+rows were checked for the required non-empty UniST fields. This is a real
+cached-UniST cross-shard read, but it is not a substitute for publishing the
+full selection index artifact.
+
+| Rank | Local samples | First yield (s) | Elapsed (s) | Requests | Immediate hits | Waited misses | Startup / steady waits | Hit ratio | Wait time (s) | Producer rows/s | Dominant stage | Completion |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
+| 0 | 50,016 | 3.563 | 130.578 | 50,016 | 49,995 | 21 | 1 / 20 | 0.9996 | 2.874 | 414.1 | `cost_row` | `COMPLETED` |
+| 1 | 50,016 | 3.591 | 130.578 | 50,016 | 50,005 | 11 | 1 / 10 | 0.9998 | 2.912 | 564.1 | `cost_row` | `COMPLETED` |
+
+The rank-local ordered stream crossed the first 100,000-row shard boundary,
+matched the exact local scopes, and later random probes hit all 50,016 rows per
+rank. The producer was faster on average than the 383.0 samples/s consumer,
+but it did not maintain enough publication headroom to avoid all steady-state
+waits. This is a bounded-wait warning, not a coverage miss or silent fallback.
 
 ## Post-completion correctness evidence
 
@@ -95,8 +113,8 @@ such as `0.843`-`1.053`. Those numbers were collected after the cold path and
 are phase-order/cache-sensitive single trials. They are retained only as
 diagnostics and are not an acceptance claim. A stable `>=0.95` warm claim
 requires reverse-phase ordered/shuffled trials (at least three repetitions),
-the same storage topology as production, and a revised 100,032-row first-pass
-run.
+the same storage topology as production, and the producer-faster first-pass gate
+to be evaluated on the same run family.
 
 ## Negative controls and batching status
 
@@ -128,9 +146,9 @@ rate-gap warnings, and stage attribution; there is no silent coverage
 downgrade.
 
 The asynchronous performance contract is not yet accepted. The revised
-4,096-row first-pass run is the first valid concurrent measurement and shows
-bounded initial waiting with `cost_row` dominant; the old artifact does not
-yet locate every wait relative to the first immediate hit. The
-producer-faster assumption, warm shuffled/ordered ratio, and producer lookup
-batching benefit remain open until the revised 100,032-row cross-shard A/B and
-reverse-phase repeated trials are run under a declared sidecar topology.
+4,096-row and 100,032-row first-pass runs show bounded initial waiting with
+`cost_row` dominant, plus additional steady-state waits even though the
+producer is faster on average. The producer-faster headroom, warm
+shuffled/ordered ratio, and producer lookup batching benefit remain open until
+an on/off lookup A/B and reverse-phase repeated trials are run under a declared
+sidecar topology.
