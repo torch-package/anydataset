@@ -12,6 +12,7 @@ import json
 import logging
 import operator
 import random
+import sys
 import time
 import warnings
 from bisect import bisect_left
@@ -134,6 +135,29 @@ def _safe_audit_flush(*, sink: AuditSink | None = None) -> None:
         audit_flush(sink=sink)
     except BaseException as error:
         _best_effort_audit_log("flush", "audit_flush", error)
+
+
+def _close_planner_iterator(iterator: Iterator[object] | None) -> Exception | None:
+    """Close an owned planner iterator and return an ordinary close failure.
+
+    The synchronized planner may own nested generators (for example the
+    length-bucket executor and a reader wait).  Relying on frame destruction
+    to close those generators leaves cancellation timing implementation
+    dependent and can keep a worker blocked after the DataLoader consumer has
+    stopped.  Closing is local cleanup only; DDP ranks must still coordinate
+    iterator lifetime at the orchestrator level.
+    """
+
+    if iterator is None:
+        return None
+    close = getattr(iterator, "close", None)
+    if callable(close):
+        try:
+            close()
+        except Exception as error:
+            _best_effort_audit_log("close", "planner_iterator_closed", error)
+            return error
+    return None
 
 
 @runtime_checkable
@@ -1455,6 +1479,7 @@ class _BatchSampler(Sampler[list[int]]):
         # available without a process group.
         plan_count_box: list[int] = []
         synchronized: Iterator[_Plan] | None = None
+        plans: Iterator[_Plan] | None = None
         try:
             while True:
                 operation_id = f"{planner_operation_id}:batch:{plan_sequence}"
@@ -1642,12 +1667,6 @@ class _BatchSampler(Sampler[list[int]]):
                                 blocks_train_loop=True,
                                 **common,
                             )
-                            close = getattr(synchronized, "close", None)
-                            if callable(close):
-                                try:
-                                    close()
-                                except BaseException:
-                                    pass
                             raise shortfall
                         _safe_audit_event(
                             "planner_batch_done",
@@ -1751,6 +1770,25 @@ class _BatchSampler(Sampler[list[int]]):
             )
             _safe_audit_flush(sink=self.audit_sink)
             raise
+        finally:
+            primary_error = sys.exception()
+            close_errors = tuple(
+                error
+                for error in (
+                    _close_planner_iterator(synchronized),
+                    _close_planner_iterator(plans),
+                )
+                if error is not None
+            )
+            # ``synchronized_plans`` owns synchronization, while this sampler
+            # owns the source generator. Close both explicitly: the windowed
+            # synchronizer can be suspended while yielding a balanced prefix,
+            # before it asks the source for the next window.
+            # When iteration otherwise ended normally, cleanup failure is the
+            # real outcome and must remain visible. While a planning/consumer
+            # exception is already unwinding, preserve that primary failure.
+            if primary_error is None and close_errors:
+                raise close_errors[0]
 
     def _advance_costs(self, sample_count: int) -> None:
         if isinstance(self.costs, _CallableCosts):

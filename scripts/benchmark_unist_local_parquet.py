@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
-"""Run the cost benchmark against a cached UniST Parquet snapshot.
+"""Run the cost benchmark against a cached UniST snapshot.
 
 This adapter is for disconnected benchmark hosts whose Hugging Face cache has
-the Parquet shards but not the dataset-builder source file. It preserves the
-published all-fields-nonempty selection and delegates every measurement to
-``benchmark_cost_producer_ddp``.
+Parquet or Arrow IPC stream shards but not the dataset-builder source file. It
+preserves the published all-fields-nonempty selection and delegates every
+measurement to ``benchmark_cost_producer_ddp``.
 """
 
 from __future__ import annotations
 
+import json
 import mmap
 import os
 import re
@@ -19,6 +20,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import pyarrow as pa
+import pyarrow.ipc as ipc
 import pyarrow.parquet as parquet
 from torch.utils.data import Dataset
 
@@ -51,33 +54,54 @@ _COLUMN_NAMES = (
 _SOURCE_SPEC_ID = "6c49530917473632"
 _UNIVERSE_ID = "unist-selection:6c49530917473632:all-fields-nonempty-v2"
 _TABLE_CACHE_SIZE = 2
-_TRAIN_SHARD_RE = re.compile(r"^train-(\d+)(?:-of-(\d+))?\.parquet$")
+_TRAIN_SHARD_RE = re.compile(
+    r"^(?P<prefix>.*)train-(?P<index>\d+)"
+    r"(?:-of-(?P<total>\d+))?\.(?P<format>parquet|arrow)$"
+)
 
 
 def _discover_train_shards(snapshot: Path) -> tuple[Path, ...]:
     """Return a complete, canonically numbered train shard sequence."""
 
-    paths = sorted(snapshot.glob("train-*.parquet"))
+    paths = sorted(
+        path
+        for path in snapshot.iterdir()
+        if path.is_file()
+        and path.suffix in {".arrow", ".parquet"}
+        and "train-" in path.name
+    )
     if not paths:
-        raise FileNotFoundError(f"no UniST Parquet shards under {snapshot}")
+        raise FileNotFoundError(f"no UniST Parquet or Arrow shards under {snapshot}")
 
-    entries: list[tuple[int, int | None, Path]] = []
+    entries: list[tuple[int, int | None, str, str, Path]] = []
     for path in paths:
         match = _TRAIN_SHARD_RE.fullmatch(path.name)
         if match is None:
             raise ValueError(
                 "UniST train shard has an invalid filename; expected "
-                f"train-<index>[-of-<total>].parquet: {path.name!r}"
+                f"[<prefix>-]train-<index>[-of-<total>].(parquet|arrow): "
+                f"{path.name!r}"
             )
-        index = int(match.group(1))
-        total = None if match.group(2) is None else int(match.group(2))
-        entries.append((index, total, path))
+        index = int(match.group("index"))
+        total_text = match.group("total")
+        total = None if total_text is None else int(total_text)
+        entries.append(
+            (
+                index,
+                total,
+                match.group("prefix"),
+                match.group("format"),
+                path,
+            )
+        )
 
-    has_totals = {total is not None for _index, total, _path in entries}
+    has_totals = {
+        total is not None for _index, total, _prefix, _format, _path in entries
+    }
     if len(has_totals) != 1:
         raise ValueError("UniST train shards must use one filename convention")
     entries.sort(key=lambda item: item[0])
-    indexes = tuple(index for index, _total, _path in entries)
+    indexes = tuple(index for index, _total, _prefix, _format, _path in entries)
     expected = tuple(range(len(entries)))
     if indexes != expected:
         raise ValueError(
@@ -86,7 +110,7 @@ def _discover_train_shards(snapshot: Path) -> tuple[Path, ...]:
         )
 
     if has_totals == {True}:
-        totals = {total for _index, total, _path in entries}
+        totals = {total for _index, total, _prefix, _format, _path in entries}
         if len(totals) != 1:
             raise ValueError("UniST train shard totals must agree")
         declared_total = next(iter(totals))
@@ -95,16 +119,64 @@ def _discover_train_shards(snapshot: Path) -> tuple[Path, ...]:
                 "UniST train shard count does not match filename totals: "
                 f"declared={declared_total!r}, actual={len(entries)}"
             )
-    return tuple(path for _index, _total, path in entries)
+    prefixes = {prefix for _index, _total, prefix, _format, _path in entries}
+    formats = {file_format for _index, _total, _prefix, file_format, _path in entries}
+    if len(prefixes) != 1 or len(formats) != 1:
+        raise ValueError("UniST train shards must use one filename convention")
+    return tuple(path for _index, _total, _prefix, _format, path in entries)
+
+
+def _arrow_shard_lengths(snapshot: Path, shards: tuple[Path, ...]) -> tuple[int, ...]:
+    """Read Arrow shard lengths from HF metadata, or count stream batches."""
+
+    metadata_path = snapshot / "dataset_info.json"
+    if metadata_path.exists():
+        try:
+            metadata = json.loads(metadata_path.read_text())
+            lengths = metadata["splits"]["train"]["shard_lengths"]
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise ValueError(
+                "UniST Arrow snapshot has invalid train shard metadata: "
+                f"{metadata_path}"
+            ) from exc
+        if not isinstance(lengths, list) or any(
+            isinstance(length, bool) or not isinstance(length, int) or length <= 0
+            for length in lengths
+        ):
+            raise ValueError(
+                "UniST Arrow train shard metadata must contain positive integer "
+                "shard_lengths"
+            )
+        if len(lengths) != len(shards):
+            raise ValueError(
+                "UniST Arrow shard metadata count does not match files: "
+                f"metadata={len(lengths)}, files={len(shards)}"
+            )
+        return tuple(lengths)
+
+    lengths: list[int] = []
+    for path in shards:
+        rows = 0
+        try:
+            with pa.memory_map(str(path), "r") as source:
+                with ipc.open_stream(source) as reader:
+                    for batch in reader:
+                        rows += batch.num_rows
+        except (OSError, pa.ArrowException) as exc:
+            raise ValueError(f"could not read UniST Arrow shard: {path}") from exc
+        if rows <= 0:
+            raise ValueError(f"UniST Arrow shard has no rows: {path}")
+        lengths.append(rows)
+    return tuple(lengths)
 
 
 class LocalUnistSelection(Dataset[Any]):
-    """Read accepted UniST rows from a local Parquet snapshot.
+    """Read accepted UniST rows from a local Parquet or Arrow snapshot.
 
     The published selection index stores global source positions. Parquet
-    shards are opened lazily and only a small number of decoded tables are
-    retained, so a bounded benchmark prefix may cross shard boundaries without
-    loading the full UniST snapshot into memory.
+    shards and Arrow IPC streams are opened lazily and only a small number of
+    decoded tables are retained, so a bounded benchmark prefix may cross shard
+    boundaries without loading the full UniST snapshot into memory.
     """
 
     def __init__(
@@ -129,12 +201,23 @@ class LocalUnistSelection(Dataset[Any]):
                 self._index_file.fileno(), 0, access=mmap.ACCESS_READ
             )
             self._shards = paths
+            formats = {path.suffix for path in self._shards}
+            if len(formats) != 1:
+                raise ValueError("UniST train shards must use one file format")
+            self._format = next(iter(formats))
+            if self._format == ".parquet":
+                lengths = []
+                for path in self._shards:
+                    with parquet.ParquetFile(path) as parquet_file:
+                        rows = parquet_file.metadata.num_rows
+                    if rows is None or rows <= 0:
+                        raise ValueError(f"UniST Parquet shard has no rows: {path}")
+                    lengths.append(rows)
+            else:
+                lengths = list(_arrow_shard_lengths(snapshot, self._shards))
+            self._shard_lengths = tuple(lengths)
             starts = [0]
-            for path in self._shards:
-                with parquet.ParquetFile(path) as parquet_file:
-                    rows = parquet_file.metadata.num_rows
-                if rows is None or rows <= 0:
-                    raise ValueError(f"UniST Parquet shard has no rows: {path}")
+            for rows in self._shard_lengths:
                 starts.append(starts[-1] + rows)
             self._shard_starts = tuple(starts)
             self._source_row_count = starts[-1]
@@ -163,7 +246,7 @@ class LocalUnistSelection(Dataset[Any]):
         source = struct.unpack_from("<I", self._indexes, position * 4)[0]
         if source >= self._source_row_count:
             raise IndexError(
-                "UniST selection index points beyond the cached Parquet shards: "
+                "UniST selection index points beyond the cached snapshot shards: "
                 f"source_index={source}, source_rows={self._source_row_count}"
             )
         return source
@@ -176,7 +259,7 @@ class LocalUnistSelection(Dataset[Any]):
             source = struct.unpack_from("<I", self._indexes, position * 4)[0]
             if source >= self._source_row_count:
                 raise ValueError(
-                    "UniST selection index points beyond the cached Parquet "
+                    "UniST selection index points beyond the cached snapshot "
                     f"shards: position={position}, source_index={source}, "
                     f"source_rows={self._source_row_count}"
                 )
@@ -194,8 +277,7 @@ class LocalUnistSelection(Dataset[Any]):
         shard = bisect_right(self._shard_starts, source) - 1
         table = self._tables.get(shard)
         if table is None:
-            with parquet.ParquetFile(self._shards[shard]) as parquet_file:
-                table = parquet_file.read(columns=list(_COLUMN_NAMES))
+            table = self._read_table(shard)
             self._tables[shard] = table
             self._tables.move_to_end(shard)
             while len(self._tables) > _TABLE_CACHE_SIZE:
@@ -203,6 +285,33 @@ class LocalUnistSelection(Dataset[Any]):
         else:
             self._tables.move_to_end(shard)
         return table, source - self._shard_starts[shard]
+
+    def _read_table(self, shard: int) -> Any:
+        path = self._shards[shard]
+        try:
+            if self._format == ".parquet":
+                with parquet.ParquetFile(path) as parquet_file:
+                    table = parquet_file.read(columns=list(_COLUMN_NAMES))
+            else:
+                with pa.memory_map(str(path), "r") as source:
+                    reader = ipc.open_stream(source)
+                    try:
+                        # HF Arrow stream shards contain multiple record
+                        # batches. ``read_all`` preserves all batch chunks.
+                        table = reader.read_all().select(list(_COLUMN_NAMES))
+                    finally:
+                        reader.close()
+        except (OSError, KeyError, pa.ArrowException) as exc:
+            raise ValueError(
+                f"could not read UniST {self._format} shard: {path}"
+            ) from exc
+        expected_rows = self._shard_lengths[shard]
+        if table.num_rows != expected_rows:
+            raise ValueError(
+                "UniST shard row count does not match its snapshot metadata: "
+                f"path={path}, expected={expected_rows}, actual={table.num_rows}"
+            )
+        return table
 
     def _raw(self, index: int) -> dict[str, Any]:
         source = self._source_index(index)
@@ -249,7 +358,10 @@ def _factory(*, snapshot: Path, selection_index: Path):
 
 
 def run() -> int:
-    snapshot = Path(os.environ["UNIST_PARQUET_SNAPSHOT"]).expanduser()
+    snapshot_value = os.environ.get("UNIST_SNAPSHOT")
+    if snapshot_value is None:
+        snapshot_value = os.environ["UNIST_PARQUET_SNAPSHOT"]
+    snapshot = Path(snapshot_value).expanduser()
     selection_index = Path(os.environ["UNIST_SELECTION_INDEX"]).expanduser()
     benchmark.factory_from_path = lambda _path: _factory(
         snapshot=snapshot,

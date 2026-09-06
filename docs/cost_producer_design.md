@@ -348,7 +348,20 @@ would be vulnerable to rank-dependent DataLoader entry order. If a multi-rank
 window plan has no explicit planner group, it fails before planning rather than
 silently scanning the whole local shard. Explicit `distributed_plan_sync="epoch"`
 is available as a conservative full-rank planning mode and is expected to have
-full-shard first-step latency.
+full-rank first-step latency.
+
+A separate planner group does not remove the backend's global ordering
+requirement across process groups. The orchestrator must invoke planner and
+model collectives in the same order on every rank, must not overlap collectives
+from different groups on independent threads, and must wait for asynchronous
+work before entering the other group. Multiple loaders must be started and
+consumed in the same rank-global order. Early termination is likewise an
+orchestrator-owned quiescent-boundary operation: closing one iterator releases
+its local nested planner and bucket resources, but cannot safely enter a
+rank-local cancellation collective or wake a peer that no longer reaches the
+same planner window. In multi-rank iteration, closing only one rank early is a
+protocol violation and may leave peers blocked at their next planner window;
+all ranks must stop at the same orchestrated quiescent boundary.
 
 The planner/coordinator sends cost progress and bucket pool requests from the
 main process. DataLoader worker lifecycle is independent of producer
@@ -368,6 +381,11 @@ work, and `index` for per-index failures. The implemented runtime records:
 - published and consumer rates for the current rank-local producer lifecycle;
 - reader wait count, cumulative wait time, timeout diagnostics, and bucket-pool
   wait time;
+- non-lossy request/hit/wait counters, split at the first yielded batch into
+  waits completed before and after that observable boundary; a bounded
+  256-event diagnostic ring additionally records the requested index and its
+  canonical local-shard position, producer cursor/publication state at miss
+  and resolution, publication-buffer depth, and the active producer stage;
 - optional exact-index coverage lag, pending publication depth, and producer
   coverage; consumption fields are unset or advisory when no coordinator report
   is available;
@@ -387,6 +405,15 @@ collective, so rank-median/outlier aggregation belongs to the orchestrator over
 these rank-tagged events. These warnings are diagnostic only; they do not enable
 a fallback, skip rows, or alter shuffle semantics. Terminal timeouts remain
 errors.
+
+The wait-event ring is diagnostic, not an acceptance counter: eviction is
+reported, and timeouts still fail the benchmark directly. A wait event's
+position gap is `scope_position + 1 - producer.next_position`; it does not use
+request count as a frontier, because request order changes under shuffle and
+pool prefetch. Positive values mean the canonical producer cursor had not yet
+covered the requested row. Non-positive values identify a publication or
+visibility delay after that cursor position. Producer and consumer average
+rates alone never prove that no individual request stalled.
 
 The first-batch target is overlap, not zero latency: producer startup and its
 first publication batch run concurrently with planner/DataLoader setup. A

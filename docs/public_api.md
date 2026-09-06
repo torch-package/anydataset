@@ -105,6 +105,9 @@ shard and its durable rows can be reused across epochs and runs when the cost
 identity is unchanged. The producer batches rank-local publication by default
 (`publish_batch_size=256`); lower values reduce first-result visibility latency
 at the cost of more JSONL flushes and SQLite transactions.
+`CostReaderStatus` exposes non-lossy wait counters plus a bounded tuple of
+`CostReaderWaitEvent` diagnostics; event eviction is counted separately, so
+the event tuple must not be used as the acceptance counter.
 
 An unresolved durable per-index failure makes the producer terminally
 `FAILED` by default; this prevents a successful marker from hiding missing

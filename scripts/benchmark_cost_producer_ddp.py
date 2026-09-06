@@ -76,6 +76,9 @@ class Measurement:
     samples_per_s: float
     wait_count_delta: int = 0
     wait_seconds_delta: float = 0.0
+    first_yield_request_count: int | None = None
+    first_yield_wait_count: int | None = None
+    first_yield_waited_miss_count: int | None = None
 
 
 def args_parser() -> argparse.ArgumentParser:
@@ -351,7 +354,7 @@ def reader_waits(reader: CostReader) -> tuple[int, float]:
     return status.wait_count, status.wait_total_seconds
 
 
-def reader_requests(reader: CostReader) -> dict[str, int | float | None]:
+def reader_requests(reader: CostReader) -> dict[str, Any]:
     """Return request-time cost hit counters, excluding later probes by delta."""
 
     status = reader.status()
@@ -362,13 +365,18 @@ def reader_requests(reader: CostReader) -> dict[str, int | float | None]:
         "max_wait_seconds": status.max_wait_seconds,
         "first_wait_request": status.first_wait_request,
         "first_immediate_hit_request": status.first_immediate_hit_request,
+        "wait_events": tuple(asdict(event) for event in status.wait_events),
+        "wait_events_dropped": status.wait_events_dropped,
     }
 
 
 def request_delta(
-    before: Mapping[str, int | float | None],
-    after: Mapping[str, int | float | None],
-) -> dict[str, int | float | None]:
+    before: Mapping[str, Any],
+    after: Mapping[str, Any],
+    *,
+    first_yield_request_count: int | None = None,
+    first_yield_waited_miss_count: int | None = None,
+) -> dict[str, Any]:
     """Compute request telemetry for the process's first cost-reading phase."""
 
     before_requests = cast(int, before["requests"])
@@ -384,17 +392,31 @@ def request_delta(
     first_immediate_hit_request = cast(
         int | None, after.get("first_immediate_hit_request")
     )
-    # The producer may need several contiguous requests to publish its first
-    # batch. All waits before the first immediate hit are startup ramp-up; a
-    # wait after that point proves the ordered consumer outran the producer.
-    startup_waited_misses = 0
-    if (
-        first_wait_request == 1
-        and isinstance(first_immediate_hit_request, int)
-        and first_immediate_hit_request > 1
-    ):
-        startup_waited_misses = first_immediate_hit_request - 1
-    startup_waited_misses = min(waited_misses, startup_waited_misses)
+    if first_yield_waited_miss_count is None:
+        # Keep the helper's historical standalone behavior for callers that
+        # do not measure a loader. The benchmark always supplies the explicit
+        # first-yield boundary below.
+        pre_first_yield_waited_misses = 0
+        if (
+            first_wait_request == 1
+            and isinstance(first_immediate_hit_request, int)
+            and first_immediate_hit_request > 1
+        ):
+            pre_first_yield_waited_misses = first_immediate_hit_request - 1
+    else:
+        pre_first_yield_waited_misses = (
+            first_yield_waited_miss_count - before_waited_misses
+        )
+    pre_first_yield_waited_misses = min(
+        waited_misses, max(0, pre_first_yield_waited_misses)
+    )
+    wait_events = [
+        dict(event)
+        for event in after.get("wait_events", ())
+        if before_requests
+        < int(event["request_number"])
+        <= cast(int, after["requests"])
+    ]
     return {
         "requests": requests,
         "immediate_hits": immediate_hits,
@@ -402,9 +424,17 @@ def request_delta(
         "max_wait_seconds": max_wait_seconds,
         "first_wait_request": first_wait_request,
         "first_immediate_hit_request": first_immediate_hit_request,
-        "startup_waited_misses": startup_waited_misses,
+        "first_yield_request_count": first_yield_request_count,
+        "first_yield_waited_miss_count": first_yield_waited_miss_count,
+        "pre_first_yield_waited_misses": pre_first_yield_waited_misses,
         "hit_ratio": 0.0 if requests == 0 else immediate_hits / requests,
-        "steady_state_waited_misses": waited_misses - startup_waited_misses,
+        "post_first_yield_waited_misses": (
+            waited_misses - pre_first_yield_waited_misses
+        ),
+        "wait_events": wait_events,
+        "wait_events_dropped": (
+            max(0, waited_misses - len(wait_events)) if "wait_events" in after else 0
+        ),
     }
 
 
@@ -452,10 +482,19 @@ def measure_loader(
     barrier()
     started = time.perf_counter()
     first: float | None = None
+    first_yield_request_count: int | None = None
+    first_yield_wait_count: int | None = None
+    first_yield_waited_miss_count: int | None = None
     samples = batches = 0
     for value in loader.batch_sampler if plan_only else loader:
         now = time.perf_counter()
-        first = now - started if first is None else first
+        if first is None:
+            first = now - started
+            if reader is not None:
+                first_status = reader.status()
+                first_yield_request_count = first_status.request_count
+                first_yield_wait_count = first_status.wait_count
+                first_yield_waited_miss_count = first_status.waited_miss_count
         samples += len(value) if plan_only else int(value)
         batches += 1
         if consumer_delay:
@@ -463,13 +502,16 @@ def measure_loader(
     elapsed = time.perf_counter() - started
     after = reader_waits(reader) if reader is not None else (0, 0.0)
     return Measurement(
-        elapsed,
-        first,
-        samples,
-        batches,
-        0.0 if elapsed <= 0 else samples / elapsed,
-        after[0] - before[0],
-        after[1] - before[1],
+        elapsed_s=elapsed,
+        first_yield_s=first,
+        samples=samples,
+        batches=batches,
+        samples_per_s=0.0 if elapsed <= 0 else samples / elapsed,
+        wait_count_delta=after[0] - before[0],
+        wait_seconds_delta=after[1] - before[1],
+        first_yield_request_count=first_yield_request_count,
+        first_yield_wait_count=first_yield_wait_count,
+        first_yield_waited_miss_count=first_yield_waited_miss_count,
     )
 
 
@@ -731,7 +773,7 @@ def main() -> int:
 
         first_pass: Measurement | None = None
         first_pass_status: Any = None
-        first_pass_requests: dict[str, int | float | None] | None = None
+        first_pass_requests: dict[str, Any] | None = None
         if args.cold_cost_aware or args.cold_bucket:
             first_pass_samples = 0
             first_pass_batches = 0
@@ -807,7 +849,14 @@ def main() -> int:
                 ),
                 "ordering": "length_bucket" if args.cold_bucket else "canonical",
             }
-            first_pass_requests = request_delta(requests_before, requests_after)
+            first_pass_requests = request_delta(
+                requests_before,
+                requests_after,
+                first_yield_request_count=first_pass.first_yield_request_count,
+                first_yield_waited_miss_count=(
+                    first_pass.first_yield_waited_miss_count
+                ),
+            )
             report["phases"][
                 "first_pass_bucket" if args.cold_bucket else "first_pass_cost_aware"
             ] = {
@@ -832,7 +881,7 @@ def main() -> int:
                 report["acceptance"]["reasons"].append(
                     "first-pass request telemetry does not cover the rank-local scope"
                 )
-            if int(first_pass_requests["steady_state_waited_misses"]) > 0:
+            if int(first_pass_requests["post_first_yield_waited_misses"]) > 0:
                 warning = (
                     "producer did not remain ahead after the allowed initial "
                     "publication wait"
@@ -959,7 +1008,7 @@ def main() -> int:
             report["acceptance"]["warnings"].append(speed_warning)
         if (
             first_pass_requests is not None
-            and int(first_pass_requests["steady_state_waited_misses"]) > 0
+            and int(first_pass_requests["post_first_yield_waited_misses"]) > 0
         ):
             dominant = report["phases"]["producer_rates"]["dominant_stage"]
             lag_warning = (

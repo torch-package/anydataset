@@ -1912,6 +1912,120 @@ def test_cost_planning_is_lazy() -> None:
     assert measured == [0]
 
 
+def test_batch_sampler_close_closes_owned_synchronized_planner(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    closed = False
+    sampler = batching_module._BatchSampler(
+        _dataset([0, 1]),
+        costs=None,
+        max_batch_memory=1,
+        sampler=None,
+        shuffle=False,
+        seed=0,
+        epoch=0,
+    )
+
+    def plans():
+        nonlocal closed
+        try:
+            yield _Plan(records=(_Record(index=0, cost=1),), cost=1)
+            yield _Plan(records=(_Record(index=1, cost=1),), cost=1)
+        finally:
+            closed = True
+
+    monkeypatch.setattr(sampler, "_iter_plans", plans)
+    iterator = iter(sampler)
+
+    assert next(iterator) == [0]
+    assert closed is False
+
+    iterator.close()
+
+    assert closed is True
+
+
+def test_close_planner_iterator_returns_cleanup_failure() -> None:
+    class FailingIterator:
+        def close(self) -> None:
+            raise RuntimeError("close failed")
+
+    error = batching_module._close_planner_iterator(FailingIterator())  # type: ignore[arg-type]
+
+    assert isinstance(error, RuntimeError)
+    assert str(error) == "close failed"
+
+
+def test_batch_sampler_close_cancels_nested_bucket_wait(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
+    callback_started = threading.Event()
+    release = threading.Event()
+
+    def cost_row(index: int) -> int:
+        if index == 2:
+            callback_started.set()
+            assert release.wait(timeout=2.0)
+        return index + 1
+
+    producer = CostProducer(
+        manifest,
+        lambda row: row,
+        lambda index: f"sample-{index}",
+        cost_row,
+        scope=LocalShardScope((0, 1, 2, 3), rank_id=0, world_size=1),
+        publish_batch_size=2,
+        wait_timeout=5.0,
+        poll_interval=5.0,
+    ).start()
+    reader = producer.reader()
+    bucket_wait_entered = threading.Event()
+    original_wait_once = reader._wait_once
+
+    def observe_wait(*args: object, **kwargs: object) -> None:
+        if kwargs.get("cancel_event") is not None:
+            bucket_wait_entered.set()
+        original_wait_once(*args, **kwargs)
+
+    monkeypatch.setattr(reader, "_wait_once", observe_wait)
+    sampler = batching_module._BatchSampler(
+        _CostRowDataset([0, 1, 2, 3]),
+        costs=reader,
+        max_batch_memory=10,
+        sampler=None,
+        shuffle=False,
+        seed=7,
+        epoch=3,
+        planning_window=1,
+        max_batch_samples=1,
+        length_bucket=LengthBucketOrder(pool_size=2, prefetch_pools=1),
+    )
+    iterator = iter(sampler)
+    try:
+        assert next(iterator) in ([0], [1])
+        assert callback_started.wait(timeout=1.0)
+        assert bucket_wait_entered.wait(timeout=1.0)
+
+        started = time.monotonic()
+        iterator.close()
+
+        assert time.monotonic() - started < 0.5
+        assert not any(
+            thread.name.startswith("anydataset-length-bucket")
+            for thread in threading.enumerate()
+        )
+        assert reader.get(0, timeout=0.5) == 1
+        assert producer.status().phase is CostProducerPhase.RUNNING
+    finally:
+        release.set()
+        iterator.close()
+        assert producer.wait(timeout=2.0).phase is CostProducerPhase.COMPLETED
+        producer.close(drain=False)
+        manifest.close()
+
+
 def test_bucket_planner_selects_sorted_length_window() -> None:
     loader = (
         _dataset([100, 1, 100, 1, 100, 1])
@@ -3706,6 +3820,10 @@ def test_batch_sampler_synchronizes_setup_failure_before_planning(
         mock.patch("anydataset.dataset._ddp.dist.is_available", return_value=True),
         mock.patch("anydataset.dataset._ddp.dist.is_initialized", return_value=True),
         mock.patch("anydataset.dataset._ddp.dist.get_world_size", return_value=2),
+        mock.patch(
+            "anydataset.dataset._ddp.dist.get_process_group_ranks",
+            return_value=[0, 1],
+        ),
         mock.patch("anydataset.dataset._ddp.plan_counts", side_effect=rendezvous),
         mock.patch("anydataset.dataset.batching.rank", return_value=(2, 0)),
         ThreadPoolExecutor(max_workers=2) as executor,

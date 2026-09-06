@@ -30,8 +30,9 @@ sidecar) must be recorded before extrapolating throughput numbers.
 | Evidence class | Status | What it proves |
 | --- | --- | --- |
 | Rank-local semantics and strict completion | Established | Exact local scopes, no overlap/gap, durable `COMPLETED`, zero failures, and post-completion random reads on 4,096 and 100,032-row prefixes. |
-| First-pass concurrent loader | Measured, not accepted for zero-wait performance | The first cost-aware full loader starts from sample 0 while the producer runs. Both 4,096 and 100,032-row runs exposed bounded post-startup waits and stage attribution. |
-| Warm shuffle throughput and producer lookup A/B | Partially measured; warm gate open | The revised first-pass runs and lookup A/B are measured, but steady-state waits remain and warm throughput still needs repeated reverse-phase trials. |
+| First-pass concurrent loader | Measured, not accepted for zero-wait performance | The first cost-aware full loader starts from sample 0 while the producer runs. Both 4,096 and 100,032-row runs exposed bounded waits after the first yield and stage attribution. |
+| Warm shuffle throughput and producer lookup A/B | Warm gate measured; producer-faster gate open | Repeated reverse-phase trials now include a real length-bucket run; waits after the first yield remain on the first pass. |
+| Real UniST length-bucket planner | Measured; warm bucket gate passes, producer-faster gate open | A 100,032-row two-rank run with pool size 2,048 and two prefetched pools completed strictly and had no warm waits; first-pass waits after the first yield remain. |
 
 ## First-pass cost-aware run (current benchmark)
 
@@ -53,8 +54,8 @@ prefix 4,096, batch size 16, planning window 256, distributed planning window
 Both ranks matched their exact contiguous local scope (`matches_scope=true`),
 had `failed=0` and `degraded=false`, and reached strict `COMPLETED`. The new
 telemetry reports `first_wait_request=1` and
-`first_immediate_hit_request=2` on both ranks: one wait is startup ramp-up, but
-the remaining 2/5 waits are steady-state. Average producer rates are above the
+`first_immediate_hit_request=2` on both ranks: one wait completed before the
+first yield, but the remaining 2/5 waits completed after it. Average producer rates are above the
 consumer rate, yet publication bursts still let the reader catch up briefly.
 First-step latency is allowed; later waits remain a performance warning and
 keep the zero-wait performance gate false.
@@ -74,7 +75,7 @@ rows were checked for the required non-empty UniST fields. This is a real
 cached-UniST cross-shard read, but it is not a substitute for publishing the
 full selection index artifact.
 
-| Rank | Local samples | First yield (s) | Elapsed (s) | Requests | Immediate hits | Waited misses | Startup / steady waits | Hit ratio | Wait time (s) | Producer rows/s | Dominant stage | Completion |
+| Rank | Local samples | First yield (s) | Elapsed (s) | Requests | Immediate hits | Waited misses | Pre/post-first-yield waits | Hit ratio | Wait time (s) | Producer rows/s | Dominant stage | Completion |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
 | 0 | 50,016 | 3.563 | 130.578 | 50,016 | 49,995 | 21 | 1 / 20 | 0.9996 | 2.874 | 414.1 | `cost_row` | `COMPLETED` |
 | 1 | 50,016 | 3.591 | 130.578 | 50,016 | 50,005 | 11 | 1 / 10 | 0.9998 | 2.912 | 564.1 | `cost_row` | `COMPLETED` |
@@ -82,7 +83,7 @@ full selection index artifact.
 The rank-local ordered stream crossed the first 100,000-row shard boundary,
 matched the exact local scopes, and later random probes hit all 50,016 rows per
 rank. The producer was faster on average than the 383.0 samples/s consumer,
-but it did not maintain enough publication headroom to avoid all steady-state
+but it did not maintain enough publication headroom to avoid all later
 waits. This is a bounded-wait warning, not a coverage miss or silent fallback.
 
 ### Current-head regression run
@@ -91,7 +92,7 @@ Run: `unist-first-pass-7feab7a-20260906-205341` (commit `7feab7a`), using the
 same 100,032-row, two-rank, local-`/tmp` sidecar setup after the reader retained
 partial batch-lookup hits.
 
-| Rank | Requests | Immediate hits | Startup / steady waits | Wait time (s) | Producer rows/s | Consumer samples/s | Random hit ratio | Completion |
+| Rank | Requests | Immediate hits | Pre/post-first-yield waits | Wait time (s) | Producer rows/s | Consumer samples/s | Random hit ratio | Completion |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
 | 0 | 50,016 | 50,003 | 1 / 12 | 9.343 | 388.3 | 380.4 | 1.0 | strict `COMPLETED` |
 | 1 | 50,016 | 50,009 | 1 / 6 | 7.153 | 472.2 | 380.4 | 1.0 | strict `COMPLETED` |
@@ -100,7 +101,7 @@ The first-pass wall time was 131.484 seconds. Warm plan-only and full-loader
 phases had zero waits; the single shuffled/ordered ratios were 0.9895 and
 0.9981 respectively. This confirms no functional, coverage, warm-read, or
 end-to-end throughput regression, but it does not establish a real-data wait
-reduction from retaining partial batch hits: this run had 18 total steady waits
+reduction from retaining partial batch hits: this run had 18 total waits after first yield
 versus 17 in each earlier batching-on run. `cost_row` remained dominant.
 
 ## Post-completion correctness evidence
@@ -147,9 +148,8 @@ warnings.
 Reader-side bounded `wait_for()` batching and the producer's terminal-state
 pre-read are covered by unit and integration tests. The real UniST terminal
 lookup A/B below isolates the producer-side lookup stage at the 100,032-row
-cross-shard scope. Bucket planning reuses the same reader wait, cancellation,
-and typed-error lifecycle, but has not yet had a real UniST bucket
-wait/throughput run.
+cross-shard scope. The real bucket run below exercises the same reader wait,
+cancellation, and typed-error lifecycle with repeated warm phases.
 
 ### Producer terminal lookup A/B
 
@@ -158,7 +158,7 @@ These four runs use the same cached-UniST snapshot, two-rank Gloo setup, local
 bounded `_lookup_local_result_many()` path; `off` disables that optimization in
 the benchmark process only. Reverse-order runs reduce phase-order bias.
 
-| Run | Lookup mode | Rank 0 lookup calls / seconds | Rank 1 lookup calls / seconds | First-pass elapsed (s) | Consumer samples/s | Producer rows/s (r0 / r1) | Steady waits (r0 / r1) | Completion |
+| Run | Lookup mode | Rank 0 lookup calls / seconds | Rank 1 lookup calls / seconds | First-pass elapsed (s) | Consumer samples/s | Producer rows/s (r0 / r1) | Post-first-yield waits (r0 / r1) | Completion |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
 | `unist-ab-on-ed55087-20260906-201342` | on | 196 / 0.225 | 196 / 0.165 | 131.4 | 381.5 | 388.5 / 475.4 | 9 / 8 | strict `COMPLETED` |
 | `unist-ab-off-ed55087-20260906-202251` | off | 50,016 / 18.608 | 50,016 / 13.727 | 136.1 | 375.1 | 382.3 / 469.5 | 16 / 8 | strict `COMPLETED` |
@@ -170,9 +170,39 @@ batches versus `50,016` point lookups per rank) and reduces the isolated lookup
 stage to about 0.2 seconds. The two paired first-pass comparisons are about
 3.5% faster end to end with batching enabled, but this is preliminary rather
 than a stable throughput claim: `cost_row` remains dominant, producer rates
-vary across reverse-phase trials, and every run still has steady-state waits.
+vary across reverse-phase trials, and every run still has waits after first yield.
 All runs retained exact rank-local coverage, zero failures, and post-completion
 random hit ratio 1.0.
+
+### Real UniST length-bucket run
+
+Run: `unist-bucket-100032-3416f12`, commit `3416f12`, two-rank Gloo on host
+121, using a temporary Parquet view of the first 100,032 rows from the cached
+UniST Arrow source and the published `all-fields-nonempty-v2` selection index.
+The producer used `publish_batch_size=2,048`; the bucket planner used
+`pool_size=2,048` and `prefetch_pools=2`; warm trials alternated shuffled-first
+and ordered-first phases three times. Both rank processes used one host-local
+`/tmp` manifest directory (not NAS); rank identity and result logs remained
+separate within that sidecar.
+
+| Rank | Bucket samples | First pass (s) | Requests / immediate hits / waited misses | Post-first-yield waits | Producer rows/s | Dominant stage | Completion | Random hit ratio |
+| ---: | ---: | ---: | ---: | ---: | ---: | --- | --- | ---: |
+| 0 | 50,016 | 181.79 | 50,016 / 49,985 / 31 | 30 | 283.1 | `cost_row` | strict `COMPLETED` | 1.0 |
+| 1 | 50,016 | 181.79 | 50,016 / 49,995 / 21 | 20 | 432.3 | `cost_row` | strict `COMPLETED` | 1.0 |
+
+The bucket pass consumed the complete rank-local scope (bucket ordering is
+intentionally not compared with canonical ordered scope), published all
+50,016 costs per rank with zero failures and `degraded=false`, and the later
+random probe hit every cost. The producer was faster than the measured
+consumer on both ranks, but publication bursts still caused 30 and 20
+waited misses after the first yield; the producer-faster zero-wait gate therefore remains
+open and the warning correctly identifies `cost_row` as dominant.
+
+Warm bucket planning had zero cost waits in all six plan/full-loader phases.
+Across the three reverse-order trials, shuffled/ordered plan-only ratios were
+`0.971`, `0.977`, and `0.955`; full-loader ratios were `1.297`, `1.242`, and
+`1.285`. Thus this run meets the configured `>=0.95` warm ratio gate, while the
+first-pass producer headroom requirement is still not accepted.
 
 ## Conclusion
 
@@ -186,10 +216,9 @@ downgrade.
 
 The asynchronous performance contract is not yet accepted. The revised
 4,096-row and 100,032-row first-pass runs show bounded initial waiting with
-`cost_row` dominant, plus additional steady-state waits even though the
-producer is faster on average. The producer-faster headroom, warm
-shuffled/ordered ratio, and producer lookup batching benefit remain open until
-repeated reverse-phase warm trials and a real bucket wait/throughput run are
-completed under a declared sidecar topology. The lookup A/B establishes a
-large isolated lookup-stage benefit, but does not by itself close the
-producer-faster or end-to-end throughput gates.
+`cost_row` dominant, plus additional waits after the first yield even though the
+producer is faster on average. Producer-faster zero-wait behavior remains open:
+the real bucket run still observed later waits despite higher average producer
+rates. Repeated warm bucket ratios now meet the configured `>=0.95` gate, and
+the lookup A/B establishes a large isolated lookup-stage benefit, but neither
+closes the producer-faster or end-to-end throughput gates.

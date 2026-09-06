@@ -32,6 +32,10 @@ _ACTIVE_PLANNER_PROCESS_GROUP: ContextVar[object | None] = ContextVar(
     "anydataset_active_planner_process_group",
     default=None,
 )
+_VALIDATED_PLANNER_PROCESS_GROUP: ContextVar[object | None] = ContextVar(
+    "anydataset_validated_planner_process_group",
+    default=None,
+)
 PLAN_DEBUG_ENV = "ANYDATASET_DEBUG_DDP_PLANS"
 _DEBUG_ENV = PLAN_DEBUG_ENV
 _LOGGER = logging.getLogger(__name__)
@@ -224,11 +228,12 @@ def synchronized_plans(
             "because that would scan the full rank-local shard before batch 1."
         )
     if sync_mode == "window":
-        _validate_process_group(
-            process_group,
-            world_size,
-            require_separate=True,
-        )
+        default_group = getattr(getattr(dist, "group", None), "WORLD", None)
+        if default_group is not None and process_group is default_group:
+            raise ValueError(
+                "planner_process_group must be a separate process group; "
+                "the default DDP group is reserved for model collectives."
+            )
     if sync_mode == "epoch":
         yield from _synchronized_epoch(
             plans,
@@ -325,7 +330,10 @@ def _synchronized_epoch(
     local_balance_keys: list[int] | None = None
     local_error: BaseException | None = None
     try:
-        with _use_planner_process_group(process_group):
+        # The default-group declaration handshake already verified this
+        # group. Limit the validated marker to nested dataset-owned work; a
+        # ContextVar must never remain installed while yielding to training.
+        with _use_planner_process_group(process_group, validated=True):
             local.extend(plans)
             local_balance_keys = _balance_keys(local, balance_key)
     except BaseException as error:
@@ -534,7 +542,7 @@ def _synchronized_epoch(
         delivery_error = error if delivery_error is None else delivery_error
         balanced = []
     if before_yield is not None and delivery_error is None:
-        with _use_planner_process_group(process_group):
+        with _use_planner_process_group(process_group, validated=True):
             for plan in balanced:
                 delivery_error = _capture_delivery_error(
                     delivery_error,
@@ -590,7 +598,9 @@ def _synchronized_windows(
         local_balance_keys: list[int] | None = None
         local_error: BaseException | None = None
         try:
-            with _use_planner_process_group(process_group):
+            # Carry the rank-consistent validation only while advancing the
+            # nested planner. Reset it before any batch is yielded outward.
+            with _use_planner_process_group(process_group, validated=True):
                 local = list(islice(source, window))
                 local_balance_keys = _balance_keys(local, balance_key)
         except BaseException as error:
@@ -771,7 +781,7 @@ def _synchronized_windows(
             delivery_error = error if delivery_error is None else delivery_error
             balanced = []
         if before_yield is not None and delivery_error is None:
-            with _use_planner_process_group(process_group):
+            with _use_planner_process_group(process_group, validated=True):
                 for plan in balanced:
                     delivery_error = _capture_delivery_error(
                         delivery_error,
@@ -1127,14 +1137,27 @@ def log_debug_plan(message: str) -> None:
 @contextmanager
 def _use_planner_process_group(
     process_group: object | None,
+    *,
+    validated: bool | None = None,
 ) -> Iterator[None]:
     """Make one planner group visible to nested dataset-owned collectives."""
 
     token = _ACTIVE_PLANNER_PROCESS_GROUP.set(process_group)
+    validated_token = None
+    if validated is True:
+        validated_token = _VALIDATED_PLANNER_PROCESS_GROUP.set(process_group)
+    elif validated is False and process_group is not None:
+        validated_token = _VALIDATED_PLANNER_PROCESS_GROUP.set(None)
     try:
         yield
     finally:
+        if validated_token is not None:
+            _VALIDATED_PLANNER_PROCESS_GROUP.reset(validated_token)
         _ACTIVE_PLANNER_PROCESS_GROUP.reset(token)
+
+
+def _process_group_is_validated(process_group: object) -> bool:
+    return _VALIDATED_PLANNER_PROCESS_GROUP.get() is process_group
 
 
 def _effective_process_group(process_group: object | None = None) -> object | None:
@@ -1314,9 +1337,9 @@ def synchronized_plan_identity(
 
     process_group = _effective_process_group(process_group)
     distributed = dist.is_available() and dist.is_initialized()
-    world_size = _world_size(process_group) if distributed else 1
-    if distributed and process_group is not None:
-        _validate_process_group(process_group, world_size)
+    world_size = (
+        _verified_world_size(process_group, context=context) if distributed else 1
+    )
     local_error: BaseException | None = None
     value = ""
     try:
@@ -1382,9 +1405,11 @@ def minimum_rank_length(
         raise ValueError("local_length must be non-negative.")
     process_group = _effective_process_group(process_group)
     distributed = dist.is_available() and dist.is_initialized()
-    world_size = _world_size(process_group) if distributed else 1
-    if distributed and process_group is not None:
-        _validate_process_group(process_group, world_size)
+    world_size = (
+        _verified_world_size(process_group, context="minimum rank length")
+        if distributed
+        else 1
+    )
     rank_id = _rank_id(process_group)
     if not distributed or world_size == 1:
         return int(
@@ -1471,9 +1496,9 @@ def synchronized_flag(
         raise TypeError("context must be a non-empty string.")
     process_group = _effective_process_group(process_group)
     distributed = dist.is_available() and dist.is_initialized()
-    world_size = _world_size(process_group) if distributed else 1
-    if distributed and process_group is not None:
-        _validate_process_group(process_group, world_size)
+    world_size = (
+        _verified_world_size(process_group, context=context) if distributed else 1
+    )
     rank_id = _rank_id(process_group)
     if not distributed or world_size == 1:
 
@@ -1605,9 +1630,11 @@ def broadcast_rank_length(
         raise ValueError("source must be non-negative.")
     process_group = _effective_process_group(process_group)
     distributed = dist.is_available() and dist.is_initialized()
-    world_size = _world_size(process_group) if distributed else 1
-    if distributed and process_group is not None:
-        _validate_process_group(process_group, world_size)
+    world_size = (
+        _verified_world_size(process_group, context="broadcast rank length")
+        if distributed
+        else 1
+    )
     if distributed and source >= world_size:
         raise ValueError("source must be less than the DDP world size.")
     rank_id = _rank_id(process_group)
@@ -1728,6 +1755,49 @@ def _world_size(process_group: object | None = None) -> int:
     return dist.get_world_size(group=_torch_process_group(process_group))
 
 
+def _verified_world_size(
+    process_group: object | None,
+    *,
+    context: str,
+) -> int:
+    """Validate an explicit planner group through the default-group sentinel."""
+
+    training_world_size = dist.get_world_size()
+    if process_group is None:
+        return training_world_size
+    default_group = getattr(getattr(dist, "group", None), "WORLD", None)
+    if default_group is not None and process_group is default_group:
+        return training_world_size
+    if _process_group_is_validated(process_group):
+        return training_world_size
+
+    local_error: BaseException | None = None
+    identity: str | None = None
+    try:
+        identity = _planner_process_group_identity(process_group)
+    except BaseException as error:
+        local_error = error
+    code = (
+        -1
+        if local_error is not None
+        else _plan_agreement_code(
+            0,
+            f"{context}\x00process_group={identity}",
+            world_size=training_world_size,
+        )
+    )
+    codes = _call_default_plan_mode_codes(code, training_world_size)
+    if len(codes) != training_world_size or len(set(codes)) != 1:
+        raise RuntimeError(
+            f"DDP ranks disagree on {context} planner process group before "
+            f"entering its collective: rank={_rank_id()} "
+            f"local_process_group={identity!r} codes={codes}."
+        )
+    if local_error is not None:
+        raise local_error
+    return training_world_size
+
+
 def _planner_process_group_identity(
     process_group: object | None,
 ) -> str | None:
@@ -1765,7 +1835,7 @@ def _planner_process_group_identity(
         return f"opaque:{kind.__module__}.{kind.__qualname__}"
 
     planner_world_size = _world_size(process_group)
-    _validate_process_group(process_group, planner_world_size)
+    ranks = _validate_process_group(process_group, planner_world_size)
     get_name = getattr(dist, "_get_process_group_name", None)
     name: object = None
     if callable(get_name):
@@ -1780,20 +1850,6 @@ def _planner_process_group_identity(
             "planner_process_group does not expose a stable distributed group "
             "identity; refusing to enter an unverifiable planner collective."
         )
-    ranks: tuple[int, ...] | None = None
-    get_group_ranks = getattr(dist, "get_process_group_ranks", None)
-    if callable(get_group_ranks):
-        try:
-            get_group_ranks_fn = cast(
-                Callable[[dist.ProcessGroup], Iterable[int]],
-                get_group_ranks,
-            )
-            ranks = tuple(
-                int(rank_id)
-                for rank_id in get_group_ranks_fn(_torch_process_group(process_group))
-            )
-        except (KeyError, RuntimeError, ValueError, TypeError):
-            ranks = None
     backend: object = None
     get_backend = getattr(dist, "get_backend", None)
     if callable(get_backend):
@@ -1804,12 +1860,60 @@ def _planner_process_group_identity(
     return f"name={name};ranks={ranks!r};backend={backend!s}"
 
 
+def _process_group_global_ranks(
+    process_group: object,
+    planner_world_size: int,
+) -> tuple[int, ...]:
+    """Resolve ordered global ranks without entering a collective."""
+
+    torch_process_group = _torch_process_group(process_group)
+    bulk_failure = "unavailable"
+    get_group_ranks = getattr(dist, "get_process_group_ranks", None)
+    if callable(get_group_ranks):
+        try:
+            get_group_ranks_fn = cast(
+                Callable[[dist.ProcessGroup], Iterable[int]],
+                get_group_ranks,
+            )
+            return tuple(
+                int(rank_id) for rank_id in get_group_ranks_fn(torch_process_group)
+            )
+        except (KeyError, RuntimeError, ValueError, TypeError) as error:
+            bulk_failure = f"{type(error).__name__}: {error}"
+
+    get_global_rank = getattr(dist, "get_global_rank", None)
+    if callable(get_global_rank):
+        try:
+            get_global_rank_fn = cast(
+                Callable[[dist.ProcessGroup, int], int],
+                get_global_rank,
+            )
+            return tuple(
+                int(get_global_rank_fn(torch_process_group, group_rank))
+                for group_rank in range(planner_world_size)
+            )
+        except Exception as error:
+            raise RuntimeError(
+                "planner_process_group global rank membership could not be "
+                "verified: get_process_group_ranks "
+                f"{bulk_failure}; get_global_rank failed with "
+                f"{type(error).__name__}: {error}; refusing to enter an "
+                "unverifiable planner collective."
+            ) from error
+
+    raise RuntimeError(
+        "planner_process_group global rank membership could not be verified: "
+        f"get_process_group_ranks {bulk_failure}; get_global_rank is unavailable; "
+        "refusing to enter an unverifiable planner collective."
+    )
+
+
 def _validate_process_group(
     process_group: object,
     planner_world_size: int,
     *,
     require_separate: bool = False,
-) -> None:
+) -> tuple[int, ...]:
     training_world_size = dist.get_world_size()
     if planner_world_size != training_world_size:
         raise ValueError(
@@ -1827,17 +1931,13 @@ def _validate_process_group(
             "planner_process_group must be a separate process group; "
             "the default DDP group is reserved for model collectives."
         )
-    get_group_ranks = getattr(dist, "get_process_group_ranks", None)
-    if get_group_ranks is not None:
-        try:
-            ranks = tuple(int(rank_id) for rank_id in get_group_ranks(process_group))
-        except (KeyError, RuntimeError, ValueError, TypeError):
-            ranks = ()
-        if ranks and ranks != tuple(range(training_world_size)):
-            raise ValueError(
-                "planner_process_group must preserve global rank order for "
-                f"rank-local ownership; ranks={ranks}."
-            )
+    ranks = _process_group_global_ranks(process_group, planner_world_size)
+    if ranks != tuple(range(training_world_size)):
+        raise ValueError(
+            "planner_process_group must preserve global rank order for "
+            f"rank-local ownership; ranks={ranks}."
+        )
+    return ranks
 
 
 def _collective_device(process_group: object | None = None) -> torch.device:

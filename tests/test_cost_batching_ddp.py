@@ -9,9 +9,14 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
+import anydataset.dataset._ddp as ddp_module
 
 from anydataset.dataset import MapStyleABC
-from anydataset.dataset._ddp import synchronized_plan_identity, synchronized_plans
+from anydataset.dataset._ddp import (
+    _validate_process_group,
+    synchronized_plan_identity,
+    synchronized_plans,
+)
 from anydataset.dataset.batching import _BatchSampler
 
 
@@ -802,6 +807,11 @@ def test_plan_window_participates_in_configuration_agreement(
         "anydataset.dataset._ddp.dist.get_rank",
         lambda *_args, **_kwargs: 0,
     )
+    monkeypatch.setattr(
+        "anydataset.dataset._ddp.dist.get_process_group_ranks",
+        lambda _group: [0, 1],
+        raising=False,
+    )
     monkeypatch.setattr("anydataset.dataset._ddp.plan_mode_codes", gather)
     monkeypatch.setattr(
         "anydataset.dataset._ddp.plan_counts",
@@ -833,6 +843,225 @@ def test_plan_window_participates_in_configuration_agreement(
 
     assert len(agreement_codes) == 2
     assert agreement_codes[0] != agreement_codes[1]
+
+
+@pytest.mark.parametrize("bulk_mode", ["missing", "failure"])
+def test_planner_group_rank_validation_falls_back_to_global_rank_lookup(
+    monkeypatch: pytest.MonkeyPatch,
+    bulk_mode: str,
+) -> None:
+    group = object()
+    requested_group_ranks: list[int] = []
+
+    def failed_bulk_lookup(_group: object) -> list[int]:
+        raise RuntimeError("bulk lookup failed")
+
+    def global_rank(_group: object, group_rank: int) -> int:
+        requested_group_ranks.append(group_rank)
+        return group_rank
+
+    monkeypatch.setattr(
+        "anydataset.dataset._ddp.dist.get_world_size",
+        lambda *_args, **_kwargs: 2,
+    )
+    monkeypatch.setattr(
+        "anydataset.dataset._ddp.dist.get_process_group_ranks",
+        None if bulk_mode == "missing" else failed_bulk_lookup,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        "anydataset.dataset._ddp.dist.get_global_rank",
+        global_rank,
+        raising=False,
+    )
+
+    assert _validate_process_group(group, 2) == (0, 1)
+    assert requested_group_ranks == [0, 1]
+
+
+def test_planner_group_rank_fallback_rejects_wrong_global_rank_order(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "anydataset.dataset._ddp.dist.get_world_size",
+        lambda *_args, **_kwargs: 2,
+    )
+    monkeypatch.setattr(
+        "anydataset.dataset._ddp.dist.get_process_group_ranks",
+        None,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        "anydataset.dataset._ddp.dist.get_global_rank",
+        lambda _group, group_rank: 1 - group_rank,
+        raising=False,
+    )
+
+    with pytest.raises(
+        ValueError,
+        match=r"preserve global rank order.*ranks=\(1, 0\)",
+    ):
+        _validate_process_group(object(), 2)
+
+
+@pytest.mark.parametrize("fallback_mode", ["missing", "failure"])
+def test_planner_group_rank_validation_fails_when_membership_is_unverifiable(
+    monkeypatch: pytest.MonkeyPatch,
+    fallback_mode: str,
+) -> None:
+    def failed_bulk_lookup(_group: object) -> list[int]:
+        raise RuntimeError("bulk lookup failed")
+
+    def failed_global_lookup(_group: object, _group_rank: int) -> int:
+        raise ValueError("global lookup failed")
+
+    monkeypatch.setattr(
+        "anydataset.dataset._ddp.dist.get_world_size",
+        lambda *_args, **_kwargs: 2,
+    )
+    monkeypatch.setattr(
+        "anydataset.dataset._ddp.dist.get_process_group_ranks",
+        failed_bulk_lookup,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        "anydataset.dataset._ddp.dist.get_global_rank",
+        None if fallback_mode == "missing" else failed_global_lookup,
+        raising=False,
+    )
+
+    with pytest.raises(
+        RuntimeError,
+        match="refusing to enter an unverifiable planner collective",
+    ) as error:
+        _validate_process_group(object(), 2)
+
+    message = str(error.value)
+    assert "get_process_group_ranks RuntimeError: bulk lookup failed" in message
+    if fallback_mode == "missing":
+        assert "get_global_rank is unavailable" in message
+    else:
+        assert "get_global_rank failed with ValueError: global lookup failed" in message
+
+
+def test_validated_planner_context_skips_transient_membership_revalidation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    group = object()
+    monkeypatch.setattr(
+        "anydataset.dataset._ddp.dist.is_available",
+        lambda: True,
+    )
+    monkeypatch.setattr(
+        "anydataset.dataset._ddp.dist.is_initialized",
+        lambda: True,
+    )
+    monkeypatch.setattr(
+        "anydataset.dataset._ddp.dist.get_world_size",
+        lambda *_args, **_kwargs: 2,
+    )
+    monkeypatch.setattr(
+        "anydataset.dataset._ddp._validate_process_group",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError("membership was revalidated after the handshake")
+        ),
+    )
+    monkeypatch.setattr(
+        "anydataset.dataset._ddp._call_plan_mode_codes",
+        lambda _code, _world_size, _group: (7, 7),
+    )
+
+    from anydataset.dataset._ddp import _use_planner_process_group
+
+    with _use_planner_process_group(group, validated=True):
+        assert synchronized_plan_identity("same", process_group=group) == "same"
+
+
+def test_direct_group_helper_synchronizes_membership_failure_on_default_group(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    group = object()
+    group_collective_entered = False
+
+    monkeypatch.setattr(
+        "anydataset.dataset._ddp.dist.is_available",
+        lambda: True,
+    )
+    monkeypatch.setattr(
+        "anydataset.dataset._ddp.dist.is_initialized",
+        lambda: True,
+    )
+    monkeypatch.setattr(
+        "anydataset.dataset._ddp.dist.get_world_size",
+        lambda *_args, **_kwargs: 2,
+    )
+    monkeypatch.setattr(
+        "anydataset.dataset._ddp._planner_process_group_identity",
+        lambda _group: (_ for _ in ()).throw(RuntimeError("membership failed")),
+    )
+    monkeypatch.setattr(
+        "anydataset.dataset._ddp._call_default_plan_mode_codes",
+        lambda code, _world_size: (code, 7),
+    )
+
+    def group_collective(*_args: object, **_kwargs: object) -> tuple[int, ...]:
+        nonlocal group_collective_entered
+        group_collective_entered = True
+        return (0, 0)
+
+    monkeypatch.setattr(
+        "anydataset.dataset._ddp._call_plan_mode_codes",
+        group_collective,
+    )
+
+    with pytest.raises(RuntimeError, match="disagree on planner identity"):
+        synchronized_plan_identity("same", process_group=group)
+
+    assert group_collective_entered is False
+
+
+def test_validated_planner_context_is_reset_before_yield(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "anydataset.dataset._ddp.dist.is_available",
+        lambda: True,
+    )
+    monkeypatch.setattr(
+        "anydataset.dataset._ddp.dist.is_initialized",
+        lambda: True,
+    )
+    monkeypatch.setattr(
+        "anydataset.dataset._ddp.dist.get_world_size",
+        lambda *_args, **_kwargs: 2,
+    )
+    monkeypatch.setattr(
+        "anydataset.dataset._ddp._planner_process_group_identity",
+        lambda _group: "planner",
+    )
+    monkeypatch.setattr(
+        "anydataset.dataset._ddp._call_default_plan_mode_codes",
+        lambda code, _world_size: (code, code),
+    )
+    monkeypatch.setattr(
+        "anydataset.dataset._ddp._call_plan_counts",
+        lambda _count, _world_size, _group: (1, 1),
+    )
+    monkeypatch.setattr(
+        "anydataset.dataset._ddp._call_plan_preflight_failures",
+        lambda _failed, _world_size, _group: (False, False),
+    )
+
+    iterator = synchronized_plans(
+        (1,),
+        drop_tail=True,
+        mode="epoch",
+        process_group=object(),
+    )
+    assert next(iterator) == 1
+    assert ddp_module._ACTIVE_PLANNER_PROCESS_GROUP.get() is None
+    assert ddp_module._VALIDATED_PLANNER_PROCESS_GROUP.get() is None
+    iterator.close()
 
 
 @pytest.mark.skipif(

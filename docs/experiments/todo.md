@@ -10,15 +10,21 @@
   batching on/off A/B, including reverse-order runs. The A/B reduces point
   lookups from 50,016 to 196 per rank and isolates the lookup stage at about
   0.2 seconds; end-to-end benefit is preliminary at about 3.5%.
-- **Remaining runs:** at least three reverse-phase ordered/shuffled warm trials
-  and a real bucket-planner wait/throughput run.
+- **Completed runs:** three reverse-phase ordered/shuffled warm trials and a
+  real 100,032-row bucket-planner wait/throughput run (commit `3416f12`;
+  pool size 2,048; two prefetched pools).
+- **Remaining run:** producer-faster steady-state zero-wait acceptance under a
+  declared sidecar topology.
 - **Required telemetry:** request-time immediate hits versus waited misses,
-  startup versus steady-state waits, wait count/total/max, producer rows/s,
-  consumer samples/s, producer stage totals/dominant stage, and exact rank-local
-  scope/completion status.
+  waits completed before versus after the first yielded batch, non-lossy wait
+  count/total/max, and bounded per-wait index/scope-position, miss/resolve
+  producer cursor/publication, publication-buffer and stage diagnostics;
+  producer rows/s, consumer samples/s, producer stage totals/dominant stage,
+  and exact rank-local scope/completion status.
 - **Acceptance:** the ordered first pass completes the exact whole local shard
-  without coverage downgrade; after the allowed startup ramp-up, a producer that
-  is faster than the consumer has no steady-state waits across repeated trials;
+  without coverage downgrade; after the allowed first-batch delay, a producer
+  that is faster than the consumer has no waits completing after the first
+  yield across repeated trials (average-rate comparison alone is insufficient);
   warm shuffled/ordered throughput is at least 0.95 of the ordered reference;
   and lookup batching or its rejection is supported by the recorded isolated
   A/B result.

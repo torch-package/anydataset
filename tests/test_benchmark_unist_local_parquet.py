@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any
 
 import pyarrow as pa
+import pyarrow.ipc as ipc
 import pyarrow.parquet as parquet
 import pytest
 
@@ -35,6 +36,13 @@ def _row(index: int) -> dict[str, Any]:
 
 def _write_shard(path: Path, indexes: list[int]) -> None:
     parquet.write_table(pa.Table.from_pylist([_row(index) for index in indexes]), path)
+
+
+def _write_arrow_shard(path: Path, indexes: list[int]) -> None:
+    table = pa.Table.from_pylist([_row(index) for index in indexes])
+    with pa.OSFile(str(path), "wb") as sink:
+        with ipc.new_stream(sink, table.schema) as writer:
+            writer.write_table(table, max_chunksize=1)
 
 
 def test_local_unist_selection_maps_global_rows_across_shards(tmp_path: Path) -> None:
@@ -71,7 +79,7 @@ def test_local_unist_selection_rejects_source_index_outside_snapshot(
 
     dataset = LocalUnistSelection(snapshot=snapshot, selection_index=selection)
     try:
-        with pytest.raises(IndexError, match="beyond the cached Parquet shards"):
+        with pytest.raises(IndexError, match="beyond the cached snapshot shards"):
             dataset._raw(0)
     finally:
         dataset.close()
@@ -129,6 +137,66 @@ def test_local_unist_selection_accepts_of_shard_names(tmp_path: Path) -> None:
         dataset.close()
 
 
+def test_local_unist_selection_reads_hf_arrow_stream_shards(
+    tmp_path: Path,
+) -> None:
+    snapshot = tmp_path / "snapshot"
+    snapshot.mkdir()
+    _write_arrow_shard(snapshot / "uni_st-train-00000-of-00002.arrow", [0, 1, 2])
+    _write_arrow_shard(snapshot / "uni_st-train-00001-of-00002.arrow", [3, 4, 5])
+    (snapshot / "dataset_info.json").write_text(
+        '{"splits":{"train":{"shard_lengths":[3,3]}}}'
+    )
+    selection = tmp_path / "indices.u32"
+    selection.write_bytes(struct.pack("<4I", 0, 2, 3, 5))
+
+    dataset = LocalUnistSelection(snapshot=snapshot, selection_index=selection)
+    try:
+        assert len(dataset) == 4
+        assert dataset.sample_id(2) == "spec:6c49530917473632:3"
+        assert dataset._raw(1)["id"] == "row-2"
+        assert dataset._raw(2)["id"] == "row-3"
+        assert len(dataset[3]) == 4
+    finally:
+        dataset.close()
+
+
+def test_local_unist_selection_counts_arrow_batches_without_metadata(
+    tmp_path: Path,
+) -> None:
+    snapshot = tmp_path / "snapshot"
+    snapshot.mkdir()
+    _write_arrow_shard(snapshot / "train-00000.arrow", [0, 1])
+    selection = tmp_path / "indices.u32"
+    selection.write_bytes(struct.pack("<I", 1))
+
+    dataset = LocalUnistSelection(snapshot=snapshot, selection_index=selection)
+    try:
+        assert dataset._raw(0)["id"] == "row-1"
+    finally:
+        dataset.close()
+
+
+def test_local_unist_selection_rejects_stale_arrow_shard_lengths(
+    tmp_path: Path,
+) -> None:
+    snapshot = tmp_path / "snapshot"
+    snapshot.mkdir()
+    _write_arrow_shard(snapshot / "uni_st-train-00000-of-00001.arrow", [0, 1])
+    (snapshot / "dataset_info.json").write_text(
+        '{"splits":{"train":{"shard_lengths":[1]}}}'
+    )
+    selection = tmp_path / "indices.u32"
+    selection.write_bytes(struct.pack("<I", 0))
+
+    dataset = LocalUnistSelection(snapshot=snapshot, selection_index=selection)
+    try:
+        with pytest.raises(ValueError, match="row count does not match"):
+            dataset._raw(0)
+    finally:
+        dataset.close()
+
+
 @pytest.mark.parametrize("indexes", ([0, 0], [1, 0]))
 def test_local_unist_selection_optional_validation_rejects_bad_order(
     tmp_path: Path,
@@ -157,7 +225,7 @@ def test_local_unist_selection_optional_validation_rejects_out_of_range(
     selection = tmp_path / "indices.u32"
     selection.write_bytes(struct.pack("<I", 2))
 
-    with pytest.raises(ValueError, match="beyond the cached Parquet"):
+    with pytest.raises(ValueError, match="beyond the cached snapshot"):
         LocalUnistSelection(
             snapshot=snapshot,
             selection_index=selection,

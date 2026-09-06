@@ -47,6 +47,7 @@ _MAX_TAIL_REPAIR_BYTES = 64 * 1024
 _DEFAULT_PREFETCH_WINDOW = 256
 _DEFAULT_WAIT_TIMEOUT = 300.0
 _DEFAULT_CLAIM_TIMEOUT = 300.0
+_READER_WAIT_EVENT_CAPACITY = 256
 _GROUP_IDENTITY_SCHEMA_VERSION = 1
 _PRODUCER_SESSION_SCHEMA_VERSION = 1
 _PRODUCER_QUEUE_POLL_SECONDS = 0.1
@@ -815,6 +816,33 @@ class CostProducerStatus:
 
 
 @dataclass(frozen=True)
+class CostReaderWaitEvent:
+    """Bounded request-time snapshot captured after a waited miss resolves.
+
+    ``position_gap`` is ``scope_position + 1 - producer_position``. A positive
+    value is the number of canonical local-shard rows the producer cursor had
+    yet to cover through the requested row. Zero or a negative value means the
+    cursor had covered that position, so the miss was instead in publication,
+    identity visibility, or failure handling. Unlike a request-count delta,
+    this definition remains meaningful for shuffled and prefetched reads.
+    """
+
+    index: int
+    scope_position: int | None
+    request_number: int
+    elapsed_seconds: float
+    published_count_at_miss: int | None
+    published_count_at_resolve: int | None
+    published_count_delta: int | None
+    producer_position_at_miss: int | None
+    producer_position_at_resolve: int | None
+    position_gap_at_miss: int | None
+    position_gap_at_resolve: int | None
+    publication_buffer_count_at_miss: int | None
+    producer_stage_at_miss: str | None
+
+
+@dataclass(frozen=True)
 class CostReaderStatus:
     """Reader-side wait counters plus the attached producer snapshot."""
 
@@ -829,6 +857,8 @@ class CostReaderStatus:
     max_wait_seconds: float = 0.0
     first_wait_request: int | None = None
     first_immediate_hit_request: int | None = None
+    wait_events: tuple[CostReaderWaitEvent, ...] = ()
+    wait_events_dropped: int = 0
 
     @property
     def phase(self) -> CostProducerPhase | None:
@@ -5350,6 +5380,10 @@ class CostReader:
         self._max_wait_seconds = 0.0
         self._first_wait_request: int | None = None
         self._first_immediate_hit_request: int | None = None
+        self._wait_events: deque[CostReaderWaitEvent] = deque(
+            maxlen=_READER_WAIT_EVENT_CAPACITY
+        )
+        self._wait_events_dropped = 0
         self._steady_state_warning_emitted = False
         self._consumer_watermark = -1
         self._epoch = -1
@@ -5487,6 +5521,18 @@ class CostReader:
                 f"scope_digest={declared_scope.digest}."
             )
         return resolved
+
+    def _scope_position(self, index: int) -> int | None:
+        """Return the canonical cursor position without adding an O(N) index."""
+
+        with self._lock:
+            scope = self.scope
+        if scope is None or not scope._strictly_increasing:
+            return None
+        position = bisect_left(scope.indexes, index)
+        if position >= len(scope) or scope.indexes[position] != index:
+            return None
+        return position
 
     def _sync_producer_declaration(self) -> CostProducer | None:
         """Adopt a producer's final scope/identity under the canonical lock order."""
@@ -5710,6 +5756,9 @@ class CostReader:
         deadline = time.monotonic() + wait_timeout
         started = time.monotonic()
         waited = False
+        miss_producer_status: CostProducerStatus | None = None
+        miss_scope_position: int | None = None
+        miss_snapshot_taken = False
         wait_warning_emitted = False
         completed_missing_since: float | None = None
         while True:
@@ -5727,11 +5776,22 @@ class CostReader:
             if cached is not None:
                 elapsed = time.monotonic() - started
                 if waited:
-                    self._record_wait(elapsed, index=resolved)
-                    self._record_request(waited=True, elapsed=elapsed)
+                    completed_status = self._record_wait(elapsed, index=resolved)
+                    self._record_request(
+                        waited=True,
+                        elapsed=elapsed,
+                        index=resolved,
+                        scope_position=miss_scope_position,
+                        producer_status_at_miss=miss_producer_status,
+                        producer_status_at_resolve=completed_status,
+                    )
                 else:
                     self._record_request(waited=False, elapsed=0.0)
                 return cached
+            if not miss_snapshot_taken:
+                miss_producer_status = producer_status
+                miss_scope_position = self._scope_position(resolved)
+                miss_snapshot_taken = True
             failure = None if not identity_ready else self._lookup_failure(sample_id)
             if failure is not None:
                 raise CostProductionError.from_failure(failure)
@@ -5746,8 +5806,15 @@ class CostReader:
                 if type(detached_result) is int:
                     elapsed = time.monotonic() - started
                     if waited:
-                        self._record_wait(elapsed, index=resolved)
-                        self._record_request(waited=True, elapsed=elapsed)
+                        completed_status = self._record_wait(elapsed, index=resolved)
+                        self._record_request(
+                            waited=True,
+                            elapsed=elapsed,
+                            index=resolved,
+                            scope_position=miss_scope_position,
+                            producer_status_at_miss=miss_producer_status,
+                            producer_status_at_resolve=completed_status,
+                        )
                     else:
                         self._record_request(waited=False, elapsed=0.0)
                     return detached_result
@@ -6073,6 +6140,8 @@ class CostReader:
             max_wait_seconds = self._max_wait_seconds
             first_wait_request = self._first_wait_request
             first_immediate_hit_request = self._first_immediate_hit_request
+            wait_events = tuple(self._wait_events)
+            wait_events_dropped = self._wait_events_dropped
             watermark = self._consumer_watermark
         producer = self.producer
         return CostReaderStatus(
@@ -6087,6 +6156,8 @@ class CostReader:
             max_wait_seconds=max_wait_seconds,
             first_wait_request=first_wait_request,
             first_immediate_hit_request=first_immediate_hit_request,
+            wait_events=wait_events,
+            wait_events_dropped=wait_events_dropped,
         )
 
     def close(self) -> None:
@@ -6512,9 +6583,11 @@ class CostReader:
             )
         return True
 
-    def _record_wait(self, elapsed: float, *, index: int | None = None) -> None:
+    def _record_wait(
+        self, elapsed: float, *, index: int | None = None
+    ) -> CostProducerStatus | None:
         if elapsed <= 0.0:
-            return
+            return None
         producer = self.producer
         if producer is not None:
             producer._report_reader_wait(elapsed, index=index)
@@ -6549,8 +6622,18 @@ class CostReader:
                 ),
             },
         )
+        return producer_status
 
-    def _record_request(self, *, waited: bool, elapsed: float) -> None:
+    def _record_request(
+        self,
+        *,
+        waited: bool,
+        elapsed: float,
+        index: int | None = None,
+        scope_position: int | None = None,
+        producer_status_at_miss: CostProducerStatus | None = None,
+        producer_status_at_resolve: CostProducerStatus | None = None,
+    ) -> None:
         """Record request-time hit classification for benchmark telemetry."""
 
         elapsed = max(0.0, float(elapsed))
@@ -6563,6 +6646,70 @@ class CostReader:
                 self._max_wait_seconds = max(self._max_wait_seconds, elapsed)
                 if self._first_wait_request is None:
                     self._first_wait_request = request_number
+                if index is not None:
+                    published_count_at_miss = (
+                        None
+                        if producer_status_at_miss is None
+                        else producer_status_at_miss.published_count
+                    )
+                    published_count_at_resolve = (
+                        None
+                        if producer_status_at_resolve is None
+                        else producer_status_at_resolve.published_count
+                    )
+                    producer_position_at_miss = (
+                        None
+                        if producer_status_at_miss is None
+                        else producer_status_at_miss.next_position
+                    )
+                    producer_position_at_resolve = (
+                        None
+                        if producer_status_at_resolve is None
+                        else producer_status_at_resolve.next_position
+                    )
+                    if len(self._wait_events) == _READER_WAIT_EVENT_CAPACITY:
+                        self._wait_events_dropped += 1
+                    self._wait_events.append(
+                        CostReaderWaitEvent(
+                            index=index,
+                            scope_position=scope_position,
+                            request_number=request_number,
+                            elapsed_seconds=elapsed,
+                            published_count_at_miss=published_count_at_miss,
+                            published_count_at_resolve=published_count_at_resolve,
+                            published_count_delta=(
+                                None
+                                if published_count_at_miss is None
+                                or published_count_at_resolve is None
+                                else published_count_at_resolve
+                                - published_count_at_miss
+                            ),
+                            producer_position_at_miss=producer_position_at_miss,
+                            producer_position_at_resolve=producer_position_at_resolve,
+                            position_gap_at_miss=(
+                                None
+                                if scope_position is None
+                                or producer_position_at_miss is None
+                                else scope_position + 1 - producer_position_at_miss
+                            ),
+                            position_gap_at_resolve=(
+                                None
+                                if scope_position is None
+                                or producer_position_at_resolve is None
+                                else scope_position + 1 - producer_position_at_resolve
+                            ),
+                            publication_buffer_count_at_miss=(
+                                None
+                                if producer_status_at_miss is None
+                                else producer_status_at_miss.queue_depth
+                            ),
+                            producer_stage_at_miss=(
+                                None
+                                if producer_status_at_miss is None
+                                else producer_status_at_miss.current_stage
+                            ),
+                        )
+                    )
                 if (
                     self._first_immediate_hit_request is not None
                     and not self._steady_state_warning_emitted
@@ -11073,6 +11220,7 @@ __all__ = [
     "CostProductionError",
     "CostReader",
     "CostReaderStatus",
+    "CostReaderWaitEvent",
     "CostSpec",
     "CostScopeError",
     "CostSource",

@@ -27,6 +27,7 @@ from anydataset.dataset import (
     CostProducerCancelled,
     CostProducerError,
     CostProducerPhase,
+    CostProducerStatus,
     CostProductionError,
     CostReader,
     CostScopeError,
@@ -1896,6 +1897,7 @@ def test_manifest_batch_terminal_lookup_keeps_cost_authoritative_and_local(
 
 def test_manifest_cost_source_waits_for_concurrent_publication_without_computing(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     path = tmp_path / "costs"
     manifest = CostManifest(path, CostContext("v1"), rank=0)
@@ -1918,10 +1920,18 @@ def test_manifest_cost_source_waits_for_concurrent_publication_without_computing
         poll_interval=0.001,
     ).start()
     reader = producer.reader()
+    wait_entered = threading.Event()
+    original_wait_once = reader._wait_once
+
+    def observe_wait(*args: Any, **kwargs: Any) -> None:
+        wait_entered.set()
+        original_wait_once(*args, **kwargs)
+
+    monkeypatch.setattr(reader, "_wait_once", observe_wait)
+    assert started.wait(timeout=1.0)
     with ThreadPoolExecutor(max_workers=1) as executor:
         result = executor.submit(reader.get, 0, timeout=1.0)
-        assert started.wait(timeout=1.0)
-        assert not result.done()
+        assert wait_entered.wait(timeout=1.0)
         release.set()
         assert result.result(timeout=1.0) == 17
     reader_status = reader.status()
@@ -1931,6 +1941,22 @@ def test_manifest_cost_source_waits_for_concurrent_publication_without_computing
     assert reader_status.max_wait_seconds > 0.0
     assert reader_status.first_wait_request == 1
     assert reader_status.first_immediate_hit_request is None
+    assert len(reader_status.wait_events) == 1
+    wait_event = reader_status.wait_events[0]
+    assert wait_event.index == 0
+    assert wait_event.scope_position == 0
+    assert wait_event.request_number == 1
+    assert wait_event.elapsed_seconds > 0.0
+    assert wait_event.published_count_at_miss == 0
+    assert wait_event.published_count_at_resolve == 1
+    assert wait_event.published_count_delta == 1
+    assert wait_event.producer_position_at_miss == 0
+    assert wait_event.producer_position_at_resolve == 1
+    assert wait_event.position_gap_at_miss == 1
+    assert wait_event.position_gap_at_resolve == 0
+    assert wait_event.publication_buffer_count_at_miss == 0
+    assert wait_event.producer_stage_at_miss in {"cost_row", "cost_fn"}
+    assert reader_status.wait_events_dropped == 0
     producer.close(drain=False)
     assert calls == ["anydataset-cost-producer"]
 
@@ -1960,6 +1986,67 @@ def test_reader_counts_batched_warm_requests_as_immediate_hits(tmp_path: Path) -
         assert status.first_immediate_hit_request == 1
     finally:
         producer.close(drain=False)
+        manifest.close()
+
+
+def test_reader_wait_event_history_is_bounded(tmp_path: Path) -> None:
+    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
+    reader = CostReader(manifest, lambda index: f"sample-{index}")
+    try:
+        for index in range(257):
+            reader._record_request(waited=True, elapsed=0.01, index=index)
+
+        status = reader.status()
+        assert status.waited_miss_count == 257
+        assert len(status.wait_events) == 256
+        assert status.wait_events[0].request_number == 2
+        assert status.wait_events[-1].request_number == 257
+        assert status.wait_events_dropped == 1
+    finally:
+        reader.close()
+        manifest.close()
+
+
+def test_reader_wait_event_uses_scope_position_for_shuffled_demand(
+    tmp_path: Path,
+) -> None:
+    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
+    reader = CostReader(
+        manifest,
+        lambda index: f"sample-{index}",
+        scope=LocalShardScope(range(8)),
+    )
+    miss = CostProducerStatus(
+        phase=CostProducerPhase.RUNNING,
+        published_count=0,
+        next_position=0,
+        queue_depth=3,
+        current_stage="cost_row",
+    )
+    resolved = CostProducerStatus(
+        phase=CostProducerPhase.RUNNING,
+        published_count=8,
+        next_position=8,
+    )
+    try:
+        reader._record_request(
+            waited=True,
+            elapsed=0.1,
+            index=7,
+            scope_position=7,
+            producer_status_at_miss=miss,
+            producer_status_at_resolve=resolved,
+        )
+
+        event = reader.status().wait_events[0]
+        assert event.request_number == 1
+        assert event.position_gap_at_miss == 8
+        assert event.position_gap_at_resolve == 0
+        assert event.published_count_delta == 8
+        assert event.publication_buffer_count_at_miss == 3
+        assert event.producer_stage_at_miss == "cost_row"
+    finally:
+        reader.close()
         manifest.close()
 
 
