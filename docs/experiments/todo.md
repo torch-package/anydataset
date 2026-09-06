@@ -1,5 +1,24 @@
 # Pending Validation
 
+## Rank-local cost producer performance acceptance
+
+- **Status:** semantic contract established; performance gate open.
+- **Entry:** `scripts/benchmark_unist_local_parquet.py` with
+  `scripts/benchmark_cost_producer_ddp.py` on a declared per-rank-local or
+  shared-NAS sidecar topology.
+- **Required runs:** 100,032-row cached-UniST DDP producer terminal-lookup
+  batching on/off A/B; at least three reverse-phase ordered/shuffled warm trials;
+  and a real bucket-planner wait/throughput run.
+- **Required telemetry:** request-time immediate hits versus waited misses,
+  startup versus steady-state waits, wait count/total/max, producer rows/s,
+  consumer samples/s, producer stage totals/dominant stage, and exact rank-local
+  scope/completion status.
+- **Acceptance:** the ordered first pass completes the exact whole local shard
+  without coverage downgrade; after the allowed startup ramp-up, a producer that
+  is faster than the consumer has no steady-state waits across repeated trials;
+  warm shuffled/ordered throughput is at least 0.95 of the ordered reference;
+  and lookup batching or its rejection is supported by an isolated A/B result.
+
 ## Versioned physical Parquet shards for distributed reads
 
 - **Status:** design and benchmark pending.
