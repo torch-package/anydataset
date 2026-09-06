@@ -18,9 +18,8 @@ from .._io.permissions import use_permissions, validate_permissions
 from ..cache import anydataset_home
 from ..dataset.abc import MapStyleABC
 from ..dataset._shuffle import (
-    contiguous_rank_groups,
     planned_shuffle_length,
-    shuffle_index_groups,
+    rank_local_index_shuffle_groups,
 )
 from ..types import Source, Spec, item
 from ..types.language import remap_lang
@@ -337,17 +336,10 @@ class StoreDataset(MapStyleABC):
                 # wait for an O(N) Python allocation even though the persisted
                 # sidecar already provides a streaming locality plan.
                 indexes = (group.indexes() for bucket in groups for group in bucket)
-        if not shuffle:
-            yield from contiguous_rank_groups(
-                indexes,
-                sample_count=sample_count,
-                num_replicas=num_replicas,
-                rank=rank,
-            )
-            return
-        yield from shuffle_index_groups(
+        yield from rank_local_index_shuffle_groups(
             indexes,
             shuffle=shuffle,
+            sample_count=sample_count,
             seed=seed,
             epoch=epoch,
             num_replicas=num_replicas,

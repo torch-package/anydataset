@@ -18,7 +18,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from itertools import islice
 from math import isfinite
-from threading import RLock
+from threading import Event, RLock
 from typing import (
     Any,
     Literal,
@@ -45,9 +45,16 @@ from .audit import (
     _use_audit_sink,
     audit_event,
     audit_flush,
+    validate_dataloader_cost_producer_fork,
 )
 from .._runtime.logging import write_warning
-from .cost import CostBucketError, CostReader, CostSpec, _write_cost_diagnostic
+from .cost import (
+    CostBucketError,
+    CostProducerCancelled,
+    CostReader,
+    CostSpec,
+    _write_cost_diagnostic,
+)
 
 
 _CostFn = Callable[[Any], int] | CostSpec
@@ -62,6 +69,7 @@ _MAX_CALLABLE_COST_CACHE = 4096
 # iterable.  Callers that need unrestricted random access should provide a
 # ``Sequence`` (or a callable/indexed ``CostSource``) instead.
 _MAX_ITERABLE_COST_CATCH_UP = 4096
+_LENGTH_BUCKET_CONFIG_VERSION = "v1"
 
 
 @runtime_checkable
@@ -187,7 +195,6 @@ class _CallableCosts(Sequence[int]):
         self.cost_fn = cost_fn
         self._sample_count = len(dataset)
         self._cache: OrderedDict[int, int] = OrderedDict()
-        self._materialized: tuple[int, ...] | None = None
         self._lock = RLock()
         # A CostReader is deliberately not bound to the dataset.  Binding a
         # ``cost_row`` callback here used to create a loader-owned producer;
@@ -251,11 +258,20 @@ class _CallableCosts(Sequence[int]):
             getattr(self.cost_fn, "wait_for", None)
         )
 
+    @property
+    def cancelable_reader_supported(self) -> bool:
+        """Whether a bucket wait can be interrupted without closing the reader."""
+
+        return self.reader_supported and callable(
+            getattr(self.cost_fn, "_wait_for_cancelable", None)
+        )
+
     def wait_for(
         self,
         indexes: Iterable[int],
         *,
         timeout: float | None = None,
+        cancel_event: Event | None = None,
     ) -> None:
         """Wait for a batch of durable costs without computing any row.
 
@@ -275,7 +291,21 @@ class _CallableCosts(Sequence[int]):
                 self._reader_get(index, timeout=timeout)
             return
         typed_wait = cast(Callable[..., object], wait_for)
-        typed_wait(values, timeout=timeout)
+        # Built-in manifest readers expose a private cancel-aware hook.  Keep
+        # the public compatibility protocol permissive for third-party
+        # readers that only accept ``timeout``.
+        cancelable = getattr(self.cost_fn, "_wait_for_cancelable", None)
+        if cancel_event is not None and callable(cancelable):
+            typed_cancelable = cast(Callable[..., object], cancelable)
+            typed_cancelable(values, timeout=timeout, cancel_event=cancel_event)
+        elif cancel_event is not None:
+            raise TypeError(
+                "asynchronous length bucketing requires a cancel-aware cost "
+                "reader; use CostReader/ManifestCostSource or provide "
+                "_wait_for_cancelable(indexes, timeout=..., cancel_event=...)"
+            )
+        else:
+            typed_wait(values, timeout=timeout)
 
     def declare_epoch(self, epoch: int, *, order_id: str, seed: int) -> None:
         """Declare read-side epoch/order state when the reader supports it."""
@@ -297,6 +327,27 @@ class _CallableCosts(Sequence[int]):
             typed_report = cast(Callable[[int], object], report)
             typed_report(resolved)
         self._consumed_watermark = resolved
+
+    def report_consumed_indexes(self, indexes: Iterable[int]) -> None:
+        """Report the exact indexes handed to the DataLoader.
+
+        This keeps shuffled and bucketed consumption from being mistaken for
+        a contiguous prefix.  Older reader implementations only expose the
+        integer watermark API, so they receive the historical high-water
+        fallback.
+        """
+
+        values = tuple(operator.index(index) for index in indexes)
+        if not values:
+            return
+        resolved = max(values) + 1
+        report_indexes = getattr(self.cost_fn, "report_consumed_indexes", None)
+        if callable(report_indexes):
+            cast(Callable[[Iterable[int]], object], report_indexes)(values)
+            if resolved > self._consumed_watermark:
+                self._consumed_watermark = resolved
+            return
+        self.report_consumed(resolved)
 
     def _reader_get(self, index: int, *, timeout: float | None = None) -> int:
         """Read one cost from a consumer-only indexed source."""
@@ -358,8 +409,6 @@ class _CallableCosts(Sequence[int]):
                 # planner's callable-cost LRU turn a later reader miss or
                 # generation change into a stale in-memory hit.
                 return self._reader_get(resolved)
-            if self._materialized is not None:
-                return self._materialized[resolved]
             cached = self._cache.get(resolved)
             if cached is None:
                 if _is_indexed_cost_source(self.cost_fn):
@@ -391,29 +440,6 @@ class _CallableCosts(Sequence[int]):
                 self._cache.move_to_end(resolved)
             return cached
 
-    def materialize(self) -> tuple[int, ...]:
-        with self._lock:
-            # A reader is a live identity-checked view.  Retaining a
-            # materialized tuple across epochs would turn a later reader
-            # lookup into a cache hit and could bypass a persisted
-            # scope/identity generation check.  The caller still receives a
-            # tuple for the current planning pass; only the planner-owned
-            # cache is disabled for reader-backed sources.
-            if self.reader_supported:
-                self._materialized = None
-                self._cache.clear()
-                return self._materialize_range(0, len(self))
-            if self._materialized is not None:
-                return self._materialized
-            try:
-                materialized = self._materialize_range(0, len(self))
-            except BaseException:
-                self._cache.clear()
-                raise
-            self._cache.clear()
-            self._materialized = materialized
-            return materialized
-
     def advance(self, sample_count: int) -> None:
         """Expose an appended suffix without recomputing stable prefix costs."""
 
@@ -423,51 +449,7 @@ class _CallableCosts(Sequence[int]):
                 raise ValueError(
                     "callable costs cannot shrink with an append-only dataset."
                 )
-            if current == self._sample_count:
-                return
-            if self._materialized is not None:
-                previous_count = self._sample_count
-                prefix = self._materialized
-                self._sample_count = current
-                self._materialized = None
-                try:
-                    suffix = self._materialize_range(previous_count, current)
-                except BaseException:
-                    self._cache.clear()
-                    self._sample_count = previous_count
-                    self._materialized = prefix
-                    raise
-                self._cache.clear()
-                self._materialized = prefix + suffix
-                return
             self._sample_count = current
-
-    def _materialize_range(self, start: int, stop: int) -> tuple[int, ...]:
-        records = _records(
-            self,
-            range(start, stop),
-            # Materialization is an explicit O(N) compatibility mode.  Keep
-            # reader waits batched even when a strict CostReader does not
-            # expose the legacy prefetch_window hint.
-            planning_window=max(1, self.prefetch_window or 256),
-        )
-        return tuple(record.cost for record in records)
-
-    def _compute(self, index: int) -> int:
-        if _is_reader_cost_source(self.cost_fn):
-            return self._reader_get(index)
-        if _is_indexed_cost_source(self.cost_fn):
-            row = (
-                self.dataset.cost_row(index)
-                if bool(getattr(self.cost_fn, "cost_row_required", True))
-                else None
-            )
-            indexed = cast(_IndexedCostSource, self.cost_fn)
-            return operator.index(indexed.cost_for(index, row))
-        row = self.dataset.cost_row(index)
-        typed_cost_fn = cast(Callable[[Any], int], self.cost_fn)
-        return operator.index(typed_cost_fn(row))
-
 
 class _IterableCosts(Sequence[int]):
     """Lazily expose a one-pass iterable as an indexable cost sequence.
@@ -649,12 +631,12 @@ class _BatchSampler(Sampler[list[int]]):
         shuffle: bool,
         seed: int,
         epoch: int,
-        materialize_callable_costs: bool = False,
         planning_window: int = 256,
         distributed_plan_window: int = 32,
-        # Windowed synchronization bounds first-batch latency by default;
-        # callers can explicitly request the legacy full-epoch mode.
+        # Windowed DDP planning uses an explicit planner process group; never
+        # silently fall back to full-epoch materialization on the model group.
         distributed_plan_sync: _DistributedPlanSync = "window",
+        planner_process_group: object | None = None,
         locality_window: int | None = None,
         max_batch_samples: int | None = None,
         length_bucket: LengthBucketOrder | None = None,
@@ -673,9 +655,6 @@ class _BatchSampler(Sampler[list[int]]):
         self.cost_aggregation: CostAggregation = _cost_aggregation(cost_aggregation)
         self.costs = _costs(costs, dataset=dataset, sample_count=len(dataset))
         self.max_batch_memory = _positive_int("max_batch_memory", max_batch_memory)
-        if not isinstance(materialize_callable_costs, bool):
-            raise TypeError("materialize_callable_costs must be a bool.")
-        self.materialize_callable_costs = materialize_callable_costs
         self._source_sampler = sampler
         if not isinstance(shuffle, bool):
             raise TypeError("shuffle must be a bool.")
@@ -689,6 +668,7 @@ class _BatchSampler(Sampler[list[int]]):
         self.distributed_plan_sync: _DistributedPlanSync = _distributed_plan_sync(
             distributed_plan_sync
         )
+        self.planner_process_group = planner_process_group
         self.locality_window = (
             None
             if locality_window is None
@@ -705,6 +685,17 @@ class _BatchSampler(Sampler[list[int]]):
             raise TypeError("length_bucket must be a LengthBucketOrder or None.")
         if length_bucket is not None and self.costs is None:
             raise ValueError("length_bucket requires explicit costs.")
+        if length_bucket is not None and isinstance(self.costs, _CallableCosts):
+            if not self.costs.reader_supported:
+                raise TypeError(
+                    "length_bucket does not execute foreground cost callbacks; "
+                    "pass precomputed costs or an explicit CostReader"
+                )
+            if not self.costs.cancelable_reader_supported:
+                raise TypeError(
+                    "length_bucket requires a cancel-aware CostReader so closing "
+                    "the bucket cannot block on an uninterruptible reader wait"
+                )
         self.length_bucket = length_bucket
         self.max_padding_ratio = _non_negative_float(
             "max_padding_ratio", max_padding_ratio
@@ -723,7 +714,6 @@ class _BatchSampler(Sampler[list[int]]):
         self.plan_observer = plan_observer
         self.audit_name = audit_name
         self.audit_sink = audit_sink
-        self._cost_materialization_warning_emitted = False
         self._audit_iteration = 0
         self.sampler: Sampler[int] = (
             sampler if sampler is not None else _DatasetSampler(self)
@@ -747,6 +737,9 @@ class _BatchSampler(Sampler[list[int]]):
             "planning_window": self.planning_window,
             "distributed_plan_window": self.distributed_plan_window,
             "distributed_plan_sync": self.distributed_plan_sync,
+            "planner_process_group": (
+                "configured" if self.planner_process_group is not None else None
+            ),
             "shuffle": self.shuffle,
             "ordered": self.ordered,
         }
@@ -779,23 +772,66 @@ class _BatchSampler(Sampler[list[int]]):
                 )
                 try:
                     if synchronized is None:
-                        with _use_audit_sink(self.audit_sink):
-                            previous_length = len(self.dataset)
-                            growth = self.dataset.refresh()
-                            sample_count = len(self.dataset)
-                        if growth is not None and (
-                            growth.previous_length != previous_length
-                            or growth.current_length != sample_count
-                        ):
-                            raise RuntimeError(
-                                "dataset refresh returned inconsistent growth lengths."
+                        plan_audit_fields: dict[str, object] = {
+                            "epoch": self.epoch,
+                            "iteration": iteration,
+                            "sample_count": sample_count,
+                            "cost_aggregation": self.cost_aggregation,
+                            "planning_window": self.planning_window,
+                            "distributed_plan_window": self.distributed_plan_window,
+                            "distributed_plan_sync": self.distributed_plan_sync,
+                            "planner_process_group": (
+                                "configured"
+                                if self.planner_process_group is not None
+                                else None
+                            ),
+                        }
+
+                        def setup_and_iter_plans() -> Iterator[_Plan]:
+                            nonlocal sample_count
+                            with _use_audit_sink(self.audit_sink):
+                                previous_length = len(self.dataset)
+                                growth = self.dataset.refresh()
+                                sample_count = len(self.dataset)
+                            if growth is not None and (
+                                growth.previous_length != previous_length
+                                or growth.current_length != sample_count
+                            ):
+                                raise RuntimeError(
+                                    "dataset refresh returned inconsistent growth "
+                                    "lengths."
+                                )
+                            self._advance_costs(sample_count)
+                            # Epoch/order declarations are read-side metadata.  A
+                            # CostProducer is started by the orchestrator and is
+                            # intentionally never created or nudged here.
+                            self._declare_cost_epoch()
+                            plan_audit_fields["sample_count"] = sample_count
+                            yield from self._iter_plans()
+
+                        def observe_accepted_plan(plan: _Plan) -> None:
+                            observer = self.plan_observer
+                            if observer is None:
+                                return
+                            indexes = tuple(record.index for record in plan.records)
+                            observer(
+                                indexes,
+                                tuple(record.cost for record in plan.records),
+                                (
+                                    plan.cost
+                                    if self.cost_aggregation == "sum"
+                                    else _padded_plan_cost(plan)
+                                ),
+                                self.max_batch_memory,
                             )
-                        self._advance_costs(sample_count)
-                        # Epoch/order declarations are read-side metadata.  A
-                        # CostProducer is started by the orchestrator and is
-                        # intentionally never created or nudged here.
-                        self._declare_cost_epoch()
-                        plans = self._iter_plans()
+
+                        # Setup is deliberately deferred into the generator
+                        # consumed by ``synchronized_plans``. Its existing first
+                        # count collective then transports a rank-local setup
+                        # failure without adding another collective per epoch.
+                        # A third-party ``refresh`` that diverges inside its own
+                        # collective is outside this post-operation sentinel.
+                        plans = setup_and_iter_plans()
                         synchronized = iter(
                             synchronized_plans(
                                 plans,
@@ -810,19 +846,13 @@ class _BatchSampler(Sampler[list[int]]):
                                 audit_name=self.audit_name,
                                 audit_sink=self.audit_sink,
                                 audit_operation_id=planner_operation_id,
-                                audit_fields={
-                                    "epoch": self.epoch,
-                                    "iteration": iteration,
-                                    "sample_count": sample_count,
-                                    "cost_aggregation": self.cost_aggregation,
-                                    "planning_window": self.planning_window,
-                                    "distributed_plan_window": (
-                                        self.distributed_plan_window
-                                    ),
-                                    "distributed_plan_sync": (
-                                        self.distributed_plan_sync
-                                    ),
-                                },
+                                audit_fields=plan_audit_fields,
+                                before_yield=(
+                                    observe_accepted_plan
+                                    if self.plan_observer is not None
+                                    else None
+                                ),
+                                process_group=self.planner_process_group,
                             )
                         )
                     try:
@@ -862,18 +892,12 @@ class _BatchSampler(Sampler[list[int]]):
                         )
                         return
                     indexes = tuple(record.index for record in plan.records)
+                    # ``before_yield`` may run during planner preflight, before
+                    # any plan reaches the DataLoader. Do not report that
+                    # speculative work as consumed: advance the reader
+                    # watermark only when this plan is actually handed to the
+                    # DataLoader iterator.
                     self._report_consumed(indexes)
-                    if self.plan_observer is not None:
-                        self.plan_observer(
-                            indexes,
-                            tuple(record.cost for record in plan.records),
-                            (
-                                plan.cost
-                                if self.cost_aggregation == "sum"
-                                else _padded_plan_cost(plan)
-                            ),
-                            self.max_batch_memory,
-                        )
                     batch = list(indexes)
                     planned_batches += 1
                     planned_samples += len(batch)
@@ -971,28 +995,18 @@ class _BatchSampler(Sampler[list[int]]):
         )
 
     def _report_consumed(self, indexes: Sequence[int]) -> None:
-        """Report a rank-local high-water mark after a plan is accepted."""
+        """Report indexes after a plan is handed off to the DataLoader."""
 
         if not indexes or not isinstance(self.costs, _CallableCosts):
             return
-        # The reader's watermark is a rank-local index frontier.  Shuffle and
-        # bucket order may make it jump forward; the reader itself keeps the
-        # value monotonic and uses it for lag diagnostics only.
-        self.costs.report_consumed(max(operator.index(index) for index in indexes) + 1)
+        # This method is called after ``next(synchronized)`` so DDP epoch
+        # preflight never reports speculative consumption. Reader-backed
+        # sources use the exact index set; legacy readers receive the old
+        # high-water integer through _CallableCosts' compatibility fallback.
+        self.costs.report_consumed_indexes(indexes)
 
     def _iter_plans(self) -> Iterator[_Plan]:
         costs = self.costs
-        if self.materialize_callable_costs and isinstance(costs, _CallableCosts):
-            if not self._cost_materialization_warning_emitted:
-                warnings.warn(
-                    "materialize_callable_costs=True performs an O(N) metadata "
-                    "scan before the first batch and retains one cost per sample; "
-                    "use the default lazy mode for one-pass or very large datasets.",
-                    RuntimeWarning,
-                    stacklevel=3,
-                )
-                self._cost_materialization_warning_emitted = True
-            costs = costs.materialize()
         # A singleton-batch planner has no useful lookahead.  Keep its reader
         # request stream equally bounded; otherwise a large planning_window
         # would make the first step wait for unrelated costs.
@@ -1160,6 +1174,7 @@ def _length_bucket_records(
     pending: deque[Future[tuple[_Record, ...]]] = deque()
     active: Future[tuple[_Record, ...]] | None = None
     pool_number = 0
+    cancel_event = Event()
 
     def submit_next() -> bool:
         nonlocal pool_number
@@ -1171,6 +1186,13 @@ def _length_bucket_records(
                 "length bucket pool indexes must be unique: "
                 f"pool_number={pool_number}, indexes={pool!r}"
             )
+        scope_fields = _bucket_scope_fields(costs)
+        rank_id = scope_fields.get("rank_id")
+        rank_token = "unknown" if rank_id is None else str(rank_id)
+        pool_id = (
+            f"rank={rank_token}/epoch={epoch}/seed={seed}/"
+            f"config={_LENGTH_BUCKET_CONFIG_VERSION}/pool={pool_number}"
+        )
         pending.append(
             executor.submit(
                 _sort_length_bucket,
@@ -1180,7 +1202,8 @@ def _length_bucket_records(
                 seed=seed,
                 epoch=epoch,
                 pool_number=pool_number,
-                pool_id=f"epoch={epoch}/seed={seed}/pool={pool_number}",
+                pool_id=pool_id,
+                cancel_event=cancel_event,
             )
         )
         pool_number += 1
@@ -1208,6 +1231,10 @@ def _length_bucket_records(
                 active = None
             submit_next()
     finally:
+        # Wake a pool currently blocked in a reader wait before asking the
+        # executor to join.  The shared CostProducer/CostReader remains owned
+        # by the orchestrator and is intentionally not closed here.
+        cancel_event.set()
         to_settle: list[Future[tuple[_Record, ...]]] = []
         if active is not None:
             to_settle.append(active)
@@ -1315,7 +1342,10 @@ def _sort_length_bucket(
     epoch: int,
     pool_number: int,
     pool_id: str,
+    cancel_event: Event | None = None,
 ) -> tuple[_Record, ...]:
+    if cancel_event is not None and not isinstance(cancel_event, Event):
+        raise TypeError("cancel_event must be a threading.Event or None.")
     if len(set(indexes)) != len(indexes):
         raise ValueError(
             "length bucket pool indexes must be unique: "
@@ -1327,10 +1357,17 @@ def _sort_length_bucket(
     join_started = time.monotonic()
     try:
         if isinstance(costs, _CallableCosts) and costs.reader_supported:
-            costs.wait_for(indexes)
+            costs.wait_for(indexes, cancel_event=cancel_event)
             records = [_record(costs, index) for index in indexes]
         else:
             records = list(_records(costs, indexes, planning_window=0))
+    except CostProducerCancelled:
+        # Cancellation is a lifecycle outcome, not a bucket derivation
+        # failure. Preserve the typed signal so the caller can distinguish an
+        # intentional producer stop from a timeout, sticky index failure, or
+        # sort error. The pool context remains available in the producer/reader
+        # diagnostics that caused the cancellation.
+        raise
     except BaseException as error:
         scope_fields = _bucket_scope_fields(costs)
         bucket_error = CostBucketError(
@@ -1429,7 +1466,6 @@ class _DataLoader(AuditedDataLoader):
         *,
         costs: None | Iterable[int] | _CostFn | _CostSource,
         max_batch_memory: int,
-        materialize_callable_costs: bool = False,
         cost_aggregation: CostAggregation = "sum",
         shuffle: bool = False,
         sampler: Sampler[int] | None = None,
@@ -1437,8 +1473,9 @@ class _DataLoader(AuditedDataLoader):
         epoch: int = 0,
         planning_window: int = 256,
         distributed_plan_window: int = 32,
-        # Match _BatchSampler's bounded default for direct internal callers.
+        # Match _BatchSampler's bounded DDP synchronization default.
         distributed_plan_sync: _DistributedPlanSync = "window",
+        planner_process_group: object | None = None,
         locality_window: int | None = None,
         max_batch_samples: int | None = None,
         length_bucket: LengthBucketOrder | None = None,
@@ -1454,6 +1491,10 @@ class _DataLoader(AuditedDataLoader):
         wait_recorder: Callable[[object, float], None] | None = None,
         **loader_kwargs: Any,
     ) -> None:
+        validate_dataloader_cost_producer_fork(
+            num_workers=loader_kwargs.get("num_workers", 0),
+            multiprocessing_context=loader_kwargs.get("multiprocessing_context"),
+        )
         conflicts = {"batch_sampler", "batch_size", "drop_last"} & loader_kwargs.keys()
         if conflicts:
             names = ", ".join(sorted(conflicts))
@@ -1465,7 +1506,6 @@ class _DataLoader(AuditedDataLoader):
             dataset,
             costs=costs,
             max_batch_memory=max_batch_memory,
-            materialize_callable_costs=materialize_callable_costs,
             cost_aggregation=cost_aggregation,
             sampler=sampler,
             shuffle=shuffle,
@@ -1474,6 +1514,7 @@ class _DataLoader(AuditedDataLoader):
             planning_window=planning_window,
             distributed_plan_window=distributed_plan_window,
             distributed_plan_sync=distributed_plan_sync,
+            planner_process_group=planner_process_group,
             locality_window=locality_window,
             max_batch_samples=max_batch_samples,
             length_bucket=length_bucket,
@@ -1929,7 +1970,24 @@ def _costs(
             "sample-domain CostSpec is producer-only; pass a CostReader or "
             "row-domain CostSpec to the DataLoader"
         )
-    if callable(costs) or _is_indexed_cost_source(costs):
+    if _is_reader_cost_source(costs):
+        return _CallableCosts(
+            dataset,
+            cast(_CostFn | _CostSource, costs),
+        )
+    if _is_indexed_cost_source(costs):
+        raise TypeError(
+            "cost_for-only sources are producer-capable and cannot run in the "
+            "DataLoader planner; pass a read-only CostReader exposing get(index)"
+        )
+    if callable(costs):
+        warnings.warn(
+            "callable costs execute synchronously in the DataLoader planner; "
+            "use an explicit rank-local CostProducer and CostReader for "
+            "continuous asynchronous whole-shard production",
+            RuntimeWarning,
+            stacklevel=3,
+        )
         return _CallableCosts(
             dataset,
             cast(_CostFn | _CostSource, costs),

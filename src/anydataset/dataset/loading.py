@@ -52,16 +52,17 @@ class LoadingPlan:
     preset: LoadingPreset
     cost_source: None | Iterable[int] | CostFn | IndexedCostSource = None
     max_batch_memory: int | None = None
-    materialize_callable_costs: bool = False
     cost_batching: CostBatching = field(default_factory=CostBatching)
     shuffle: bool = False
     sampler: Sampler[int] | None = None
     seed: int = 0
     epoch: int = 0
     distributed_plan_window: int = 32
-    # Keep first-batch planning bounded.  Full-epoch synchronization remains
-    # available as an explicit opt-in for callers that need one collective.
+    # Windowed DDP planning uses a separate process group supplied by the
+    # training orchestrator.  Without it, iteration fails explicitly instead
+    # of silently falling back to a full rank-local epoch scan.
     distributed_plan_sync: DistributedPlanSync = "window"
+    planner_process_group: object | None = None
     locality_window: int | None = None
     max_batch_samples: int | None = None
     length_bucket: LengthBucketOrder | None = None
@@ -96,9 +97,6 @@ class LoadingPlan:
                 max_padding_ratio=0.2,
             ),
             locality_window=2048,
-            # Keep first-batch planning bounded. Callers that have a small,
-            # repeatedly reused dataset can still opt into a dense cost scan
-            # through ``costs(..., materialize_callable_costs=True)``.
             distributed_plan_sync="window",
         )
 
@@ -107,7 +105,6 @@ class LoadingPlan:
         costs: Iterable[int] | CostFn | IndexedCostSource,
         *,
         max_batch_memory: int | None = None,
-        materialize_callable_costs: bool | None = None,
     ) -> LoadingPlan:
         """Set explicit sample costs used by cost-aware planning."""
 
@@ -118,11 +115,6 @@ class LoadingPlan:
                 self.max_batch_memory
                 if max_batch_memory is None
                 else _positive_int("max_batch_memory", max_batch_memory)
-            ),
-            materialize_callable_costs=(
-                self.materialize_callable_costs
-                if materialize_callable_costs is None
-                else _bool("materialize_callable_costs", materialize_callable_costs)
             ),
         )
 
@@ -141,6 +133,7 @@ class LoadingPlan:
         drop_oversized: bool | None = None,
         distributed_plan_window: int | None = None,
         distributed_plan_sync: DistributedPlanSync | None = None,
+        planner_process_group: object | None = None,
         drop_distributed_tail: bool | None = None,
         shuffle: bool | None = None,
         sampler: Sampler[int] | None = None,
@@ -218,6 +211,11 @@ class LoadingPlan:
                 if distributed_plan_sync is None
                 else _distributed_plan_sync(distributed_plan_sync)
             ),
+            planner_process_group=(
+                self.planner_process_group
+                if planner_process_group is None
+                else planner_process_group
+            ),
             drop_distributed_tail=(
                 self.drop_distributed_tail
                 if drop_distributed_tail is None
@@ -272,7 +270,6 @@ class LoadingPlan:
             self.dataset,
             costs=self.cost_source,
             max_batch_memory=self.max_batch_memory,
-            materialize_callable_costs=self.materialize_callable_costs,
             cost_aggregation=self.cost_batching.cost_aggregation,
             shuffle=self.shuffle,
             sampler=self.sampler,
@@ -281,6 +278,7 @@ class LoadingPlan:
             planning_window=self.cost_batching.planning_window,
             distributed_plan_window=self.distributed_plan_window,
             distributed_plan_sync=self.distributed_plan_sync,
+            planner_process_group=self.planner_process_group,
             locality_window=self.locality_window,
             max_batch_samples=self.max_batch_samples,
             length_bucket=self.length_bucket,
@@ -307,15 +305,10 @@ class LoadingPlan:
             "preset": self.preset,
             "cost_source": cost_source,
             "max_batch_memory": self.max_batch_memory,
-            "materialize_callable_costs": self.materialize_callable_costs,
             "cost_scan": (
-                "full_dataset_before_first_batch"
-                if self.materialize_callable_costs
-                else (
-                    "bounded_length_bucket_pool"
-                    if self.length_bucket is not None
-                    else "lazy_planning_window"
-                )
+                "bounded_length_bucket_pool"
+                if self.length_bucket is not None
+                else "lazy_planning_window"
             ),
             "cost_batching": self.cost_batching.fields(),
             "shuffle": self.shuffle,
@@ -324,10 +317,15 @@ class LoadingPlan:
             "epoch": self.epoch,
             "distributed_plan_window": self.distributed_plan_window,
             "distributed_plan_sync": self.distributed_plan_sync,
+            "planner_process_group": (
+                None
+                if self.planner_process_group is None
+                else "configured"
+            ),
             "ddp_first_batch_planning": (
                 "full_rank_epoch"
                 if self.distributed_plan_sync == "epoch"
-                else "windowed"
+                else "windowed_rank_local"
             ),
             "locality_window": self.locality_window,
             "max_batch_samples": self.max_batch_samples,
@@ -361,16 +359,17 @@ class LoadingPlan:
             notes.append(f"locality_window={self.locality_window}")
         if self.length_bucket is not None:
             notes.append("bounded asynchronous length bucket ordering")
-        if self.materialize_callable_costs:
-            notes.append(
-                "callable costs materialized once per loader (O(N) first-batch scan)"
-            )
-        elif self.length_bucket is not None:
+        if self.length_bucket is not None:
             notes.append("callable costs stay lazy within bounded length bucket pools")
         else:
             notes.append("callable costs stay lazy within the planning window")
         if self.distributed_plan_sync == "epoch":
             notes.append("DDP consumes the full rank-local plan before first batch")
+        else:
+            notes.append(
+                "DDP plans bounded windows; an explicit planner process group is "
+                "required for multi-rank execution"
+            )
         if self.preset == "locality_aware":
             notes.append(
                 "locality-aware preset preserves source locality within windows"

@@ -38,6 +38,7 @@ from torch.utils.data import DataLoader, Dataset, IterableDataset, Sampler
 from ..dataset._map_style import _BatchDataset, _Growth
 from ..dataset._shuffle import shuffle_prefix
 from ..dataset.batching import CostBatching, _DataLoader
+from ..dataset.audit import validate_no_fork_with_active_cost_producer
 from .logging import run_logs_dir, set_run_logs_dir
 from .resume import ComplementIndexes
 from .sharding import (
@@ -1141,6 +1142,10 @@ def worker_configs(
 
 
 def multiprocessing_context(start_method: StartMethod = "spawn") -> ProcessContext:
+    validate_no_fork_with_active_cost_producer(
+        start_method,
+        num_workers=1,
+    )
     if start_method == "fork" and threading.active_count() > 1:
         raise RuntimeError(
             "fork is not allowed when multiple threads are active; use spawn "

@@ -52,6 +52,10 @@ The following names are no longer emitted or exposed: `MissingSampleIdsError.mis
 `wall_clock_samples_per_second` fields).
 `ManifestCostSource.busy_policy` and the public `CostFallbackStats` counters are
 removed. Delete the `busy_policy` argument rather than translating its value.
+The `materialize_callable_costs` loading option is also removed. Callable costs
+are always bounded by the planner window; use an explicit rank-local
+`CostProducer` with a `ManifestCostSource` reader for asynchronous precomputation
+and cross-epoch reuse.
 `cost_for(index, row)` is now a consumer-only operation: it performs bounded
 point-lookup polling until the explicit rank-local whole-shard producer durably
 publishes the cost, and it never invokes `cost_row` or `cost_fn` as a foreground

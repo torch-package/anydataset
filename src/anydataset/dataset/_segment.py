@@ -15,9 +15,8 @@ from ._guards import require_prepared
 from ._identity import SampleIdentity, resolve_sample_ids
 from ._shuffle import (
     active_shuffle_prefix,
-    contiguous_rank_groups,
     planned_shuffle_length,
-    shuffle_index_groups,
+    rank_local_shuffle_groups,
     shuffle_prefix,
 )
 from .abc import MapStyleABC
@@ -300,17 +299,10 @@ def shuffle_segment_groups(
         seed=seed,
         epoch=epoch,
     )
-    if not shuffle:
-        yield from contiguous_rank_groups(
-            groups,
-            sample_count=sample_count,
-            num_replicas=num_replicas,
-            rank=rank,
-        )
-        return
-    yield from shuffle_index_groups(
+    yield from rank_local_shuffle_groups(
         groups,
         shuffle=shuffle,
+        sample_count=sample_count,
         seed=seed,
         epoch=epoch,
         num_replicas=num_replicas,
@@ -335,7 +327,10 @@ def _source_segment_groups(
         context = nullcontext() if prefix is None else shuffle_prefix(local_count)
         with context:
             local_groups = source_shuffle(
-                shuffle=shuffle,
+                # A segment's source order is the canonical input to the
+                # outer rank partition.  Epoch shuffle before that boundary
+                # would move indexes between immutable producer scopes.
+                shuffle=False,
                 seed=seed,
                 epoch=epoch,
                 num_replicas=1,

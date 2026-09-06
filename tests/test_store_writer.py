@@ -2312,6 +2312,28 @@ class DatasetWriterTest(unittest.TestCase):
                 list(range(sample_count)),
             )
 
+            rank_sets = []
+            for epoch in (0, 1):
+                for rank in range(4):
+                    rank_groups = list(
+                        dataset._shuffle(
+                            shuffle=True,
+                            seed=7,
+                            epoch=epoch,
+                            num_replicas=4,
+                            rank=rank,
+                        )
+                    )
+                    indexes = {index for group in rank_groups for index in group}
+                    rank_sets.append(indexes)
+                self.assertEqual(
+                    rank_sets[-4:],
+                    [
+                        set(range(start, min(start + 10, sample_count)))
+                        for start in (0, 10, 20, 30)
+                    ],
+                )
+
     def test_commit_parts_groups_interleaved_multi_view_payloads(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)

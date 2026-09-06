@@ -132,6 +132,120 @@ def contiguous_rank_groups(
         position += size
 
 
+def contiguous_rank_index_groups(
+    groups: Iterable[Sequence[int]],
+    *,
+    sample_count: int,
+    num_replicas: int,
+    rank: int,
+) -> Iterator[Sequence[int]]:
+    """Clip interleaved groups by their canonical sample indexes.
+
+    Most sources expose groups in canonical order and can use
+    :func:`contiguous_rank_groups`.  Store payload sidecars are bucketed by
+    payload key, however, so their outer order may interleave sample indexes.
+    This helper keeps each payload group intact while assigning ownership from
+    the dense canonical sample-index interval.
+    """
+
+    owned = contiguous_rank_range(sample_count, num_replicas, rank)
+    lower, upper = owned.start, owned.stop
+    if upper <= lower:
+        return
+    for group in groups:
+        if isinstance(group, range) and group.step > 0:
+            if group.stop <= lower or group.start >= upper:
+                continue
+            start = max(
+                0,
+                (lower - group.start + group.step - 1) // group.step,
+            )
+            stop = min(
+                len(group),
+                max(0, (upper - group.start + group.step - 1) // group.step),
+            )
+            if start < stop:
+                yield group[start:stop]
+            continue
+        selected = tuple(index for index in group if lower <= index < upper)
+        if selected:
+            yield selected
+
+
+def rank_local_index_shuffle_groups(
+    groups: Iterable[Sequence[int]],
+    *,
+    sample_count: int,
+    shuffle: bool,
+    seed: int,
+    epoch: int,
+    num_replicas: int,
+    rank: int,
+) -> Iterator[Sequence[int]]:
+    """Assign ownership by index before applying epoch-local group shuffle."""
+
+    if not isinstance(shuffle, bool):
+        raise TypeError("shuffle must be a boolean.")
+    local_groups = contiguous_rank_index_groups(
+        groups,
+        sample_count=sample_count,
+        num_replicas=num_replicas,
+        rank=rank,
+    )
+    if not shuffle:
+        yield from local_groups
+        return
+    yield from shuffle_index_groups(
+        local_groups,
+        shuffle=True,
+        seed=seed,
+        epoch=epoch,
+        num_replicas=1,
+        rank=0,
+    )
+
+
+def rank_local_shuffle_groups(
+    groups: Iterable[Sequence[int]],
+    *,
+    sample_count: int,
+    shuffle: bool,
+    seed: int,
+    epoch: int,
+    num_replicas: int,
+    rank: int,
+) -> Iterator[Sequence[int]]:
+    """Assign a stable rank-local shard before applying epoch shuffle.
+
+    Cost production owns one immutable local shard.  Shuffling the global
+    stream and striding it across ranks would move an index between producers
+    on every epoch, making a rank-scoped reader reject otherwise valid costs.
+    Partition the source order first, then shuffle only the selected rank's
+    groups.  The resulting order is deterministic for each epoch while rank
+    ownership remains invariant.
+    """
+
+    if not isinstance(shuffle, bool):
+        raise TypeError("shuffle must be a boolean.")
+    local_groups = contiguous_rank_groups(
+        groups,
+        sample_count=sample_count,
+        num_replicas=num_replicas,
+        rank=rank,
+    )
+    if not shuffle:
+        yield from local_groups
+        return
+    yield from shuffle_index_groups(
+        local_groups,
+        shuffle=True,
+        seed=seed,
+        epoch=epoch,
+        num_replicas=1,
+        rank=0,
+    )
+
+
 def index_groups(length: int, size: int) -> Iterator[range]:
     for start in range(0, length, size):
         yield range(start, min(start + size, length))
@@ -147,82 +261,38 @@ def shuffle_index_groups(
     rank: int,
     sample_count: int | None = None,
 ) -> Iterator[Sequence[int]]:
+    if type(shuffle) is not bool:
+        raise TypeError("shuffle must be a boolean.")
     if sample_count is not None and (
         isinstance(sample_count, bool) or not isinstance(sample_count, int)
     ):
         raise TypeError("sample_count must be an integer or None.")
     if sample_count is not None and sample_count < 0:
         raise ValueError("sample_count must be non-negative.")
-    if not shuffle and sample_count is not None:
-        yield from contiguous_rank_groups(
+    if sample_count is None:
+        if num_replicas != 1 or rank != 0:
+            raise ValueError(
+                "sample_count is required when shuffling or reading with "
+                "multiple replicas."
+            )
+        local_groups: Iterable[Sequence[int]] = groups
+    else:
+        # Ownership is defined over the canonical source order.  Partition
+        # before introducing any epoch-dependent ordering so an index cannot
+        # move to another rank when ``seed`` or ``epoch`` changes.
+        local_groups = contiguous_rank_groups(
             groups,
             sample_count=sample_count,
             num_replicas=num_replicas,
             rank=rank,
         )
-        return
-    if shuffle:
-        rng = random.Random(seed + epoch)
-        # Split oversized source groups before planning.  ``list(group)`` used
-        # to make one giant payload/range group a synchronous O(N) operation;
-        # bounded chunks keep both the first-yield work and retained memory
-        # independent of the source's total sample count.
-        source = (
+
+    if not shuffle:
+        # Keep the non-shuffled path bounded for generic source sequences while
+        # retaining allocation-free slices for ranges and internal lazy groups.
+        yield from (
             chunk
-            for group in groups
-            for chunk in _bounded_group_chunks(
-                group,
-                _SHUFFLE_GROUP_SAMPLE_CHUNK,
-            )
-            if len(chunk) > 0
-        )
-        buffered, exhausted = _take_group_window(
-            source,
-            _SHUFFLE_BUFFER_GROUPS,
-            _SHUFFLE_BUFFER_SAMPLES,
-        )
-        if exhausted:
-            # Preserve the exact historical ordering for bounded datasets.
-            rng.shuffle(buffered)
-            ordered: Iterable[Sequence[int]] = buffered
-        else:
-            # Probe one bounded chunk to distinguish an exactly bounded source
-            # from a longer stream.  The probe itself is at most
-            # ``_SHUFFLE_GROUP_SAMPLE_CHUNK`` samples.
-            try:
-                first_extra = next(source)
-            except StopIteration:
-                first_extra = None
-            if first_extra is None:
-                rng.shuffle(buffered)
-                ordered = buffered
-            else:
-                # The source exceeded the planning cap.  Shuffle bounded
-                # windows and continue consuming lazily; no full group list is
-                # built and no individual group exceeds the sample chunk cap.
-                buffered.append(first_extra)
-                ordered = _windowed_shuffled_groups(
-                    source,
-                    buffered,
-                    rng,
-                    _SHUFFLE_BUFFER_GROUPS,
-                    _SHUFFLE_BUFFER_SAMPLES,
-                )
-    else:
-        # Keep the non-shuffled path bounded as well.  A source is allowed to
-        # expose one large locality group (for example a list containing the
-        # entire dataset).  Slicing that group directly below would allocate a
-        # second O(N) list before the caller can receive its first batch.  The
-        # chunk boundaries are transparent to rank ownership because
-        # ``position`` is carried across every yielded chunk.
-        # ``range`` and internal segment-group slicing are constant-space and
-        # preserve the useful source-owned lazy view (including its full
-        # length) for the common map-style path. Generic sequences are
-        # chunked because their ``group[offset::num_replicas]`` implementation
-        # may materialize the complete group before yielding.
-        ordered = (
-            chunk
-            for group in groups
+            for group in local_groups
             for chunk in _bounded_group_chunks(
                 group,
                 _SHUFFLE_GROUP_SAMPLE_CHUNK,
@@ -230,24 +300,64 @@ def shuffle_index_groups(
             )
             if len(chunk) > 0
         )
-        rng = None
+        return
 
+    rng = random.Random(seed + epoch)
+    # Split oversized source groups before planning.  ``list(group)`` used
+    # to make one giant payload/range group a synchronous O(N) operation;
+    # bounded chunks keep both the first-yield work and retained memory
+    # independent of the source's total sample count.
+    source = (
+        chunk
+        for group in local_groups
+        for chunk in _bounded_group_chunks(
+            group,
+            _SHUFFLE_GROUP_SAMPLE_CHUNK,
+        )
+        if len(chunk) > 0
+    )
+    buffered, exhausted = _take_group_window(
+        source,
+        _SHUFFLE_BUFFER_GROUPS,
+        _SHUFFLE_BUFFER_SAMPLES,
+    )
+    if exhausted:
+        # Preserve the exact historical ordering for bounded datasets.
+        rng.shuffle(buffered)
+        ordered: Iterable[Sequence[int]] = buffered
+    else:
+        # Probe one bounded chunk to distinguish an exactly bounded source
+        # from a longer stream.  The probe itself is at most
+        # ``_SHUFFLE_GROUP_SAMPLE_CHUNK`` samples.
+        try:
+            first_extra = next(source)
+        except StopIteration:
+            first_extra = None
+        if first_extra is None:
+            rng.shuffle(buffered)
+            ordered = buffered
+        else:
+            # The source exceeded the planning cap.  Shuffle bounded
+            # windows and continue consuming lazily; no full group list is
+            # built and no individual group exceeds the sample chunk cap.
+            buffered.append(first_extra)
+            ordered = _windowed_shuffled_groups(
+                source,
+                buffered,
+                rng,
+                _SHUFFLE_BUFFER_GROUPS,
+                _SHUFFLE_BUFFER_SAMPLES,
+            )
     position = 0
     for group in ordered:
         size = len(group)
         if size == 0:
             continue
-        group_seed = None if rng is None else rng.getrandbits(64)
-        offset = (rank - position) % num_replicas
+        group_seed = rng.getrandbits(64)
         position += size
-        if offset >= size:
-            continue
-        if group_seed is None:
-            yield group[offset::num_replicas]
-            continue
         indexes = list(group)
         random.Random(group_seed).shuffle(indexes)
-        yield indexes[offset::num_replicas]
+        yield indexes
 
 
 def _bounded_group_chunks(

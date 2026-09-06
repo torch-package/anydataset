@@ -76,16 +76,26 @@ may refresh more than its own shard, but it takes the corresponding shard lock
 for each one. Stable indexed lookups do not acquire a process lock when their
 cursors are current. SQLite transactions remain short and use its own bounded
 busy timeout. Cost calculation always runs outside all manifest locks. The
-manifest object itself is not a process-shared handle; for a process-backed
-producer, construct the manifest inside the producer process (or pass only its
-path, context, and rank).
+manifest object itself is not a process-shared handle and is intentionally not
+picklable. The same applies to `CostProducer` and `CostReader`: their SQLite
+connections, locks, conditions, and live lease/session state belong to the
+process that created them. For a process-backed producer, construct the
+manifest and producer inside that process (or pass only a lightweight
+descriptor such as path, context/identity, rank, and scope indexes), then
+construct a fresh read-only `CostReader` in each consumer process. A
+`DataLoader` worker must never receive a live producer or manifest handle via
+`spawn`/`fork`; use the reader protocol from the owning rank's coordinator and
+open any worker-local read handles explicitly after process startup.
 
 `CostProducer` records a short-lived ownership claim in `claims.jsonl` under
 `.claims.lock`, runs `cost_fn` after releasing the lock, and publishes the cost
 with the claim's random token. `compute_if_missing(index, row)` is a
 producer-side entrance; `try_compute_if_missing(index, row)` lets a producer
 move on when another owner holds an active claim or when bounded contention
-prevents progress. Neither entrance is called by the planner or a
+prevents progress. The producer may wait briefly for that owner, but once
+`wait_timeout` expires the index becomes an explicit claim-wait failure rather
+than an indefinite spin, even if the other claim is still active. Neither
+entrance is called by the planner or a
 `DataLoader` worker. Cached, newly published, and concurrently published costs
 are returned as integers. Cost-function, validation, and non-contention I/O
 failures propagate after the producer releases any claim it owns and remain
@@ -119,11 +129,26 @@ planner waits within the configured bound and preserves the requested ordering.
 It never silently switches to ordered mode, drops the sample, or computes a
 foreground fallback.
 
-Producer parallelism and publication batch size are independent settings. The
-producer may calculate independent rows concurrently and batch durable writes;
-the rank-local cursor remains monotonic. A producer can serve multiple readers
-on the same identity, and closing one reader does not stop it. Only an explicit
-orchestrator `cancel`/`close` ends production.
+Producer parallelism and publication batching are independent concerns. The
+explicit rank-local `CostProducer` currently calculates and durably publishes
+one row at a time; its cursor remains monotonic and each successful return from
+the publish stage is already a durable success boundary. The manifest also
+exposes a batched publication primitive for claim-based/legacy writers, but it
+is not implicitly used by the explicit producer (which has no per-row claims).
+This distinction is intentional: grouping explicit rows would widen the
+cancellation and failure-visibility window and therefore requires a separate
+commit protocol. A producer can serve multiple readers on the same identity,
+and closing one reader does not stop it. Only an explicit orchestrator
+`cancel`/`close` ends production.
+
+`cancel()` is a prompt cancellation request: it wakes readers immediately but
+cannot forcibly interrupt an arbitrary `cost_row` or `cost_fn` callback. The
+rank-local producer lease remains held until that callback exits and the worker
+reaches a terminal state. `close(drain=False)` cancels the remaining cursor and
+then joins the worker; it may therefore wait for the active callback, but once it
+returns the caller may safely close the producer's `CostManifest` handle and no
+late publication can use that handle. `close(drain=True)` instead lets the whole
+declared scope finish before joining.
 
 Reader registration is checked against the producer's current rank-local scope
 and persisted identity. A reader may attach while production is active or replay
@@ -169,11 +194,93 @@ the newly appended suffix. It parses newline-terminated rows and retries an
 incomplete trailing row on the next refresh, so a growing manifest does not
 require rescanning its historical rows.
 
+## Durable Producer Session State
+
+The manifest also has one rank-local session snapshot at
+`producer-session.rank-N.json`. This file is a control-plane handshake, not a
+second cost index and not a row-by-row progress log. Its minimum fields are:
+
+```json
+{
+  "schema_version": 1,
+  "session_id": "random opaque id",
+  "phase": "STARTING|RUNNING|COMPLETED|CANCELLED|FAILED",
+  "rank_id": 0,
+  "world_size": 1,
+  "scope_digest": "...",
+  "identity": {"...": "complete CostIdentity"},
+  "started_at": 0.0,
+  "updated_at": 0.0,
+  "completed_at": 0.0,
+  "published_count": 0,
+  "failed_count": 0,
+  "total_count": 0,
+  "error": {"stage": "...", "type": "...", "message": "..."}
+}
+```
+
+`session_id`, identity, rank, world size, and scope digest bind a snapshot to
+one producer session. A new producer session generates a new id and first
+publishes `STARTING` while holding the rank-local exclusive producer lease;
+therefore an old `FAILED` or `CANCELLED` snapshot can never be interpreted as
+the terminal state of the new session. The reader must re-read the snapshot
+when its observed `session_id` changes and may only apply a terminal result to
+the id it observed.
+
+Session snapshots are written with `atomic_write_text` (temporary file,
+`fsync`, atomic replace, and directory `fsync`). The producer writes only the
+startup snapshot and the terminal snapshot; it does not perform session-file
+I/O for every row. The terminal sequence is strict:
+
+```text
+last durable cost/failure row
+    -> whole-shard coverage validation
+    -> atomic terminal session snapshot
+    -> release rank-local producer lease
+```
+
+If terminal snapshot publication fails, the producer must not claim a clean
+terminal handshake. It reports the publication error locally and leaves the
+lease held until the worker exits; a detached reader will then classify the
+remaining `RUNNING` snapshot as stale after the operating system releases the
+lease.
+
+The producer lease remains the liveness authority. A detached reader that sees
+`STARTING` or `RUNNING` probes the same rank-local lease without taking it over:
+
+- an active exclusive lease means the producer is healthy (possibly slow), so
+  the reader waits up to its configured deadline and emits a throttled warning;
+- a missing lease means the owner exited or crashed before publishing a
+  terminal snapshot, so the reader raises an explicit stale-session producer
+  error instead of waiting for the normal reader timeout;
+- marker age alone never declares a live callback dead.
+
+The reader validates marker schema, identity, rank, world size, and scope
+digest before using any state. A malformed marker or an identity mismatch is a
+`CostManifestMismatch`. A durable cost row still wins over a stale terminal
+error; a durable per-index failure is surfaced as `CostProductionError`.
+Otherwise, `COMPLETED` with missing requested coverage is an explicit coverage
+error, `FAILED` carries the recorded stage/type/message in `CostProducerError`,
+and `CANCELLED` raises `CostProducerCancelled`. An absent marker means that no
+session has established a read-side terminal contract; a detached scoped reader
+waits for startup only when the identity handshake is also absent, and then
+fails explicitly when its deadline expires.
+
+The session snapshot is intentionally an internal wire format. The existing
+`CostProducerStatus`, `CostReaderStatus`, and exception classes remain the
+public API; no public dataclass is required for detached-session inspection.
+If a later orchestration API needs structured cross-process status, it can add
+a frozen `CostProducerSessionStatus` after this on-disk schema has a migration
+policy. Readers must never write, repair, or delete a session snapshot.
+
 ## Cost and bucket boundary
 
-Cost and length-bucket work share one producer runtime substrate (lifecycle,
-keyed completion, backpressure, bounded waits, cancellation, and failure
-propagation), but they remain separate stages with separate result contracts:
+Cost production and length bucketing share the same durable completion,
+bounded-wait, cancellation, and failure contracts, but they remain separate
+stages with separate result contracts. The current in-process bucket stage
+uses a bounded, single-thread read-side prefetch executor; it does not own or
+throttle the whole-shard cost producer. A dedicated cross-process bucket
+request runtime is not yet part of the public API:
 
 ```text
 rank-local index
@@ -193,28 +300,40 @@ separate derived-manifest namespace. The bucket stage never reruns
 `cost_row`/`cost_fn`: it waits for the corresponding cost completions and
 propagates a failed index with its pool context.
 
-The planner sends pool requests in batches and reports a consumption watermark;
-it does not request individual cost indexes. DDP step counts, tail policy, and
+The planner waits for complete pools in batches and reports the exact consumed
+index set plus a diagnostic high-water mark; it does not request individual
+cost indexes. Exact indexes prevent shuffled or bucketed access from treating
+`max(index) + 1` as contiguous coverage. A future cross-process
+bucket runtime can turn those same pool waits into explicit request/response
+messages without changing the cost manifest. DDP step counts, tail policy, and
 cross-rank shape agreement remain the orchestrator's responsibility. Bucket
 membership and sorting are rank-local and cannot cross the local-shard scope.
 
 ## Observability and bounded waits
 
-Every producer run records separate elapsed time and throughput for
-`cost_row`, `cost_fn`, durable manifest publication, and scheduler/queue waits,
-along with the current cursor/frontier, in-flight count, publication batch size,
-and reader consumption watermark. Bucket reports add pool-join wait, sort time,
-and the index/pool for any failure. A timeout includes the rank, identity,
-index or pool, producer state, published frontier, queue depth, last-progress
-stage, and last error; it never changes shuffle semantics or drops work.
+Every producer run records count, total, average, and latest elapsed time for
+`cost_row`, `cost_fn`, and durable manifest publication, together with the
+current cursor/frontier, distinct consumed coverage, and the diagnostic reader
+high-water mark. The explicit FIFO
+producer has no request queue and currently publishes one row per transaction,
+so its reported queue depth is zero and its publication batch size is one.
+Bucket reports add pool-join wait, sort time, and the index/pool for any
+failure. Generated pool IDs include the rank, epoch/seed, bucket configuration
+version, and pool number; the structured error also carries the scope digest.
+Producer cancellation remains `CostProducerCancelled` rather than being
+converted into a generic bucket derivation error. A timeout includes the rank,
+identity, index or pool, producer state,
+published frontier, last-progress stage, and last error; it never changes
+shuffle semantics or drops work.
 
-Emit a structured warning when the consumption watermark is ahead of the
-published frontier for the configured interval, when bounded reader waits
+Emit a structured warning when distinct reported consumption is ahead of the
+published coverage for the configured interval, when bounded reader waits
 exceed their threshold, or when producer throughput falls below reader demand.
 The warning names the dominant stage (`cost_row`, `cost_fn`, `publish`, or
-`schedule`) and includes p50/p95/p99 latency. Emit a rank-outlier warning when
-one rank's frontier lag or stage latency is materially above the rank median;
-include the rank and comparison window so a slow local shard is identifiable.
+`schedule`) and includes its aggregate counters, producer/consumer rates, and
+frontier lag. Producers do not run collectives, so the library does not compute
+cross-rank percentiles or rank-outlier comparisons; an orchestrator can compare
+the rank-tagged structured events without coupling producer progress to DDP.
 Structural errors, failed indexes, exhausted waits, and producer death are
 fail-fast/explicit. There is no silent fallback to `self[index]`, ordered
 warmup, request-on-read computation, or sample dropping.

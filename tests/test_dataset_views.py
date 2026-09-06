@@ -1074,24 +1074,40 @@ def test_large_live_opaque_scalar_lookup_is_bounded() -> None:
     assert selected.contains_calls == count
 
 
-def test_live_selection_preserves_source_shuffle_and_fixed_prefix() -> None:
+def test_live_selection_uses_canonical_rank_local_fixed_prefix() -> None:
     universe = DatasetUniverse(_Dataset((10, 20, 30, 40), ("a", "b", "c", "d")))
     selected = DecisionSet(universe, (True, False, True, False)).select(True)
     live = _LiveSelectionView(universe, (selected,), resources=(universe, selected))
 
     with shuffle_prefix(2):
-        groups = tuple(
-            tuple(group)
-            for group in live._shuffle(
-                shuffle=True,
-                seed=0,
-                epoch=0,
-                num_replicas=1,
-                rank=0,
+        rank_groups = [
+            tuple(
+                tuple(group)
+                for group in live._shuffle(
+                    shuffle=True,
+                    seed=0,
+                    epoch=epoch,
+                    num_replicas=2,
+                    rank=rank,
+                )
             )
-        )
+            for epoch in (0, 1)
+            for rank in range(2)
+        ]
 
-    assert groups == ((1,), (0,))
+    rank_zero, rank_one, next_rank_zero, next_rank_one = rank_groups
+    rank_zero_indexes = {index for group in rank_zero for index in group}
+    rank_one_indexes = {index for group in rank_one for index in group}
+
+    # Ownership is assigned from the canonical selected prefix before the
+    # epoch-local shuffle.  Local order may change, but a sample never moves
+    # to another rank while the live prefix remains fixed.
+    assert rank_zero_indexes == {0}
+    assert rank_one_indexes == {1}
+    assert rank_zero_indexes.isdisjoint(rank_one_indexes)
+    assert rank_zero_indexes | rank_one_indexes == {0, 1}
+    assert {index for group in next_rank_zero for index in group} == rank_zero_indexes
+    assert {index for group in next_rank_one for index in group} == rank_one_indexes
 
 
 def test_live_single_selection_delegates_index_without_universe_scan() -> None:

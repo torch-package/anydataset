@@ -339,12 +339,79 @@ _cached_signature: tuple[object, ...] | None = None
 _cached_pid: int | None = None
 _cached_sink_lock = threading.Lock()
 
+# ``CostProducer`` deliberately owns its lifecycle outside DataLoader, but it
+# currently computes in a rank-local background thread.  Forking a worker from
+# a process that contains that live thread can inherit locks and half-open
+# SQLite state.  Keep the marker here so loader/runtime code can share one
+# process-local check without importing the producer implementation.
+_COST_PRODUCER_THREAD_NAME = "anydataset-cost-producer"
+_cost_producer_fork_lock = threading.RLock()
+
+
+def active_cost_producer_thread() -> bool:
+    """Return whether this process has a live explicit cost producer thread."""
+
+    return any(
+        thread.is_alive() and thread.name == _COST_PRODUCER_THREAD_NAME
+        for thread in threading.enumerate()
+    )
+
+
+def validate_no_fork_with_active_cost_producer(
+    start_method: str | None,
+    *,
+    num_workers: int,
+) -> None:
+    """Reject unsafe DataLoader worker forks while a cost producer is live."""
+
+    if num_workers <= 0 or start_method != "fork":
+        return
+    if active_cost_producer_thread():
+        raise RuntimeError(
+            "forked worker processes are unsafe while an active CostProducer "
+            "thread exists; use multiprocessing_context='spawn' or "
+            "'forkserver', or stop the producer before creating/starting the "
+            "worker process."
+        )
+
+
+@contextlib.contextmanager
+def _cost_producer_start_guard() -> Iterator[None]:
+    """Serialize producer thread startup with DataLoader worker forks."""
+
+    with _cost_producer_fork_lock:
+        yield
+
+
+@contextlib.contextmanager
+def _dataloader_cost_producer_fork_guard(
+    *,
+    num_workers: object,
+    multiprocessing_context: object,
+) -> Iterator[None]:
+    """Keep producer state stable while PyTorch creates fork workers."""
+
+    start_method, worker_count = _dataloader_start_method(
+        num_workers=num_workers,
+        multiprocessing_context=multiprocessing_context,
+    )
+    if worker_count <= 0 or start_method != "fork":
+        yield
+        return
+    with _cost_producer_fork_lock:
+        validate_no_fork_with_active_cost_producer(
+            start_method,
+            num_workers=worker_count,
+        )
+        yield
+
 
 def _after_fork_env_sink() -> None:
-    global _cached_pid, _cached_sink_lock
+    global _cached_pid, _cached_sink_lock, _cost_producer_fork_lock
     global _collective_occurrences, _collective_occurrence_lock
     global _worker_sink_finalizers
     _cached_sink_lock = threading.Lock()
+    _cost_producer_fork_lock = threading.RLock()
     _cached_pid = None if _cached_sink is None else os.getpid()
     # A fork can inherit a lock held by the parent's audit caller.  Reset the
     # occurrence tracker as well so worker-side call sites cannot deadlock or
@@ -355,6 +422,10 @@ def _after_fork_env_sink() -> None:
 
 
 if hasattr(os, "register_at_fork"):
+    # Reset audit-only state in children.  Direct ``os.fork`` cannot be made
+    # fail-closed from a Python at-fork callback because CPython ignores
+    # callback exceptions; DataLoader and runtime construction paths perform
+    # the explicit producer-thread guard instead.
     os.register_at_fork(after_in_child=_after_fork_env_sink)
 
 
@@ -980,6 +1051,21 @@ class AuditedDataLoader(DataLoader[Any]):
         wait_recorder: Callable[[object, float], None] | None = None,
         **kwargs: Any,
     ) -> None:
+        # ``DataLoader`` keeps ``num_workers`` and ``multiprocessing_context``
+        # in its positional signature for backwards compatibility.  Inspect
+        # those slots as well as keyword arguments so the fork guard cannot be
+        # bypassed by a valid positional call.
+        positional_num_workers = args[5] if len(args) > 5 else 0
+        # DataLoader's positional slots are: dataset, batch_size, shuffle,
+        # sampler, batch_sampler, num_workers, collate_fn, pin_memory,
+        # drop_last, timeout, worker_init_fn, multiprocessing_context.
+        positional_context = args[11] if len(args) > 11 else None
+        validate_dataloader_cost_producer_fork(
+            num_workers=kwargs.get("num_workers", positional_num_workers),
+            multiprocessing_context=kwargs.get(
+                "multiprocessing_context", positional_context
+            ),
+        )
         auditing = audit_enabled() or audit_sink is not None
         effective_name = audit_name or ("dataloader" if auditing else None)
         if auditing:
@@ -1041,7 +1127,11 @@ class AuditedDataLoader(DataLoader[Any]):
             and self.batch_report is None
             and self.wait_recorder is None
         ):
-            return super().__iter__()
+            with _dataloader_cost_producer_fork_guard(
+                num_workers=self.num_workers,
+                multiprocessing_context=self.multiprocessing_context,
+            ):
+                return super().__iter__()
         sequence = next(_dataloader_iterator_sequence)
         operation_id = f"dataloader-iterator-{self.audit_name or 'loader'}-{sequence}"
         worker_start_method = (
@@ -1072,7 +1162,13 @@ class AuditedDataLoader(DataLoader[Any]):
         started = time.perf_counter()
         audit_event("dataloader_iterator_start", sink=self.audit_sink, **fields)
         try:
-            with _use_audit_sink(self.audit_sink):
+            with (
+                _dataloader_cost_producer_fork_guard(
+                    num_workers=self.num_workers,
+                    multiprocessing_context=self.multiprocessing_context,
+                ),
+                _use_audit_sink(self.audit_sink),
+            ):
                 iterator = super().__iter__()
         except BaseException as error:
             audit_event(
@@ -1108,6 +1204,46 @@ class AuditedDataLoader(DataLoader[Any]):
         # wrapped sampler resolves its length.
         with _use_audit_sink(self.audit_sink):
             return super().__len__()
+
+
+def validate_dataloader_cost_producer_fork(
+    *,
+    num_workers: object,
+    multiprocessing_context: object,
+) -> None:
+    """Reject an effective ``fork`` context while a producer thread is live."""
+
+    start_method, worker_count = _dataloader_start_method(
+        num_workers=num_workers,
+        multiprocessing_context=multiprocessing_context,
+    )
+    validate_no_fork_with_active_cost_producer(
+        start_method,
+        num_workers=worker_count,
+    )
+
+
+def _dataloader_start_method(
+    *,
+    num_workers: object,
+    multiprocessing_context: object,
+) -> tuple[str | None, int]:
+    """Resolve the effective worker count and multiprocessing start method."""
+
+    if not isinstance(num_workers, int):
+        return None, 0
+    worker_count = int(num_workers)
+    if worker_count <= 0:
+        return None, worker_count
+    if multiprocessing_context is None:
+        start_method = multiprocessing.get_context().get_start_method()
+    elif isinstance(multiprocessing_context, str):
+        start_method = multiprocessing_context
+    else:
+        getter = getattr(multiprocessing_context, "get_start_method", None)
+        candidate = getter() if callable(getter) else None
+        start_method = candidate if isinstance(candidate, str) else None
+    return start_method, worker_count
 
 
 def audit_dataset(

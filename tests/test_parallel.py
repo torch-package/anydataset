@@ -65,6 +65,23 @@ class ParallelRuntimeTest(unittest.TestCase):
             context = multiprocessing_context("fork")
         self.assertEqual(context.get_start_method(), "fork")
 
+    def test_multiprocessing_context_rejects_fork_with_cost_producer(self):
+        with (
+            mock.patch(
+                "anydataset.dataset.audit.active_cost_producer_thread",
+                return_value=True,
+            ),
+            mock.patch(
+                "anydataset._runtime.parallel.threading.active_count",
+                return_value=1,
+            ),
+        ):
+            with self.assertRaisesRegex(
+                RuntimeError,
+                "forked worker processes.*active CostProducer.*spawn",
+            ):
+                multiprocessing_context("fork")
+
     def test_iter_shard_accepts_dense_global_indexes(self):
         rows = ((1, "one"), (3, "three"))
 

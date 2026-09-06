@@ -124,13 +124,18 @@ def _values(dataset: OrderedIndexView) -> list[int]:
     return values
 
 
-def _shuffled(dataset: OrderedIndexView, *, rank: int) -> tuple[int, ...]:
+def _shuffled(
+    dataset: OrderedIndexView,
+    *,
+    rank: int,
+    epoch: int = 0,
+) -> tuple[int, ...]:
     return tuple(
         index
         for group in dataset._shuffle(
             shuffle=True,
             seed=0,
-            epoch=0,
+            epoch=epoch,
             num_replicas=2,
             rank=rank,
         )
@@ -163,10 +168,20 @@ def test_preserves_base_groups_and_distributes_positions() -> None:
     first = _shuffled(selected, rank=0)
     second = _shuffled(selected, rank=1)
 
-    assert first == (3, 1)
-    assert second == (0, 2)
+    # Ownership is assigned from the view's canonical logical positions
+    # before epoch-local shuffling.  The order within each rank is therefore
+    # intentionally not part of the cross-rank contract.
+    assert set(first) == {0, 1}
+    assert set(second) == {2, 3}
     assert set(first).isdisjoint(second)
     assert set(first) | set(second) == set(range(len(selected)))
+
+    # Changing the epoch may change local order, but never moves a logical
+    # position to another rank (the invariant required by rank-local costs).
+    next_first = _shuffled(selected, rank=0, epoch=1)
+    next_second = _shuffled(selected, rank=1, epoch=1)
+    assert set(next_first) == set(first)
+    assert set(next_second) == set(second)
 
 
 def test_selected_group_intersection_is_bounded_before_first_yield() -> None:

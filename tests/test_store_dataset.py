@@ -1410,7 +1410,7 @@ class StoreSourceTest(unittest.TestCase):
                 }
                 self.assertEqual(len(shards), 1)
 
-    def test_store_shuffle_splits_each_payload_group_across_ranks(self):
+    def test_store_shuffle_keeps_payload_groups_inside_canonical_rank_shards(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             output = Path(tmpdir) / "dataset"
             DatasetWriter(
@@ -1449,7 +1449,14 @@ class StoreSourceTest(unittest.TestCase):
             self.assertEqual(sorted((*rank0_indexes, *rank1_indexes)), list(range(6)))
             self.assertEqual(len(rank0_indexes), 3)
             self.assertEqual(len(rank1_indexes), 3)
-            self.assertTrue(all(len(group) == 1 for group in (*rank0, *rank1)))
+            self.assertEqual(set(rank0_indexes), {0, 1, 2})
+            self.assertEqual(set(rank1_indexes), {3, 4, 5})
+            view = (Role.DEFAULT, Modality.AUDIO, AudioView.WAVEFORM)
+            for group in (*rank0, *rank1):
+                shards = {
+                    dataset.views[view].entries_by_index[index].shard for index in group
+                }
+                self.assertEqual(len(shards), 1)
 
     def test_store_shuffle_keeps_ranks_nonempty_when_groups_are_fewer(self):
         with tempfile.TemporaryDirectory() as tmpdir:

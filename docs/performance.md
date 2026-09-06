@@ -110,9 +110,10 @@
   打散、且进程内内存允许时，可通过 `read_store_dataset(...,
   max_cached_groups=N)` 或 `AnyDataset.from_store(..., max_cached_groups=N)` 增大该
   容量。该选项只影响进程内读取缓存，不改变 store identity 或 manifest 格式。
-- store 的 shuffle 计划按已选择 view 的 payload shard 组合分组，并在每个 group 内跨 rank
-  切分，不再把完整 group 只交给一个 rank；非 shuffle 计划按固定 ceil 宽度分配连续 rank
-  块，同时保留 payload group 边界。group 扫描结果按 sample/view manifest fingerprint
+- store 的 shuffle 计划按已选择 view 的 payload shard 组合分组，并按真实 canonical
+  sample index 与固定 ceil 宽度的 rank 块求交；sidecar bucket 交错时也不会把样本移动到
+  其他 rank。每个 rank 仍尽量保留 payload group 边界，只在 rank 块首尾裁剪 group；非
+  shuffle 计划同样按固定连续 rank 块读取。group 扫描结果按 sample/view manifest fingerprint
   缓存在 reader 内；manifest 变化会失效，pickle 后不携带进程内缓存。
 - `sharded_csv` 保留 CSV 作为事实来源，prepare 阶段以 spawn process pool 并行生成
   每文件 Parquet part；manifest 原子提交并按源文件 size/mtime 增量复用。读取侧缓存
@@ -124,20 +125,23 @@
   或当前 batch size 重复放大。planner 的 lookahead 只限制 batch 规划内存，不限制
   `CostProducer` 的进度。显式 rank-local producer 连续计算整个 local-shard，
   `CostManifest` 持久化 per-index 结果并可跨 epoch/运行复用；planner 只随机读取已发布
-  cost，miss 时执行有界等待，不在 foreground 重复运行 `cost_fn`。producer 会把连续完成
-  的 cost 合并为一次 durable publish，减少 JSONL/SQLite 提交次数；producer session state
-  是训练期临时状态，manifest 是跨运行持久状态。等待耗时、stage attribution 和慢 rank
+  cost，miss 时执行有界等待，不在 foreground 重复运行 `cost_fn`。当前显式 producer
+  按行执行 durable publish（每行一次 JSONL flush/SQLite 提交）；manifest 的批量 publish
+  原语仍供 claim-based/legacy 路径使用，尚未用于显式 producer，因此不能据此假设批量
+  提交吞吐。等待耗时、stage attribution 和慢 rank
   告警进入独立的持久运行日志。manifest 不完整时保持用户请求的 shuffle/order 语义，
   只等待或显式失败，不自动切换到 ordered warmup。
   batch budget 默认按 cost 求和，
   也可显式按 `count * max(cost)` 约束 padded tensor 的硬上限。单样本超过 budget 时默认
   报错；普通 DataLoader 可通过 `CostBatching(drop_oversized=True)` 选择告警并丢弃，
   materializer 仍要求严格模式。DDP loader 默认使用
-  `distributed_plan_sync="window"`，只收集有限的 rank-local plans 后才产生首个 batch；
-  显式选择 `"epoch"` 时才会在首个 batch 前完整生成 plans，并通过一次 tensor collective
-  同步 plan count。window 模式会在后续窗口进入 planner collective，epoch 模式则只在首批
-  前同步。两种模式都会裁剪 rank-local 最终尾部；对 `padded_max`，保留的 plans 会在同步后
-  按 padded cost 稳定排序，使相同 cost 分位在跨 rank 同步执行。
+  `distributed_plan_sync="window"`；训练 orchestrator 必须在进入 DataLoader 前创建独立
+  planner process group 并通过 `planner_process_group` 注入。首个 batch 只等待首个有限
+  window，后续窗口在 planner group 上同步，不会把 planner collective 与 default model
+  group 混用。显式 `"epoch"` 仍可作为保守模式，但会在首个 batch 前完整生成 rank-local
+  plans，并发出全量首步延迟警告；window 没有 planner group 时直接报错，绝不静默退化。
+  对 `padded_max`，保留的 plans 会在同步后按 padded cost 稳定排序，使相同 cost 分位在跨 rank
+  同步执行。
 - part/fragment commit 不再常驻保存 `item ref -> sample_index array`；提交时先写
   ordered sample manifest，再按 view 流式扫描 sample manifest 做覆盖校验。
 - 大量 part/fragment 的 manifest 使用固定 fan-in 的分层归并，打开的 parquet 文件数不再
@@ -216,20 +220,21 @@ materializer/filter 的性能报告同时记录 `reader_wait_seconds`、
 时，run-summary 会写入 `performance_warnings`，日志也会发出带建议的结构化
 `*_performance_warning` 事件。少于 1 秒的短观测不告警。
 
-cost producer 使用同一套结构化事件，但把瓶颈拆成可归因的阶段：
-`cost_row_seconds`、`cost_fn_seconds`、`publish_seconds` 和
-`schedule_wait_seconds`，并记录各阶段吞吐、p50/p95/p99、当前 cursor/frontier、
-in-flight 数、publish batch size 以及 reader consumption watermark。bucket 派生阶段
-另外记录 pool-join wait 和 sort time；失败事件必须带 `rank_id`、`pool_id` 与具体
-sample index。超时事件带 producer state、published frontier、queue depth、最后进展
-阶段和最后错误，等待到期后显式失败，不改变 shuffle/order、不丢样本，也不在 reader
-线程重算 cost。
+cost producer 使用同一套结构化事件，把瓶颈归因到 `cost_row`、`cost_fn`、`publish`
+或 `schedule`。当前实现为实际执行的 callback/publish 阶段保存 count、total、average 和
+last，并通过 cursor/reader 等待状态识别 schedule lag；同时记录当前
+cursor/frontier、producer/consumer rate 以及 reader consumption watermark。显式 FIFO
+producer 没有 request queue，按单行事务发布，因此 queue depth 为 0、publish batch size 为
+1。bucket 派生阶段另外记录 pool-join wait 和 sort time；失败事件带适用的 `rank_id`、
+`pool_id` 与 sample index。超时事件带 producer state、published frontier、最后进展阶段
+和最后错误，等待到期后显式失败，不改变 shuffle/order、不丢样本，也不在 reader 线程
+重算 cost。
 
 当 consumption watermark 在配置的观察窗口内持续领先 published frontier、reader 等待
 超过阈值，或 producer 吞吐低于 reader 消费速率时，发出带 dominant stage
-(`cost_row`、`cost_fn`、`publish` 或 `schedule`) 的 warning。DDP 汇总按 rank 中位数
-比较 frontier lag 和阶段延迟；显著偏离的 rank 发出 rank-outlier warning，并附带比较
-窗口和 local-shard identity，使用户能定位慢在某个 rank 或某个阶段。producer 不满足
+(`cost_row`、`cost_fn`、`publish` 或 `schedule`) 的 warning，并附带 rank-local rate、
+frontier lag 和阶段累计指标。producer 不做 collective；跨 rank 中位数或 outlier 比较由
+orchestrator 从带 rank/local-shard identity 的结构化事件汇总。producer 不满足
 “快于 DataLoader”的假设时必须保留这些告警和累计指标，不能静默退化为 loader-bound
 或 ordered warmup 模式。
 

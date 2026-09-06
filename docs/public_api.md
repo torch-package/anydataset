@@ -104,8 +104,9 @@ across epochs and runs when the cost identity is unchanged.
 
 `cost_for()` is a consumer-only point lookup: on a miss it waits up to
 `wait_timeout` for a durable producer publication and never computes in the
-planner or worker process. Producer session state is bounded and temporary;
-the manifest is durable. Planner control messages are limited to scope/epoch
+planner or worker process. Producer session state is a bounded durable
+rank-local startup/terminal snapshot; cost rows remain the reusable data plane.
+Planner control messages are limited to scope/epoch
 declarations, batched bucket-pool requests, consumption progress, and
 `cancel`/`close`; there is no implicit producer startup or per-index
 request-on-read path. An incomplete manifest preserves the requested shuffle
