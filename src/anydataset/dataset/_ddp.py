@@ -779,21 +779,24 @@ def _synchronized_windows(
                     )
                     if delivery_error is not None:
                         break
-        if before_yield is not None or delivery_error is not None:
-            _synchronize_plan_preflight(
-                delivery_error,
-                world_size=world_size,
-                rank_id=rank_id,
-                chunk=chunk,
-                mode="window",
-                window=window,
-                operation_id=operation_id,
-                audit_name=audit_name,
-                audit_sink=audit_sink,
-                audit_operation_id=audit_operation_id,
-                audit_fields=audit_fields,
-                process_group=process_group,
-            )
+        # Every rank must enter the same preflight collective for every
+        # window.  ``delivery_error`` is rank-local: a warning promoted to an
+        # exception, an audit sink failure, or a balance-key error on one rank
+        # cannot be allowed to choose the collective path independently.
+        _synchronize_plan_preflight(
+            delivery_error,
+            world_size=world_size,
+            rank_id=rank_id,
+            chunk=chunk,
+            mode="window",
+            window=window,
+            operation_id=operation_id,
+            audit_name=audit_name,
+            audit_sink=audit_sink,
+            audit_operation_id=audit_operation_id,
+            audit_fields=audit_fields,
+            process_group=process_group,
+        )
         kept_total += kept
         yield from balanced
         if kept < window:

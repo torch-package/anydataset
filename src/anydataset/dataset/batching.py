@@ -1591,9 +1591,10 @@ class _BatchSampler(Sampler[list[int]]):
                                 audit_operation_id=planner_operation_id,
                                 audit_fields=plan_audit_fields,
                                 # DDP preflights the optional user callback
-                                # before the first yield. The epoch path still
-                                # performs its final sentinel without an
-                                # observer so diagnostics cannot split ranks.
+                                # before the first yield; window mode also
+                                # performs the per-window sentinel without an
+                                # observer so rank-local diagnostics cannot
+                                # split the collective path.
                                 before_yield=(
                                     observe_accepted_plan
                                     if self.plan_observer is not None

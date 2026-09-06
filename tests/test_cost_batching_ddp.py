@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
+import warnings
 
 import pytest
 import torch
@@ -269,6 +270,43 @@ def _window_rank_exhaustion_worker(
             result_queue.put((rank, type(error).__name__, str(error), tuple(yielded)))
         else:
             result_queue.put((rank, "ok", tuple(yielded)))
+    finally:
+        dist.destroy_process_group(planner_group)
+        dist.destroy_process_group()
+
+
+def _window_asymmetric_delivery_error_worker(
+    rank: int,
+    world_size: int,
+    init_method: str,
+    result_queue: Any,
+) -> None:
+    dist.init_process_group(
+        "gloo",
+        rank=rank,
+        world_size=world_size,
+        init_method=init_method,
+        timeout=timedelta(seconds=15),
+    )
+    planner_group = dist.new_group(backend="gloo")
+    if rank == 0:
+        warnings.simplefilter("error", RuntimeWarning)
+    try:
+        try:
+            yielded = tuple(
+                synchronized_plans(
+                    range(3 if rank == 0 else 2),
+                    drop_tail=True,
+                    mode="window",
+                    plan_window=4,
+                    plan_identity="window-asymmetric-delivery-error",
+                    process_group=planner_group,
+                )
+            )
+        except BaseException as error:
+            result_queue.put((rank, type(error).__name__, str(error), ()))
+        else:
+            result_queue.put((rank, "ok", yielded, ()))
     finally:
         dist.destroy_process_group(planner_group)
         dist.destroy_process_group()
@@ -889,6 +927,33 @@ def test_ddp_window_rank_exhaustion_after_first_chunk_fails_loudly(
     assert all("produced zero batches" in result[2] for result in results)
     assert all("chunk=1" in result[2] for result in results)
     assert all(result[3] == (0, 1) for result in results)
+
+
+@pytest.mark.skipif(
+    not dist.is_available() or not dist.is_gloo_available(),
+    reason="Gloo distributed backend is unavailable.",
+)
+def test_ddp_window_asymmetric_delivery_error_is_synchronized(
+    tmp_path: Path,
+) -> None:
+    context = mp.get_context("spawn")
+    result_queue = context.Queue()
+    init_method = f"file://{tmp_path / 'ddp-window-asymmetric-delivery-init'}"
+
+    mp.spawn(
+        _window_asymmetric_delivery_error_worker,
+        args=(2, init_method, result_queue),
+        nprocs=2,
+        join=True,
+    )
+
+    results = sorted(result_queue.get(timeout=2.0) for _ in range(2))
+    assert results[0][0] == 0
+    assert results[0][1] == "RuntimeWarning"
+    assert "dropped rank-local final batches" in results[0][2]
+    assert results[1][0] == 1
+    assert results[1][1] == "RuntimeError"
+    assert "remote accepted-plan preflight failure" in results[1][2]
 
 
 @pytest.mark.parametrize("scenario", ["different_full_groups", "non_member"])

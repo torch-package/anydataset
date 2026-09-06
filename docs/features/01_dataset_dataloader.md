@@ -430,9 +430,11 @@ manifest。其单线程 pool executor 只做有界的读侧预取和排序。
 
 `distributed_plan_sync="window"` 是多 rank 的默认流式模式：每个 iterator 按
 `distributed_plan_window` 分块生成 rank-local plans，在 planner process group 上做 count、
-tail 对齐和（如配置 observer）preflight。DataLoader 可以继续预取，但这些 collective
-不会与 default model group 交错。`distributed_plan_sync="epoch"` 是显式的全量保守模式，
-其首步延迟等于完整 rank-local planning 时间。
+tail 对齐和每个 window 都必须进入的 preflight。preflight 即使没有 observer 也会执行，
+因此每个 window 有固定的一次额外 planner collective 开销；这是为了让某个 rank 的
+warning、audit 或 balance-key 异常不能改变其他 rank 的 collective 路径。DataLoader 可以
+继续预取，但这些 collective 不会与 default model group 交错。`distributed_plan_sync="epoch"`
+是显式的全量保守模式，其首步延迟等于完整 rank-local planning 时间。
 
 对 `padded_max`，保留的 plans 会在首个 batch 前按 padded cost 稳定排序，让相同 cost 分位在
 跨 rank 的同一 step 执行而不移动 batch 到其他 rank。默认 `sum` 模式保持 rank-local plan 顺序。
