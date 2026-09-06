@@ -822,6 +822,11 @@ class CostReaderStatus:
     wait_total_seconds: float = 0.0
     last_wait_seconds: float = 0.0
     consumer_watermark: int = -1
+    request_count: int = 0
+    immediate_hit_count: int = 0
+    waited_miss_count: int = 0
+    max_wait_seconds: float = 0.0
+    first_wait_request: int | None = None
 
     @property
     def phase(self) -> CostProducerPhase | None:
@@ -1969,6 +1974,75 @@ class CostManifest:
                         )
                     found[sample_id] = cost
         return found
+
+    def _lookup_local_result_many(
+        self,
+        sample_ids: Sequence[str],
+        *,
+        blocking: bool,
+    ) -> dict[str, tuple[int | None, CostFailure | None]]:
+        """Read rank-local terminal cost/failure state in bounded SQL batches."""
+
+        if type(blocking) is not bool:
+            raise TypeError("blocking must be a boolean.")
+        normalized = tuple(
+            _nonempty_string(sample_id, "sample_id") for sample_id in sample_ids
+        )
+        if not normalized:
+            return {}
+        shard_name = self._shard_path.name
+        costs: dict[str, int] = {}
+        failures: dict[str, CostFailure] = {}
+        with self._local_lock(blocking=blocking):
+            for start in range(0, len(normalized), _INDEX_BATCH_ROWS):
+                chunk = normalized[start : start + _INDEX_BATCH_ROWS]
+                placeholders = ",".join("?" for _ in chunk)
+                parameters: tuple[object, ...] = (*chunk, shard_name)
+                for row in self._index.execute(
+                    "SELECT sample_id, cost FROM cost_rows "
+                    f"WHERE sample_id IN ({placeholders}) AND shard = ?",
+                    parameters,
+                ):
+                    sample_id = str(row[0])
+                    cost = int(row[1])
+                    previous = costs.get(sample_id)
+                    if previous is not None and previous != cost:
+                        raise ValueError(
+                            "manifest contains conflicting costs for "
+                            f"sample_id={sample_id!r}."
+                        )
+                    costs[sample_id] = cost
+                try:
+                    rows = self._index.execute(
+                        "SELECT sample_id, stage, error_type, message, attempts, "
+                        "local_index, created_at, metadata "
+                        "FROM local_failure_rows "
+                        f"WHERE sample_id IN ({placeholders}) AND shard = ?",
+                        parameters,
+                    )
+                except sqlite3.OperationalError as error:
+                    if "no such table" in str(error).lower():
+                        rows = ()
+                    else:
+                        raise
+                for row in rows:
+                    sample_id = str(row[0])
+                    failures[sample_id] = CostFailure(
+                        sample_id=sample_id,
+                        stage=str(row[1]),
+                        error_type=str(row[2]),
+                        message=str(row[3]),
+                        attempts=int(row[4]),
+                        index=None if row[5] is None else int(row[5]),
+                        created_at=float(row[6]),
+                        metadata=_decode_failure_metadata(row[7]),
+                    )
+        return {
+            sample_id: (costs.get(sample_id), None)
+            if sample_id in costs
+            else (None, failures.get(sample_id))
+            for sample_id in normalized
+        }
 
     def _lookup_local_result(
         self,
@@ -5268,6 +5342,11 @@ class CostReader:
         self._wait_count = 0
         self._wait_total_seconds = 0.0
         self._last_wait_seconds = 0.0
+        self._request_count = 0
+        self._immediate_hit_count = 0
+        self._waited_miss_count = 0
+        self._max_wait_seconds = 0.0
+        self._first_wait_request: int | None = None
         self._consumer_watermark = -1
         self._epoch = -1
         self._order_id: str | None = None
@@ -5598,12 +5677,14 @@ class CostReader:
         if not identity_ready:
             return None
         if value is not None:
+            self._record_request(waited=False, elapsed=0.0)
             return value
         failure = self._lookup_failure(sample_id)
         if failure is not None:
             raise CostProductionError.from_failure(failure)
         detached_result = self._check_detached_session(resolved, sample_id)
         if type(detached_result) is int:
+            self._record_request(waited=False, elapsed=0.0)
             return detached_result
         return None
 
@@ -5640,11 +5721,12 @@ class CostReader:
             producer_status = None if producer is None else producer.status()
             cached, identity_ready = self._lookup_cached(sample_id, producer_status)
             if cached is not None:
+                elapsed = time.monotonic() - started
                 if waited:
-                    self._record_wait(
-                        time.monotonic() - started,
-                        index=resolved,
-                    )
+                    self._record_wait(elapsed, index=resolved)
+                    self._record_request(waited=True, elapsed=elapsed)
+                else:
+                    self._record_request(waited=False, elapsed=0.0)
                 return cached
             failure = None if not identity_ready else self._lookup_failure(sample_id)
             if failure is not None:
@@ -5658,11 +5740,12 @@ class CostReader:
                     cancel_event=cancel_event,
                 )
                 if type(detached_result) is int:
+                    elapsed = time.monotonic() - started
                     if waited:
-                        self._record_wait(
-                            time.monotonic() - started,
-                            index=resolved,
-                        )
+                        self._record_wait(elapsed, index=resolved)
+                        self._record_request(waited=True, elapsed=elapsed)
+                    else:
+                        self._record_request(waited=False, elapsed=0.0)
                     return detached_result
 
             if producer is None and self.scope is None:
@@ -5868,6 +5951,7 @@ class CostReader:
             if len(cached) == len(sample_ids) and all(
                 sample_id in cached for sample_id in sample_ids
             ):
+                self._record_request_batch(len(normalized))
                 return {
                     index: cached[sample_id]
                     for index, sample_id in zip(normalized, sample_ids, strict=True)
@@ -5962,6 +6046,11 @@ class CostReader:
             wait_count = self._wait_count
             wait_total = self._wait_total_seconds
             last_wait = self._last_wait_seconds
+            request_count = self._request_count
+            immediate_hit_count = self._immediate_hit_count
+            waited_miss_count = self._waited_miss_count
+            max_wait_seconds = self._max_wait_seconds
+            first_wait_request = self._first_wait_request
             watermark = self._consumer_watermark
         producer = self.producer
         return CostReaderStatus(
@@ -5970,6 +6059,11 @@ class CostReader:
             wait_total_seconds=wait_total,
             last_wait_seconds=last_wait,
             consumer_watermark=watermark,
+            request_count=request_count,
+            immediate_hit_count=immediate_hit_count,
+            waited_miss_count=waited_miss_count,
+            max_wait_seconds=max_wait_seconds,
+            first_wait_request=first_wait_request,
         )
 
     def close(self) -> None:
@@ -6432,6 +6526,30 @@ class CostReader:
                 ),
             },
         )
+
+    def _record_request(self, *, waited: bool, elapsed: float) -> None:
+        """Record request-time hit classification for benchmark telemetry."""
+
+        elapsed = max(0.0, float(elapsed))
+        with self._lock:
+            request_number = self._request_count + 1
+            self._request_count += 1
+            if waited:
+                self._waited_miss_count += 1
+                self._max_wait_seconds = max(self._max_wait_seconds, elapsed)
+                if self._first_wait_request is None:
+                    self._first_wait_request = request_number
+            else:
+                self._immediate_hit_count += 1
+
+    def _record_request_batch(self, count: int) -> None:
+        """Record an all-hit ``wait_for`` batch without per-index fallback."""
+
+        if count <= 0:
+            return
+        with self._lock:
+            self._request_count += count
+            self._immediate_hit_count += count
 
 
 class CostProducer:
@@ -7465,38 +7583,110 @@ class CostProducer:
             self._fail_terminal(RuntimeError("producer scope was lost"))
             return
         pending: list[tuple[int, str, int]] = []
+        batched_lookup = self._supports_batched_local_lookup()
+        prefetched: list[tuple[int, str, tuple[int | None, CostFailure | None]]] = []
         scope_sample_ids: list[str] = []
         try:
             while self._position + len(pending) < len(scope):
                 if self._cancel_event.is_set():
                     raise CostProducerCancelled("cost producer cancelled")
-                index = scope.indexes[self._position + len(pending)]
+                if batched_lookup and not prefetched:
+                    candidates: list[tuple[int, str]] = []
+                    while self._position + len(pending) + len(candidates) < len(
+                        scope
+                    ) and len(candidates) < min(
+                        self.publish_batch_size, _INDEX_BATCH_ROWS
+                    ):
+                        candidate_index = scope.indexes[
+                            self._position + len(pending) + len(candidates)
+                        ]
+                        with self._condition:
+                            self._current_index = candidate_index
+                            self._current_stage = "sample_id"
+                            self._notify_change_locked()
+                        with self._stage("sample_id"):
+                            candidate_sample_id = _nonempty_string(
+                                self.sample_id(candidate_index),
+                                "sample_id",
+                            )
+                        if self._cancel_event.is_set():
+                            raise CostProducerCancelled("cost producer cancelled")
+                        with self._condition:
+                            self._scope_sample_id_set.add(candidate_sample_id)
+                        if candidate_sample_id in scope_sample_ids:
+                            raise CostScopeError(
+                                "local shard scope maps more than one index to the same "
+                                f"sample_id within one batch: sample_id={candidate_sample_id!r}, "
+                                f"index={candidate_index}."
+                            )
+                        candidates.append((candidate_index, candidate_sample_id))
+                        scope_sample_ids.append(candidate_sample_id)
+                    if len(scope_sample_ids) >= self.publish_batch_size:
+                        self.manifest._record_producer_scope_sample_ids(
+                            scope_sample_ids
+                        )
+                        scope_sample_ids.clear()
+                        with self._condition:
+                            self._scope_sample_id_set.clear()
+                    with self._condition:
+                        self._current_index = candidates[0][0]
+                        self._current_stage = "lookup"
+                        self._notify_change_locked()
+                    terminal_states = self._run_manifest_stage(
+                        "lookup",
+                        lambda: self.manifest._lookup_local_result_many(
+                            tuple(sample_id for _index, sample_id in candidates),
+                            blocking=False,
+                        ),
+                    )
+                    prefetched = [
+                        (index, sample_id, terminal_states[sample_id])
+                        for index, sample_id in candidates
+                    ]
+                prefetched_lookup: tuple[int | None, CostFailure | None] | None = None
+                if prefetched:
+                    index, sample_id, prefetched_lookup = prefetched.pop(0)
+                else:
+                    index = scope.indexes[self._position + len(pending)]
+                    with self._condition:
+                        self._current_index = index
+                        self._current_stage = "lookup"
+                        self._notify_change_locked()
+                    with self._stage("sample_id"):
+                        sample_id = _nonempty_string(
+                            self.sample_id(index),
+                            "sample_id",
+                        )
+                    if self._cancel_event.is_set():
+                        raise CostProducerCancelled("cost producer cancelled")
+                    with self._condition:
+                        self._scope_sample_id_set.add(sample_id)
+                    if sample_id in scope_sample_ids:
+                        raise CostScopeError(
+                            "local shard scope maps more than one index to the same "
+                            f"sample_id within one batch: sample_id={sample_id!r}, "
+                            f"index={index}."
+                        )
+                    scope_sample_ids.append(sample_id)
+                    if len(scope_sample_ids) >= self.publish_batch_size:
+                        self.manifest._record_producer_scope_sample_ids(
+                            scope_sample_ids
+                        )
+                        scope_sample_ids.clear()
+                        with self._condition:
+                            self._scope_sample_id_set.clear()
                 with self._condition:
                     self._current_index = index
                     self._current_stage = "lookup"
                     self._notify_change_locked()
-                with self._stage("sample_id"):
-                    sample_id = _nonempty_string(
-                        self.sample_id(index),
-                        "sample_id",
+                if batched_lookup:
+                    result = self._produce_index(
+                        index,
+                        sample_id,
+                        lookup_result=prefetched_lookup,
                     )
-                if self._cancel_event.is_set():
-                    raise CostProducerCancelled("cost producer cancelled")
-                with self._condition:
-                    self._scope_sample_id_set.add(sample_id)
-                if sample_id in scope_sample_ids:
-                    raise CostScopeError(
-                        "local shard scope maps more than one index to the same "
-                        f"sample_id within one batch: sample_id={sample_id!r}, "
-                        f"index={index}."
-                    )
-                scope_sample_ids.append(sample_id)
-                if len(scope_sample_ids) >= self.publish_batch_size:
-                    self.manifest._record_producer_scope_sample_ids(scope_sample_ids)
-                    scope_sample_ids.clear()
-                    with self._condition:
-                        self._scope_sample_id_set.clear()
-                result = self._produce_index(index, sample_id)
+                else:
+                    result = self._produce_index(index, sample_id)
                 if (
                     result != "published"
                     and result != "failed"
@@ -7621,17 +7811,49 @@ class CostProducer:
         finally:
             self.manifest._clear_producer_scope_tracking()
 
-    def _produce_index(self, index: int, sample_id: str) -> str | int:
-        """Resolve one cursor entry or return a cost for batched publication."""
+    def _supports_batched_local_lookup(self) -> bool:
+        """Return whether the manifest has the built-in batch lookup contract."""
 
-        cached, failure = self._run_manifest_stage(
-            "lookup",
-            lambda: _call_manifest_method(
-                self.manifest._lookup_local_result,
-                sample_id,
-                blocking=False,
+        producer_method = self._produce_index
+        manifest_methods = (
+            (self.manifest._lookup_local_result, CostManifest._lookup_local_result),
+            (self.manifest._lookup_local, CostManifest._lookup_local),
+            (
+                self.manifest._lookup_failure_local,
+                CostManifest._lookup_failure_local,
             ),
         )
+        return (
+            getattr(producer_method, "__self__", None) is self
+            and getattr(producer_method, "__func__", None)
+            is CostProducer._produce_index
+            and all(
+                getattr(method, "__self__", None) is self.manifest
+                and getattr(method, "__func__", None) is implementation
+                for method, implementation in manifest_methods
+            )
+        )
+
+    def _produce_index(
+        self,
+        index: int,
+        sample_id: str,
+        *,
+        lookup_result: tuple[int | None, CostFailure | None] | None = None,
+    ) -> str | int:
+        """Resolve one cursor entry or return a cost for batched publication."""
+
+        if lookup_result is None:
+            cached, failure = self._run_manifest_stage(
+                "lookup",
+                lambda: _call_manifest_method(
+                    self.manifest._lookup_local_result,
+                    sample_id,
+                    blocking=False,
+                ),
+            )
+        else:
+            cached, failure = lookup_result
         if cached is not None:
             return "published"
         if failure is not None:

@@ -95,7 +95,10 @@ def args_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--cold-cost-aware",
         action="store_true",
-        help="measure an ordered cost-aware cold plan before producer completion",
+        help=(
+            "make the first epoch an ordered cost-aware full loader; "
+            "mutually exclusive with the plain cold epoch"
+        ),
     )
     parser.add_argument("--manifest-root", type=Path, default=Path("debug/cost-ddp"))
     parser.add_argument("--report-root", type=Path, default=Path("debug/cost-ddp"))
@@ -312,6 +315,48 @@ def reader_waits(reader: CostReader) -> tuple[int, float]:
     return status.wait_count, status.wait_total_seconds
 
 
+def reader_requests(reader: CostReader) -> dict[str, int | float | None]:
+    """Return request-time cost hit counters, excluding later probes by delta."""
+
+    status = reader.status()
+    return {
+        "requests": status.request_count,
+        "immediate_hits": status.immediate_hit_count,
+        "waited_misses": status.waited_miss_count,
+        "max_wait_seconds": status.max_wait_seconds,
+        "first_wait_request": status.first_wait_request,
+    }
+
+
+def request_delta(
+    before: Mapping[str, int | float | None],
+    after: Mapping[str, int | float | None],
+) -> dict[str, int | float | None]:
+    """Compute request telemetry for the process's first cost-reading phase."""
+
+    if int(before["requests"]) != 0:
+        raise ValueError("first-pass request telemetry must start before any cost read")
+    result = {
+        "requests": int(after["requests"]) - int(before["requests"]),
+        "immediate_hits": int(after["immediate_hits"])
+        - int(before["immediate_hits"]),
+        "waited_misses": int(after["waited_misses"])
+        - int(before["waited_misses"]),
+    }
+    result["max_wait_seconds"] = float(after["max_wait_seconds"] or 0.0)
+    result["first_wait_request"] = after["first_wait_request"]
+    requests = int(result["requests"])
+    immediate_hits = int(result["immediate_hits"])
+    result["hit_ratio"] = 0.0 if requests == 0 else immediate_hits / requests
+    # Only a wait on the first cost request is initial publication latency. A
+    # first wait on request 2+ proves the ordered consumer outran the producer.
+    first_wait_request = result["first_wait_request"]
+    result["steady_state_waited_misses"] = int(result["waited_misses"])
+    if first_wait_request == 1:
+        result["steady_state_waited_misses"] -= 1
+    return result
+
+
 def ordered_reference(loader: Any, scope: LocalShardScope) -> dict[str, Any]:
     """Capture the sequential batch-sampler index stream for cold-path validation."""
 
@@ -350,6 +395,7 @@ def measure_loader(
     reader: CostReader | None,
     *,
     plan_only: bool,
+    consumer_delay: float = 0.0,
 ) -> Measurement:
     before = reader_waits(reader) if reader is not None else (0, 0.0)
     barrier()
@@ -361,6 +407,8 @@ def measure_loader(
         first = now - started if first is None else first
         samples += len(value) if plan_only else int(value)
         batches += 1
+        if consumer_delay:
+            time.sleep(consumer_delay)
     elapsed = time.perf_counter() - started
     after = reader_waits(reader) if reader is not None else (0, 0.0)
     return Measurement(
@@ -375,10 +423,21 @@ def measure_loader(
 
 
 def measured_collective(
-    label: str, loader: Any, reader: CostReader, *, plan_only: bool
+    label: str,
+    loader: Any,
+    reader: CostReader,
+    *,
+    plan_only: bool,
+    consumer_delay: float = 0.0,
 ) -> Measurement:
     result = collective_call(
-        label, lambda: measure_loader(loader, reader, plan_only=plan_only)
+        label,
+        lambda: measure_loader(
+            loader,
+            reader,
+            plan_only=plan_only,
+            consumer_delay=consumer_delay,
+        ),
     )
     result.elapsed_s = max_elapsed(result.elapsed_s)
     result.samples_per_s = (
@@ -611,112 +670,35 @@ def main() -> int:
                 f"rank-local scopes do not partition prefix: {ordered_bounds!r}"
             )
 
-        cold_loader = collective_call(
-            "cold loader setup",
-            lambda: (
-                active_view.loading("sequential")
-                .batching(
-                    batch_size=args.batch_size,
-                    shuffle=False,
-                    distributed_plan_window=args.distributed_plan_window,
-                    distributed_plan_sync="window",
-                    planner_process_group=planner_group,
-                    drop_distributed_tail=False,
-                )
-                .runtime(num_workers=0, collate_fn=top_level_count_collate)
-                .build()
-            ),
-        )
-
-        reference = collective_call(
-            "cold ordered index reference",
-            lambda: ordered_reference(cold_loader, active_scope),
-        )
-        report["phases"]["cold_ordered_reference"] = reference
-        if not reference["matches_scope"]:
-            report["acceptance"]["passed"] = False
-            report["acceptance"]["reasons"].append(
-                "cold shuffle=False batch index stream differs from rank-local scope"
-            )
-
-        def cold_epoch() -> tuple[Measurement, Any]:
-            barrier()
-            start = time.perf_counter()
-            first: float | None = None
-            consumed = batches = 0
-            last_progress = start
-            for count in cold_loader:
-                now = time.perf_counter()
-                first = now - start if first is None else first
-                consumed += int(count)
-                batches += 1
-                if active_scope.indexes:
-                    scope_start = (
-                        active_scope.indexes.start
-                        if isinstance(active_scope.indexes, range)
-                        else int(active_scope.indexes[0])
-                    )
-                    active_reader.report_consumed(scope_start + consumed)
-                if args.consumer_delay:
-                    time.sleep(args.consumer_delay)
-                if now - last_progress >= args.progress_interval:
-                    status = active_producer.status()
-                    print(
-                        f"rank={rank} cold consumed={consumed} producer={status.processed_count}/{status.total_count} published={status.published_count}",
-                        flush=True,
-                    )
-                    last_progress = now
-            elapsed = time.perf_counter() - start
-            return Measurement(
-                elapsed, first, consumed, batches, 0.0
-            ), active_producer.status()
-
-        cold, cold_status = collective_call("cold sequential epoch", cold_epoch)
-        cold.elapsed_s = max_elapsed(cold.elapsed_s)
-        cold.samples_per_s = (
-            0.0 if cold.elapsed_s <= 0 else cold.samples / cold.elapsed_s
-        )
-        count_warning = equal_phase_counts("cold sequential", cold)
-        if count_warning:
-            report["acceptance"]["passed"] = False
-            report["acceptance"]["reasons"].append(count_warning)
-        report["phases"]["cold_sequential"] = {
-            **asdict(cold),
-            "producer_at_epoch_end": status_dict(cold_status),
-        }
-        if cold_status.phase is not CostProducerPhase.COMPLETED:
-            LOGGER.warning(
-                "rank=%s producer incomplete at cold epoch end: %s",
-                rank,
-                cold_status.phase.value,
-            )
-            report["acceptance"]["passed"] = False
-            report["acceptance"]["reasons"].append(
-                f"producer incomplete at cold epoch end: {cold_status.phase.value}"
-            )
-
+        first_pass: Measurement | None = None
+        first_pass_status: Any = None
+        first_pass_requests: dict[str, int | float | None] | None = None
         if args.cold_cost_aware:
-            cold_cost_samples = 0
-            cold_cost_batches = 0
-            cold_cost_matches_scope = True
+            first_pass_samples = 0
+            first_pass_batches = 0
+            first_pass_matches_scope = True
 
-            def observe_cold_cost_plan(
+            def observe_first_pass(
                 indexes: Sequence[int],
                 _costs: Sequence[int],
                 _plan_cost: int,
                 _max_batch_memory: int,
             ) -> None:
-                nonlocal cold_cost_batches, cold_cost_matches_scope, cold_cost_samples
-                cold_cost_batches += 1
+                nonlocal \
+                    first_pass_batches, \
+                    first_pass_matches_scope, \
+                    first_pass_samples
+                first_pass_batches += 1
                 for index in indexes:
-                    if cold_cost_samples >= len(active_scope):
-                        cold_cost_matches_scope = False
-                    elif int(index) != int(active_scope.indexes[cold_cost_samples]):
-                        cold_cost_matches_scope = False
-                    cold_cost_samples += 1
+                    if first_pass_samples >= len(active_scope):
+                        first_pass_matches_scope = False
+                    elif int(index) != int(active_scope.indexes[first_pass_samples]):
+                        first_pass_matches_scope = False
+                    first_pass_samples += 1
 
-            cold_cost_loader = collective_call(
-                "cold cost-aware loader setup",
+            requests_before = reader_requests(active_reader)
+            first_pass_loader = collective_call(
+                "first-pass cost-aware loader setup",
                 lambda: (
                     active_view.loading("cost_aware")
                     .costs(active_reader, max_batch_memory=_MAX_BATCH_MEMORY)
@@ -733,44 +715,149 @@ def main() -> int:
                         drop_distributed_tail=False,
                         epoch=0,
                         seed=args.seed,
-                        plan_observer=observe_cold_cost_plan,
+                        plan_observer=observe_first_pass,
                     )
                     .runtime(num_workers=0, collate_fn=top_level_count_collate)
                     .build()
                 ),
             )
-            cold_cost = measured_collective(
-                "cold cost-aware plan",
-                cold_cost_loader,
+            first_pass = measured_collective(
+                "first-pass cost-aware full loader",
+                first_pass_loader,
                 active_reader,
-                plan_only=True,
+                plan_only=False,
+                consumer_delay=args.consumer_delay,
             )
-            cold_cost_status = active_producer.status()
-            cold_cost_matches_scope = (
-                cold_cost_matches_scope and cold_cost_samples == len(active_scope)
+            requests_after = reader_requests(active_reader)
+            first_pass_status = active_producer.status()
+            first_pass_matches_scope = (
+                first_pass_matches_scope and first_pass_samples == len(active_scope)
             )
-            cold_cost_reference = {
-                "batches": cold_cost_batches,
-                "samples": cold_cost_samples,
+            first_pass_reference = {
+                "batches": first_pass_batches,
+                "samples": first_pass_samples,
                 "expected_samples": len(active_scope),
-                "matches_scope": cold_cost_matches_scope,
+                "matches_scope": first_pass_matches_scope,
             }
-            report["phases"]["cold_cost_aware"] = {
-                **asdict(cold_cost),
-                "producer_at_epoch_end": status_dict(cold_cost_status),
-                "index_reference": cold_cost_reference,
-                "matches_scope": cold_cost_reference["matches_scope"],
+            first_pass_requests = request_delta(requests_before, requests_after)
+            report["phases"]["first_pass_cost_aware"] = {
+                **asdict(first_pass),
+                "producer_at_epoch_end": status_dict(first_pass_status),
+                "index_reference": first_pass_reference,
+                "matches_scope": first_pass_reference["matches_scope"],
+                "request_telemetry": first_pass_requests,
             }
-            count_warning = equal_phase_counts("cold cost-aware", cold_cost)
+            count_warning = equal_phase_counts("first-pass cost-aware", first_pass)
             if count_warning:
                 report["acceptance"]["passed"] = False
                 report["acceptance"]["reasons"].append(count_warning)
-            if not cold_cost_reference["matches_scope"]:
+            if not first_pass_reference["matches_scope"]:
                 report["acceptance"]["passed"] = False
                 report["acceptance"]["reasons"].append(
-                    "cold cost-aware shuffle=False batch index stream differs "
+                    "first-pass cost-aware shuffle=False batch index stream differs "
                     "from rank-local scope"
                 )
+            if int(first_pass_requests["requests"]) != len(active_scope):
+                report["acceptance"]["passed"] = False
+                report["acceptance"]["reasons"].append(
+                    "first-pass request telemetry does not cover the rank-local scope"
+                )
+            if int(first_pass_requests["steady_state_waited_misses"]) > 0:
+                warning = (
+                    "producer did not remain ahead after the allowed initial "
+                    "publication wait"
+                )
+                LOGGER.warning("rank=%s %s", rank, warning)
+                report["acceptance"]["passed"] = False
+                report["acceptance"]["reasons"].append(warning)
+        else:
+            cold_loader = collective_call(
+                "cold loader setup",
+                lambda: (
+                    active_view.loading("sequential")
+                    .batching(
+                        batch_size=args.batch_size,
+                        shuffle=False,
+                        distributed_plan_window=args.distributed_plan_window,
+                        distributed_plan_sync="window",
+                        planner_process_group=planner_group,
+                        drop_distributed_tail=False,
+                    )
+                    .runtime(num_workers=0, collate_fn=top_level_count_collate)
+                    .build()
+                ),
+            )
+
+            reference = collective_call(
+                "cold ordered index reference",
+                lambda: ordered_reference(cold_loader, active_scope),
+            )
+            report["phases"]["cold_ordered_reference"] = reference
+            if not reference["matches_scope"]:
+                report["acceptance"]["passed"] = False
+                report["acceptance"]["reasons"].append(
+                    "cold shuffle=False batch index stream differs from rank-local scope"
+                )
+
+            def cold_epoch() -> tuple[Measurement, Any]:
+                barrier()
+                start = time.perf_counter()
+                first: float | None = None
+                consumed = batches = 0
+                last_progress = start
+                for count in cold_loader:
+                    now = time.perf_counter()
+                    first = now - start if first is None else first
+                    consumed += int(count)
+                    batches += 1
+                    if active_scope.indexes:
+                        scope_start = (
+                            active_scope.indexes.start
+                            if isinstance(active_scope.indexes, range)
+                            else int(active_scope.indexes[0])
+                        )
+                        active_reader.report_consumed(scope_start + consumed)
+                    if args.consumer_delay:
+                        time.sleep(args.consumer_delay)
+                    if now - last_progress >= args.progress_interval:
+                        status = active_producer.status()
+                        print(
+                            f"rank={rank} cold consumed={consumed} producer={status.processed_count}/{status.total_count} published={status.published_count}",
+                            flush=True,
+                        )
+                        last_progress = now
+                elapsed = time.perf_counter() - start
+                return Measurement(
+                    elapsed, first, consumed, batches, 0.0
+                ), active_producer.status()
+
+            cold, cold_status = collective_call("cold sequential epoch", cold_epoch)
+            cold.elapsed_s = max_elapsed(cold.elapsed_s)
+            cold.samples_per_s = (
+                0.0 if cold.elapsed_s <= 0 else cold.samples / cold.elapsed_s
+            )
+            count_warning = equal_phase_counts("cold sequential", cold)
+            if count_warning:
+                report["acceptance"]["passed"] = False
+                report["acceptance"]["reasons"].append(count_warning)
+            report["phases"]["cold_sequential"] = {
+                **asdict(cold),
+                "producer_at_epoch_end": status_dict(cold_status),
+            }
+            if cold_status.phase is not CostProducerPhase.COMPLETED:
+                LOGGER.warning(
+                    "rank=%s producer incomplete at cold epoch end: %s",
+                    rank,
+                    cold_status.phase.value,
+                )
+                report["acceptance"]["passed"] = False
+                report["acceptance"]["reasons"].append(
+                    f"producer incomplete at cold epoch end: {cold_status.phase.value}"
+                )
+
+        if first_pass is not None:
+            cold = first_pass
+            cold_status = first_pass_status
 
         producer_error = None
         try:
@@ -800,6 +887,18 @@ def main() -> int:
         if speed_warning:
             LOGGER.warning("rank=%s %s", rank, speed_warning)
             report["acceptance"]["warnings"].append(speed_warning)
+        if (
+            first_pass_requests is not None
+            and int(first_pass_requests["steady_state_waited_misses"]) > 0
+        ):
+            dominant = report["phases"]["producer_rates"]["dominant_stage"]
+            lag_warning = (
+                "first-pass cost requests outran producer publication: "
+                f"waited_misses={first_pass_requests['waited_misses']}, "
+                f"dominant_stage={dominant}"
+            )
+            LOGGER.warning("rank=%s %s", rank, lag_warning)
+            report["acceptance"]["warnings"].append(lag_warning)
 
         hits = misses = exceptions = 0
         messages: list[str] = []

@@ -10,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import FrozenInstanceError
 from multiprocessing import get_context
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 import pytest
 import anydataset.dataset.cost as cost_module
@@ -19,6 +19,7 @@ from anydataset._io.files import StatFingerprint
 from anydataset._io.locking import FileLock
 from anydataset.dataset import (
     CostContext,
+    CostFailure,
     CostIdentity,
     CostManifest,
     CostManifestMismatch,
@@ -1643,6 +1644,113 @@ def test_manifest_batch_lookup_keeps_rank_local_shards_isolated(tmp_path: Path) 
         rank_zero.close()
 
 
+def test_producer_batches_rank_local_terminal_state_reads(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
+    scope = LocalShardScope(range(5), rank_id=0, world_size=1)
+    lookup_batches: list[tuple[str, ...]] = []
+    original_lookup = manifest._lookup_local_result_many
+
+    def count_batches(
+        sample_ids: Sequence[str], *, blocking: bool
+    ) -> dict[str, tuple[int | None, CostFailure | None]]:
+        lookup_batches.append(tuple(sample_ids))
+        return original_lookup(sample_ids, blocking=blocking)
+
+    monkeypatch.setattr(manifest, "_lookup_local_result_many", count_batches)
+    producer = CostProducer(
+        manifest,
+        lambda row: int(row) + 1,
+        lambda index: f"sample-{index}",
+        lambda index: index,
+        scope=scope,
+        publish_batch_size=3,
+        poll_interval=0.001,
+    ).start()
+    try:
+        assert producer.wait(timeout=2.0).phase is CostProducerPhase.COMPLETED
+        assert lookup_batches == [
+            ("sample-0", "sample-1", "sample-2"),
+            ("sample-3", "sample-4"),
+        ]
+    finally:
+        producer.close(drain=False)
+        manifest.close()
+
+
+def test_producer_batch_terminal_reads_preserve_sticky_local_failure(
+    tmp_path: Path,
+) -> None:
+    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
+    scope = LocalShardScope(range(3), rank_id=0, world_size=1)
+    identity = manifest._ensure_identity(_identity_for_scope(scope))
+    manifest.record_failure(
+        "sample-1",
+        stage="cost_fn",
+        error="known failure",
+        index=1,
+        local=True,
+    )
+    calls: list[int] = []
+    producer = CostProducer(
+        manifest,
+        lambda row: int(row) + 1,
+        lambda index: f"sample-{index}",
+        lambda index: calls.append(index) or index,
+        scope=scope,
+        identity=identity,
+        publish_batch_size=3,
+        poll_interval=0.001,
+    ).start()
+    try:
+        with pytest.raises(CostProducerError, match="durable per-index failures"):
+            producer.wait(timeout=2.0)
+        assert calls == [0, 2]
+        assert producer.status().failed_count == 1
+    finally:
+        producer.close(drain=False)
+        manifest.close()
+
+
+def test_manifest_batch_terminal_lookup_keeps_cost_authoritative_and_local(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "costs"
+    rank_zero = CostManifest(path, CostContext("v1"), rank=0)
+    rank_one = CostManifest(path, CostContext("v1"), rank=1)
+    try:
+        rank_zero.record_failure(
+            "failed",
+            stage="cost_fn",
+            error="rank-zero failure",
+            local=True,
+        )
+        rank_one._publish_local_many(
+            (("failed", 9), ("published", 11)),
+            blocking=True,
+        )
+        assert rank_zero._lookup_local_result_many(
+            ("failed", "published"), blocking=True
+        ) == {
+            "failed": (
+                None,
+                rank_zero._lookup_failure_local("failed", blocking=True),
+            ),
+            "published": (None, None),
+        }
+        assert rank_one._lookup_local_result_many(
+            ("failed", "published"), blocking=True
+        ) == {
+            "failed": (9, None),
+            "published": (11, None),
+        }
+    finally:
+        rank_one.close()
+        rank_zero.close()
+
+
 def test_manifest_cost_source_waits_for_concurrent_publication_without_computing(
     tmp_path: Path,
 ) -> None:
@@ -1673,8 +1781,39 @@ def test_manifest_cost_source_waits_for_concurrent_publication_without_computing
         assert not result.done()
         release.set()
         assert result.result(timeout=1.0) == 17
+    reader_status = reader.status()
+    assert reader_status.request_count == 1
+    assert reader_status.immediate_hit_count == 0
+    assert reader_status.waited_miss_count == 1
+    assert reader_status.max_wait_seconds > 0.0
     producer.close(drain=False)
     assert calls == ["anydataset-cost-producer"]
+
+
+def test_reader_counts_batched_warm_requests_as_immediate_hits(tmp_path: Path) -> None:
+    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
+    scope = LocalShardScope(range(3), rank_id=0, world_size=1)
+    producer = CostProducer(
+        manifest,
+        lambda row: int(row) + 1,
+        lambda index: f"sample-{index}",
+        lambda index: index,
+        scope=scope,
+        poll_interval=0.001,
+    ).start()
+    reader = producer.reader()
+    try:
+        producer.wait(timeout=2.0)
+        assert reader.wait_for(range(3)) == {0: 1, 1: 2, 2: 3}
+        assert reader.try_get(0) == 1
+        status = reader.status()
+        assert status.request_count == 4
+        assert status.immediate_hit_count == 4
+        assert status.waited_miss_count == 0
+        assert status.max_wait_seconds == 0.0
+    finally:
+        producer.close(drain=False)
+        manifest.close()
 
 
 def test_manifest_cost_source_persists_cost_wait_timing(tmp_path: Path) -> None:

@@ -70,6 +70,33 @@ state under one SQLite handle lock. It raised producer throughput from roughly
 the delayed run. The delayed run again completed the whole local shard before
 the cold consumer finished and emitted no speed warning.
 
+## Cold cost-aware wait-path controls
+
+The benchmark now has an opt-in `--cold-cost-aware` phase. It consumes the
+ordered cost-aware plan while the producer is still allowed to run, and uses a
+`plan_observer` on that same plan stream to verify the rank-local scope. The
+following two-rank, 4,096-row controls use the same cached UniST snapshot:
+
+| Run | Producer control | Cold cost-aware waits (r0/r1) | Wait seconds (r0/r1) | Producer at plan end | Result |
+| --- | --- | ---: | ---: | --- | --- |
+| `unist-4096-cold-aware-slow-49c0e15` | no artificial delay | 0 / 0 | 0 / 0 | `COMPLETED` | accepted |
+| `unist-4096-cold-aware-throttled-75f188b` | 20 ms before each cost callback | 8 / 14 | 37.60 / 36.58 | `COMPLETED` | expected negative control |
+
+In the fast control, producer throughput was 129--134 rows/s while the cold
+consumer measured 88 samples/s, so the cost-aware plan had no reader waits and
+the ordered scope matched exactly. The warm plan-only/full-loader ratios were
+1.012/1.003.
+
+In the throttled control, producer throughput fell to 27.1--27.3 rows/s,
+below the cold consumer's 67.5 samples/s. The cold sequential path remained
+reader-free and ended with producer `RUNNING`, emitting the expected
+`producer rows/s is below cold consumer samples/s` warning with dominant stage
+`cost_fn`. The concurrent cost-aware plan then reported bounded waits rather
+than misses, completed all 2,048 local rows per rank, matched the scope, and
+the producer later reached strict `COMPLETED`. This run is intentionally
+marked acceptance-failed because the cold-end producer-faster gate is violated;
+that failure is the negative-control signal, not a coverage downgrade.
+
 ## Conclusion
 
 The semantic contract is validated on real cached UniST data under DDP:
@@ -84,10 +111,10 @@ The benchmark deliberately measures the cold sequential DataLoader and then
 waits for strict producer completion before the random and warm planner
 phases. Therefore the reported zero warm waits prove reusable post-cold
 coverage, but do not by themselves measure a cost-aware planner blocking on a
-slow producer during the first pass. The optional `--cold-cost-aware` benchmark
-phase is the appropriate follow-up for that wait-path measurement: a producer
-faster than the consumer should show zero waits, while a slower producer should
-show bounded waits plus the same stage-attributed warning.
+slow producer during the first pass. The `--cold-cost-aware` controls above now
+cover that wait path: a producer faster than the consumer showed zero waits,
+while a throttled producer showed bounded waits plus the same stage-attributed
+warning, without misses or silent sample loss.
 
 The smoke does not establish that the producer is faster for this workload.
 The measured shared-sidecar lookup rate is still the current performance
