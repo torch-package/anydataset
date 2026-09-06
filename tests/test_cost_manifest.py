@@ -2148,6 +2148,49 @@ def test_producer_publication_retry_budget_is_not_a_silent_failure_cap(
     assert fn_calls == [10]
 
 
+def test_producer_lookup_contention_retries_until_deadline(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cross-rank SQLite read contention must not become a false failure."""
+
+    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
+    original_lookup = manifest._lookup_local
+    lookup_attempts = 0
+
+    def busy_three_times(sample_id: str, *, blocking: bool) -> int | None:
+        nonlocal lookup_attempts
+        lookup_attempts += 1
+        if lookup_attempts <= 3:
+            raise cost_module._CostManifestBusy("simulated DDP sidecar contention")
+        return original_lookup(sample_id, blocking=blocking)
+
+    monkeypatch.setattr(manifest, "_lookup_local", busy_three_times)
+    producer = CostProducer(
+        manifest,
+        lambda row: int(row) + 1,
+        lambda index: f"sample-{index}",
+        lambda _index: 10,
+        scope=LocalShardScope((0,), rank_id=0, world_size=1),
+        # The default publish_retries=2 is only a warning threshold for
+        # manifest operations; the third busy probe must still be retried.
+        wait_timeout=1.0,
+        poll_interval=0.001,
+        retry_delay=0.0,
+    ).start()
+
+    try:
+        status = producer.wait(timeout=2.0)
+        assert status.phase is CostProducerPhase.COMPLETED
+        assert status.published_count == 1
+        assert manifest._lookup_local("sample-0", blocking=True) == 11
+    finally:
+        producer.close(drain=False)
+        manifest.close()
+
+    assert lookup_attempts >= 4
+
+
 def test_producer_publishes_configured_batches(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

@@ -7621,33 +7621,29 @@ class CostProducer:
                     if self._cancel_event.is_set():
                         raise CostProducerCancelled("cost producer cancelled")
                     remaining = deadline - time.monotonic()
-                    # Lookups retain their small retry budget because they are
-                    # advisory probes. Publication is different: once the
-                    # cost has been computed, dropping it after a few busy
-                    # SQLite attempts would leave an append-only row
-                    # unindexed and could make the producer fail spuriously
-                    # under ordinary cross-rank write contention. Keep
-                    # retrying publication until the producer's explicit
-                    # deadline; each blocking operation still has the
-                    # manifest's bounded lock/SQLite timeout.
-                    if (
-                        stage != "publish" and attempts >= self.publish_retries
-                    ) or remaining <= 0.0:
+                    # A nonblocking lookup is advisory, but it still runs on
+                    # the producer's only cursor.  In DDP another rank can
+                    # hold the shared SQLite sidecar for several short
+                    # transactions; treating the retry hint as a hard cap
+                    # would terminate this producer with a false per-index
+                    # failure (and make strict coverage fail).  Keep every
+                    # manifest stage retrying until its explicit deadline.
+                    # The configured retry count remains a warning threshold,
+                    # not a correctness limit.  Publication has the same
+                    # rule because its computed value must not be discarded.
+                    if remaining <= 0.0:
                         raise
                     attempts += 1
-                    if (
-                        stage == "publish"
-                        and not budget_warning_emitted
-                        and attempts > self.publish_retries
-                    ):
+                    if not budget_warning_emitted and attempts > self.publish_retries:
                         budget_warning_emitted = True
                         _write_cost_diagnostic(
                             write_warning,
-                            "cost producer publication is contended; continuing until wait timeout",
-                            event="cost_producer_publish_contention",
+                            "cost producer manifest operation is contended; continuing until wait timeout",
+                            event="cost_producer_manifest_contention",
                             fields={
                                 "rank": self.manifest.rank,
                                 "rank_id": self.manifest.rank,
+                                "stage": stage,
                                 "attempts": attempts,
                                 "configured_publish_retries": self.publish_retries,
                                 "wait_timeout_seconds": self.wait_timeout,
