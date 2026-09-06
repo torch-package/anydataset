@@ -12,6 +12,8 @@ from __future__ import annotations
 import mmap
 import os
 import struct
+from bisect import bisect_right
+from collections import OrderedDict
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -21,8 +23,12 @@ from torch.utils.data import Dataset
 
 from anydataset.presets.unist import UniST
 
-from benchmark_cost_producer_ddp import main
-import benchmark_cost_producer_ddp as benchmark
+try:
+    from .benchmark_cost_producer_ddp import main
+    from . import benchmark_cost_producer_ddp as benchmark
+except ImportError:
+    from benchmark_cost_producer_ddp import main
+    import benchmark_cost_producer_ddp as benchmark
 
 
 _COLUMN_NAMES = (
@@ -43,34 +49,51 @@ _COLUMN_NAMES = (
 )
 _SOURCE_SPEC_ID = "6c49530917473632"
 _UNIVERSE_ID = "unist-selection:6c49530917473632:all-fields-nonempty-v2"
+_TABLE_CACHE_SIZE = 2
 
 
 class LocalUnistSelection(Dataset[Any]):
-    """Read accepted UniST rows from the first local Parquet shard.
+    """Read accepted UniST rows from a local Parquet snapshot.
 
-    The benchmark intentionally uses a bounded prefix. The published index is
-    consulted for every position, while the first shard is decoded once and
-    guarded so a caller cannot mistake this adapter for a full random reader.
+    The published selection index stores global source positions. Parquet
+    shards are opened lazily and only a small number of decoded tables are
+    retained, so a bounded benchmark prefix may cross shard boundaries without
+    loading the full UniST snapshot into memory.
     """
 
     def __init__(self, *, snapshot: Path, selection_index: Path) -> None:
-        paths = sorted(snapshot.rglob("train-*.parquet"))
+        paths = sorted(snapshot.glob("train-*.parquet"))
         if not paths:
             raise FileNotFoundError(f"no UniST Parquet shards under {snapshot}")
-        parquet_file = parquet.ParquetFile(paths[0])
-        source_row_count = parquet_file.metadata.num_rows
-        if source_row_count is None or source_row_count <= 0:
-            raise ValueError(f"UniST Parquet shard has no rows: {paths[0]}")
         self._index_file = selection_index.open("rb")
-        index_size = selection_index.stat().st_size
-        if index_size == 0 or index_size % 4:
-            raise ValueError("UniST selection index must contain non-empty uint32 rows")
-        self._accepted_row_count = index_size // 4
-        self._source_row_count = source_row_count
-        self._indexes = mmap.mmap(self._index_file.fileno(), 0, access=mmap.ACCESS_READ)
-        self._table = parquet_file.read(columns=list(_COLUMN_NAMES))
-        self._parse = UniST(split="train").parse_fn
-        self.spec = SimpleNamespace(id=_SOURCE_SPEC_ID)
+        try:
+            index_size = selection_index.stat().st_size
+            if index_size == 0 or index_size % 4:
+                raise ValueError(
+                    "UniST selection index must contain non-empty uint32 rows"
+                )
+            self._accepted_row_count = index_size // 4
+            self._indexes = mmap.mmap(
+                self._index_file.fileno(), 0, access=mmap.ACCESS_READ
+            )
+            self._shards = tuple(paths)
+            starts = [0]
+            for path in self._shards:
+                rows = parquet.ParquetFile(path).metadata.num_rows
+                if rows is None or rows <= 0:
+                    raise ValueError(f"UniST Parquet shard has no rows: {path}")
+                starts.append(starts[-1] + rows)
+            self._shard_starts = tuple(starts)
+            self._source_row_count = starts[-1]
+            self._tables: OrderedDict[int, Any] = OrderedDict()
+            self._parse = UniST(split="train").parse_fn
+            self.spec = SimpleNamespace(id=_SOURCE_SPEC_ID)
+        except BaseException:
+            indexes = getattr(self, "_indexes", None)
+            if indexes is not None:
+                indexes.close()
+            self._index_file.close()
+            raise
 
     def __len__(self) -> int:
         return self._accepted_row_count
@@ -82,14 +105,30 @@ class LocalUnistSelection(Dataset[Any]):
         source = struct.unpack_from("<I", self._indexes, position * 4)[0]
         if source >= self._source_row_count:
             raise IndexError(
-                "benchmark prefix crossed the first Parquet shard; "
-                "use a smaller --prefix-count"
+                "UniST selection index points beyond the cached Parquet shards: "
+                f"source_index={source}, source_rows={self._source_row_count}"
             )
         return source
 
+    def _table_for_source(self, source: int) -> tuple[Any, int]:
+        shard = bisect_right(self._shard_starts, source) - 1
+        table = self._tables.get(shard)
+        if table is None:
+            table = parquet.ParquetFile(self._shards[shard]).read(
+                columns=list(_COLUMN_NAMES)
+            )
+            self._tables[shard] = table
+            self._tables.move_to_end(shard)
+            while len(self._tables) > _TABLE_CACHE_SIZE:
+                self._tables.popitem(last=False)
+        else:
+            self._tables.move_to_end(shard)
+        return table, source - self._shard_starts[shard]
+
     def _raw(self, index: int) -> dict[str, Any]:
         source = self._source_index(index)
-        return {name: self._table[name][source].as_py() for name in _COLUMN_NAMES}
+        table, local = self._table_for_source(source)
+        return {name: table[name][local].as_py() for name in _COLUMN_NAMES}
 
     def __getitem__(self, index: int) -> Any:
         return self._parse(self._raw(index))
