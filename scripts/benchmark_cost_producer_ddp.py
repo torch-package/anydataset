@@ -11,7 +11,7 @@ import math
 import random
 import time
 import warnings
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from datetime import timedelta
 from pathlib import Path
@@ -638,6 +638,25 @@ def main() -> int:
             )
 
         if args.cold_cost_aware:
+            cold_cost_samples = 0
+            cold_cost_batches = 0
+            cold_cost_matches_scope = True
+
+            def observe_cold_cost_plan(
+                indexes: Sequence[int],
+                _costs: Sequence[int],
+                _plan_cost: int,
+                _max_batch_memory: int,
+            ) -> None:
+                nonlocal cold_cost_batches, cold_cost_matches_scope, cold_cost_samples
+                cold_cost_batches += 1
+                for index in indexes:
+                    if cold_cost_samples >= len(active_scope):
+                        cold_cost_matches_scope = False
+                    elif int(index) != int(active_scope.indexes[cold_cost_samples]):
+                        cold_cost_matches_scope = False
+                    cold_cost_samples += 1
+
             cold_cost_loader = collective_call(
                 "cold cost-aware loader setup",
                 lambda: (
@@ -656,6 +675,7 @@ def main() -> int:
                         drop_distributed_tail=False,
                         epoch=0,
                         seed=args.seed,
+                        plan_observer=observe_cold_cost_plan,
                     )
                     .runtime(num_workers=0, collate_fn=top_level_count_collate)
                     .build()
@@ -668,10 +688,15 @@ def main() -> int:
                 plan_only=True,
             )
             cold_cost_status = active_producer.status()
-            cold_cost_reference = collective_call(
-                "cold cost-aware index reference",
-                lambda: ordered_reference(cold_cost_loader, active_scope),
+            cold_cost_matches_scope = (
+                cold_cost_matches_scope and cold_cost_samples == len(active_scope)
             )
+            cold_cost_reference = {
+                "batches": cold_cost_batches,
+                "samples": cold_cost_samples,
+                "expected_samples": len(active_scope),
+                "matches_scope": cold_cost_matches_scope,
+            }
             report["phases"]["cold_cost_aware"] = {
                 **asdict(cold_cost),
                 "producer_at_epoch_end": status_dict(cold_cost_status),
