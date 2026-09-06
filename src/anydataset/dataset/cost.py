@@ -828,6 +828,7 @@ class CostReaderStatus:
     waited_miss_count: int = 0
     max_wait_seconds: float = 0.0
     first_wait_request: int | None = None
+    first_immediate_hit_request: int | None = None
 
     @property
     def phase(self) -> CostProducerPhase | None:
@@ -5348,6 +5349,7 @@ class CostReader:
         self._waited_miss_count = 0
         self._max_wait_seconds = 0.0
         self._first_wait_request: int | None = None
+        self._first_immediate_hit_request: int | None = None
         self._consumer_watermark = -1
         self._epoch = -1
         self._order_id: str | None = None
@@ -6052,6 +6054,7 @@ class CostReader:
             waited_miss_count = self._waited_miss_count
             max_wait_seconds = self._max_wait_seconds
             first_wait_request = self._first_wait_request
+            first_immediate_hit_request = self._first_immediate_hit_request
             watermark = self._consumer_watermark
         producer = self.producer
         return CostReaderStatus(
@@ -6065,6 +6068,7 @@ class CostReader:
             waited_miss_count=waited_miss_count,
             max_wait_seconds=max_wait_seconds,
             first_wait_request=first_wait_request,
+            first_immediate_hit_request=first_immediate_hit_request,
         )
 
     def close(self) -> None:
@@ -6542,6 +6546,8 @@ class CostReader:
                     self._first_wait_request = request_number
             else:
                 self._immediate_hit_count += 1
+                if self._first_immediate_hit_request is None:
+                    self._first_immediate_hit_request = request_number
 
     def _record_request_batch(self, count: int) -> None:
         """Record an all-hit ``wait_for`` batch without per-index fallback."""
@@ -6549,8 +6555,11 @@ class CostReader:
         if count <= 0:
             return
         with self._lock:
+            first_request = self._request_count + 1
             self._request_count += count
             self._immediate_hit_count += count
+            if self._first_immediate_hit_request is None:
+                self._first_immediate_hit_request = first_request
 
 
 class CostProducer:

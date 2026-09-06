@@ -325,6 +325,7 @@ def reader_requests(reader: CostReader) -> dict[str, int | float | None]:
         "waited_misses": status.waited_miss_count,
         "max_wait_seconds": status.max_wait_seconds,
         "first_wait_request": status.first_wait_request,
+        "first_immediate_hit_request": status.first_immediate_hit_request,
     }
 
 
@@ -334,25 +335,41 @@ def request_delta(
 ) -> dict[str, int | float | None]:
     """Compute request telemetry for the process's first cost-reading phase."""
 
-    if int(before["requests"]) != 0:
+    before_requests = cast(int, before["requests"])
+    before_immediate_hits = cast(int, before["immediate_hits"])
+    before_waited_misses = cast(int, before["waited_misses"])
+    if before_requests != 0:
         raise ValueError("first-pass request telemetry must start before any cost read")
-    result = {
-        "requests": int(after["requests"]) - int(before["requests"]),
-        "immediate_hits": int(after["immediate_hits"]) - int(before["immediate_hits"]),
-        "waited_misses": int(after["waited_misses"]) - int(before["waited_misses"]),
+    requests = cast(int, after["requests"]) - before_requests
+    immediate_hits = cast(int, after["immediate_hits"]) - before_immediate_hits
+    waited_misses = cast(int, after["waited_misses"]) - before_waited_misses
+    max_wait_seconds = float(cast(float | int | None, after["max_wait_seconds"]) or 0.0)
+    first_wait_request = cast(int | None, after["first_wait_request"])
+    first_immediate_hit_request = cast(
+        int | None, after.get("first_immediate_hit_request")
+    )
+    # The producer may need several contiguous requests to publish its first
+    # batch. All waits before the first immediate hit are startup ramp-up; a
+    # wait after that point proves the ordered consumer outran the producer.
+    startup_waited_misses = 0
+    if (
+        first_wait_request == 1
+        and isinstance(first_immediate_hit_request, int)
+        and first_immediate_hit_request > 1
+    ):
+        startup_waited_misses = first_immediate_hit_request - 1
+    startup_waited_misses = min(waited_misses, startup_waited_misses)
+    return {
+        "requests": requests,
+        "immediate_hits": immediate_hits,
+        "waited_misses": waited_misses,
+        "max_wait_seconds": max_wait_seconds,
+        "first_wait_request": first_wait_request,
+        "first_immediate_hit_request": first_immediate_hit_request,
+        "startup_waited_misses": startup_waited_misses,
+        "hit_ratio": 0.0 if requests == 0 else immediate_hits / requests,
+        "steady_state_waited_misses": waited_misses - startup_waited_misses,
     }
-    result["max_wait_seconds"] = float(after["max_wait_seconds"] or 0.0)
-    result["first_wait_request"] = after["first_wait_request"]
-    requests = int(result["requests"])
-    immediate_hits = int(result["immediate_hits"])
-    result["hit_ratio"] = 0.0 if requests == 0 else immediate_hits / requests
-    # Only a wait on the first cost request is initial publication latency. A
-    # first wait on request 2+ proves the ordered consumer outran the producer.
-    first_wait_request = result["first_wait_request"]
-    result["steady_state_waited_misses"] = int(result["waited_misses"])
-    if first_wait_request == 1:
-        result["steady_state_waited_misses"] -= 1
-    return result
 
 
 def ordered_reference(loader: Any, scope: LocalShardScope) -> dict[str, Any]:

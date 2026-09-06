@@ -1,124 +1,136 @@
 # Rank-Local Cost Producer on Cached UniST
 
-## Scope
+## Scope and contract
 
 This experiment validates the rank-local producer contract against a cached
 UniST Parquet snapshot in a real two-rank Gloo job. The source contains the
-published `all-fields-nonempty-v2` selection (19,286,004 accepted rows); the
-offline adapter reads Parquet shards lazily. The original smoke measured a
-4,096-row prefix within the first 100,000-row shard; the cross-shard smoke
-below measures a 100,032-row prefix, crossing into the next shard. The adapter
-is intentionally a bounded benchmark reader, not a full 19M-row dataset
-implementation.
+published `all-fields-nonempty-v2` selection (19,286,004 accepted rows). The
+offline adapter reads Parquet shards lazily; it is a bounded benchmark reader,
+not a full 19M-row dataset implementation.
 
-The run used two ranks on host 121 (`4x A100` host, Python 3.12, Torch
-2.5.1+cu124), with `batch_size=16`, planning window 256, distributed planning
-window 32, and `HF_DATASETS_OFFLINE=1`. The initial adapter was at `28f3fbb`;
-the identity-lineage fix is `7dba645`, and the combined rank-local terminal
-lookup optimization is `cf9d93f`.
+The producer owns one complete rank-local scope and advances it in canonical
+ordered-index order. The DataLoader and bucket planner are reader-only: they
+request durable costs and never invoke `cost_row`/`cost_fn` or start a producer.
+The first ordered pass must preserve the rank-local scope. Once the producer is
+strictly `COMPLETED`, costs must be randomly readable without recomputation.
+If the producer is slower than the consumer, the run must report bounded waits,
+the producer/consumer rate gap, and the dominant producer stage; it must not
+silently shrink coverage or fall back to per-row demand production.
 
-## Results
+The runs below used two ranks on host 121 (`4x A100` host), Python 3.12, and
+cached UniST Parquet data. The host uses Linux interface `lo`; setting
+`GLOO_SOCKET_IFNAME=lo0` failed during initialization, while
+`GLOO_SOCKET_IFNAME=lo` worked. Manifest placement also matters: an earlier
+shared-NAS schema-init race is not interchangeable with the later local `/tmp`
+sidecar runs. The storage topology (per-rank local sidecar versus a shared NAS
+sidecar) must be recorded before extrapolating throughput numbers.
 
-| Run | Publish batch | Consumer delay | Cold consumer | Producer rate (r0/r1) | Cold producer complete | Random hit ratio | Warm waits | Warm shuffled/ordered |
-| --- | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: |
-| `unist-4096-28f3fbb` | 256 | 0 ms | 1109 samples/s | 145 / 144 rows/s | No | 1.0 | 0 | plan 1.179, full 0.942 |
-| `unist-4096-batch2048-28f3fbb` | 2048 | 0 ms | 1156 samples/s | 158 / 154 rows/s | No | 1.0 | 0 | plan 1.043, full 1.030 |
-| `unist-4096-delay100ms-7dba645` | 2048 | 100 ms/batch | 123 samples/s | 152 / 158 rows/s | Yes | 1.0 | 0 | plan 0.972, full 0.883 |
-| `unist-4096-combinedlookup-cf9d93f` | 2048 | 0 ms | 1127 samples/s | 195 / 196 rows/s | No | 1.0 | 0 | plan 0.887, full 1.044 |
-| `unist-4096-delay100ms-cf9d93f` | 2048 | 100 ms/batch | 125 samples/s | 216 / 206 rows/s | Yes | 1.0 | 0 | plan 0.916, full 1.053 |
-| `unist-100032-cross-shard-fd341bd` | 4096 | 0 ms | 933 samples/s | 177.6 / 178.2 rows/s | No | 1.0 | 0 | plan 0.843, full 0.852 |
+## Evidence status
 
-In the first five (4,096-row) runs:
+| Evidence class | Status | What it proves |
+| --- | --- | --- |
+| Rank-local semantics and strict completion | Established | Exact local scopes, no overlap/gap, durable `COMPLETED`, zero failures, and post-completion random reads on 4,096 and 100,032-row prefixes. |
+| First-pass concurrent loader | Measured, not accepted for zero-wait performance | The first cost-aware full loader starts from sample 0 while the producer runs. The 4,096-row run exposed startup waits and stage attribution. |
+| Warm shuffle throughput and producer lookup A/B | Open performance gate | The old warm numbers are sequencing-sensitive diagnostics. A revised 100,032-row first-pass run and an on/off lookup A/B are still required for a stable throughput claim. |
 
-- `shuffle=False` emitted exactly the expected rank-local scope (`2048/2048`
-  samples per rank), with no ownership mismatch.
-- Both producers reached `COMPLETED`, with `published=2048` and
-  `failed=0` on each rank.
-- The post-cold random probe read all local rows (`2048/2048`, hit ratio
-  `1.0`) with zero exceptions.
-- Ordered and shuffled warm loaders recorded zero cost-reader waits.
+## First-pass cost-aware run (current benchmark)
 
-The cross-shard run has the same semantic outcomes at a larger scope:
+`--cold-cost-aware` now means that the first and only cost-touching epoch in
+the process is a real `shuffle=False` cost-aware full DataLoader. It is mutually
+exclusive with the plain cold epoch and plan-only phases. Request telemetry is
+collected at reader call time; the post-completion random probe is reported
+separately as a correctness check.
 
-- `shuffle=False` emitted exactly the expected 50,016-index scope on each rank;
-  the ordered stream crossed the first shard boundary without an identity or
-  ownership mismatch.
-- Both rank-local producers eventually reached `COMPLETED`, with
-  `published=50016` and `failed=0`.
-- The random probe read all 50,016 local rows on each rank (`hit_ratio=1.0`,
-  zero misses and exceptions), and the subsequent ordered and shuffled warm
-  loaders recorded zero reader waits.
-- The cold ordered consumer completed in 53.6 seconds at about 933 samples/s,
-  while producers completed later in about 281 seconds at 177.6--178.2
-  rows/s. The cold-end status was therefore `RUNNING` with a structured
-  `producer rows/s is below cold consumer samples/s` warning; it was not a
-  silent coverage downgrade. Stage attribution again identified `lookup` as
-  dominant (about 153--155 seconds of cumulative rank-local stage time), not
-  `cost_fn`.
+Run: `unist-4096-first-pass-308b668` (commit `308b668`), two-rank Gloo,
+prefix 4,096, batch size 16, planning window 256, distributed planning window
+32, publish batch 256, no artificial producer or consumer delay.
 
-The first two runs intentionally violate the producer-faster assumption. The
-benchmark emitted a structured warning on both ranks with producer and
-consumer rates; the dominant producer stage was `lookup` (shared SQLite
-sidecar read path), rather than `cost_row` or `cost_fn`. Increasing the publish
-batch from 256 to 2,048 improved the warm full-loader ratio and removed most
-publication overhead, but did not remove the lookup bottleneck. The delayed
-run satisfies the producer-faster assumption and emits no speed warning.
+| Rank | First-pass samples | First yield (s) | Elapsed (s) | Requests | Immediate hits | Waited misses | Hit ratio | Wait time (s) | Producer rows/s | Dominant stage | Completion |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
+| 0 | 2,048 | 2.893 | 7.042 | 2,048 | 2,043 | 5 | 0.9976 | 1.501 | 310.2 | `cost_row` | `COMPLETED`, 2,048/2,048 |
+| 1 | 2,048 | 2.868 | 7.042 | 2,048 | 2,043 | 5 | 0.9976 | 1.277 | 428.4 | `cost_row` | `COMPLETED`, 2,048/2,048 |
 
-The combined lookup change in `cf9d93f` reads local cost and local failure
-state under one SQLite handle lock. It raised producer throughput from roughly
-154--158 to 195--196 rows/s with no consumer delay, and to 206--216 rows/s in
-the delayed run. The delayed run again completed the whole local shard before
-the cold consumer finished and emitted no speed warning.
+Both ranks matched their exact contiguous local scope (`matches_scope=true`),
+had `failed=0` and `degraded=false`, and reached strict `COMPLETED`. The run's
+acceptance flag was false only because its telemetry gate counted four of the
+five waits as steady-state after subtracting just one first wait. The report
+records `first_wait_request=1`, but this pre-metric-revision artifact does not
+record the first immediate-hit request, so it cannot prove that all five waits
+were confined to startup. The new telemetry records that boundary explicitly;
+the run must be repeated before treating the startup-ramp interpretation as a
+measured result. First-step latency is allowed, but a wait after the startup
+prefix remains a performance warning.
 
-## Cold cost-aware wait-path controls
+The producer stage totals identify `cost_row` as the dominant stage in this
+first-pass run, not `cost_fn` or publication. The result therefore exposes a
+real producer-side row-loading/lookup ceiling rather than demonstrating that
+the producer stays ahead for every workload. The acceptance gate for strict
+coverage is independent of the zero-wait performance gate.
 
-The benchmark now has an opt-in `--cold-cost-aware` phase. It consumes the
-ordered cost-aware plan while the producer is still allowed to run, and uses a
-`plan_observer` on that same plan stream to verify the rank-local scope. The
-following two-rank, 4,096-row controls use the same cached UniST snapshot:
+## Post-completion correctness evidence
 
-| Run | Producer control | Cold cost-aware waits (r0/r1) | Wait seconds (r0/r1) | Producer at plan end | Result |
-| --- | --- | ---: | ---: | --- | --- |
-| `unist-4096-cold-aware-slow-49c0e15` | no artificial delay | 0 / 0 | 0 / 0 | `COMPLETED` | accepted |
-| `unist-4096-cold-aware-throttled-75f188b` | 20 ms before each cost callback | 8 / 14 | 37.60 / 36.58 | `COMPLETED` | expected negative control |
+The following measurements are historical pre-revision controls. They used the
+old sequencing (plain cold ordered loader, then producer completion, then
+cost-aware plan-only/warm phases), so they are **superseded for first-pass
+performance acceptance**. They remain useful semantic and regression evidence.
 
-In the fast control, producer throughput was 129--134 rows/s while the cold
-consumer measured 88 samples/s, so the cost-aware plan had no reader waits and
-the ordered scope matched exactly. The warm plan-only/full-loader ratios were
-1.012/1.003.
+| Run | Prefix / publish batch | Cold consumer (samples/s) | Producer rate (rank 0 / rank 1 rows/s) | Strict completion | Post-completion random hit ratio | Warm waits |
+| --- | ---: | ---: | ---: | --- | ---: | ---: |
+| `unist-4096-28f3fbb` | 4,096 / 256 | 1,109 | 145 / 144 | No at cold end | 1.0 | 0 |
+| `unist-4096-batch2048-28f3fbb` | 4,096 / 2,048 | 1,156 | 158 / 154 | No at cold end | 1.0 | 0 |
+| `unist-4096-delay100ms-7dba645` | 4,096 / 2,048 | 123 | 152 / 158 | Yes | 1.0 | 0 |
+| `unist-4096-combinedlookup-cf9d93f` | 4,096 / 2,048 | 1,127 | 195 / 196 | No at cold end | 1.0 | 0 |
+| `unist-4096-delay100ms-cf9d93f` | 4,096 / 2,048 | 125 | 216 / 206 | Yes | 1.0 | 0 |
+| `unist-100032-cross-shard-fd341bd` | 100,032 / 4,096 | 933 | 177.6 / 178.2 | No at cold end | 1.0 | 0 |
 
-In the throttled control, producer throughput fell to 27.1--27.3 rows/s,
-below the cold consumer's 67.5 samples/s. The cold sequential path remained
-reader-free and ended with producer `RUNNING`, emitting the expected
-`producer rows/s is below cold consumer samples/s` warning with dominant stage
-`cost_fn`. The concurrent cost-aware plan then reported bounded waits rather
-than misses, completed all 2,048 local rows per rank, matched the scope, and
-the producer later reached strict `COMPLETED`. This run is intentionally
-marked acceptance-failed because the cold-end producer-faster gate is violated;
-that failure is the negative-control signal, not a coverage downgrade.
+For the 100,032-row cross-shard run, each rank emitted exactly 50,016 local
+indexes, the ordered stream crossed the physical shard boundary without an
+identity or ownership mismatch, both producers eventually reached strict
+`COMPLETED`, and the whole local scope had a post-completion random hit ratio
+of 1.0 with zero exceptions. Those `1.0` values are durable correctness-only
+probes; they are not request-time first-pass hit ratios.
+
+The old warm table reported plan-only and full-loader shuffled/ordered ratios
+such as `0.843`-`1.053`. Those numbers were collected after the cold path and
+are phase-order/cache-sensitive single trials. They are retained only as
+diagnostics and are not an acceptance claim. A stable `>=0.95` warm claim
+requires reverse-phase ordered/shuffled trials (at least three repetitions),
+the same storage topology as production, and a revised 100,032-row first-pass
+run.
+
+## Negative controls and batching status
+
+The old throttled control (`unist-4096-cold-aware-throttled-75f188b`, 20 ms
+before each cost callback) produced 8/14 bounded waits and still reached strict
+`COMPLETED`; it verified the warning path but used the superseded sequencing.
+The current first-pass harness is the authoritative path for future throttled
+controls. A producer-faster run should have only the explicitly allowed startup
+ramp-up waits; later waits must include producer rate and dominant-stage
+warnings.
+
+Reader-side bounded `wait_for()` batching and the producer's terminal-state
+pre-read are covered by unit and integration tests. No real UniST measurement
+has yet isolated the producer terminal lookup optimization with an on/off A/B
+at the 100,032-row cross-shard scope. That A/B remains the next performance
+experiment, because earlier cross-shard measurements identified lookup as the
+main producer bottleneck. Bucket planning reuses the same reader wait,
+cancellation, and typed-error lifecycle, but has not yet had a real UniST
+bucket wait/throughput run.
 
 ## Conclusion
 
-The semantic contract is validated on real cached UniST data under DDP:
-producer execution is independent of the ordered DataLoader path, the first
-ordered pass preserves rank-local ownership across a shard boundary, and a
-completed producer yields 100% random-access coverage without recomputation.
-When the producer is slower than the consumer, the system does not silently
-degrade; it reports the rate gap and stage attribution while eventually
-completing strict coverage.
+The implementation has evidence for the semantic contract: a producer can
+advance an explicit rank-local whole-shard scope independently, the ordered
+DataLoader path preserves ownership across a physical shard boundary, and a
+strictly completed producer exposes 100% random-access coverage without
+recomputing costs. Slow-producer behavior is observable through bounded waits,
+rate-gap warnings, and stage attribution; there is no silent coverage
+downgrade.
 
-The benchmark deliberately measures the cold sequential DataLoader and then
-waits for strict producer completion before the random and warm planner
-phases. Therefore the reported zero warm waits prove reusable post-cold
-coverage, but do not by themselves measure a cost-aware planner blocking on a
-slow producer during the first pass. The `--cold-cost-aware` controls above now
-cover that wait path: a producer faster than the consumer showed zero waits,
-while a throttled producer showed bounded waits plus the same stage-attributed
-warning, without misses or silent sample loss.
-
-The smoke does not establish that the producer is faster for this workload.
-The measured shared-sidecar lookup rate is still the current performance
-ceiling. The small 4,096-row warm plan-only samples fluctuate below the 0.95
-comparison gate, while full-loader ratios are about 1.04--1.05 after the
-lookup optimization; a larger prefix and repeated trials are required before
-claiming a stable warm throughput ratio.
+The asynchronous performance contract is not yet accepted. The revised
+4,096-row first-pass run is the first valid concurrent measurement and shows
+bounded initial waiting with `cost_row` dominant; the old artifact does not
+yet locate every wait relative to the first immediate hit. The
+producer-faster assumption, warm shuffled/ordered ratio, and producer lookup
+batching benefit remain open until the revised 100,032-row cross-shard A/B and
+reverse-phase repeated trials are run under a declared sidecar topology.

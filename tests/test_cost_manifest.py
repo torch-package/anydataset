@@ -1786,6 +1786,8 @@ def test_manifest_cost_source_waits_for_concurrent_publication_without_computing
     assert reader_status.immediate_hit_count == 0
     assert reader_status.waited_miss_count == 1
     assert reader_status.max_wait_seconds > 0.0
+    assert reader_status.first_wait_request == 1
+    assert reader_status.first_immediate_hit_request is None
     producer.close(drain=False)
     assert calls == ["anydataset-cost-producer"]
 
@@ -1811,6 +1813,8 @@ def test_reader_counts_batched_warm_requests_as_immediate_hits(tmp_path: Path) -
         assert status.immediate_hit_count == 4
         assert status.waited_miss_count == 0
         assert status.max_wait_seconds == 0.0
+        assert status.first_wait_request is None
+        assert status.first_immediate_hit_request == 1
     finally:
         producer.close(drain=False)
         manifest.close()
