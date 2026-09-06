@@ -88,3 +88,98 @@ def test_local_unist_selection_rejects_malformed_selection_index(
 
     with pytest.raises(ValueError, match="uint32"):
         LocalUnistSelection(snapshot=snapshot, selection_index=selection)
+
+
+def test_local_unist_selection_rejects_non_contiguous_shards(tmp_path: Path) -> None:
+    snapshot = tmp_path / "snapshot"
+    snapshot.mkdir()
+    _write_shard(snapshot / "train-00000.parquet", [0])
+    _write_shard(snapshot / "train-00002.parquet", [2])
+    selection = tmp_path / "indices.u32"
+    selection.write_bytes(struct.pack("<I", 0))
+
+    with pytest.raises(ValueError, match="contiguous"):
+        LocalUnistSelection(snapshot=snapshot, selection_index=selection)
+
+
+def test_local_unist_selection_validates_of_shard_totals(tmp_path: Path) -> None:
+    snapshot = tmp_path / "snapshot"
+    snapshot.mkdir()
+    _write_shard(snapshot / "train-00000-of-00003.parquet", [0])
+    _write_shard(snapshot / "train-00001-of-00003.parquet", [1])
+    selection = tmp_path / "indices.u32"
+    selection.write_bytes(struct.pack("<I", 0))
+
+    with pytest.raises(ValueError, match="filename totals"):
+        LocalUnistSelection(snapshot=snapshot, selection_index=selection)
+
+
+def test_local_unist_selection_accepts_of_shard_names(tmp_path: Path) -> None:
+    snapshot = tmp_path / "snapshot"
+    snapshot.mkdir()
+    _write_shard(snapshot / "train-00000-of-00002.parquet", [0])
+    _write_shard(snapshot / "train-00001-of-00002.parquet", [1])
+    selection = tmp_path / "indices.u32"
+    selection.write_bytes(struct.pack("<2I", 0, 1))
+
+    dataset = LocalUnistSelection(snapshot=snapshot, selection_index=selection)
+    try:
+        assert dataset._raw(1)["id"] == "row-1"
+    finally:
+        dataset.close()
+
+
+@pytest.mark.parametrize("indexes", ([0, 0], [1, 0]))
+def test_local_unist_selection_optional_validation_rejects_bad_order(
+    tmp_path: Path,
+    indexes: list[int],
+) -> None:
+    snapshot = tmp_path / "snapshot"
+    snapshot.mkdir()
+    _write_shard(snapshot / "train-00000.parquet", [0, 1])
+    selection = tmp_path / "indices.u32"
+    selection.write_bytes(struct.pack(f"<{len(indexes)}I", *indexes))
+
+    with pytest.raises(ValueError, match="strictly increasing"):
+        LocalUnistSelection(
+            snapshot=snapshot,
+            selection_index=selection,
+            validate_selection=True,
+        )
+
+
+def test_local_unist_selection_optional_validation_rejects_out_of_range(
+    tmp_path: Path,
+) -> None:
+    snapshot = tmp_path / "snapshot"
+    snapshot.mkdir()
+    _write_shard(snapshot / "train-00000.parquet", [0, 1])
+    selection = tmp_path / "indices.u32"
+    selection.write_bytes(struct.pack("<I", 2))
+
+    with pytest.raises(ValueError, match="beyond the cached Parquet"):
+        LocalUnistSelection(
+            snapshot=snapshot,
+            selection_index=selection,
+            validate_selection=True,
+        )
+
+
+def test_local_unist_selection_close_is_idempotent_and_releases_tables(
+    tmp_path: Path,
+) -> None:
+    snapshot = tmp_path / "snapshot"
+    snapshot.mkdir()
+    _write_shard(snapshot / "train-00000.parquet", [0])
+    selection = tmp_path / "indices.u32"
+    selection.write_bytes(struct.pack("<I", 0))
+
+    dataset = LocalUnistSelection(snapshot=snapshot, selection_index=selection)
+    dataset._raw(0)
+    assert dataset._tables
+    dataset.close()
+    dataset.close()
+
+    assert not dataset._tables
+    with pytest.raises(RuntimeError, match="closed"):
+        dataset._raw(0)

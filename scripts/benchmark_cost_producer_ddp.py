@@ -86,6 +86,11 @@ def args_parser() -> argparse.ArgumentParser:
     parser.add_argument("--planning-window", type=int, default=256)
     parser.add_argument("--distributed-plan-window", type=int, default=32)
     parser.add_argument("--consumer-delay", type=float, default=0.0)
+    parser.add_argument(
+        "--cold-cost-aware",
+        action="store_true",
+        help="measure an ordered cost-aware cold plan before producer completion",
+    )
     parser.add_argument("--manifest-root", type=Path, default=Path("debug/cost-ddp"))
     parser.add_argument("--report-root", type=Path, default=Path("debug/cost-ddp"))
     parser.add_argument("--run-id")
@@ -631,6 +636,59 @@ def main() -> int:
             report["acceptance"]["reasons"].append(
                 f"producer incomplete at cold epoch end: {cold_status.phase.value}"
             )
+
+        if args.cold_cost_aware:
+            cold_cost_loader = collective_call(
+                "cold cost-aware loader setup",
+                lambda: (
+                    active_view.loading("cost_aware")
+                    .costs(active_reader, max_batch_memory=_MAX_BATCH_MEMORY)
+                    .batching(
+                        planning_window=args.planning_window,
+                        distributed_plan_window=args.distributed_plan_window,
+                        max_batch_samples=args.batch_size,
+                        max_padding_ratio=1.0,
+                        cost_aggregation="sum",
+                        ordered=True,
+                        shuffle=False,
+                        distributed_plan_sync="window",
+                        planner_process_group=planner_group,
+                        drop_distributed_tail=False,
+                        epoch=0,
+                        seed=args.seed,
+                    )
+                    .runtime(num_workers=0, collate_fn=top_level_count_collate)
+                    .build()
+                ),
+            )
+            cold_cost = measured_collective(
+                "cold cost-aware plan",
+                cold_cost_loader,
+                active_reader,
+                plan_only=True,
+            )
+            cold_cost_status = active_producer.status()
+            cold_cost_reference = collective_call(
+                "cold cost-aware index reference",
+                lambda: ordered_reference(cold_cost_loader, active_scope),
+            )
+            report["phases"]["cold_cost_aware"] = {
+                **asdict(cold_cost),
+                "producer_at_epoch_end": status_dict(cold_cost_status),
+                "index_reference": cold_cost_reference,
+                "matches_scope": cold_cost_reference["matches_scope"],
+            }
+            count_warning = equal_phase_counts("cold cost-aware", cold_cost)
+            if count_warning:
+                report["acceptance"]["passed"] = False
+                report["acceptance"]["reasons"].append(count_warning)
+            if not cold_cost_reference["matches_scope"]:
+                report["acceptance"]["passed"] = False
+                report["acceptance"]["reasons"].append(
+                    "cold cost-aware shuffle=False batch index stream differs "
+                    "from rank-local scope"
+                )
+
         producer_error = None
         try:
             active_producer.wait()
