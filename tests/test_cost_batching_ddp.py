@@ -62,7 +62,11 @@ def _interleaved_collective_worker(
         timeout=timedelta(seconds=15),
     )
     try:
-        plans = iter(synchronized_plans(range(65), drop_tail=True))
+        # Epoch mode is intentionally used here: it proves the conservative
+        # default-group contract still keeps a late ``next`` local after the
+        # model collective. Window mode has its own explicit planner-group
+        # integration coverage.
+        plans = iter(synchronized_plans(range(65), drop_tail=True, mode="epoch"))
         assert [next(plans) for _ in range(32)] == list(range(32))
 
         value = torch.tensor(rank + 1, dtype=torch.int64)
@@ -321,6 +325,7 @@ def _refresh_failure_worker(
         init_method=init_method,
         timeout=timedelta(seconds=15),
     )
+    planner_group = dist.new_group(backend="gloo")
     dataset = _RefreshCollectiveDataset(rank)
     sampler = _BatchSampler(
         dataset,
@@ -330,6 +335,7 @@ def _refresh_failure_worker(
         shuffle=False,
         seed=0,
         epoch=0,
+        planner_process_group=planner_group,
     )
     try:
         try:
@@ -341,6 +347,7 @@ def _refresh_failure_worker(
         else:
             result_queue.put((rank, "ok", dataset.planning_entered))
     finally:
+        dist.destroy_process_group(planner_group)
         dist.destroy_process_group()
 
 
@@ -386,10 +393,16 @@ def test_ddp_window_mode_is_rejected_before_consuming_plans(monkeypatch) -> None
 
     monkeypatch.setattr("anydataset.dataset._ddp.dist.is_available", lambda: True)
     monkeypatch.setattr("anydataset.dataset._ddp.dist.is_initialized", lambda: True)
-    monkeypatch.setattr("anydataset.dataset._ddp.dist.get_world_size", lambda: 2)
+    monkeypatch.setattr(
+        "anydataset.dataset._ddp.dist.get_world_size",
+        lambda *_args, **_kwargs: 2,
+    )
     monkeypatch.setattr("anydataset.dataset._ddp.plan_mode_codes", lambda *_: (1, 1))
 
-    with pytest.raises(RuntimeError, match="window.*unsafe.*default process group"):
+    with pytest.raises(
+        RuntimeError,
+        match="window.*requires an explicit planner process group",
+    ):
         next(
             synchronized_plans(
                 plans(),
@@ -607,6 +620,14 @@ def test_plan_identity_agreement_code_is_stable_and_int64_bounded(
     monkeypatch.setattr("anydataset.dataset._ddp.dist.is_initialized", lambda: True)
     monkeypatch.setattr("anydataset.dataset._ddp.dist.get_world_size", lambda: 2)
     monkeypatch.setattr("anydataset.dataset._ddp.plan_mode_codes", gather)
+    monkeypatch.setattr(
+        "anydataset.dataset._ddp.plan_counts",
+        lambda *_args, **_kwargs: (0, 0),
+    )
+    monkeypatch.setattr(
+        "anydataset.dataset._ddp.plan_preflight_failures",
+        lambda *_args, **_kwargs: (False, False),
+    )
 
     for drop_tail, identity in (
         (True, "train-loader:epoch:9"),
@@ -614,20 +635,79 @@ def test_plan_identity_agreement_code_is_stable_and_int64_bounded(
         (True, "train-loader:epoch:9"),
         (True, None),
     ):
-        with pytest.raises(RuntimeError, match="window.*unsafe.*default process group"):
-            next(
-                synchronized_plans(
-                    (),
-                    drop_tail=drop_tail,
-                    mode="window",
-                    plan_identity=identity,
-                )
+        list(
+            synchronized_plans(
+                (),
+                drop_tail=drop_tail,
+                mode="epoch",
+                plan_identity=identity,
             )
+        )
 
     assert 4 <= agreement_codes[0] <= torch.iinfo(torch.int64).max
     assert agreement_codes[1] == agreement_codes[0] + 2
     assert agreement_codes[2] == agreement_codes[0]
-    assert agreement_codes[3] == 1
+    assert agreement_codes[3] == 0
+
+
+def test_plan_window_participates_in_configuration_agreement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Different valid windows must not enter divergent collective cadences."""
+
+    agreement_codes: list[int] = []
+
+    def gather(
+        code: int,
+        world_size: int,
+        **kwargs: object,
+    ) -> tuple[int, ...]:
+        agreement_codes.append(code)
+        assert world_size == 2
+        assert "group" in kwargs
+        return (code, code)
+
+    monkeypatch.setattr("anydataset.dataset._ddp.dist.is_available", lambda: True)
+    monkeypatch.setattr("anydataset.dataset._ddp.dist.is_initialized", lambda: True)
+    monkeypatch.setattr(
+        "anydataset.dataset._ddp.dist.get_world_size",
+        lambda *_args, **_kwargs: 2,
+    )
+    monkeypatch.setattr(
+        "anydataset.dataset._ddp.dist.get_rank",
+        lambda *_args, **_kwargs: 0,
+    )
+    monkeypatch.setattr("anydataset.dataset._ddp.plan_mode_codes", gather)
+    monkeypatch.setattr(
+        "anydataset.dataset._ddp.plan_counts",
+        lambda *_args, **_kwargs: (0, 0),
+    )
+    monkeypatch.setattr(
+        "anydataset.dataset._ddp.plan_preflight_failures",
+        lambda *_args, **_kwargs: (False, False),
+    )
+
+    list(
+        synchronized_plans(
+            (),
+            drop_tail=True,
+            mode="window",
+            plan_window=32,
+            process_group=object(),
+        )
+    )
+    list(
+        synchronized_plans(
+            (),
+            drop_tail=True,
+            mode="window",
+            plan_window=64,
+            process_group=object(),
+        )
+    )
+
+    assert len(agreement_codes) == 2
+    assert agreement_codes[0] != agreement_codes[1]
 
 
 @pytest.mark.skipif(

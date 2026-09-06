@@ -50,12 +50,12 @@
   revision、cost/schema/version，以及会改变数值的 model/codec/tokenizer/runtime
   标识；identity 不变时直接复用，变化时必须新建 namespace。epoch、shuffle seed
   和 bucket membership 不进入 cost identity。
-- planner 主进程只声明 epoch/order，并对 planning window 或 bucket pool 做批量
-  `wait_for(indexes)`；它不发送 per-index production demand，也不控制 producer 的
-  `cancel`/`close` 生命周期，不 request-on-read，不在 foreground 执行
-  `cost_row`/`cost_fn`，也不因 manifest 尚未完整而静默改变 shuffle、ordered、drop
-  或 sample membership。`report_consumed()` 仅供能证明单调 raw-index 前缀的外部
-  coordinator 选择性上报；planner 不从 shuffled batch 自动生成 watermark。
+- planner/DataLoader 只发送 scope/epoch 声明、批量 pool 请求、精确 consumed indexes 和
+  `cancel`/`close`；旧 reader 或能证明连续消费的外部 coordinator 仍可发送 prefix
+  watermark。它们不发送
+  per-index demand lane，不 request-on-read，
+  不在 foreground 执行 `cost_row`/`cost_fn`，也不因 manifest 尚未完整而静默改变
+  shuffle、ordered、drop 或 sample membership。
 - cost 与 length-bucket 共享 runtime 的 lifecycle、keyed completion、backpressure、
   bounded wait、cancel 和错误传播能力，但保持两个阶段和两个结果契约。bucket
   是在已发布 cost 上做 epoch/seed-dependent keyed read-side join，再排序和做
@@ -66,10 +66,6 @@
 - bucket 与 cost 都保持 rank-local。DDP step count、尾部 drop/pad 和跨 rank shape
   agreement 仍由 orchestrator 负责，不能由 cost producer 或 DataLoader worker
   猜测或隐式修正。
-- default process group 上多个 distributed loader 没有自动的 planner lane；所有 rank
-  必须按相同顺序进入每个 loader 的 iterator/collective，并确保模型 collective 不插入
-  planner 序列。`plan_identity` 只用于检测配置差异，不能让不同顺序安全；需要并行或乱序
-  planner 时必须使用独立 process group（当前实现拒绝该模式）。
 
 ## 运行时验证结论
 
@@ -131,7 +127,8 @@
   或当前 batch size 重复放大。planner 的 lookahead 只限制 batch 规划内存，不限制
   `CostProducer` 的进度。显式 rank-local producer 连续计算整个 local-shard，
   `CostManifest` 持久化 per-index 结果并可跨 epoch/运行复用；planner 只随机读取已发布
-  cost，miss 时执行有界等待，不在 foreground 重复运行 `cost_fn`。当前显式 producer
+  cost，miss 时执行有界等待，不在 foreground 重复运行 `cost_fn`。批量等待返回同一批
+  `index -> cost` 结果，普通 planner 和 length bucket 都直接使用，不再二次逐条查询。当前显式 producer
   按 `publish_batch_size` 聚合已计算 cost（默认 256），每批只执行一次 JSONL flush 和
   SQLite transaction；末尾不足一批仍会提交。等待耗时、stage attribution 和慢 rank
   告警进入独立的持久运行日志。manifest 不完整时保持用户请求的 shuffle/order 语义，
@@ -140,10 +137,11 @@
   也可显式按 `count * max(cost)` 约束 padded tensor 的硬上限。单样本超过 budget 时默认
   报错；普通 DataLoader 可通过 `CostBatching(drop_oversized=True)` 选择告警并丢弃，
   materializer 仍要求严格模式。DDP loader 默认使用
-  `distributed_plan_sync="epoch"`，在首个 batch 前完整生成 plans、同步 plan count、裁剪
-  rank-local 尾部并完成 accepted-plan observer preflight；开始训练后不再进入 planner
-  collective。当前 planner 没有独立 process group，因此 world size 大于 1 时拒绝
-  `"window"`，避免 DataLoader 预取导致后续 planner collective 与模型 collective 次序错配。
+  `distributed_plan_sync="window"`；训练 orchestrator 必须在进入 DataLoader 前创建独立
+  planner process group 并通过 `planner_process_group` 注入。首个 batch 只等待首个有限
+  window，后续窗口在 planner group 上同步，不会把 planner collective 与 default model
+  group 混用。显式 `"epoch"` 仍可作为保守模式，但会在首个 batch 前完整生成 rank-local
+  plans，并发出全量首步延迟警告；window 没有 planner group 时直接报错，绝不静默退化。
   对 `padded_max`，保留的 plans 会在同步后按 padded cost 稳定排序，使相同 cost 分位在跨 rank
   同步执行。
 - part/fragment commit 不再常驻保存 `item ref -> sample_index array`；提交时先写
@@ -168,9 +166,7 @@
   主进程最终只对 rank part 做 k-way merge、全局覆盖校验和原子发布。
 - 新任务的 missing index 使用 `range`；续跑中 missing 较少时只物化 missing tuple，
   completed 较少时使用保存已完成下标的可 pickle lazy complement，避免按样本总数建立
-  大型 Python tuple。`LocalShardScope.contiguous()` 同样保留 O(1) resident-memory 的
-  `range`；完整 scope digest 仍按 ownership 大小做一次 O(N) 流式 hash。compact resume
-  indexes 在构造时缓存 buffer digest，planner identity 不再逐项做 Python 字符串转换。
+  大型 Python tuple。
 - `PayloadCache` 对已打开的 tar shard 做进程内 LRU 缓存，并优先读取每个 shard 的
   `*.tar.index.json` offset sidecar；sidecar 通过 tar fingerprint 和 header 校验后建立
   `payload key -> TarInfo` 映射。缺失、损坏或旧 store 的 sidecar 只允许有界 tar member
@@ -229,19 +225,19 @@ materializer/filter 的性能报告同时记录 `reader_wait_seconds`、
 cost producer 使用同一套结构化事件，把瓶颈归因到 `cost_row`、`cost_fn`、`publish`
 或 `schedule`。当前实现为实际执行的 callback/publish 阶段保存 count、total、average 和
 last，并通过 cursor/reader 等待状态识别 schedule lag；同时记录当前
-cursor/frontier、producer rate 和 reader wait。外部 coordinator 显式提供有效单调
-watermark 时，状态还会包含 advisory consumer rate/frontier；默认 planner 不上报。显式 FIFO
+cursor/frontier、producer rate、reader wait、精确 consumption coverage 和诊断用 raw
+high-water mark。默认 planner 在 batch 交给 DataLoader 时上报精确 indexes；旧式 prefix
+watermark 与精确报告按集合并集计算。显式 FIFO
 producer 没有 request queue；`queue_depth` 表示等待下一次 durable commit 的已计算 cost 数，
 并受 `publish_batch_size` 限制。bucket 派生阶段另外记录 pool-join wait 和 sort time；失败事件带适用的 `rank_id`、
 `pool_id` 与 sample index。超时事件带 producer state、published frontier、最后进展阶段
 和最后错误，等待到期后显式失败，不改变 shuffle/order、不丢样本，也不在 reader 线程
 重算 cost。
 
-当 reader 等待超过阈值时，发出带 dominant stage
+当 reported consumption coverage 在配置的观察窗口内持续领先 published frontier、reader 等待
+超过阈值，或 producer 吞吐低于 reader 消费速率时，发出带 dominant stage
 (`cost_row`、`cost_fn`、`publish` 或 `schedule`) 的 warning，并附带 rank-local rate、
-实际 wait latency 和阶段累计指标。若外部 coordinator 提供了有效的单调 consumption
-watermark，持续 coverage lag 和 consumer rate 也可作为附加 advisory 信号。producer 不做
-collective；跨 rank 中位数或 outlier 比较由
+frontier lag 和阶段累计指标。producer 不做 collective；跨 rank 中位数或 outlier 比较由
 orchestrator 从带 rank/local-shard identity 的结构化事件汇总。producer 不满足
 “快于 DataLoader”的假设时必须保留这些告警和累计指标，不能静默退化为 loader-bound
 或 ordered warmup 模式。

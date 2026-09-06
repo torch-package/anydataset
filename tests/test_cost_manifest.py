@@ -1392,6 +1392,143 @@ def test_empty_local_scope_has_zero_consumer_coverage(
     assert status.frontier_lag == 0
 
 
+def test_shuffled_consumption_does_not_inflate_consumer_coverage(
+    tmp_path: Path,
+) -> None:
+    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
+    entered = threading.Event()
+    release = threading.Event()
+    scope = LocalShardScope((0, 1, 2), rank_id=0, world_size=1)
+
+    def cost_row(_index: int) -> object:
+        entered.set()
+        assert release.wait(timeout=2.0)
+        return object()
+
+    producer = CostProducer(
+        manifest,
+        lambda _row: 1,
+        lambda index: f"sample-{index}",
+        cost_row,
+        scope=scope,
+        poll_interval=0.001,
+    ).start()
+    try:
+        assert entered.wait(timeout=1.0)
+        producer.reader().report_consumed_indexes((2,))
+        status = producer.status()
+
+        assert status.consumer_watermark == -1
+        assert status.consumer_coverage == 1
+        assert status.frontier_lag == 1
+    finally:
+        release.set()
+        producer.close(drain=False)
+        manifest.close()
+
+
+def test_exact_and_legacy_consumption_reports_form_a_monotonic_union(
+    tmp_path: Path,
+) -> None:
+    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
+    entered = threading.Event()
+    release = threading.Event()
+    scope = LocalShardScope((10, 20, 30, 40), rank_id=0, world_size=1)
+
+    def cost_row(_index: int) -> object:
+        entered.set()
+        assert release.wait(timeout=2.0)
+        return object()
+
+    producer = CostProducer(
+        manifest,
+        lambda _row: 1,
+        lambda index: f"sample-{index}",
+        cost_row,
+        scope=scope,
+        poll_interval=0.001,
+    ).start()
+    try:
+        assert entered.wait(timeout=1.0)
+        reader = producer.reader()
+        reader.report_consumed_indexes((40,))
+        assert producer.status().consumer_coverage == 1
+
+        # The legacy raw-index watermark covers 10/20/30. Index 40 remains an
+        # exact sparse report, so the union covers all four without overlap.
+        reader.report_consumed(31)
+        assert producer.status().consumer_coverage == 4
+
+        # Exact reports already covered by the prefix do not double count.
+        reader.report_consumed_indexes((20, 40))
+        status = producer.status()
+        assert status.consumer_watermark == 31
+        assert status.consumer_coverage == 4
+    finally:
+        release.set()
+        producer.close(drain=False)
+        manifest.close()
+
+
+def test_exact_consumption_rejects_indexes_outside_deferred_scope(
+    tmp_path: Path,
+) -> None:
+    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
+    scope = LocalShardScope((2, 4), rank_id=0, world_size=1)
+    producer = CostProducer(
+        manifest,
+        lambda _row: 1,
+        lambda index: f"sample-{index}",
+        lambda _index: object(),
+        scope=scope,
+    )
+    reader = producer.reader()
+
+    with pytest.raises(CostScopeError, match="outside the declared"):
+        reader.report_consumed_indexes((3,))
+
+    assert producer.status().consumer_coverage == 0
+    reader.close()
+    producer.close(drain=False)
+    manifest.close()
+
+
+def test_exact_consumption_uses_compact_scope_membership_without_sorting(
+    tmp_path: Path,
+) -> None:
+    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
+    entered = threading.Event()
+    release = threading.Event()
+    scope = LocalShardScope((9, 1, 7, 3), rank_id=0, world_size=1)
+
+    def cost_row(_index: int) -> object:
+        entered.set()
+        assert release.wait(timeout=2.0)
+        return object()
+
+    producer = CostProducer(
+        manifest,
+        lambda _row: 1,
+        lambda index: f"sample-{index}",
+        cost_row,
+        scope=scope,
+        poll_interval=0.001,
+    ).start()
+    try:
+        assert entered.wait(timeout=1.0)
+        assert scope._index_lookup == frozenset(scope.indexes)
+        assert producer._scope_index_order is None
+
+        producer.reader().report_consumed_indexes((7, 1))
+
+        assert producer.status().consumer_coverage == 2
+        assert producer._scope_index_order is None
+    finally:
+        release.set()
+        producer.close(drain=False)
+        manifest.close()
+
+
 def test_manifest_cost_source_unbound_miss_requires_a_producer(
     tmp_path: Path,
 ) -> None:

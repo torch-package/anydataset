@@ -62,9 +62,11 @@ class LoadingPlan:
     seed: int = 0
     epoch: int = 0
     distributed_plan_window: int = 32
-    # DDP planning uses the default process group, so every collective must
-    # finish before the first training batch can reach model collectives.
-    distributed_plan_sync: DistributedPlanSync = "epoch"
+    # Windowed DDP planning uses a separate process group supplied by the
+    # training orchestrator. Without it, iteration fails explicitly instead
+    # of silently scanning the full rank-local shard.
+    distributed_plan_sync: DistributedPlanSync = "window"
+    planner_process_group: object | None = field(default=None, kw_only=True)
     locality_window: int | None = None
     max_batch_samples: int | None = None
     length_bucket: LengthBucketOrder | None = None
@@ -99,7 +101,7 @@ class LoadingPlan:
                 max_padding_ratio=0.2,
             ),
             locality_window=2048,
-            distributed_plan_sync="epoch",
+            distributed_plan_sync="window",
         )
 
     def costs(
@@ -135,6 +137,7 @@ class LoadingPlan:
         drop_oversized: bool | None = None,
         distributed_plan_window: int | None = None,
         distributed_plan_sync: DistributedPlanSync | None = None,
+        planner_process_group: object | None = None,
         drop_distributed_tail: bool | None = None,
         shuffle: bool | None = None,
         sampler: Sampler[int] | None = None,
@@ -225,6 +228,11 @@ class LoadingPlan:
                 if distributed_plan_sync is None
                 else _distributed_plan_sync(distributed_plan_sync)
             ),
+            planner_process_group=(
+                self.planner_process_group
+                if planner_process_group is None
+                else planner_process_group
+            ),
             drop_distributed_tail=(
                 self.drop_distributed_tail
                 if drop_distributed_tail is None
@@ -291,6 +299,7 @@ class LoadingPlan:
             planning_window=self.cost_batching.planning_window,
             distributed_plan_window=self.distributed_plan_window,
             distributed_plan_sync=self.distributed_plan_sync,
+            planner_process_group=self.planner_process_group,
             locality_window=self.locality_window,
             max_batch_samples=self.max_batch_samples,
             length_bucket=self.length_bucket,
@@ -330,10 +339,13 @@ class LoadingPlan:
             "epoch": self.epoch,
             "distributed_plan_window": self.distributed_plan_window,
             "distributed_plan_sync": self.distributed_plan_sync,
+            "planner_process_group": (
+                None if self.planner_process_group is None else "configured"
+            ),
             "ddp_first_batch_planning": (
                 "full_rank_epoch"
                 if self.distributed_plan_sync == "epoch"
-                else "windowed"
+                else "windowed_rank_local"
             ),
             "locality_window": self.locality_window,
             "max_batch_samples": self.max_batch_samples,
@@ -373,6 +385,10 @@ class LoadingPlan:
             notes.append("callable costs stay lazy within the planning window")
         if self.distributed_plan_sync == "epoch":
             notes.append("DDP consumes the full rank-local plan before first batch")
+        else:
+            notes.append(
+                "DDP plans bounded windows; an explicit planner process group is required"
+            )
         if self.preset == "locality_aware":
             notes.append(
                 "locality-aware preset preserves source locality within windows"

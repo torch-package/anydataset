@@ -1,12 +1,10 @@
 # Persistent Cost Sources
 
-`CostContext` names the rank-invariant portion of one immutable cost universe:
-the signature, universe/dataset revision, schema/callback versions, and any
-model, codec, tokenizer, or runtime identity that changes the value. The full
-`CostIdentity` adds `rank_id`, `world_size`, `sharding_version`, and the local
-scope digest. `CostManifest` stores durable rows in rank shards;
-`ManifestCostSource` exposes a reader facade plus explicitly named legacy
-producer-side compatibility methods.
+CostContext names one immutable cost universe. It includes the dataset revision,
+stable sample identity, rank-local shard identity, and an explicit cost/schema
+version (plus any model, codec, tokenizer, or runtime identity that changes the
+value). `CostManifest` stores one durable cost row per index in that universe;
+`ManifestCostSource` exposes those rows through a read-only lookup surface.
 
 There is one explicit `CostProducer` for each rank-local whole-shard scope. It
 continuously walks that scope, computes and publishes every missing row, and
@@ -16,32 +14,15 @@ teardown. A durable manifest can therefore be reused by later epochs and runs
 while its identity is unchanged. The first training step may wait for the
 producer, but every wait is bounded and observable.
 
-Coverage is strict by default. If `cost_row` or `cost_fn` exhausts its retry
-budget for an index, the failure is durably recorded and the producer ends in
-`FAILED`; it never publishes a successful `COMPLETED` marker for a shard
-containing unresolved failures. Readers raise the typed `CostProductionError`
-for that index immediately. A workflow that intentionally accepts sparse
-coverage must construct the producer with `allow_degraded=True`; that opt-in
-leaves the terminal phase as `COMPLETED` only together with
-`status.degraded=True` and the same durable per-index errors, so the sample-set
-policy is visible to orchestration and logs.
-
-On the explicit producer/reader path, the planner and `DataLoader` do not run
-`cost_row`/`cost_fn`, submit a per-index demand lane, implicitly start a
-producer, or control its lifecycle. The planner main process may declare
-epoch/order metadata and performs one bounded reader wait per planning window
-or bucket pool before point lookups. A cost miss waits for the producer's
-durable publication within `wait_timeout`; a stopped producer, exhausted
-timeout, failed index, or manifest/index contention is an explicit error rather
-than a fallback or a silent change of ordering. Changing the context signature
-requires a new manifest namespace and is rejected when opening an existing
-directory.
-
-For compatibility, a loader may instead receive a plain callable or row-domain
-`CostSpec`. Loader construction emits `RuntimeWarning` and that callback runs
-synchronously in the planner. This separate path has no manifest reader miss to
-recover from and is rejected by length bucketing, which requires precomputed
-costs or a cancel-aware reader.
+The planner and `DataLoader` do not run `cost_row`/`cost_fn`, submit a per-index
+demand lane, or implicitly start a producer. Their control messages are limited
+to scope/epoch declarations, bucket-pool requests, exact consumed-index reports,
+and `cancel`/`close`. A legacy contiguous-prefix watermark remains available for
+compatible external coordinators. A cost miss waits for the producer's durable publication
+within `wait_timeout`; a stopped producer, exhausted timeout, failed index, or
+manifest/index contention is an explicit error rather than a fallback or a
+silent change of ordering. Changing the context signature requires a new
+manifest namespace and is rejected when opening an existing directory.
 
 Cost state has three distinct lifetimes:
 
@@ -49,12 +30,13 @@ Cost state has three distinct lifetimes:
   epochs, and training runs. `anydataset_cost_home()` uses
   `ANYDATASET_COST_HOME` when set and otherwise resolves to
   `<ANYDATASET_HOME>/cache/costs`.
-- The active cursor, in-flight callback, and publication buffers are
-  process-local. The rank-local `producer-session.rank-N.json` marker durably
-  records startup/terminal phase, identity, scope, coverage, and terminal
-  error, but not a per-row cursor. After a restart the explicit producer scans
-  its declared scope and skips durable costs/failures. Published rows are not
-  tied to an epoch or loader lifetime.
+- Producer session state (cursor, in-flight work, and publication buffers) is
+  process-local intermediate state. Legacy claim state is likewise transient
+  compatibility state; the explicit whole-shard producer owns its lane with a
+  lease and does not claim each row. Session state is not written into the
+  manifest and may be reconstructed after a restart. Published cost rows
+  remain available because they live in the manifest; they are not tied to an
+  epoch or loader lifetime.
 - Producer waits, stage timings, timeouts, and cancellation/failure decisions
   are written to the persistent run logs under
   `<ANYDATASET_HOME>/logs/<timestamp>-<pid>/`, independently of both the
@@ -133,7 +115,7 @@ remain the cross-process durability protocol for both lanes.
 `cost_fn`, or starts a producer. It polls the persistent point index without
 holding a manifest lock between probes, and `wait_timeout` bounds the complete
 consumer wait. Successful waits and timeout failures record elapsed wait time
-and the producer stage that was last making progress in structured run logs.
+and the producer stage that was last making progress in the persistent run log.
 Manifest lock and SQLite busy waits remain separately bounded by
 `CostManifest(lock_wait_timeout=...)`.
 
@@ -185,14 +167,15 @@ failure, or producer close is rejected. Closing the producer closes every
 attached reader, not only its canonical convenience reader, and wakes blocked
 waiters before returning from the lifecycle transition.
 
-Before invoking a callback, a legacy demand writer acquires a shared lease on
-the same rank path that the whole-shard producer holds exclusively. Multiple
-legacy writers may coexist, but neither legacy lane can begin new work while an
-explicit producer owns the rank. Within that legacy lane, a crashed or overdue
-per-sample owner can be replaced after `claim_timeout`; its old token cannot
-publish over the replacement. Claim/release transitions use `.claims.lock`,
-and callback execution holds no manifest data lock. Readers only poll indexed
-durable publication and never submit work to either producer protocol.
+A crashed or overdue legacy claim owner can be replaced after `claim_timeout`
+seconds, and a late owner cannot publish over the replacement because its token
+is no longer current. `poll_interval` controls consumer point-lookup polling.
+The explicit producer instead owns the rank lane with its exclusive producer
+lease and publishes computed batches without per-row claims. Legacy claim and
+release transitions use `.claims.lock`; their publication takes the rank-local
+shard and claims locks for the short ownership/append transition, then releases
+the claim. Neither lane holds those locks while computing a cost. Readers only
+poll the indexed durable publication and never submit work to either protocol.
 
 The split-lock layout is a single protocol for one manifest. Do not run a
 writer using the legacy `.costs.lock` protocol concurrently with a writer using
@@ -210,14 +193,6 @@ distributed callers must still pass the resolved rank when a child reconstructs
 a new manifest after changing its process environment. `world_size` and the
 sharding algorithm/version are part of the manifest identity; a rank-local
 manifest must not be reused after either changes.
-When a multi-rank process group is already initialized, any
-`ANYDATASET_SHARD_COUNT` / `ANYDATASET_SHARD_INDEX` override must match its
-`world_size` / `rank` exactly; conflicting or partial overrides are rejected.
-A cost-aware DDP planner transports that rank-local validation failure through
-its first configuration sentinel; the generic rank resolver uses the
-process-group topology and never inserts a hidden collective.
-A single-rank isolated materializer/filter worker may retain its explicit
-private dataset shard while its model-facing group remains `(1, 0)`.
 
 The locking and incomplete-tail guarantees apply to writes through
 `CostManifest`. Directly editing or appending to the JSONL files bypasses the
@@ -314,8 +289,8 @@ Cost production and length bucketing share the same durable completion,
 bounded-wait, cancellation, and failure contracts, but they remain separate
 stages with separate result contracts. The current in-process bucket stage
 uses a bounded, single-thread read-side prefetch executor; it does not own or
-throttle the whole-shard cost producer. Pool execution deliberately remains in
-that planner-owned executor:
+throttle the whole-shard cost producer. A dedicated cross-process bucket
+request runtime is not yet part of the public API:
 
 ```text
 rank-local index
@@ -335,36 +310,47 @@ separate derived-manifest namespace. The bucket stage never reruns
 `cost_row`/`cost_fn`: it waits for the corresponding cost completions and
 propagates a failed index with its pool context.
 
-The planner waits for each complete pool with one bounded `wait_for(indexes)`;
-it does not request individual cost indexes for production and does not
-automatically report a consumption watermark. DDP step counts, tail policy, and
-cross-rank shape agreement remain the orchestrator's responsibility. Bucket
-membership and sorting are rank-local and cannot cross the local-shard scope.
+The planner waits for complete pools in batches and consumes the returned
+`index -> cost` mapping directly; it does not request individual indexes for
+production. When a plan is handed to the DataLoader, it reports that exact
+index set, so shuffled and bucketed batches do not inflate coverage to
+`max(index) + 1`. Readers that only implement the legacy API receive an
+exclusive raw-index watermark fallback. A future
+cross-process bucket runtime can turn the same pool waits into explicit
+request/response messages without changing the cost manifest. DDP step counts,
+tail policy, and cross-rank shape agreement remain the orchestrator's
+responsibility. Bucket membership and sorting are rank-local and cannot cross
+the local-shard scope.
 
 ## Observability and bounded waits
 
 Every producer run records count, total, average, and latest elapsed time for
 `cost_row`, `cost_fn`, and durable manifest publication, together with the
-current cursor/frontier and reader waits. `CostReader.report_consumed()` remains
-optional coordinator telemetry for a proven monotonic raw-index prefix; the
-planner never derives it from shuffled or bucketed batches. The explicit FIFO
+current cursor/frontier, distinct consumed coverage, and the diagnostic reader
+high-water mark. `CostReader.report_consumed_indexes()` is the normal planner
+path; `report_consumed()` remains compatibility telemetry for a proven
+monotonic raw-index prefix. Exact and prefix reports form a monotonic set union
+without double counting. The explicit FIFO
 producer has no request queue. Its reported `queue_depth` is the number of
 computed costs waiting for the next durable batch commit, bounded by
 `publish_batch_size`; the default publication batch size is 256.
 Bucket reports add pool-join wait, sort time, and the index/pool for any
-failure. A timeout includes the rank, identity, index or pool, producer state,
+failure. Generated pool IDs include the rank, epoch/seed, bucket configuration
+version, and pool number; the structured error also carries the scope digest.
+Producer cancellation remains `CostProducerCancelled` rather than being
+converted into a generic bucket derivation error. A timeout includes the rank,
+identity, index or pool, producer state,
 published frontier, last-progress stage, and last error; it never changes
 shuffle semantics or drops work.
 
-Emit a structured warning when bounded reader waits exceed their threshold.
-When an external coordinator supplies a valid monotonic consumption watermark,
-sustained watermark-derived lag is an additional advisory trigger. The warning
-names the dominant stage (`cost_row`, `cost_fn`, `publish`, or `schedule`) and
-includes aggregate counters, producer rate, actual reader-wait latency, and any
-valid optional consumer rate/frontier fields. Producers do not run collectives,
-so the library does not compute cross-rank percentiles or rank-outlier
-comparisons; an orchestrator can compare the rank-tagged structured events
-without coupling producer progress to DDP.
+Emit a structured warning when distinct reported consumption is ahead of the
+published coverage for the configured interval, when bounded reader waits
+exceed their threshold, or when producer throughput falls below reader demand.
+The warning names the dominant stage (`cost_row`, `cost_fn`, `publish`, or
+`schedule`) and includes its aggregate counters, producer/consumer rates, and
+frontier lag. Producers do not run collectives, so the library does not compute
+cross-rank percentiles or rank-outlier comparisons; an orchestrator can compare
+the rank-tagged structured events without coupling producer progress to DDP.
 Structural errors, failed indexes, exhausted waits, and producer death are
 fail-fast/explicit. There is no silent fallback to `self[index]`, ordered
 warmup, request-on-read computation, or sample dropping.

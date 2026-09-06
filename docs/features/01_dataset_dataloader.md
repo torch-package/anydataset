@@ -14,6 +14,8 @@ cost-aware 动态 batch 的 dataloader（planner、DDP 同步、callable cost、
 把物理数据来源、数据集字段映射和训练时字段选择分开。数据集读取阶段尽量保留事实，
 训练阶段再由用户用 schema 明确声明需求。
 
+# ``planner_group`` is created by the training orchestrator before any loader
+# iterator is entered; it contains the same ranks as the model process group.
 ```python
 Sample = Mapping[tuple[Role, Modality], AudioItem | ImageItem | TextItem]
 ```
@@ -221,8 +223,8 @@ Map-style `AnyDataset` 可以从轻量 index-level cost 规划动态 batch，不
 
 - `None`：单位 cost，固定大小 batch。
 - 稳定整数 iterable：与全局 dataset index 对齐，惰性读取。
-- callable：把 `parse_fn` 使用的轻量 row 映射成整数 cost；这是同步 planner 兼容路径，
-  loader 构建时会发出 `RuntimeWarning`（标量 int 不接受，因为常量 cost 不携带额外信息）。
+- callable：把 `parse_fn` 使用的轻量 row 映射成整数 cost（标量 int 不接受，因为常量
+  cost 不携带额外信息）。
 - `ManifestCostSource`：按稳定 sample ID 把昂贵 callable cost 持久化为可随机访问的
   manifest；planner 只消费已发布值，显式启动的 rank-local `CostProducer` 在独立运行时
   连续计算整个 local shard。producer 不以当前 epoch 的 sampler 子集为 scope，也不因请求队列
@@ -235,6 +237,8 @@ cost 的 identity 至少包含 dataset revision、稳定 sample identity、cost 
 是 cost 函数本身不依赖它们。
 
 ```python
+# ``planner_group`` is created by the training orchestrator before any loader
+# iterator is entered; it contains the same ranks as the model process group.
 dataset = AnyDataset(spec, parse_fn=parse)
 dataloader = (
     dataset.loading("cost_aware")
@@ -245,7 +249,8 @@ dataloader = (
     .batching(
         cost_aggregation="padded_max",
         planning_window=256,
-        distributed_plan_sync="epoch",
+        distributed_plan_sync="window",
+        planner_process_group=planner_group,
         shuffle=True,
     )
     .runtime(collate_fn=collate, num_workers=4)
@@ -270,7 +275,7 @@ source-local window 内：
 plan = (
     dataset.loading(preset="locality_aware")
     .costs(lambda row: row["frames"], max_batch_memory=64_000)
-    .batching(shuffle=True)
+    .batching(shuffle=True, planner_process_group=planner_group)
     .runtime(collate_fn=collate, num_workers=4)
 )
 
@@ -280,21 +285,15 @@ dataloader = plan.build()
 
 `locality_aware` 当前使用 2,048-sample planning 和 locality windows；这些窗口只限制 planner
 的内存、排序和请求粒度，不限制 producer 的进度。显式启动的 producer 会独立向前扫描完整
-rank-local shard；调用方需要接受首步 cost 等待和完整 rank-local plan 的生成延迟。多卡时该
-preset 默认使用 `distributed_plan_sync="epoch"`，在首个 batch 前完成 mode agreement、plan
-count/tail 对齐和 preflight collectives，之后不再进入 planner collective；这些同步不会改变
-producer 的 whole-shard scope。需要复用跨任务 cost 时，同一 rank 的多个 loader 应共享
+rank-local shard；调用方需要接受首个窗口的 cost 等待。多卡时该 preset 默认使用
+`distributed_plan_sync="window"`；训练 orchestrator 需要先创建独立的 planner process
+group 并传入 plan，在首个 batch 前只同步首个有限窗口，不会改变 producer 的 whole-shard
+scope。需要复用跨任务 cost 时，同一 rank 的多个 loader 应共享
 相同 identity 的 `CostManifest` / `CostContext`；不同 rank 使用各自的 rank-local shard。
 创建或销毁 DataLoader 不会隐式启动或停止 producer。
-内置 map-style dataset 可用
-`LocalShardScope.contiguous(sample_count, rank_id=..., world_size=...)` 构造与
-DataLoader 一致的连续 rank ownership，并以 immutable `range` 保存，避免为每个 index
-常驻一个 Python int；scope digest 仍会流式扫描一次完整 ownership。该 helper 不检查自定义 sampler 或自定义
-`_shuffle()`。使用这两类扩展时，调用方必须显式声明与 loader 稳定 ownership 完全一致的
-完整 index 序列，不能把某一 epoch 的 sampler 子集当作 producer scope。
 
 `CostManifest` 是跨 epoch、loader 和训练运行复用的持久随机访问层；producer 的进程内
-cursor 和 in-flight 状态可以在 producer 重启后重建，已发布的 cost 不依赖 producer
+in-flight 状态可以在 producer 重启后重建，已发布的 cost 不依赖 producer
 或 DataLoader 继续存在。显式 producer 不使用 per-row claim；manifest 只保存 durable
 per-index 状态和 rank-local session marker，不保存 epoch-specific shuffle 或 bucket 结果。
 producer 默认将 256 个已计算 cost 合并为一次 JSONL/SQLite durable transaction，调用方可
@@ -306,23 +305,20 @@ producer 与 reader 的等待、超时、重启和调度状态写入
 `ManifestCostSource.cost_for()` 是 consumer-only：cache miss 时等待 producer 发布，等待受
 `wait_timeout` 限制，绝不在 planner 或 DataLoader worker 中调用 `cost_row`、`cost_fn`，也不
 隐式启动 producer。请求尚未发布的 index 时，reader 报告 index、producer state、published
-frontier、请求 index 和等待阶段；超时、producer 失败或 manifest publish 失败都显式
+frontier、请求 watermark 和等待阶段；超时、producer 失败或 manifest publish 失败都显式
 抛错。不能用 `shuffle=False`、`ordered=True` 或跳过样本来静默掩盖 coverage 缺口；若需要
 顺序 warmup，必须由调用方显式声明独立策略，并保留原有失败语义。
 
-producer 假设吞吐高于 DataLoader 的 cost 消费吞吐。若 reader 经常等待，或某个 rank
-显著落后，必须发出带 stage
+producer 假设吞吐高于 DataLoader 的 cost 消费吞吐。若 reader 经常等待、published frontier
+落后消费 watermark，或某个 rank 显著落后，必须发出带 stage
 归因的 warning。至少区分 `cost_row`、`cost_fn`、manifest publish、producer 调度和
 DataLoader reader wait 的耗时，并记录 count/total/average/last、等待次数、rank-local
-发布速率和实际 wait latency，让用户能定位慢点而不是看到静默退化。外部 coordinator
-只有在能证明 raw index 单调连续前缀时，才可调用 `report_consumed()` 增加消费速率和
-frontier lag telemetry；planner 不从 shuffle/bucket batch 的 `max(index)+1` 自动合成
-watermark。producer 本身不做
+发布与消费速率和 frontier lag，让用户能定位慢点而不是看到静默退化。producer 本身不做
 DDP collective；跨 rank outlier 比较由 orchestrator 汇总这些带 rank 的结构化事件。
 
-读取边界保持单向且批量化：planner 主进程声明 epoch/order，并对 planning window 或 bucket
-pool 调用一次有界 `wait_for(indexes)`；它不为每个 index 发 production 请求，也不控制
-producer 生命周期。DataLoader worker 只读取已规划的
+请求边界保持单向且批量化：planner 主进程向 producer/reader 发送 index pool、epoch/order
+声明和精确 index 消费进度（另保留诊断用 high-water mark），不为每个 index 发 IPC 请求。
+shuffle/分桶不会把 `max(index) + 1` 当成连续覆盖。DataLoader worker 只读取已规划的
 payload sample，不创建 producer、不 claim 或写入 cost manifest；worker 重启不会触发 cost
 重算。producer 的生命周期由训练或 workflow orchestrator 管理，DataLoader 的创建、销毁和
 worker 数量变化都不会隐式启动、停止或改变 producer 的 whole-shard scope。
@@ -371,10 +367,9 @@ singleton 的场景：
 ```python
 from anydataset.dataset import LengthBucketOrder
 
-# `reader` comes from an already-started rank-local CostProducer.
 loader = (
     dataset.loading("cost_aware")
-    .costs(reader, max_batch_memory=64_000)
+    .costs(lambda row: row["frames"], max_batch_memory=64_000)
     .batching(
         cost_aggregation="padded_max",
         length_bucket=LengthBucketOrder(
@@ -388,30 +383,22 @@ loader = (
 
 分桶不再拥有独立的 cost producer。rank-local `CostProducer` 持续向前计算整个 local
 shard；当前 bucket stage 复用同一个 `CostReader`，并在 planner 持有的有界单线程 executor
-中等待 pool、完成 keyed join/sort，再把有序记录交给 planner。`prefetch_pools` 只限制派生
-pool future 的有界队列和内存，不限制
+中等待 pool、完成 keyed join/sort，再把有序记录交给 planner。专用的跨进程 bucket request
+runtime/API 尚未提供。`prefetch_pools` 只限制派生 pool future 的有界队列和内存，不限制
 whole-shard cost 计算，也不触发重复的 `cost_row` / `cost_fn`。首个 pool 的 cost 必须先可用，
 因此首步仍可能等待；之后 producer、bucket stage 和 DataLoader 可以并行推进。
 `shuffle_ties=True` 只在
 相同 cost 之间用 `seed` 和 `epoch` 做确定性打散。
 
 普通 `cost_aware` 和 `locality_aware` 的 DDP 默认都使用
-`distributed_plan_sync="epoch"`。它在首个 batch 前完成整轮 rank-local 规划、tail 对齐和
-observer preflight；首个 batch 之后不再进入 planner collective，因此不会与模型 collective
-因 rank-local DataLoader 预取节奏不同而交错。`"window"` 在单 rank 下仍可用于本地流式规划；
-当前没有独立 planner process group，world size 大于 1 时显式拒绝该模式。
+`distributed_plan_sync="window"`。训练 orchestrator 在正式训练开始前创建独立 planner
+process group（不能在第一次 DataLoader iteration 中隐式 `new_group()`），并通过
+`planner_process_group=...` 注入。每个窗口只消费有限数量的 rank-local plans，再在 planner
+group 上完成 count/preflight；因此首步不会遍历整个 local-shard，后续 planner collective
+也不会占用 default model group。缺少 planner group 时直接报错，不会退化到 epoch 全量扫描。
 
-epoch 模式的进入顺序固定为
-`mode agreement -> setup -> rank-local plan/count -> final preflight -> first yield`：
-setup 会先同步 `refresh`、reader epoch 声明和其他 rank-local 可失败操作；随后 planner
-完整物化本 rank 的 plans（其中包含首个以及后续有界 reader wait），再通过 plan-count
-collective 做尾部裁剪或在 `drop_distributed_tail=False` 时报告短缺。accepted-plan observer、
-告警和其他首 yield 前操作完成后，final preflight sentinel 才允许任何 rank yield。每个
-loader iterator 还会把 dataset 类型、audit name、epoch/iteration、seed/shuffle、sampler、
-cost/planner/bucket/tail 配置编码为稳定的 `plan_identity`，并压入已有的 mode agreement；
-rank 间 identity 不一致会在消耗任何 plan 前共同失败。该 identity 不包含 rank 或进程地址，
-也不调用可能触发 I/O 的 dataset 方法；CostManifest 自身的 rank-local identity 仍由
-CostReader 校验。
+显式设置 `distributed_plan_sync="epoch"` 仍可用于保守运行；它会在首个 batch 前生成完整
+rank-local plans，并以 warning/audit 标出“full rank-local planning”。
 
 需要跨 dataset loader 和 materializer 复用 planner 参数时，使用公开的不可变
 `anydataset.dataset.CostBatching`；它只包含 `cost_aggregation`、`planning_window`、
@@ -437,42 +424,11 @@ manifest。其单线程 pool executor 只做有界的读侧预取和排序。
 与 rank 块求交后再打散；sidecar bucket 的排列即使交错，也不会改变 rank ownership。跨 rank
 只裁剪 rank 块边界上的 payload group，planned batch 仍保持 shard-local。
 
-`distributed_plan_sync="epoch"` 是 DDP 默认且当前唯一支持的多 rank 模式：每个 iterator 在
-首个 batch 前生成 rank-local plans、按最短 rank 裁剪，并完成所有可能抛错的 accepted-plan
-observer 调用和失败 sentinel。失败 rank 随后重抛本地异常，其他 rank 显式报告远端规划失败。
-DataLoader 可能提前为 worker 队列耗尽 batch sampler，因此不能把任何 planner collective 放在
-首个 yield 之后；否则它可能与另一个 rank 正在执行的模型 collective 次序错配。
-
-`distributed_plan_sync="window"` 只保留单 rank 本地流式语义。重新支持多 rank window planning
-需要独立的 planner process group 和明确的生命周期；在此之前，world size 大于 1 时会在首个
-planner collective 前报错。`distributed_plan_window` 因而只影响显式单 rank window 模式。
-
-默认 process group 没有为 planner loader 自动分配独立的 collective lane。一个训练进程若有
-多个 distributed DataLoader，所有 rank 必须以完全相同的 loader 顺序创建 iterator 并进入
-上述 planner collectives（包括 materializer 产生的 loader）；不要让某个 rank 提前迭代第二个
-loader，或让一个 rank 的模型 collective 插入另一个 rank 的 planner collective。`audit_name`
-和 `plan_identity` 能尽早报告配置错配，但不能修复不同的 collective 顺序；需要并行/乱序
-planner 时应为它们提供独立 process group，当前实现明确不支持该用法。
-
-自定义 dataset 的 `_shuffle()`、`_planning_length()` 和 sampler hook 如果内部使用
-collective，必须保证所有 rank 以相同顺序进入，并在进入 collective 前完成相同的本地校验。
-库可以同步标准 setup/plan/preflight 阶段的失败，但不能替第三方 hook 重新编排一个已经开始
-的 collective；hook 在 collective 前单边抛错仍属于调用方的 DDP 契约违规。planner identity
-对任意第三方 sampler 只记录类型和调用方声明的稳定配置，不会自动迭代并序列化其
-ownership/index 内容；分布式调用必须通过 `sampler_identity` 或 `planner_identity()` 显式声明
-rank-invariant ownership/order。该声明或 hook 必须是纯的、非阻塞的 metadata 查询，不能在内部
-进入 collective；runtime 内建的 selected/source sampler 会生成完整选择集合的稳定摘要，
-快照 caller-mutable sequence，并让 `range` / compact resume indexes 复用 O(1) 或缓存摘要；
-`num_shards` 进入 identity，`shard_id` 不进入 identity，因此 materializer 路径无需绕过该
-fail-closed 校验。
-
-初始化真实 multi-rank process group 后，`ANYDATASET_SHARD_COUNT` /
-`ANYDATASET_SHARD_INDEX` 只能保留与 `(world_size, rank)` 完全一致的值；遗留、部分或冲突
-override 由 planner 首个 configuration sentinel 同步成全 rank 失败；构造期间先使用 PG
-topology，因此错误不会覆盖 ownership，也不会让健康 rank 单独进入 collective。generic rank
-resolver 本身不隐藏 collective。single-rank isolated
-materializer/filter worker 是显式例外：其 model group 保持 `(1, 0)`，数据仍使用外层 worker
-的 private shard override。
+`distributed_plan_sync="window"` 是多 rank 的默认流式模式：每个 iterator 按
+`distributed_plan_window` 分块生成 rank-local plans，在 planner process group 上做 count、
+tail 对齐和（如配置 observer）preflight。DataLoader 可以继续预取，但这些 collective
+不会与 default model group 交错。`distributed_plan_sync="epoch"` 是显式的全量保守模式，
+其首步延迟等于完整 rank-local planning 时间。
 
 对 `padded_max`，保留的 plans 会在首个 batch 前按 padded cost 稳定排序，让相同 cost 分位在
 跨 rank 的同一 step 执行而不移动 batch 到其他 rank。默认 `sum` 模式保持 rank-local plan 顺序。

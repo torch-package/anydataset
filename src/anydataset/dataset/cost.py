@@ -706,9 +706,9 @@ class CostProducerStatus:
     # running and therefore cannot always interrupt the worker immediately.
     # Keep that request observable independently from the terminal phase.
     cancel_requested: bool = False
-    # Positional coverage corresponding to ``consumer_watermark``.  The
-    # producer computes this from the declared local-shard indexes so sparse
-    # or non-zero-based rank-local shards do not produce bogus lag warnings.
+    # Distinct rank-local indexes reported as consumed. Exact reporting is
+    # used for shuffled/bucketed plans; legacy watermark callers retain the
+    # conservative positional-prefix translation.
     consumer_coverage: int | None = None
 
     @property
@@ -783,13 +783,7 @@ class CostProducerStatus:
 
     @property
     def frontier_lag(self) -> int:
-        """Rows by which the consumer is ahead of published coverage.
-
-        The producer stores a positional ``consumer_coverage`` value when a
-        scope is available.  Older manually-created status snapshots do not
-        have that field, so the raw watermark remains a conservative fallback
-        for those snapshots.
-        """
+        """Rows by which reported consumption is ahead of publication."""
 
         return max(0, self.frontier_delta)
 
@@ -3061,6 +3055,76 @@ class CostManifest:
                     sample_id for sample_id in chunk if sample_id not in covered
                 )
         return tuple(missing)
+
+    def _begin_producer_scope_tracking(self) -> None:
+        """Create the connection-local spill table used by one producer."""
+
+        with self._local_lock(blocking=True):
+            self._index.execute(
+                "CREATE TEMP TABLE IF NOT EXISTS producer_scope_sample_ids ("
+                "sample_id TEXT PRIMARY KEY) WITHOUT ROWID"
+            )
+            self._index.execute("DELETE FROM producer_scope_sample_ids")
+            self._index.commit()
+
+    def _record_producer_scope_sample_ids(
+        self,
+        sample_ids: Iterable[str],
+    ) -> None:
+        """Spill one bounded sample-ID batch and reject cross-batch duplicates."""
+
+        normalized = tuple(
+            _nonempty_string(sample_id, "sample_id") for sample_id in sample_ids
+        )
+        if not normalized:
+            return
+        if len(set(normalized)) != len(normalized):
+            raise CostScopeError(
+                "local shard scope maps more than one index to the same sample_id "
+                f"within one batch: sample_ids={normalized!r}."
+            )
+        placeholders = ",".join("?" for _ in normalized)
+        with self._local_lock(blocking=True):
+            existing = tuple(
+                str(row[0])
+                for row in self._index.execute(
+                    "SELECT sample_id FROM producer_scope_sample_ids "
+                    f"WHERE sample_id IN ({placeholders})",
+                    normalized,
+                )
+            )
+            if existing:
+                raise CostScopeError(
+                    "local shard scope maps more than one index to the same "
+                    f"sample_id across batches: sample_ids={existing!r}."
+                )
+            self._index.executemany(
+                "INSERT INTO producer_scope_sample_ids(sample_id) VALUES (?)",
+                ((sample_id,) for sample_id in normalized),
+            )
+            self._index.commit()
+
+    def _iter_producer_scope_sample_ids(self) -> Iterator[str]:
+        """Stream tracked scope IDs without materializing a second full list."""
+
+        with self._local_lock(blocking=True):
+            rows = self._index.execute(
+                "SELECT sample_id FROM producer_scope_sample_ids"
+            )
+            for row in rows:
+                yield str(row[0])
+
+    def _clear_producer_scope_tracking(self) -> None:
+        """Drop the connection-local scope table after terminal validation."""
+
+        with self._local_lock(blocking=True):
+            try:
+                self._index.execute("DROP TABLE IF EXISTS producer_scope_sample_ids")
+                self._index.commit()
+            except sqlite3.OperationalError:
+                # A failed manifest initialization or already-closed handle
+                # must not hide the producer's original terminal error.
+                pass
 
     def _covered_prefix(
         self,
@@ -5645,8 +5709,8 @@ class CostReader:
         *,
         timeout: float | None = None,
         cancel_event: threading.Event | None = None,
-    ) -> None:
-        """Wait for every requested cost under one group deadline."""
+    ) -> dict[int, int]:
+        """Return every requested cost under one group deadline."""
 
         if cancel_event is not None and not isinstance(cancel_event, threading.Event):
             raise TypeError("cancel_event must be a threading.Event or None.")
@@ -5655,12 +5719,18 @@ class CostReader:
         if len(set(normalized)) != len(normalized):
             raise ValueError("cost reader wait_for requires unique indexes.")
         if not normalized:
-            return
+            return {}
         wait_timeout = self.wait_timeout if timeout is None else _timeout(timeout)
         deadline = time.monotonic() + wait_timeout
+        published: dict[int, int] = {}
         for index in normalized:
             remaining = max(0.0, deadline - time.monotonic())
-            self.get(index, timeout=remaining, cancel_event=cancel_event)
+            published[index] = self.get(
+                index,
+                timeout=remaining,
+                cancel_event=cancel_event,
+            )
+        return published
 
     def _wait_for_cancelable(
         self,
@@ -5668,10 +5738,10 @@ class CostReader:
         *,
         timeout: float | None = None,
         cancel_event: threading.Event,
-    ) -> None:
+    ) -> dict[int, int]:
         """Private bucket-runtime hook for interruptible pool waits."""
 
-        self.wait_for(indexes, timeout=timeout, cancel_event=cancel_event)
+        return self.wait_for(indexes, timeout=timeout, cancel_event=cancel_event)
 
     def report_consumed(self, watermark: int) -> None:
         """Record an optional exclusive raw-index prefix watermark.
@@ -5691,6 +5761,33 @@ class CostReader:
         producer = self.producer
         if producer is not None:
             producer._report_consumed(resolved)
+
+    def report_consumed_indexes(self, indexes: Iterable[int]) -> None:
+        """Record exact indexes consumed by shuffled or bucketed plans."""
+
+        self._validate_open()
+        normalized = tuple(_non_negative_int(index, "index") for index in indexes)
+        if not normalized:
+            return
+        self._sync_producer_declaration()
+        with self._lock:
+            scope = self.scope
+            producer = self.producer
+            outside = (
+                ()
+                if scope is None
+                else tuple(
+                    index for index in dict.fromkeys(normalized) if index not in scope
+                )
+            )
+            if outside:
+                assert scope is not None
+                raise CostScopeError(
+                    "consumed indexes are outside the declared rank-local scope: "
+                    f"indexes={outside[:8]!r}, scope_digest={scope.digest}."
+                )
+        if producer is not None:
+            producer._report_consumed_indexes(normalized)
 
     def declare_epoch(self, epoch: int, *, order_id: str, seed: int) -> None:
         """Record read-side ordering metadata without changing cost scope."""
@@ -6343,8 +6440,12 @@ class CostProducer:
         self._current_index: int | None = None
         self._current_stage: str | None = None
         self._consumer_watermark = -1
+        self._legacy_consumer_watermark = -1
         self._consumer_coverage = 0
-        self._scope_index_order: Sequence[int] = ()
+        # Exact consumption does not need a sorted scope. Build this lazily
+        # only for callers of the legacy contiguous-prefix protocol.
+        self._consumed_indexes: set[int] = set()
+        self._scope_index_order: Sequence[int] | None = None
         # Resolve sample IDs in the worker as its cursor advances.  Eagerly
         # materializing them in start() delays the first publication by O(N)
         # and calls user code before the producer thread owns the lifecycle.
@@ -6448,6 +6549,15 @@ class CostProducer:
                 raise RuntimeError(
                     "CostProducer.start may only be called once from the IDLE state."
                 )
+            outside = tuple(
+                index for index in self._consumed_indexes if index not in selected_scope
+            )
+            if outside:
+                raise CostScopeError(
+                    "consumed indexes are outside the producer scope: "
+                    f"indexes={outside[:8]!r}, "
+                    f"scope_digest={selected_scope.digest}."
+                )
             # Readers may be created before ``start``. Their declarations must
             # remain aligned with the scope that is actually started;
             # otherwise a later lookup would use stale bounds and report a
@@ -6530,21 +6640,14 @@ class CostProducer:
             self._scope = selected_scope
             self._identity = normalized_identity
             self._scope_sample_id_set.clear()
-            # ``report_consumed`` carries optional coordinator telemetry for an
-            # exclusive raw-index prefix. Keep a sorted copy so sparse local
-            # shards can translate it to positional coverage before comparing
-            # it with the producer's publication count.
-            indexes = selected_scope.indexes
-            self._scope_index_order = (
-                indexes
-                if selected_scope._strictly_increasing
-                else tuple(sorted(indexes))
-            )
-            self._consumer_coverage = (
-                0
-                if self._consumer_watermark < 0
-                else bisect_left(self._scope_index_order, self._consumer_watermark)
-            )
+            self._scope_index_order = None
+            if self._legacy_consumer_watermark >= 0:
+                self._consumed_indexes = {
+                    index
+                    for index in self._consumed_indexes
+                    if index >= self._legacy_consumer_watermark
+                }
+            self._consumer_coverage = self._consumer_coverage_locked()
             self._lag_since = None
             self._last_slow_warning_at = None
             self._first_consumed_at = None
@@ -6555,6 +6658,7 @@ class CostProducer:
             self._session_id = uuid.uuid4().hex
             self._session_started_at = time.time()
             try:
+                self.manifest._begin_producer_scope_tracking()
                 # Publish STARTING while the exclusive lease is held and
                 # before the worker can execute user callbacks.  This replaces
                 # any previous terminal marker with a fresh session id.
@@ -6566,6 +6670,7 @@ class CostProducer:
                 )
                 self._thread.start()
             except BaseException:
+                self.manifest._clear_producer_scope_tracking()
                 self._producer_lease.close()
                 self._producer_lease = None
                 self._thread = None
@@ -7162,6 +7267,7 @@ class CostProducer:
                 if self._thread is threading.current_thread():
                     self._release_producer_lease_locked()
                     self._notify_change_locked()
+            self.manifest._clear_producer_scope_tracking()
 
     def _run_impl(self) -> None:
         with self._condition:
@@ -7180,6 +7286,7 @@ class CostProducer:
             self._fail_terminal(RuntimeError("producer scope was lost"))
             return
         pending: list[tuple[int, str, int]] = []
+        scope_sample_ids: list[str] = []
         try:
             while self._position + len(pending) < len(scope):
                 if self._cancel_event.is_set():
@@ -7197,12 +7304,19 @@ class CostProducer:
                 if self._cancel_event.is_set():
                     raise CostProducerCancelled("cost producer cancelled")
                 with self._condition:
-                    if sample_id in self._scope_sample_id_set:
-                        raise CostScopeError(
-                            "local shard scope maps more than one index to the "
-                            f"same sample_id: sample_id={sample_id!r}, index={index}."
-                        )
                     self._scope_sample_id_set.add(sample_id)
+                if sample_id in scope_sample_ids:
+                    raise CostScopeError(
+                        "local shard scope maps more than one index to the same "
+                        f"sample_id within one batch: sample_id={sample_id!r}, "
+                        f"index={index}."
+                    )
+                scope_sample_ids.append(sample_id)
+                if len(scope_sample_ids) >= self.publish_batch_size:
+                    self.manifest._record_producer_scope_sample_ids(scope_sample_ids)
+                    scope_sample_ids.clear()
+                    with self._condition:
+                        self._scope_sample_id_set.clear()
                 result = self._produce_index(index, sample_id)
                 if (
                     result != "published"
@@ -7244,6 +7358,11 @@ class CostProducer:
                 ):
                     self._publish_prepared_batch(pending)
                     pending.clear()
+            if scope_sample_ids:
+                self.manifest._record_producer_scope_sample_ids(scope_sample_ids)
+                scope_sample_ids.clear()
+                with self._condition:
+                    self._scope_sample_id_set.clear()
             self._validate_completion()
             with self._condition:
                 terminal_phase = (
@@ -7273,12 +7392,6 @@ class CostProducer:
 
         with self._condition:
             scope = self._scope
-            # The cursor cannot advance again after entering completion. Move
-            # the one uniqueness set into this stack frame for the chunked
-            # integrity pass; retaining a parallel whole-shard list would add
-            # an unnecessary O(N) pointer array throughout production.
-            sample_ids = self._scope_sample_id_set
-            self._scope_sample_id_set = set()
             processed = self._processed_count
             published = self._published_count
             failed = self._failed_count
@@ -7313,16 +7426,21 @@ class CostProducer:
                 f"scope_digest={scope.digest}. Set allow_degraded=True only "
                 "when sparse cost coverage is an explicit policy."
             )
-        missing = self.manifest._missing_local_coverage(sample_ids)
-        if missing:
-            preview = missing[:8]
-            suffix = "..." if len(missing) > len(preview) else ""
-            raise CostProducerError(
-                "cost producer reached the end of its cursor without durable "
-                "coverage for local sample IDs "
-                f"{preview!r}{suffix}; total_missing={len(missing)}, "
-                f"scope_digest={scope.digest}."
+        try:
+            missing = self.manifest._missing_local_coverage(
+                self.manifest._iter_producer_scope_sample_ids()
             )
+            if missing:
+                preview = missing[:8]
+                suffix = "..." if len(missing) > len(preview) else ""
+                raise CostProducerError(
+                    "cost producer reached the end of its cursor without durable "
+                    "coverage for local sample IDs "
+                    f"{preview!r}{suffix}; total_missing={len(missing)}, "
+                    f"scope_digest={scope.digest}."
+                )
+        finally:
+            self.manifest._clear_producer_scope_tracking()
 
     def _produce_index(self, index: int, sample_id: str) -> str | int:
         """Resolve one cursor entry or return a cost for batched publication."""
@@ -7722,25 +7840,20 @@ class CostProducer:
         self._condition.notify_all()
 
     def _report_consumed(self, watermark: int) -> None:
-        """Update the rank-local consumer high-water mark."""
+        """Update the legacy rank-local consumer high-water mark."""
 
         with self._condition:
             if watermark > self._consumer_watermark:
                 self._consumer_watermark = watermark
-            # An explicitly started empty scope is a valid completed shard;
-            # distinguish it from the deferred pre-start state instead of
-            # using tuple truthiness (which would turn a raw watermark into
-            # bogus positional coverage for ``LocalShardScope(())``).
-            if self._scope is not None:
-                self._consumer_coverage = bisect_left(
-                    self._scope_index_order,
-                    self._consumer_watermark,
-                )
-            else:
-                # Before ``start`` the scope is deferred.  Retain the raw
-                # watermark and translate it as soon as startup publishes the
-                # immutable scope.
-                self._consumer_coverage = max(0, self._consumer_watermark)
+            if watermark > self._legacy_consumer_watermark:
+                self._legacy_consumer_watermark = watermark
+                # Exact indexes below the legacy watermark are already
+                # covered by that prefix. Keep a set union, not two counters.
+                if self._consumed_indexes:
+                    self._consumed_indexes = {
+                        index for index in self._consumed_indexes if index >= watermark
+                    }
+            self._consumer_coverage = self._consumer_coverage_locked()
             now = time.monotonic()
             if self._consumer_watermark >= 0 and (
                 self._first_consumed_at is None
@@ -7752,6 +7865,66 @@ class CostProducer:
                 self._last_consumed_coverage = self._consumer_coverage
             self._notify_change_locked()
         self._maybe_report_lag()
+
+    def _report_consumed_indexes(self, indexes: Iterable[int]) -> None:
+        """Update consumer coverage from exact, potentially shuffled indexes."""
+
+        normalized = tuple(_non_negative_int(index, "index") for index in indexes)
+        if not normalized:
+            return
+        with self._condition:
+            if self._closed:
+                raise RuntimeError("CostProducer is closed.")
+            scope = self._scope
+            if scope is None and self._phase is CostProducerPhase.IDLE:
+                scope = self._initial_scope
+            if scope is not None:
+                outside = tuple(
+                    index for index in dict.fromkeys(normalized) if index not in scope
+                )
+                if outside:
+                    raise CostScopeError(
+                        "consumed indexes are outside the producer scope: "
+                        f"indexes={outside[:8]!r}, "
+                        f"scope_digest={scope.digest}."
+                    )
+            self._consumed_indexes.update(
+                index
+                for index in normalized
+                if index >= self._legacy_consumer_watermark
+            )
+            self._consumer_coverage = self._consumer_coverage_locked()
+            now = time.monotonic()
+            if self._first_consumed_at is None:
+                self._first_consumed_at = now
+            if self._consumer_coverage > self._last_consumed_coverage:
+                self._last_consumed_at = now
+                self._last_consumed_coverage = self._consumer_coverage
+            self._notify_change_locked()
+        self._maybe_report_lag()
+
+    def _consumer_coverage_locked(self) -> int:
+        """Return distinct legacy-prefix plus exact-index coverage."""
+
+        legacy_watermark = self._legacy_consumer_watermark
+        scope = self._scope
+        if scope is None:
+            # Before start, the raw watermark is provisional. Exact indexes
+            # below it have already been removed from the retained set.
+            legacy_coverage = max(0, legacy_watermark)
+        elif legacy_watermark < 0:
+            legacy_coverage = 0
+        else:
+            order = self._scope_index_order
+            if order is None:
+                order = (
+                    scope.indexes
+                    if scope._strictly_increasing
+                    else tuple(sorted(scope.indexes))
+                )
+                self._scope_index_order = order
+            legacy_coverage = bisect_left(order, legacy_watermark)
+        return legacy_coverage + len(self._consumed_indexes)
 
     def _report_reader_wait(self, elapsed: float, *, index: int | None) -> None:
         """Report a reader wait that crossed the producer's warning budget."""
@@ -8373,10 +8546,10 @@ class ManifestCostSource:
         *,
         timeout: float | None = None,
         cancel_event: threading.Event | None = None,
-    ) -> None:
-        """Wait for a group of durable costs using one bounded deadline."""
+    ) -> dict[int, int]:
+        """Return a group of durable costs using one bounded deadline."""
 
-        self.reader().wait_for(
+        return self.reader().wait_for(
             indexes,
             timeout=timeout,
             cancel_event=cancel_event,
@@ -8388,10 +8561,10 @@ class ManifestCostSource:
         *,
         timeout: float | None = None,
         cancel_event: threading.Event,
-    ) -> None:
+    ) -> dict[int, int]:
         """Private bucket-runtime hook for interruptible pool waits."""
 
-        self.wait_for(indexes, timeout=timeout, cancel_event=cancel_event)
+        return self.wait_for(indexes, timeout=timeout, cancel_event=cancel_event)
 
     def declare_scope(
         self,
@@ -8424,6 +8597,11 @@ class ManifestCostSource:
         """Forward a coordinator-proven exclusive raw-prefix watermark."""
 
         self.reader().report_consumed(watermark)
+
+    def report_consumed_indexes(self, indexes: Iterable[int]) -> None:
+        """Report exact consumed indexes without triggering producer work."""
+
+        self.reader().report_consumed_indexes(indexes)
 
     def status(self) -> CostReaderStatus:
         """Return reader and producer progress without blocking."""

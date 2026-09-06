@@ -33,10 +33,8 @@ Use these paths for application code:
   planner configuration, index selection, explicit-order `OrderedIndexView`,
   ordered lineage lookup through `select_sample_ids(...)` /
   `MissingSampleIdsError`, `CostContext`, `CostManifest`,
-  and the planner-facing `ManifestCostSource` reader facade / explicit
-  `CostProducer` contract
-  (strict coverage by default; `allow_degraded=True` is an explicit sparse-
-  coverage opt-in, with `CostBucketError` for pool join/sort failures); generic collate
+  and the read-only `ManifestCostSource` / explicit `CostProducer` contract (with
+  `CostBucketError` for pool join/sort failures); generic collate
   helpers, fixed `SelectionView`, and morphology
   collate/view contracts, plus `SegmentedDataset` / `DatasetSegment` for
   composing immutable dense segment prefixes. Focused universe and selection
@@ -97,7 +95,7 @@ manifest = CostManifest(
 
 `anydataset_cost_home()` reads `ANYDATASET_COST_HOME` when set and otherwise
 uses the cost subdirectory under `ANYDATASET_HOME`; all DDP ranks sharing a
-manifest must use the same override. The current contract has one explicit
+manifest must use the same override. The target contract has one explicit
 `CostProducer` per rank-local whole-shard scope. The training/workflow
 orchestrator starts and owns that producer independently of `DataLoader`
 creation; the planner uses only the read-only `ManifestCostSource` facade. The
@@ -118,21 +116,16 @@ typed failure for each affected index.
 `wait_timeout` for a durable producer publication and never computes in the
 planner or worker process. Producer session state is a bounded durable
 rank-local startup/terminal snapshot; cost rows remain the reusable data plane.
-The planner main process may declare epoch/order metadata and performs bounded
-`wait_for(indexes)` calls for planning windows or bucket pools; there is no
-implicit producer startup, lifecycle control, or per-index request-on-read
-path. `CostReader.report_consumed()` is optional coordinator telemetry for a
-proven monotonic raw-index prefix. The planner does not infer a watermark from
-shuffled batches. An incomplete manifest preserves the requested shuffle and
-ordering semantics and either waits within the configured bound or fails
-explicitly; it does not silently enter an ordered warmup. Reader-wait, stage,
-and rank-local diagnostics remain in the persistent run logs under
+Planner control messages are limited to scope/epoch declarations, batched
+bucket-pool requests, exact consumed-index reports, and `cancel`/`close`; a
+legacy reader or external coordinator may also report a proven contiguous
+consumption prefix. Exact and prefix reports form a monotonic set union. There is no
+implicit producer startup or per-index
+request-on-read path. An incomplete manifest preserves the requested shuffle
+and ordering semantics and either waits within the configured bound or fails
+explicitly; it does not silently enter an ordered warmup. Wait, stage, and
+rank-lag diagnostics remain in the persistent run logs under
 `$ANYDATASET_HOME/logs`.
-
-`LocalShardScope.contiguous()` matches the built-in map-style DataLoader's
-canonical contiguous rank ownership. It does not inspect custom samplers or
-custom `_shuffle()` overrides; callers using either must declare the complete
-stable rank-local index sequence explicitly.
 
 Direct `CostManifest.lookup()`, `refresh()`, and `len()` calls remain blocking
 maintenance/read APIs and may replay an unindexed suffix; keep them off a

@@ -9,8 +9,11 @@ import os
 import threading
 import warnings
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
+from itertools import islice
 from time import perf_counter
-from typing import Literal, TypeVar
+from typing import Literal, TypeVar, cast
 
 import torch
 import torch.distributed as dist
@@ -25,6 +28,10 @@ _MAX_INT64 = (1 << 63) - 1
 _PLAN_CONFIG_COUNT = 4
 _PLAN_IDENTITY_MODULUS = (1 << 61) - 1
 _COLLECTIVE_STREAM_LOCK = threading.RLock()
+_ACTIVE_PLANNER_PROCESS_GROUP: ContextVar[object | None] = ContextVar(
+    "anydataset_active_planner_process_group",
+    default=None,
+)
 PLAN_DEBUG_ENV = "ANYDATASET_DEBUG_DDP_PLANS"
 _DEBUG_ENV = PLAN_DEBUG_ENV
 _LOGGER = logging.getLogger(__name__)
@@ -40,11 +47,19 @@ _PlanFailureStage = Literal[
 ]
 
 
+class PlannerSetupError(RuntimeError):
+    """Carry a setup error whose rank rendezvous already completed."""
+
+    def __init__(self, cause: BaseException) -> None:
+        super().__init__(str(cause))
+        self.cause = cause
+
+
 def synchronized_plans(
     plans: Iterable[_T],
     *,
     drop_tail: bool,
-    mode: Literal["epoch", "window"] = "epoch",
+    mode: Literal["epoch", "window"] = "window",
     plan_window: int = _DEFAULT_PLAN_WINDOW,
     plan_identity: str | Callable[[], str] | None = None,
     balance_key: Callable[[_T], int] | None = None,
@@ -54,19 +69,19 @@ def synchronized_plans(
     audit_fields: dict[str, object] | None = None,
     before_yield: Callable[[_T], None] | None = None,
     plan_count_out: list[int] | None = None,
+    process_group: object | None = None,
 ) -> Iterator[_T]:
     """Yield rank-balanced plans after synchronizing fallible preflight work.
 
-    With multiple DDP ranks only epoch mode is safe on the default process
-    group: DataLoader prefetch can otherwise interleave a later planner
-    collective with model collectives.  ``before_yield`` therefore preflights
-    every accepted epoch plan before a final failure sentinel and the first
-    yield.  The failing rank re-raises its original exception; peers receive a
-    remote-preflight error.  When supplied, ``plan_identity`` joins the
-    existing configuration handshake and must identify the same loader epoch
-    on every rank.  Local and single-rank execution remain lazy.
+    With multiple DDP ranks, ``window`` mode requires an explicitly created
+    planner process group that is separate from the default model group.
+    ``epoch`` mode may use either group and materializes the complete local
+    plan before its first yield.  ``before_yield`` is covered by a synchronized
+    failure sentinel, and ``plan_identity`` joins the configuration handshake.
+    This function never creates a process group.
     """
 
+    process_group = _effective_process_group(process_group)
     if not dist.is_available() or not dist.is_initialized():
         # There is no peer with which to negotiate invalid configuration in
         # the local path.  Validate it before exposing the first plan so the
@@ -80,10 +95,13 @@ def synchronized_plans(
             plans,
             before_yield=before_yield,
             plan_count_out=plan_count_out,
+            process_group=process_group,
         )
         return
 
-    world_size = dist.get_world_size()
+    world_size = _world_size(process_group)
+    if process_group is not None:
+        _validate_process_group(process_group, world_size)
     if world_size == 1:
         sync_mode = _plan_sync_mode(mode)
         _positive_plan_window(plan_window)
@@ -94,6 +112,7 @@ def synchronized_plans(
             plans,
             before_yield=before_yield,
             plan_count_out=plan_count_out,
+            process_group=process_group,
         )
         return
     local_mode_error: ValueError | None = None
@@ -140,9 +159,14 @@ def synchronized_plans(
             config_code,
             synchronized_identity,
             world_size=world_size,
+            plan_window=plan_window,
         )
     try:
-        mode_codes = plan_mode_codes(agreement_code, world_size)
+        mode_codes = _call_plan_mode_codes(
+            agreement_code,
+            world_size,
+            process_group,
+        )
     except ValueError as error:
         # Some unit callers mock the availability probes without creating a
         # real torch process group.  Preserve the legacy test-double path for
@@ -155,11 +179,12 @@ def synchronized_plans(
     if len(set(mode_codes)) != 1:
         raise RuntimeError(
             "DDP ranks disagree on planner configuration before planning: "
-            f"rank={_rank_id()} local_mode={mode!r} local_window={plan_window!r} "
+            f"rank={_rank_id(process_group)} local_mode={mode!r} "
+            f"local_window={plan_window!r} "
             f"local_drop_tail={drop_tail!r} "
             f"local_plan_identity={plan_identity!r} "
             f"codes={mode_codes}; configure every rank with the same valid mode "
-            "tail policy, and plan identity."
+            "plan window, tail policy, and plan identity."
         )
     if local_mode_error is not None:
         raise local_mode_error
@@ -171,11 +196,18 @@ def synchronized_plans(
         raise identity_error
     if plan_count_error is not None:
         raise plan_count_error
-    if sync_mode == "window":
+    if sync_mode == "window" and process_group is None:
         raise RuntimeError(
-            "distributed_plan_sync='window' is unsafe with DDP's default process "
-            "group because DataLoader prefetch can interleave planner and model "
-            "collectives; use distributed_plan_sync='epoch'"
+            "distributed_plan_sync='window' requires an explicit planner process "
+            "group. Create it before DataLoader iteration and pass it as "
+            "planner_process_group; refusing to fall back to epoch planning "
+            "because that would scan the full rank-local shard before batch 1."
+        )
+    if sync_mode == "window":
+        _validate_process_group(
+            process_group,
+            world_size,
+            require_separate=True,
         )
     if sync_mode == "epoch":
         yield from _synchronized_epoch(
@@ -189,6 +221,23 @@ def synchronized_plans(
             audit_fields=audit_fields,
             before_yield=before_yield,
             plan_count_out=plan_count_out,
+            process_group=process_group,
+        )
+        return
+    if sync_mode == "window":
+        yield from _synchronized_windows(
+            plans,
+            drop_tail=synchronized_drop_tail,
+            world_size=world_size,
+            window=plan_window,
+            balance_key=balance_key,
+            audit_name=audit_name,
+            audit_sink=audit_sink,
+            audit_operation_id=audit_operation_id,
+            audit_fields=audit_fields,
+            before_yield=before_yield,
+            plan_count_out=plan_count_out,
+            process_group=process_group,
         )
         return
     raise AssertionError(f"unreachable distributed plan sync mode: {sync_mode}")
@@ -199,11 +248,21 @@ def _local_plans(
     *,
     before_yield: Callable[[_T], None] | None,
     plan_count_out: list[int] | None,
+    process_group: object | None = None,
 ) -> Iterator[_T]:
     count = 0
-    for plan in plans:
+    source = iter(plans)
+    while True:
+        try:
+            with _use_planner_process_group(process_group):
+                plan = next(source)
+        except StopIteration:
+            break
+        except PlannerSetupError as error:
+            raise error.cause from error.cause
         if before_yield is not None:
-            before_yield(plan)
+            with _use_planner_process_group(process_group):
+                before_yield(plan)
         count += 1
         yield plan
     if plan_count_out is not None:
@@ -227,8 +286,9 @@ def _synchronized_epoch(
     audit_fields: dict[str, object] | None = None,
     before_yield: Callable[[_T], None] | None = None,
     plan_count_out: list[int] | None = None,
+    process_group: object | None = None,
 ) -> Iterator[_T]:
-    rank_id = _rank_id()
+    rank_id = _rank_id(process_group)
     debug_start_error: BaseException | None = None
     if debug_plans_enabled():
         try:
@@ -245,9 +305,12 @@ def _synchronized_epoch(
     local_balance_keys: list[int] | None = None
     local_error: BaseException | None = None
     try:
-        local.extend(plans)
-        local_balance_keys = _balance_keys(local, balance_key)
+        with _use_planner_process_group(process_group):
+            local.extend(plans)
+            local_balance_keys = _balance_keys(local, balance_key)
     except BaseException as error:
+        if isinstance(error, PlannerSetupError):
+            raise error.cause from error.cause
         local_error = error
         local.clear()
         local_balance_keys = None
@@ -286,7 +349,7 @@ def _synchronized_epoch(
             local_count = -1
     sync_started = perf_counter()
     try:
-        counts = tuple(plan_counts(local_count, world_size))
+        counts = tuple(_call_plan_counts(local_count, world_size, process_group))
     except BaseException as error:
         sync_elapsed = perf_counter() - sync_started
         _try_emit_plan_sync_error(
@@ -451,13 +514,14 @@ def _synchronized_epoch(
         delivery_error = error if delivery_error is None else delivery_error
         balanced = []
     if before_yield is not None and delivery_error is None:
-        for plan in balanced:
-            delivery_error = _capture_delivery_error(
-                delivery_error,
-                lambda plan=plan: before_yield(plan),
-            )
-            if delivery_error is not None:
-                break
+        with _use_planner_process_group(process_group):
+            for plan in balanced:
+                delivery_error = _capture_delivery_error(
+                    delivery_error,
+                    lambda plan=plan: before_yield(plan),
+                )
+                if delivery_error is not None:
+                    break
     _synchronize_plan_preflight(
         delivery_error,
         world_size=world_size,
@@ -470,12 +534,253 @@ def _synchronized_epoch(
         audit_sink=audit_sink,
         audit_operation_id=audit_operation_id,
         audit_fields=audit_fields,
+        process_group=process_group,
     )
     if balanced is not local:
         local.clear()
     if local_balance_keys is not None:
         local_balance_keys.clear()
     yield from balanced
+
+
+def _synchronized_windows(
+    plans: Iterable[_T],
+    *,
+    drop_tail: bool,
+    world_size: int,
+    window: int,
+    balance_key: Callable[[_T], int] | None = None,
+    audit_name: str | None = None,
+    audit_sink: AuditSink | None = None,
+    audit_operation_id: str | None = None,
+    audit_fields: dict[str, object] | None = None,
+    before_yield: Callable[[_T], None] | None = None,
+    plan_count_out: list[int] | None = None,
+    process_group: object | None = None,
+) -> Iterator[_T]:
+    """Synchronize bounded rank-local planner windows on the planner group."""
+    source = iter(plans)
+    rank_id = _rank_id(process_group)
+    chunk = 0
+    kept_total = 0
+    while True:
+        operation_id = _plan_operation_id(audit_operation_id, chunk)
+        started = perf_counter()
+        local: list[_T] = []
+        local_balance_keys: list[int] | None = None
+        local_error: BaseException | None = None
+        try:
+            with _use_planner_process_group(process_group):
+                local = list(islice(source, window))
+                local_balance_keys = _balance_keys(local, balance_key)
+        except BaseException as error:
+            if isinstance(error, PlannerSetupError):
+                raise error.cause from error.cause
+            local_error = error
+        planning_elapsed = perf_counter() - started
+        local_count = -1 if local_error is not None else len(local)
+        start_error: BaseException | None = None
+        try:
+            _emit_plan_event(
+                "plan_sync_start",
+                sink=audit_sink,
+                audit_name=audit_name,
+                operation_id=operation_id,
+                planner_operation_id=audit_operation_id,
+                chunk=chunk,
+                window_id=chunk,
+                mode="window",
+                window=window,
+                rank=rank_id,
+                world_size=world_size,
+                local_count=local_count,
+                planning_ms=planning_elapsed * 1000.0,
+                audit_fields=audit_fields,
+            )
+        except BaseException as error:
+            start_error = error
+            local_count = -1
+        sync_started = perf_counter()
+        try:
+            counts = tuple(_call_plan_counts(local_count, world_size, process_group))
+        except BaseException as error:
+            sync_elapsed = perf_counter() - sync_started
+            _try_emit_plan_sync_error(
+                error=error,
+                stage="count_collective",
+                sink=audit_sink,
+                audit_name=audit_name,
+                operation_id=operation_id,
+                planner_operation_id=audit_operation_id,
+                chunk=chunk,
+                window_id=chunk,
+                mode="window",
+                window=window,
+                rank=rank_id,
+                world_size=world_size,
+                local_count=local_count,
+                counts=(),
+                planning_ms=planning_elapsed * 1000.0,
+                plan_sync_ms=sync_elapsed * 1000.0,
+                audit_fields=audit_fields,
+            )
+            raise
+        sync_elapsed = perf_counter() - sync_started
+        failure: tuple[_PlanFailureStage, BaseException] | None = None
+        kept = 0
+        if local_error is not None:
+            failure = ("local_planning", local_error)
+        elif start_error is not None:
+            failure = ("plan_preflight", start_error)
+        elif len(counts) != world_size or any(count < -1 for count in counts):
+            failure = (
+                "count_validation",
+                RuntimeError(
+                    "dataloader received invalid rank-local plan counts: "
+                    f"rank={rank_id} chunk={chunk} window={window} "
+                    f"local_count={local_count} counts={counts}."
+                ),
+            )
+        elif -1 in counts:
+            failure = (
+                "remote_planning",
+                RuntimeError(
+                    "dataloader detected a remote planning failure: "
+                    f"rank={rank_id} chunk={chunk} window={window} "
+                    f"local_count={local_count} counts={counts}."
+                ),
+            )
+        elif any(count > window for count in counts):
+            failure = (
+                "count_validation",
+                RuntimeError(
+                    "dataloader received invalid rank-local plan counts: "
+                    f"rank={rank_id} chunk={chunk} window={window} counts={counts}."
+                ),
+            )
+        else:
+            kept = min(counts)
+            if kept == 0 and chunk == 0 and any(count > 0 for count in counts):
+                failure = (
+                    "rank_balance",
+                    RuntimeError(
+                        "dataloader rank-local planning produced zero batches on at "
+                        "least one DDP rank: "
+                        f"rank={rank_id} chunk={chunk} window={window} "
+                        f"local_count={local_count} counts={counts} kept={kept}."
+                    ),
+                )
+            elif any(count != kept for count in counts) and not drop_tail:
+                failure = (
+                    "rank_balance",
+                    RuntimeError(
+                        "dataloader cannot keep equal rank-local batch counts."
+                    ),
+                )
+        if failure is not None:
+            stage, error = failure
+            _try_emit_plan_sync_error(
+                error=error,
+                stage=stage,
+                sink=audit_sink,
+                audit_name=audit_name,
+                operation_id=operation_id,
+                planner_operation_id=audit_operation_id,
+                chunk=chunk,
+                window_id=chunk,
+                mode="window",
+                window=window,
+                rank=rank_id,
+                world_size=world_size,
+                local_count=local_count,
+                counts=counts,
+                planning_ms=planning_elapsed * 1000.0,
+                plan_sync_ms=sync_elapsed * 1000.0,
+                audit_fields=audit_fields,
+            )
+            raise error
+        delivery_error: BaseException | None = None
+        delivery_error = _capture_delivery_error(
+            delivery_error,
+            lambda: _emit_plan_event(
+                "plan_sync_done",
+                sink=audit_sink,
+                audit_name=audit_name,
+                operation_id=operation_id,
+                planner_operation_id=audit_operation_id,
+                chunk=chunk,
+                window_id=chunk,
+                mode="window",
+                window=window,
+                rank=rank_id,
+                world_size=world_size,
+                local_count=local_count,
+                counts=counts,
+                kept_count=kept,
+                count_skew=max(counts) - min(counts),
+                planning_ms=planning_elapsed * 1000.0,
+                plan_sync_ms=sync_elapsed * 1000.0,
+                latency_ms=sync_elapsed * 1000.0,
+                status="done",
+                audit_fields=audit_fields,
+            ),
+        )
+        if any(count != kept for count in counts) and len(local) > kept:
+            delivery_error = _capture_delivery_error(
+                delivery_error,
+                lambda: warnings.warn(
+                    "dataloader dropped rank-local final batches for equal DDP steps.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                ),
+            )
+        if debug_plans_enabled():
+            delivery_error = _capture_delivery_error(
+                delivery_error,
+                lambda: log_debug_plan(
+                    "synchronized rank-local plans "
+                    f"rank={rank_id} chunk={chunk} window={window} "
+                    f"local_count={local_count} counts={counts} kept={kept} "
+                    f"planning_seconds={planning_elapsed:.3f} "
+                    f"sync_seconds={sync_elapsed:.3f}"
+                ),
+            )
+        try:
+            balanced = _balanced_prefix(local, local_balance_keys, kept)
+        except BaseException as error:
+            delivery_error = error if delivery_error is None else delivery_error
+            balanced = []
+        if before_yield is not None and delivery_error is None:
+            with _use_planner_process_group(process_group):
+                for plan in balanced:
+                    delivery_error = _capture_delivery_error(
+                        delivery_error,
+                        lambda plan=plan: before_yield(plan),
+                    )
+                    if delivery_error is not None:
+                        break
+        if before_yield is not None or delivery_error is not None:
+            _synchronize_plan_preflight(
+                delivery_error,
+                world_size=world_size,
+                rank_id=rank_id,
+                chunk=chunk,
+                mode="window",
+                window=window,
+                operation_id=operation_id,
+                audit_name=audit_name,
+                audit_sink=audit_sink,
+                audit_operation_id=audit_operation_id,
+                audit_fields=audit_fields,
+                process_group=process_group,
+            )
+        kept_total += kept
+        yield from balanced
+        if kept < window:
+            if plan_count_out is not None:
+                plan_count_out[:] = [kept_total]
+            return
+        chunk += 1
 
 
 def _balance_keys(
@@ -524,9 +829,12 @@ def _synchronize_plan_preflight(
     audit_sink: AuditSink | None,
     audit_operation_id: str | None,
     audit_fields: Mapping[str, object] | None,
+    process_group: object | None = None,
 ) -> None:
     try:
-        failures = plan_preflight_failures(local_error is not None, world_size)
+        failures = _call_plan_preflight_failures(
+            local_error is not None, world_size, process_group
+        )
     except BaseException as error:
         _try_emit_plan_sync_error(
             error=error,
@@ -738,9 +1046,22 @@ def _plan_agreement_code(
     plan_identity: str | None,
     *,
     world_size: int | None = None,
+    plan_window: int | None = None,
 ) -> int:
     """Pack a stable identity digest and four-way config into signed int64."""
 
+    # ``plan_window`` controls the number and cadence of planner collectives in
+    # window mode.  It therefore belongs to the rank agreement even when the
+    # caller does not provide a separate identity.  Keep the historical low
+    # codes for the canonical default window so existing no-identity callers
+    # remain wire-compatible; non-default windows receive a bounded digest.
+    if plan_window is not None and plan_window != _DEFAULT_PLAN_WINDOW:
+        window_identity = f"plan_window={plan_window}"
+        plan_identity = (
+            window_identity
+            if plan_identity is None
+            else f"{window_identity}\x00identity={plan_identity}"
+        )
     if plan_identity is None:
         # Preserve historical mode/tail codes for callers that do not opt into
         # loader/epoch identity checking.
@@ -772,15 +1093,70 @@ def log_debug_plan(message: str) -> None:
     warnings.warn(message, RuntimeWarning, stacklevel=2)
 
 
-def _rank_id() -> int:
+@contextmanager
+def _use_planner_process_group(
+    process_group: object | None,
+) -> Iterator[None]:
+    """Make one planner group visible to nested dataset-owned collectives."""
+
+    token = _ACTIVE_PLANNER_PROCESS_GROUP.set(process_group)
     try:
-        return dist.get_rank()
+        yield
+    finally:
+        _ACTIVE_PLANNER_PROCESS_GROUP.reset(token)
+
+
+def _effective_process_group(process_group: object | None = None) -> object | None:
+    if process_group is not None:
+        return process_group
+    return _ACTIVE_PLANNER_PROCESS_GROUP.get()
+
+
+def _torch_process_group(process_group: object) -> dist.ProcessGroup:
+    return cast(dist.ProcessGroup, process_group)
+
+
+def _rank_id(process_group: object | None = None) -> int:
+    process_group = _effective_process_group(process_group)
+    try:
+        if process_group is None:
+            return dist.get_rank()
+        return dist.get_rank(group=_torch_process_group(process_group))
     except (RuntimeError, ValueError):
         return int(os.environ.get("RANK", "0"))
 
 
-def plan_counts(local_count: int, world_size: int) -> tuple[int, ...]:
-    device = _collective_device()
+def _call_plan_counts(
+    local_count: int, world_size: int, process_group: object | None
+) -> tuple[int, ...]:
+    if process_group is None:
+        return plan_counts(local_count, world_size)
+    return plan_counts(local_count, world_size, group=process_group)
+
+
+def _call_plan_preflight_failures(
+    local_failed: bool, world_size: int, process_group: object | None
+) -> tuple[bool, ...]:
+    if process_group is None:
+        return plan_preflight_failures(local_failed, world_size)
+    return plan_preflight_failures(local_failed, world_size, group=process_group)
+
+
+def _call_plan_mode_codes(
+    mode_code: int,
+    world_size: int,
+    process_group: object | None,
+) -> tuple[int, ...]:
+    if process_group is None:
+        return plan_mode_codes(mode_code, world_size)
+    return plan_mode_codes(mode_code, world_size, group=process_group)
+
+
+def plan_counts(
+    local_count: int, world_size: int, *, group: object | None = None
+) -> tuple[int, ...]:
+    group = _effective_process_group(group)
+    device = _collective_device(group)
     local = torch.tensor([local_count], dtype=torch.int64, device=device)
     gathered = [
         torch.full((1,), -1, dtype=torch.int64, device=device)
@@ -792,13 +1168,18 @@ def plan_counts(local_count: int, world_size: int) -> tuple[int, ...]:
     # caller still owns cross-rank loader ordering; this lock only closes the
     # intra-process race.
     with _COLLECTIVE_STREAM_LOCK:
-        dist.all_gather(gathered, local)
+        if group is None:
+            dist.all_gather(gathered, local)
+        else:
+            dist.all_gather(gathered, local, group=_torch_process_group(group))
     return tuple(int(value.item()) for value in gathered)
 
 
 def plan_preflight_failures(
     local_failed: bool,
     world_size: int,
+    *,
+    group: object | None = None,
 ) -> tuple[bool, ...]:
     """Gather accepted-plan preflight failures before the first DDP yield."""
 
@@ -808,13 +1189,17 @@ def plan_preflight_failures(
         raise TypeError("world_size must be an integer.")
     if world_size <= 0:
         raise ValueError("world_size must be positive.")
-    device = _collective_device()
+    group = _effective_process_group(group)
+    device = _collective_device(group)
     local = torch.tensor([int(local_failed)], dtype=torch.int64, device=device)
     gathered = [
         torch.zeros((1,), dtype=torch.int64, device=device) for _ in range(world_size)
     ]
     with _COLLECTIVE_STREAM_LOCK:
-        dist.all_gather(gathered, local)
+        if group is None:
+            dist.all_gather(gathered, local)
+        else:
+            dist.all_gather(gathered, local, group=_torch_process_group(group))
     values = tuple(int(value.item()) for value in gathered)
     if any(value not in {0, 1} for value in values):
         raise RuntimeError(
@@ -823,7 +1208,9 @@ def plan_preflight_failures(
     return tuple(bool(value) for value in values)
 
 
-def plan_mode_codes(mode_code: int, world_size: int) -> tuple[int, ...]:
+def plan_mode_codes(
+    mode_code: int, world_size: int, *, group: object | None = None
+) -> tuple[int, ...]:
     """Gather planner mode/tail/identity configuration before planning."""
 
     if isinstance(mode_code, bool) or not isinstance(mode_code, int):
@@ -834,14 +1221,18 @@ def plan_mode_codes(mode_code: int, world_size: int) -> tuple[int, ...]:
         raise TypeError("world_size must be an integer.")
     if world_size <= 0:
         raise ValueError("world_size must be positive.")
-    device = _collective_device()
+    group = _effective_process_group(group)
+    device = _collective_device(group)
     local = torch.tensor([mode_code], dtype=torch.int64, device=device)
     gathered = [
         torch.full((1,), -2, dtype=torch.int64, device=device)
         for _ in range(world_size)
     ]
     with _COLLECTIVE_STREAM_LOCK:
-        dist.all_gather(gathered, local)
+        if group is None:
+            dist.all_gather(gathered, local)
+        else:
+            dist.all_gather(gathered, local, group=_torch_process_group(group))
     values = tuple(int(value.item()) for value in gathered)
     if any(value < -1 or value > _MAX_INT64 for value in values):
         raise RuntimeError(
@@ -854,6 +1245,7 @@ def synchronized_plan_identity(
     identity: str | Callable[[], str],
     *,
     context: str = "planner identity",
+    process_group: object | None = None,
 ) -> str:
     """Rendezvous one rank-invariant planner identity before dataset planning.
 
@@ -875,8 +1267,11 @@ def synchronized_plan_identity(
     if not isinstance(context, str) or not context:
         raise TypeError("context must be a non-empty string.")
 
+    process_group = _effective_process_group(process_group)
     distributed = dist.is_available() and dist.is_initialized()
-    world_size = dist.get_world_size() if distributed else 1
+    world_size = _world_size(process_group) if distributed else 1
+    if distributed and process_group is not None:
+        _validate_process_group(process_group, world_size)
     local_error: BaseException | None = None
     value = ""
     try:
@@ -899,7 +1294,7 @@ def synchronized_plan_identity(
         else _plan_agreement_code(0, value, world_size=world_size)
     )
     try:
-        codes = tuple(plan_mode_codes(local_code, world_size))
+        codes = tuple(_call_plan_mode_codes(local_code, world_size, process_group))
     except ValueError as error:
         # Keep the lightweight unit-test double path consistent with
         # ``synchronized_plans``.  A real initialized process group has a
@@ -913,12 +1308,14 @@ def synchronized_plan_identity(
     if any(code < 0 for code in codes):
         raise RuntimeError(
             f"DDP detected a remote {context} failure before planning: "
-            f"rank={_rank_id()} local_plan_identity={value!r} codes={codes}."
+            f"rank={_rank_id(process_group)} local_plan_identity={value!r} "
+            f"codes={codes}."
         )
     if len(set(codes)) != 1:
         raise RuntimeError(
             f"DDP ranks disagree on {context} before planning: "
-            f"rank={_rank_id()} local_plan_identity={value!r} codes={codes}."
+            f"rank={_rank_id(process_group)} local_plan_identity={value!r} "
+            f"codes={codes}."
         )
     return value
 
@@ -930,6 +1327,7 @@ def minimum_rank_length(
     audit_sink: AuditSink | None = None,
     audit_operation_id: str | None = None,
     audit_fields: Mapping[str, object] | None = None,
+    process_group: object | None = None,
 ) -> int:
     """Return the shortest map-style length currently visible across DDP ranks."""
 
@@ -937,8 +1335,12 @@ def minimum_rank_length(
         raise TypeError("local_length must be an integer.")
     if local_length < 0:
         raise ValueError("local_length must be non-negative.")
+    process_group = _effective_process_group(process_group)
     distributed = dist.is_available() and dist.is_initialized()
-    world_size = dist.get_world_size() if distributed else 1
+    world_size = _world_size(process_group) if distributed else 1
+    if distributed and process_group is not None:
+        _validate_process_group(process_group, world_size)
+    rank_id = _rank_id(process_group)
     if not distributed or world_size == 1:
         return int(
             audit_collective(
@@ -949,7 +1351,7 @@ def minimum_rank_length(
                 source="anydataset.dataset._ddp.minimum_rank_length",
                 dataloader=audit_name,
                 local_length=local_length,
-                rank=_rank_id(),
+                rank=rank_id,
                 world_size=1,
                 distributed=False,
                 collective_op="local",
@@ -969,10 +1371,17 @@ def minimum_rank_length(
         value = torch.tensor(
             local_length,
             dtype=torch.int64,
-            device=_collective_device(),
+            device=_collective_device(process_group),
         )
         with _COLLECTIVE_STREAM_LOCK:
-            dist.all_reduce(value, op=dist.ReduceOp.MIN)
+            if process_group is None:
+                dist.all_reduce(value, op=dist.ReduceOp.MIN)
+            else:
+                dist.all_reduce(
+                    value,
+                    op=dist.ReduceOp.MIN,
+                    group=_torch_process_group(process_group),
+                )
         return int(value.item())
 
     return int(
@@ -984,12 +1393,14 @@ def minimum_rank_length(
             source="anydataset.dataset._ddp.minimum_rank_length",
             dataloader=audit_name,
             local_length=local_length,
-            world_size=dist.get_world_size(),
+            rank=rank_id,
+            world_size=world_size,
             reduce_op="min",
             **_audit_fields(
                 audit_fields,
                 "dataloader",
                 "local_length",
+                "rank",
                 "world_size",
                 "reduce_op",
             ),
@@ -1005,6 +1416,7 @@ def synchronized_flag(
     audit_sink: AuditSink | None = None,
     audit_operation_id: str | None = None,
     audit_fields: Mapping[str, object] | None = None,
+    process_group: object | None = None,
 ) -> bool:
     """Evaluate one setup flag without stranding peers after a local error."""
 
@@ -1012,12 +1424,17 @@ def synchronized_flag(
         raise TypeError("operation must be callable.")
     if not isinstance(context, str) or not context:
         raise TypeError("context must be a non-empty string.")
+    process_group = _effective_process_group(process_group)
     distributed = dist.is_available() and dist.is_initialized()
-    world_size = dist.get_world_size() if distributed else 1
+    world_size = _world_size(process_group) if distributed else 1
+    if distributed and process_group is not None:
+        _validate_process_group(process_group, world_size)
+    rank_id = _rank_id(process_group)
     if not distributed or world_size == 1:
 
         def evaluate_local() -> bool:
-            value = operation()
+            with _use_planner_process_group(process_group):
+                value = operation()
             if not isinstance(value, bool):
                 raise TypeError(f"{context} operation must return a bool.")
             return value
@@ -1031,7 +1448,7 @@ def synchronized_flag(
                 source="anydataset.dataset._ddp.synchronized_flag",
                 dataloader=audit_name,
                 context=context,
-                rank=_rank_id(),
+                rank=rank_id,
                 world_size=1,
                 distributed=False,
                 collective_op="local",
@@ -1050,7 +1467,8 @@ def synchronized_flag(
     def synchronize() -> bool:
         local_error: BaseException | None = None
         try:
-            value = operation()
+            with _use_planner_process_group(process_group):
+                value = operation()
             if not isinstance(value, bool):
                 raise TypeError(f"{context} operation must return a bool.")
             local = int(value)
@@ -1061,7 +1479,7 @@ def synchronized_flag(
             local = -1
         states = audit_collective(
             "anydataset.plan_counts",
-            lambda: plan_counts(local, world_size),
+            lambda: _call_plan_counts(local, world_size, process_group),
             sink=audit_sink,
             operation_id=(
                 None if audit_operation_id is None else f"{audit_operation_id}:counts"
@@ -1070,6 +1488,7 @@ def synchronized_flag(
             dataloader=audit_name,
             context=context,
             local_count=local,
+            rank=rank_id,
             world_size=world_size,
             collective_op="all_gather",
             **_audit_fields(
@@ -1077,6 +1496,7 @@ def synchronized_flag(
                 "dataloader",
                 "context",
                 "local_count",
+                "rank",
                 "world_size",
                 "collective_op",
             ),
@@ -1085,7 +1505,8 @@ def synchronized_flag(
             raise local_error
         if any(state < 0 for state in states):
             raise RuntimeError(
-                f"dataloader detected a remote {context} failure: states={states}."
+                f"dataloader detected a remote {context} failure: "
+                f"rank={rank_id} states={states}."
             )
         return all(state == 1 for state in states)
 
@@ -1098,11 +1519,13 @@ def synchronized_flag(
             source="anydataset.dataset._ddp.synchronized_flag",
             dataloader=audit_name,
             context=context,
+            rank=rank_id,
             world_size=world_size,
             **_audit_fields(
                 audit_fields,
                 "dataloader",
                 "context",
+                "rank",
                 "world_size",
             ),
         )
@@ -1117,6 +1540,7 @@ def broadcast_rank_length(
     audit_sink: AuditSink | None = None,
     audit_operation_id: str | None = None,
     audit_fields: Mapping[str, object] | None = None,
+    process_group: object | None = None,
 ) -> int:
     """Broadcast one setup-time live-source prefix from the source rank.
 
@@ -1134,10 +1558,14 @@ def broadcast_rank_length(
         raise TypeError("source must be an integer.")
     if source < 0:
         raise ValueError("source must be non-negative.")
+    process_group = _effective_process_group(process_group)
     distributed = dist.is_available() and dist.is_initialized()
-    world_size = dist.get_world_size() if distributed else 1
+    world_size = _world_size(process_group) if distributed else 1
+    if distributed and process_group is not None:
+        _validate_process_group(process_group, world_size)
     if distributed and source >= world_size:
         raise ValueError("source must be less than the DDP world size.")
+    rank_id = _rank_id(process_group)
     if not distributed or world_size == 1:
         return int(
             audit_collective(
@@ -1149,7 +1577,7 @@ def broadcast_rank_length(
                 dataloader=audit_name,
                 local_length=local_length,
                 source_rank=source,
-                rank=_rank_id(),
+                rank=rank_id,
                 world_size=1,
                 distributed=False,
                 collective_op="local",
@@ -1165,16 +1593,22 @@ def broadcast_rank_length(
                 ),
             )
         )
-    rank_id = dist.get_rank()
 
     def broadcast() -> int:
         value = torch.tensor(
             local_length if rank_id == source else 0,
             dtype=torch.int64,
-            device=_collective_device(),
+            device=_collective_device(process_group),
         )
         with _COLLECTIVE_STREAM_LOCK:
-            dist.broadcast(value, src=source)
+            if process_group is None:
+                dist.broadcast(value, src=source)
+            else:
+                dist.broadcast(
+                    value,
+                    src=source,
+                    group=_torch_process_group(process_group),
+                )
         return int(value.item())
 
     return int(
@@ -1242,8 +1676,56 @@ def _audit_fields(
     return merged
 
 
-def _collective_device() -> torch.device:
-    backend = str(dist.get_backend()).lower()
+def _world_size(process_group: object | None = None) -> int:
+    process_group = _effective_process_group(process_group)
+    if process_group is None:
+        return dist.get_world_size()
+    return dist.get_world_size(group=_torch_process_group(process_group))
+
+
+def _validate_process_group(
+    process_group: object,
+    planner_world_size: int,
+    *,
+    require_separate: bool = False,
+) -> None:
+    training_world_size = dist.get_world_size()
+    if planner_world_size != training_world_size:
+        raise ValueError(
+            "planner_process_group must contain all training ranks: "
+            f"planner_world_size={planner_world_size} "
+            f"training_world_size={training_world_size}."
+        )
+    default_group = getattr(getattr(dist, "group", None), "WORLD", None)
+    if (
+        require_separate
+        and default_group is not None
+        and process_group is default_group
+    ):
+        raise ValueError(
+            "planner_process_group must be a separate process group; "
+            "the default DDP group is reserved for model collectives."
+        )
+    get_group_ranks = getattr(dist, "get_process_group_ranks", None)
+    if get_group_ranks is not None:
+        try:
+            ranks = tuple(int(rank_id) for rank_id in get_group_ranks(process_group))
+        except (KeyError, RuntimeError, ValueError, TypeError):
+            ranks = ()
+        if ranks and ranks != tuple(range(training_world_size)):
+            raise ValueError(
+                "planner_process_group must preserve global rank order for "
+                f"rank-local ownership; ranks={ranks}."
+            )
+
+
+def _collective_device(process_group: object | None = None) -> torch.device:
+    process_group = _effective_process_group(process_group)
+    backend = str(
+        dist.get_backend()
+        if process_group is None
+        else dist.get_backend(group=_torch_process_group(process_group))
+    ).lower()
     if backend == "nccl":
         return torch.device("cuda", torch.cuda.current_device())
     return torch.device("cpu")
