@@ -6,8 +6,11 @@
 - **Entry:** `scripts/benchmark_unist_local_parquet.py` with
   `scripts/benchmark_cost_producer_ddp.py` on a declared per-rank-local or
   shared-NAS sidecar topology.
-- **Required runs:** 100,032-row cached-UniST DDP producer terminal-lookup
-  batching on/off A/B; at least three reverse-phase ordered/shuffled warm trials;
+- **Completed evidence:** 100,032-row cached-UniST DDP producer terminal-lookup
+  batching on/off A/B, including reverse-order runs. The A/B reduces point
+  lookups from 50,016 to 196 per rank and isolates the lookup stage at about
+  0.2 seconds; end-to-end benefit is preliminary at about 3.5%.
+- **Remaining runs:** at least three reverse-phase ordered/shuffled warm trials
   and a real bucket-planner wait/throughput run.
 - **Required telemetry:** request-time immediate hits versus waited misses,
   startup versus steady-state waits, wait count/total/max, producer rows/s,
@@ -17,7 +20,8 @@
   without coverage downgrade; after the allowed startup ramp-up, a producer that
   is faster than the consumer has no steady-state waits across repeated trials;
   warm shuffled/ordered throughput is at least 0.95 of the ordered reference;
-  and lookup batching or its rejection is supported by an isolated A/B result.
+  and lookup batching or its rejection is supported by the recorded isolated
+  A/B result.
 
 ## Versioned physical Parquet shards for distributed reads
 

@@ -31,7 +31,7 @@ sidecar) must be recorded before extrapolating throughput numbers.
 | --- | --- | --- |
 | Rank-local semantics and strict completion | Established | Exact local scopes, no overlap/gap, durable `COMPLETED`, zero failures, and post-completion random reads on 4,096 and 100,032-row prefixes. |
 | First-pass concurrent loader | Measured, not accepted for zero-wait performance | The first cost-aware full loader starts from sample 0 while the producer runs. Both 4,096 and 100,032-row runs exposed bounded post-startup waits and stage attribution. |
-| Warm shuffle throughput and producer lookup A/B | Open performance gate | The revised 100,032-row first-pass run is measured but still shows steady-state waits. The old warm numbers are sequencing-sensitive diagnostics; an on/off lookup A/B and repeated reverse-phase trials are still required for a stable throughput claim. |
+| Warm shuffle throughput and producer lookup A/B | Partially measured; warm gate open | The revised first-pass runs and lookup A/B are measured, but steady-state waits remain and warm throughput still needs repeated reverse-phase trials. |
 
 ## First-pass cost-aware run (current benchmark)
 
@@ -127,13 +127,34 @@ ramp-up waits; later waits must include producer rate and dominant-stage
 warnings.
 
 Reader-side bounded `wait_for()` batching and the producer's terminal-state
-pre-read are covered by unit and integration tests. No real UniST measurement
-has yet isolated the producer terminal lookup optimization with an on/off A/B
-at the 100,032-row cross-shard scope. That A/B remains the next performance
-experiment, because earlier cross-shard measurements identified lookup as the
-main producer bottleneck. Bucket planning reuses the same reader wait,
-cancellation, and typed-error lifecycle, but has not yet had a real UniST
-bucket wait/throughput run.
+pre-read are covered by unit and integration tests. The real UniST terminal
+lookup A/B below isolates the producer-side lookup stage at the 100,032-row
+cross-shard scope. Bucket planning reuses the same reader wait, cancellation,
+and typed-error lifecycle, but has not yet had a real UniST bucket
+wait/throughput run.
+
+### Producer terminal lookup A/B
+
+These four runs use the same cached-UniST snapshot, two-rank Gloo setup, local
+`/tmp` sidecars, and 100,032-row first-pass harness. `on` uses the built-in
+bounded `_lookup_local_result_many()` path; `off` disables that optimization in
+the benchmark process only. Reverse-order runs reduce phase-order bias.
+
+| Run | Lookup mode | Rank 0 lookup calls / seconds | Rank 1 lookup calls / seconds | First-pass elapsed (s) | Consumer samples/s | Producer rows/s (r0 / r1) | Steady waits (r0 / r1) | Completion |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `unist-ab-on-ed55087-20260906-201342` | on | 196 / 0.225 | 196 / 0.165 | 131.4 | 381.5 | 388.5 / 475.4 | 9 / 8 | strict `COMPLETED` |
+| `unist-ab-off-ed55087-20260906-202251` | off | 50,016 / 18.608 | 50,016 / 13.727 | 136.1 | 375.1 | 382.3 / 469.5 | 16 / 8 | strict `COMPLETED` |
+| `unist-ab-off2-ed55087-20260906-202750` | off, reverse | 50,016 / 19.367 | 50,016 / 10.273 | 136.1 | 360.1 | 366.5 / 598.2 | 14 / 6 | strict `COMPLETED` |
+| `unist-ab-on2-ed55087-20260906-203225` | on, reverse | 196 / 0.216 | 196 / 0.206 | 131.4 | 379.7 | 386.7 / 522.3 | 9 / 8 | strict `COMPLETED` |
+
+The optimization removes almost all terminal lookup SQL work (`196` bounded
+batches versus `50,016` point lookups per rank) and reduces the isolated lookup
+stage to about 0.2 seconds. The two paired first-pass comparisons are about
+3.5% faster end to end with batching enabled, but this is preliminary rather
+than a stable throughput claim: `cost_row` remains dominant, producer rates
+vary across reverse-phase trials, and every run still has steady-state waits.
+All runs retained exact rank-local coverage, zero failures, and post-completion
+random hit ratio 1.0.
 
 ## Conclusion
 
@@ -150,5 +171,7 @@ The asynchronous performance contract is not yet accepted. The revised
 `cost_row` dominant, plus additional steady-state waits even though the
 producer is faster on average. The producer-faster headroom, warm
 shuffled/ordered ratio, and producer lookup batching benefit remain open until
-an on/off lookup A/B and reverse-phase repeated trials are run under a declared
-sidecar topology.
+repeated reverse-phase warm trials and a real bucket wait/throughput run are
+completed under a declared sidecar topology. The lookup A/B establishes a
+large isolated lookup-stage benefit, but does not by itself close the
+producer-faster or end-to-end throughput gates.
