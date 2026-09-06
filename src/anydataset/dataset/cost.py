@@ -17,6 +17,7 @@ import threading
 import time
 import uuid
 from bisect import bisect_left
+from collections import deque
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import FrozenInstanceError, dataclass, field
@@ -7584,7 +7585,9 @@ class CostProducer:
             return
         pending: list[tuple[int, str, int]] = []
         batched_lookup = self._supports_batched_local_lookup()
-        prefetched: list[tuple[int, str, tuple[int | None, CostFailure | None]]] = []
+        prefetched: deque[tuple[int, str, tuple[int | None, CostFailure | None]]] = (
+            deque()
+        )
         scope_sample_ids: list[str] = []
         try:
             while self._position + len(pending) < len(scope):
@@ -7639,13 +7642,13 @@ class CostProducer:
                             blocking=False,
                         ),
                     )
-                    prefetched = [
+                    prefetched.extend(
                         (index, sample_id, terminal_states[sample_id])
                         for index, sample_id in candidates
-                    ]
+                    )
                 prefetched_lookup: tuple[int | None, CostFailure | None] | None = None
                 if prefetched:
-                    index, sample_id, prefetched_lookup = prefetched.pop(0)
+                    index, sample_id, prefetched_lookup = prefetched.popleft()
                 else:
                     index = scope.indexes[self._position + len(pending)]
                     with self._condition:
