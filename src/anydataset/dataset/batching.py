@@ -1678,10 +1678,6 @@ class _BatchSampler(Sampler[list[int]]):
                         )
                         return
                     indexes = tuple(record.index for record in plan.records)
-                    # DDP preflight may inspect accepted plans before a loader
-                    # consumes them. Report only after synchronized iteration
-                    # hands this plan to the local DataLoader iterator.
-                    self._report_consumed(indexes)
                     batch = list(indexes)
                     planned_batches += 1
                     planned_samples += len(batch)
@@ -1777,13 +1773,6 @@ class _BatchSampler(Sampler[list[int]]):
             ),
             seed=self.seed,
         )
-
-    def _report_consumed(self, indexes: Sequence[int]) -> None:
-        """Report exact indexes after a plan is handed to the DataLoader."""
-
-        if not indexes or not isinstance(self.costs, _CallableCosts):
-            return
-        self.costs.report_consumed_indexes(indexes)
 
     def _iter_plans(self) -> Iterator[_Plan]:
         costs = self.costs

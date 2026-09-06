@@ -1289,7 +1289,7 @@ def test_reader_costs_wait_in_batches_without_binding_or_prefetching() -> None:
     assert dataset.cost_rows == []
 
 
-def test_reader_reports_exact_consumed_indexes_for_sparse_order() -> None:
+def test_reader_planner_does_not_report_consumption_for_sparse_order() -> None:
     class Reader:
         cost_row_required = False
 
@@ -1323,7 +1323,7 @@ def test_reader_reports_exact_consumed_indexes_for_sparse_order() -> None:
     )
 
     assert list(loader.batch_sampler) == [[3], [0]]
-    assert reader.consumed == [(3,), (0,)]
+    assert reader.consumed == []
 
 
 def test_reader_costs_wait_for_planning_window_once() -> None:
