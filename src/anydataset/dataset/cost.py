@@ -1924,6 +1924,54 @@ class CostManifest:
             # satisfy (or invalidate) a lookup in this rank's namespace.
             return self._lookup_index(sample_id, shard=self._shard_path)
 
+    def _lookup_local_result(
+        self,
+        sample_id: str,
+        *,
+        blocking: bool,
+    ) -> tuple[int | None, CostFailure | None]:
+        """Look up local cost/failure state under one handle lock.
+
+        The continuous producer probes both terminal namespaces for every
+        cursor entry. Keeping that pair in one lock scope avoids paying the
+        local SQLite handle/PRAGMA transition twice, while preserving the
+        rule that a durable cost wins over a stale local failure.
+        """
+
+        sample_id = _nonempty_string(sample_id, "sample_id")
+        if type(blocking) is not bool:
+            raise TypeError("blocking must be a boolean.")
+        with self._local_lock(blocking=blocking):
+            published = self._lookup_index(sample_id, shard=self._shard_path)
+            if published is not None:
+                return published, None
+            try:
+                row = self._index.execute(
+                    """
+                    SELECT sample_id, stage, error_type, message, attempts,
+                           local_index, created_at, metadata
+                    FROM local_failure_rows
+                    WHERE shard = ? AND sample_id = ?
+                    """,
+                    (self._shard_path.name, sample_id),
+                ).fetchone()
+            except sqlite3.OperationalError as error:
+                if "no such table" in str(error).lower():
+                    return None, None
+                raise
+            if row is None:
+                return None, None
+            return None, CostFailure(
+                sample_id=str(row[0]),
+                stage=str(row[1]),
+                error_type=str(row[2]),
+                message=str(row[3]),
+                attempts=int(row[4]),
+                index=None if row[5] is None else int(row[5]),
+                created_at=float(row[6]),
+                metadata=_decode_failure_metadata(row[7]),
+            )
+
     def lookup_failure(self, sample_id: str) -> CostFailure | None:
         """Return a durable terminal failure for ``sample_id``, if any."""
 
@@ -7445,24 +7493,16 @@ class CostProducer:
     def _produce_index(self, index: int, sample_id: str) -> str | int:
         """Resolve one cursor entry or return a cost for batched publication."""
 
-        cached = self._run_manifest_stage(
+        cached, failure = self._run_manifest_stage(
             "lookup",
             lambda: _call_manifest_method(
-                self.manifest._lookup_local,
+                self.manifest._lookup_local_result,
                 sample_id,
                 blocking=False,
             ),
         )
         if cached is not None:
             return "published"
-        failure = self._run_manifest_stage(
-            "lookup",
-            lambda: _call_manifest_method(
-                self.manifest._lookup_failure_local,
-                sample_id,
-                blocking=False,
-            ),
-        )
         if failure is not None:
             self._remember_error(index, failure)
             return "failed"

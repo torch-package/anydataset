@@ -2155,17 +2155,21 @@ def test_producer_lookup_contention_retries_until_deadline(
     """Cross-rank SQLite read contention must not become a false failure."""
 
     manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
-    original_lookup = manifest._lookup_local
+    original_lookup = manifest._lookup_local_result
     lookup_attempts = 0
 
-    def busy_three_times(sample_id: str, *, blocking: bool) -> int | None:
+    def busy_three_times(
+        sample_id: str,
+        *,
+        blocking: bool,
+    ) -> tuple[int | None, cost_module.CostFailure | None]:
         nonlocal lookup_attempts
         lookup_attempts += 1
         if lookup_attempts <= 3:
             raise cost_module._CostManifestBusy("simulated DDP sidecar contention")
         return original_lookup(sample_id, blocking=blocking)
 
-    monkeypatch.setattr(manifest, "_lookup_local", busy_three_times)
+    monkeypatch.setattr(manifest, "_lookup_local_result", busy_three_times)
     producer = CostProducer(
         manifest,
         lambda row: int(row) + 1,
