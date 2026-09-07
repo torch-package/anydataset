@@ -35,7 +35,7 @@ sidecar.
 | --- | --- | --- |
 | Rank-local semantics and strict completion | Established | Exact local scopes, no overlap/gap, durable `COMPLETED`, zero failures, and post-completion random reads on 4,096 and 100,032-row prefixes. |
 | First-pass concurrent loader | Accepted for the producer-faster bucket gate | The final 4,096 and 100,032-row runs start from sample 0 while the producer runs. Any blocked demand is confined to pre-first-yield startup; post-first-yield foreground blocked demand is zero on both ranks. |
-| Warm shuffle throughput and producer lookup A/B | Warm gate accepted; absolute baseline follow-up remains | The final reverse-phase warm trial meets the `>=0.95` shuffled/ordered ratio for both plan-only and full-loader phases. The lookup A/B remains valid isolated evidence. |
+| Warm shuffle throughput and producer lookup A/B | Relative and absolute host-local gates accepted | Two repeated same-config baseline runs define a conservative per-mode absolute floor; the lookup A/B remains valid isolated evidence. These floors are topology-specific. |
 | Real UniST length-bucket planner | Accepted on `121f738` | A 100,032-row two-rank run with pool size 2,048 and two prefetched pools completed strictly, had zero post-first-yield foreground blocks, and had random hit ratio 1.0. |
 
 ## First-pass cost-aware run (current benchmark)
@@ -277,8 +277,52 @@ both modes.
 
 The final real-data run is a producer-faster positive control. Unit and
 integration tests cover throttled/slow producer warnings, failed/cancelled
-demands, empty/no-yield epochs, and incomplete demand accounting; this result
-does not claim a new loader-local throttled UniST negative run.
+demands, empty/no-yield epochs, and incomplete demand accounting. The real
+slow-producer negative control below additionally exercises the loader-local
+gate on UniST data.
+
+### Absolute warm-throughput baseline
+
+Two repeated runs used the same host, snapshot, two-rank Gloo topology, local
+sidecar placement, prefix, pool, prefetch, batch, and consumer delay as the
+accepted producer-faster run. The values below are rank-synchronized
+`samples/s` from the reverse-phase warm trial; each rank reports the same
+synchronized phase rate.
+
+| Run | Ordered plan-only | Shuffled plan-only | Ordered full-loader | Shuffled full-loader | Aggregate accepted |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `unist-absolute-baseline-ea99d3e` | 5,649.575 | 5,426.926 | 1,107.452 | 1,284.434 | yes |
+| `unist-absolute-baseline2-ea99d3e` | 5,636.661 | 5,410.163 | 1,169.400 | 1,285.444 | yes |
+
+The recorded reference floor is `0.95 * min(repeats)` per mode:
+`5,354.827` ordered plan-only, `5,139.655` shuffled plan-only, `1,052.079`
+ordered full-loader, and `1,220.212` shuffled full-loader samples/s. Both
+baseline runs exceed these floors by construction, and the accepted
+`unist-bucket-100032-121f738` warm values also exceed them. This is now an
+absolute same-host/config reference, not a cross-host or shared-NAS promise;
+future runs should compare all four modes against these floors and refresh the
+reference only with an explicitly versioned replacement experiment.
+
+### Real slow-producer negative control
+
+Run `unist-slow-negative-ea99d3e` used the same cached UniST snapshot and two
+rank Gloo setup on host 121, with prefix 4,096, pool size 256, two prefetched
+pools, and `producer_cost_delay=20ms` before each cost callback. Both ranks
+returned exit code 1 because the loader-edge gate observed five real
+post-first-yield blocked demands: `21.668s` total on rank 0 and `21.414s` on
+rank 1. The report classified the producer dominant stage as `cost_fn`, with
+`failed=0`, `cancelled=0`, and complete demand outcome accounting. This verifies
+that a producer slower than the DataLoader is visible as a typed acceptance
+failure and warning rather than a silent pass or coverage downgrade.
+
+The negative control's warm ratios (`0.9854` plan-only and `1.0010` full-loader)
+are diagnostic only; the first-pass loader-edge failure is the intended result.
+Its aggregate report is
+`/tmp/anydataset-cost-arrow-ea99d3e-negative/reports/unist-slow-negative-ea99d3e/aggregate.json`
+on host 121. The two accepted baseline reports are under
+`/tmp/anydataset-cost-arrow-ea99d3e-baseline/reports/unist-absolute-baseline-ea99d3e/aggregate.json`
+and
+`/tmp/anydataset-cost-arrow-ea99d3e-baseline2/reports/unist-absolute-baseline2-ea99d3e/aggregate.json`.
 
 ## Conclusion
 
@@ -295,7 +339,8 @@ host-121 `/tmp` sidecar topology. The final 4,096-row and 100,032-row runs
 establish strict rank-local coverage, show `cost_row` as the dominant producer
 stage, and report zero post-first-yield foreground bucket blocks while reader
 speculative waits remain separately visible. Both runs reach strict
-`COMPLETED` and random hit ratio 1.0. The final warm trial meets the configured
-`>=0.95` ratio gate, and the lookup A/B establishes a large isolated lookup-stage
-benefit. An absolute same-host throughput baseline is intentionally retained as
-a follow-up rather than inferred from the ratio alone.
+`COMPLETED` and random hit ratio 1.0. The warm ratio gate and the two-run
+same-host absolute floor are now both recorded, and the lookup A/B establishes
+a large isolated lookup-stage benefit. The absolute floor is intentionally
+limited to this host/config/topology and must not be extrapolated to NAS or
+other machines.

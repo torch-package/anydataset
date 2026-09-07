@@ -15,10 +15,16 @@
   pool size 2,048; two prefetched pools).
 - **Completed run:** `unist-bucket-100032-121f738` with producer-faster
   steady-state control, strict loader-edge gate, and two-rank Gloo.
-- **Follow-up baseline:** pin same-host/config warm plan-only and full-loader
-  throughput from an accepted revision, then gate both ordered and shuffled
-  absolute throughput against that baseline. The shuffled/ordered ratio alone
-  cannot detect a regression shared by both modes.
+- **Completed baseline:** repeated same-host/config runs
+  `unist-absolute-baseline-ea99d3e` and `unist-absolute-baseline2-ea99d3e`
+  define per-mode absolute floors at 95% of the minimum repeat:
+  5,354.827 ordered plan-only, 5,139.655 shuffled plan-only, 1,052.079 ordered
+  full-loader, and 1,220.212 shuffled full-loader samples/s. These floors apply
+  only to host 121, the shared host-local `/tmp` sidecar, and this configuration.
+- **Completed negative control:** `unist-slow-negative-ea99d3e` with a 20 ms
+  producer callback delay produced five post-first-yield foreground blocked
+  demands per rank, about 21.4--21.7 s blocked wait, dominant `cost_fn`, and
+  exit code 1; no failed/cancelled demands or coverage downgrade.
 - **Required telemetry:** request-time immediate hits versus waited misses,
   waits completed before versus after the first yielded batch, non-lossy wait
   count/total/max, and bounded per-wait index/scope-position, miss/resolve
@@ -35,8 +41,8 @@
   is insufficient); failed/cancelled demand counts are zero and all demand
   outcomes are accounted for;
   warm shuffled/ordered throughput is at least 0.95 of the ordered reference
-  (the same-host absolute baseline remains a follow-up, so it is not claimed
-  here); and lookup batching or its rejection is supported by the recorded
+  and all four warm modes clear the completed same-host absolute floors above;
+  and lookup batching or its rejection is supported by the recorded
   isolated A/B result. The final 100,032-row run has zero post-first-yield foreground
   blocked demands on both ranks, zero failed/cancelled demands, strict
   `COMPLETED`, and random hit ratio 1.0; warm ratios are `0.9572` (plan-only)
