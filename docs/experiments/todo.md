@@ -36,9 +36,9 @@
   without coverage downgrade; after the allowed first-batch delay, a producer
   that is faster than the consumer causes no bucket future to be unready when
   demanded by the foreground planner in the final 4,096- and 100,032-row
-  controls (background
-  speculative reader waits remain diagnostic; average-rate comparison alone
-  is insufficient); failed/cancelled demand counts are zero and all demand
+  controls; background speculative reader waits remain diagnostic and
+  average-rate comparison alone is insufficient; failed/cancelled demand counts
+  are zero and all demand
   outcomes are accounted for;
   warm shuffled/ordered throughput is at least 0.95 of the ordered reference
   and all four warm modes clear the completed same-host absolute floors above;

@@ -303,6 +303,11 @@ absolute same-host/config reference, not a cross-host or shared-NAS promise;
 future runs should compare all four modes against these floors and refresh the
 reference only with an explicitly versioned replacement experiment.
 
+For comparison, the accepted `unist-bucket-100032-121f738` run measured
+`5,881.715` ordered plan-only, `5,630.097` shuffled plan-only, `1,543.080`
+ordered full-loader, and `1,660.162` shuffled full-loader samples/s, all above
+the new floors.
+
 ### Real slow-producer negative control
 
 Run `unist-slow-negative-ea99d3e` used the same cached UniST snapshot and two
