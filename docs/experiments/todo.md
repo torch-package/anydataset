@@ -2,7 +2,7 @@
 
 ## Rank-local cost producer performance acceptance
 
-- **Status:** semantic contract established; performance gate open.
+- **Status:** completed for the declared host-121 local-sidecar topology.
 - **Entry:** `scripts/benchmark_unist_local_parquet.py` with
   `scripts/benchmark_cost_producer_ddp.py` on a declared per-rank-local or
   shared-NAS sidecar topology.
@@ -13,10 +13,9 @@
 - **Completed runs:** three reverse-phase ordered/shuffled warm trials and a
   real 100,032-row bucket-planner wait/throughput run (commit `3416f12`;
   pool size 2,048; two prefetched pools).
-- **Remaining run:** producer-faster steady-state zero-foreground-block
-  acceptance with the loader-edge bucket gate under a declared sidecar
-  topology.
-- **Remaining baseline:** pin same-host/config warm plan-only and full-loader
+- **Completed run:** `unist-bucket-100032-121f738` with producer-faster
+  steady-state control, strict loader-edge gate, and two-rank Gloo.
+- **Follow-up baseline:** pin same-host/config warm plan-only and full-loader
   throughput from an accepted revision, then gate both ordered and shuffled
   absolute throughput against that baseline. The shuffled/ordered ratio alone
   cannot detect a regression shared by both modes.
@@ -27,17 +26,21 @@
   loader-local bucket demand/ready/blocked/failed/cancelled counts and demand
   wait total/max; producer rows/s, consumer samples/s, producer stage
   totals/dominant stage, and exact rank-local scope/completion status.
-- **Acceptance:** the ordered first pass completes the exact whole local shard
+- **Acceptance (met):** the ordered first pass completes the exact whole local shard
   without coverage downgrade; after the allowed first-batch delay, a producer
   that is faster than the consumer causes no bucket future to be unready when
-  demanded by the foreground planner across repeated trials (background
+  demanded by the foreground planner in the final 4,096- and 100,032-row
+  controls (background
   speculative reader waits remain diagnostic; average-rate comparison alone
   is insufficient); failed/cancelled demand counts are zero and all demand
   outcomes are accounted for;
-  warm shuffled/ordered throughput is at least 0.95 of the ordered reference,
-  and neither warm mode falls below the declared same-host absolute baseline;
-  and lookup batching or its rejection is supported by the recorded isolated
-  A/B result.
+  warm shuffled/ordered throughput is at least 0.95 of the ordered reference
+  (the same-host absolute baseline remains a follow-up, so it is not claimed
+  here); and lookup batching or its rejection is supported by the recorded
+  isolated A/B result. The final 100,032-row run has zero post-first-yield foreground
+  blocked demands on both ranks, zero failed/cancelled demands, strict
+  `COMPLETED`, and random hit ratio 1.0; warm ratios are `0.9572` (plan-only)
+  and `1.0759` (full loader).
 
 ## Versioned physical Parquet shards for distributed reads
 

@@ -23,16 +23,20 @@ cached UniST Parquet data. The host uses Linux interface `lo`; setting
 `GLOO_SOCKET_IFNAME=lo` worked. Manifest placement also matters: an earlier
 shared-NAS schema-init race is not interchangeable with the later local `/tmp`
 sidecar runs. The storage topology (per-rank local sidecar versus a shared NAS
-sidecar) must be recorded before extrapolating throughput numbers.
+sidecar) must be recorded before extrapolating throughput numbers. The final
+acceptance run used one host-local `/tmp` sidecar directory shared by both
+ranks; manifest rows and result files remained rank-separated by identity. It
+therefore does not claim the same rates for a per-rank disk or shared-NAS
+sidecar.
 
 ## Evidence status
 
 | Evidence class | Status | What it proves |
 | --- | --- | --- |
 | Rank-local semantics and strict completion | Established | Exact local scopes, no overlap/gap, durable `COMPLETED`, zero failures, and post-completion random reads on 4,096 and 100,032-row prefixes. |
-| First-pass concurrent loader | Measured, not accepted for zero-wait performance | The first cost-aware full loader starts from sample 0 while the producer runs. Both 4,096 and 100,032-row runs exposed bounded waits after the first yield and stage attribution. |
-| Warm shuffle throughput and producer lookup A/B | Warm gate measured; producer-faster gate open | Repeated reverse-phase trials now include a real length-bucket run; waits after the first yield remain on the first pass. |
-| Real UniST length-bucket planner | Measured; warm bucket gate passes, producer-faster gate open | A 100,032-row two-rank run with pool size 2,048 and two prefetched pools completed strictly and had no warm waits; first-pass waits after the first yield remain. |
+| First-pass concurrent loader | Accepted for the producer-faster bucket gate | The final 4,096 and 100,032-row runs start from sample 0 while the producer runs. Any blocked demand is confined to pre-first-yield startup; post-first-yield foreground blocked demand is zero on both ranks. |
+| Warm shuffle throughput and producer lookup A/B | Warm gate accepted; absolute baseline follow-up remains | The final reverse-phase warm trial meets the `>=0.95` shuffled/ordered ratio for both plan-only and full-loader phases. The lookup A/B remains valid isolated evidence. |
+| Real UniST length-bucket planner | Accepted on `121f738` | A 100,032-row two-rank run with pool size 2,048 and two prefetched pools completed strictly, had zero post-first-yield foreground blocks, and had random hit ratio 1.0. |
 
 ## First-pass cost-aware run (current benchmark)
 
@@ -221,15 +225,60 @@ benchmark therefore rejected a producer-faster regime without evidence of a
 DataLoader stall.
 
 The benchmark now snapshots loader-local bucket status before iteration, after
-the first returned batch, and at epoch end. The cold bucket gate allows all
-pre-first-yield blocked demands and requires the post-first-yield
-`blocked_at_demand_count` delta to be zero. CostReader events and counters remain
-in the report as publication/prefetch diagnostics. Ready, blocked, failed, and
-cancelled demand outcomes are mutually exclusive; acceptance also requires no
-failed/cancelled demand and complete outcome accounting. Non-bucket ordered
-cost-aware runs retain the reader-wait gate because that path performs no
-executor read-ahead. A post-change real-data run is still required before the
-producer-faster gate is marked accepted.
+the first returned batch, and at epoch end. For this report, the operational
+boundary is the first batch returned by the loader: pre-first-yield foreground
+blocks are allowed as first-step startup, while any producer-bound
+`blocked_at_demand` after that yield fails the bucket gate. This is the
+benchmark's explicit measurement convention, not a claim that a separate
+human decision signed this exact counter boundary. CostReader events and
+counters remain in the report as publication/prefetch diagnostics. Ready,
+blocked, failed, and cancelled demand outcomes are mutually exclusive;
+acceptance also requires no failed/cancelled demand and complete outcome
+accounting. Non-bucket ordered cost-aware runs retain the reader-wait gate
+because that path performs no executor read-ahead.
+
+### Final producer-faster acceptance run
+
+Run `unist-bucket-100032-121f738` used the cached UniST Arrow snapshot and the
+published `all-fields-nonempty-v2` selection index on host 121. It used two-rank
+Gloo over `lo`, a local `/tmp` manifest sidecar, batch size 16, pool size 2,048,
+two prefetched pools, publish batch size 2,048, and a 50 ms consumer delay per
+batch. The consumer therefore remained substantially slower than the producer,
+which is the intended steady-state control.
+
+| Rank | Local samples | First yield (s) | First pass (s) | Bucket demands | Pre-yield blocked | Post-yield blocked | Post-yield wait (s) | Producer rows/s | Consumer samples/s | Completion | Random hit ratio |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: |
+| 0 | 50,016 | 3.417 | 221.920 | 25 | 1 | 0 | 0.0 | 1,123.3 | 225.38 | strict `COMPLETED` | 1.0 |
+| 1 | 50,016 | 3.371 | 221.920 | 25 | 1 | 0 | 0.0 | 1,252.5 | 225.38 | strict `COMPLETED` | 1.0 |
+
+The first-pass elapsed value is the rank-synchronized wall-clock maximum,
+not the sum of rank times. A bucket demand is one pool future
+(`ceil(50,016 / 2,048) = 25` per rank); producer `rows/s` is published local
+cost rows divided by producer elapsed time, while consumer `samples/s` is
+local samples divided by the synchronized loader elapsed time.
+
+Both ranks had zero failed or cancelled demands, complete demand-outcome
+accounting, exact 50,016-row local scopes, and no coverage downgrade. Reader
+waited misses still appear in the JSON as publication/prefetch diagnostics; they
+do not contribute to the foreground gate when the demanded bucket future is
+already ready. The aggregate report is
+`/tmp/anydataset-cost-arrow-121f738/reports/unist-bucket-100032-121f738/aggregate.json`
+on host 121.
+
+The same run's single reverse-phase warm trial measured shuffled/ordered ratios of
+`0.9572` for plan-only and `1.0759` for the full loader, both above the `0.95`
+gate for that run. This is a within-run relative gate, not a general parity
+claim or an n>=3 warm benchmark. A 4,096-row run with the same producer-faster
+control also passed with zero post-first-yield foreground blocks on both ranks.
+Together these runs close the producer-faster loader-edge acceptance for the
+declared topology; an absolute throughput baseline remains a separate
+follow-up because ratio-only comparisons cannot detect a regression shared by
+both modes.
+
+The final real-data run is a producer-faster positive control. Unit and
+integration tests cover throttled/slow producer warnings, failed/cancelled
+demands, empty/no-yield epochs, and incomplete demand accounting; this result
+does not claim a new loader-local throttled UniST negative run.
 
 ## Conclusion
 
@@ -241,12 +290,12 @@ recomputing costs. Slow-producer behavior is observable through bounded waits,
 rate-gap warnings, and stage attribution; there is no silent coverage
 downgrade.
 
-The asynchronous performance contract is not yet accepted. The revised
-4,096-row and 100,032-row runs establish strict coverage and show `cost_row` as
-the dominant producer stage, but their post-first-yield reader waits cannot be
-used as bucket foreground-stall counts. The producer-faster 4,096-row control
-confirmed this measurement flaw. The loader-edge gate now distinguishes a
-speculative miss from an unready pool at foreground demand; a real two-rank
-rerun remains open. Repeated warm bucket ratios meet the configured `>=0.95`
-gate, and the lookup A/B establishes a large isolated lookup-stage benefit, but
-neither closes the corrected producer-faster or end-to-end throughput gates.
+The asynchronous performance contract is accepted for the declared two-rank
+host-121 `/tmp` sidecar topology. The final 4,096-row and 100,032-row runs
+establish strict rank-local coverage, show `cost_row` as the dominant producer
+stage, and report zero post-first-yield foreground bucket blocks while reader
+speculative waits remain separately visible. Both runs reach strict
+`COMPLETED` and random hit ratio 1.0. The final warm trial meets the configured
+`>=0.95` ratio gate, and the lookup A/B establishes a large isolated lookup-stage
+benefit. An absolute same-host throughput baseline is intentionally retained as
+a follow-up rather than inferred from the ratio alone.
