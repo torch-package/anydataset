@@ -51,7 +51,7 @@ and source-conditioned target generation.
 Use `AnyDataset.preset()` when a built-in dataset already knows both its source
 and parser. Built-in presets are all map-style: `MNIST`, `CIFAR10`, `FSD50K`,
 `COMMON_VOICE`, `COVOST2`, `CVSS_T`, `EMILIA`, `FLEURS`, `LIBRISPEECH_ASR`,
-`LIBRITTS`, `ESC50`, `NSYNTH`, `UNIST`, and `WMT19`.
+`LIBRITTS`, `ESC50`, `NSYNTH`, `SEED_TTS`, `UNIST`, and `WMT19`.
 Built-in presets are not exposed on `IterableAnyDataset`; use it only for custom
 sources that are truly stream-only. Both constructors accept `transforms=...`
 for item-level transforms after parsing.

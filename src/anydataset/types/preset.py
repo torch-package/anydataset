@@ -22,6 +22,7 @@ class Preset(_StrEnum):
     ESC50 = auto()
     NSYNTH = auto()
     FSD50K = auto()
+    SEED_TTS = auto()
     UNIST = auto()
     WMT19 = auto()
 

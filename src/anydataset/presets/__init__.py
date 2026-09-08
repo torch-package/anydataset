@@ -17,6 +17,7 @@ if TYPE_CHECKING:
     from .libritts import LibriTTS as LibriTTS
     from .mnist import MNIST as MNIST
     from .nsynth import NSynth as NSynth
+    from .seed_tts import SeedTTS as SeedTTS
     from .unist import UniST as UniST
     from .wmt19 import WMT19 as WMT19
 
@@ -33,6 +34,7 @@ __all__ = [
     "LibriTTS",
     "MNIST",
     "NSynth",
+    "SeedTTS",
     "UniST",
     "WMT19",
 ]

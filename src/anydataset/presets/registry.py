@@ -33,6 +33,7 @@ _PRESETS: dict[Preset, _PresetRegistration] = {
     Preset.ESC50: _PresetRegistration("esc50", "ESC50"),
     Preset.NSYNTH: _PresetRegistration("nsynth", "NSynth"),
     Preset.FSD50K: _PresetRegistration("fsd50k", "FSD50K"),
+    Preset.SEED_TTS: _PresetRegistration("seed_tts", "SeedTTS"),
     Preset.UNIST: _PresetRegistration("unist", "UniST"),
     Preset.WMT19: _PresetRegistration("wmt19", "WMT19"),
 }

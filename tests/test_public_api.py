@@ -212,6 +212,7 @@ def test_presets_public_api_boundary() -> None:
             "LibriTTS",
             "MNIST",
             "NSynth",
+            "SeedTTS",
             "UniST",
             "WMT19",
         ],

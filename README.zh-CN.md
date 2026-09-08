@@ -41,7 +41,7 @@ pip install -e '.[huggingface,audio,dev]'
 
 使用内置数据集时，`AnyDataset.preset()` 同时提供 source 和 parser。内置 preset 全部是
 map-style：`MNIST`、`CIFAR10`、`FSD50K`、`COMMON_VOICE`、`COVOST2`、`CVSS_T`、
-`EMILIA`、`FLEURS`、`LIBRISPEECH_ASR`、`LIBRITTS`、`ESC50`、`NSYNTH`、`UNIST` 和
+`EMILIA`、`FLEURS`、`LIBRISPEECH_ASR`、`LIBRITTS`、`ESC50`、`NSYNTH`、`SEED_TTS`、`UNIST` 和
 `WMT19`；`IterableAnyDataset` 只用于真正
 流式-only 的自定义 source。两个构造器都接受 `transforms=...` 做 parse 之后的
 item-level 变换。

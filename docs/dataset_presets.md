@@ -46,6 +46,22 @@ Both presets are map-style and lazy: source preparation occurs on the first
 length, index, or iteration access. Every decoded waveform mapping derives a
 finite positive `AudioMeta.DURATION` from its time dimension and sample rate.
 
+## Seed-TTS
+
+`SeedTTS` maps the `yuekai/seed_tts` zero-shot evaluation rows to source prompt
+audio/text and target text. The `test_zh`, `test_en`, and `test_hard` splits
+carry their corresponding language metadata; `target_audio` is retained when
+the distribution provides a ground-truth waveform.
+
+```python
+from anydataset.presets import SeedTTS
+
+test = SeedTTS(split="test_en")
+```
+
+The default split is `wenetspeech4tts`; the evaluation splits are also
+available as `test_zh`, `test_en`, and `test_hard`.
+
 ## CVSS-T
 
 `CVSST` exposes the target side published by the `google/cvss` Hugging Face

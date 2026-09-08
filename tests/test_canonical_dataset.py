@@ -34,6 +34,7 @@ from anydataset.presets import (
     LibriTTS,
     MNIST,
     NSynth,
+    SeedTTS,
     UniST,
     WMT19,
 )
@@ -626,6 +627,7 @@ class CanonicalDatasetTest(unittest.TestCase):
             ESC50,
             NSynth,
             FSD50K,
+            SeedTTS,
             UniST,
             WMT19,
         )
