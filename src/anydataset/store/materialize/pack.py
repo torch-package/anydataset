@@ -7,12 +7,12 @@ catalog, which keeps active readers pinned to immutable data.
 from __future__ import annotations
 
 import os
+import sqlite3
 import shutil
 import tempfile
 import warnings
-from bisect import bisect_left
-from collections.abc import Iterator, Mapping, Sequence
-from heapq import merge
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from heapq import heappop, heappush, merge
 from pathlib import Path
 from typing import cast
 
@@ -27,6 +27,7 @@ from ..._io.permissions import (
     validate_permissions,
 )
 from ..._runtime.resume import index_batch_id
+from ..._runtime.logging import process_max_rss_bytes, write_info, write_warning
 from ..._validation import optional_positive_int, positive_int
 from ...permissions import WritePermissions
 from ..jsonio import read_json, write_json
@@ -55,6 +56,389 @@ from .segments import (
     producer_lock_path,
     write_catalog,
 )
+
+
+# Materializer packs can contain a large number of staging fragments.  Keep
+# complete index inventories on temporary SQLite files and retain only the
+# current output group's indexes in Python.  The limits also protect durable
+# metadata fields such as ``sample_indexes`` and output fan-in.
+_MAX_PACK_GROUP_INDEXES = 1_000_000
+_MAX_PACK_GROUP_SIZE = 4096
+_MAX_PACK_FRAGMENT_PATHS = 1_000_000
+_MAX_PACK_FIXED_CHUNK_PATHS = 4096
+_PACK_INDEX_SPOOL_CACHE_KIB = 1024
+_PACK_INDEX_SPOOL_COMMIT_INTERVAL = 4096
+_MAX_PACK_SAMPLE_INDEX = (1 << 63) - 1
+
+
+class _FixedInventoryIndexes:
+    """Lazy sequence view over one fixed-pack source's SQLite index rows."""
+
+    def __init__(self, inventory: _FixedSourceInventory, ordinal: int, count: int):
+        self._inventory = inventory
+        self._ordinal = ordinal
+        self._count = count
+
+    def __len__(self) -> int:
+        return self._count
+
+    def __iter__(self) -> Iterator[int]:
+        cursor = self._inventory.connection.execute(
+            "SELECT sample_index FROM fragment_indexes "
+            "WHERE fragment_ordinal = ? ORDER BY position",
+            (self._ordinal,),
+        )
+        try:
+            for row in cursor:
+                yield int(row[0])
+        finally:
+            try:
+                cursor.close()
+            except BaseException:
+                pass
+
+class _FixedSourceInventory:
+    """Disk-backed source/index inventory for fixed-layout packing.
+
+    Source paths and indexes are intentionally not retained in a Python
+    mapping.  The inventory only materializes the paths intersecting the
+    output range currently being written and exposes lazy per-source index
+    sequences to the sample rewriter.
+    """
+
+    def __init__(self, temporary_root: Path):
+        self._temporary = tempfile.TemporaryDirectory(
+            prefix=".fixed-index-",
+            dir=str(temporary_root),
+        )
+        self._closed = False
+        self._connection: sqlite3.Connection | None = None
+        try:
+            database = Path(self._temporary.name) / "indexes.sqlite3"
+            self._connection = sqlite3.connect(database)
+            self._connection.execute("PRAGMA temp_store=FILE")
+            self._connection.execute(f"PRAGMA cache_size={-_PACK_INDEX_SPOOL_CACHE_KIB}")
+            self._connection.execute("PRAGMA mmap_size=0")
+            self._connection.execute(
+                "CREATE TABLE fragment_sources ("
+                "ordinal INTEGER PRIMARY KEY, "
+                "path TEXT NOT NULL UNIQUE, "
+                "minimum INTEGER NOT NULL, "
+                "maximum INTEGER NOT NULL, "
+                "sample_count INTEGER NOT NULL"
+                ")"
+            )
+            self._connection.execute(
+                "CREATE TABLE fragment_indexes ("
+                "fragment_ordinal INTEGER NOT NULL, "
+                "position INTEGER NOT NULL, "
+                "sample_index INTEGER NOT NULL, "
+                "PRIMARY KEY (fragment_ordinal, position), "
+                "FOREIGN KEY (fragment_ordinal) REFERENCES fragment_sources(ordinal)"
+                ")"
+            )
+            self._connection.execute(
+                "CREATE INDEX fragment_indexes_sample_index "
+                "ON fragment_indexes(sample_index, fragment_ordinal, position)"
+            )
+            self._connection.execute(
+                "CREATE INDEX fragment_sources_range "
+                "ON fragment_sources(minimum, maximum, ordinal)"
+            )
+            self._connection.commit()
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if self._connection is not None:
+            try:
+                self._connection.close()
+            except BaseException as error:
+                _pack_diagnostic(
+                    write_warning,
+                    "fixed materialization pack index spool cleanup failed",
+                    event="materialization_pack_fixed_index_spool_cleanup_error",
+                    fields={
+                        "retention_backend": "sqlite_tempfile",
+                        "retention_bounded": True,
+                        "memory_retention_bounded": True,
+                        "disk_retention_bounded": False,
+                        "error_type": type(error).__name__[:128],
+                        "process_max_rss_bytes": _pack_rss(),
+                    },
+                )
+        try:
+            self._temporary.cleanup()
+        except BaseException as error:
+            _pack_diagnostic(
+                write_warning,
+                "fixed materialization pack index spool temporary cleanup failed",
+                event="materialization_pack_fixed_index_spool_cleanup_error",
+                fields={
+                    "retention_backend": "sqlite_tempfile",
+                    "retention_bounded": True,
+                    "memory_retention_bounded": True,
+                    "disk_retention_bounded": False,
+                    "error_type": type(error).__name__[:128],
+                    "process_max_rss_bytes": _pack_rss(),
+                },
+            )
+
+    @property
+    def connection(self) -> sqlite3.Connection:
+        connection = self._connection
+        if connection is None:
+            raise RuntimeError("Fixed inventory SQLite connection is closed.")
+        return connection
+
+    def add(self, ordinal: int, path: Path, indexes: Sequence[int]) -> None:
+        count = len(indexes)
+        _pack_index_limit(
+            count,
+            context=f"fixed fragment indexes for {path}",
+        )
+        if count == 0:
+            raise ValueError(f"Fragment {path} indexes must not be empty.")
+        minimum = indexes[0]
+        maximum = indexes[-1]
+        _pack_group_index_value(minimum)
+        _pack_group_index_value(maximum)
+        self.connection.execute(
+            "INSERT INTO fragment_sources "
+            "(ordinal, path, minimum, maximum, sample_count) VALUES (?, ?, ?, ?, ?)",
+            (ordinal, str(path), minimum, maximum, count),
+        )
+        pending = 0
+        for position, index in enumerate(indexes):
+            _pack_group_index_value(index)
+            self.connection.execute(
+                "INSERT INTO fragment_indexes "
+                "(fragment_ordinal, position, sample_index) VALUES (?, ?, ?)",
+                (ordinal, position, index),
+            )
+            pending += 1
+            if pending >= _PACK_INDEX_SPOOL_COMMIT_INTERVAL:
+                self.connection.commit()
+                pending = 0
+
+    def finish(self) -> None:
+        self.connection.commit()
+
+    def total_count(self) -> int:
+        row = self.connection.execute(
+            "SELECT COALESCE(SUM(sample_count), 0) FROM fragment_sources"
+        ).fetchone()
+        return int(row[0]) if row is not None else 0
+
+    def max_index(self) -> int:
+        row = self.connection.execute(
+            "SELECT MAX(maximum) FROM fragment_sources"
+        ).fetchone()
+        if row is None or row[0] is None:
+            raise ValueError("At least one materialization fragment is required.")
+        return int(row[0])
+
+    def paths_for_range(self, start: int, stop: int) -> tuple[Path, ...]:
+        cursor = self.connection.execute(
+            "SELECT DISTINCT fragment_sources.path "
+            "FROM fragment_sources "
+            "JOIN fragment_indexes ON "
+            "fragment_indexes.fragment_ordinal = fragment_sources.ordinal "
+            "WHERE fragment_indexes.sample_index >= ? "
+            "AND fragment_indexes.sample_index < ? "
+            "ORDER BY fragment_sources.ordinal",
+            (start, stop),
+        )
+        paths: list[Path] = []
+        try:
+            for row in cursor:
+                paths.append(Path(row[0]))
+                if len(paths) > _MAX_PACK_FIXED_CHUNK_PATHS:
+                    _pack_path_limit(
+                        len(paths),
+                        context="fixed output chunk source fan-in",
+                        limit=_MAX_PACK_FIXED_CHUNK_PATHS,
+                    )
+        finally:
+            try:
+                cursor.close()
+            except BaseException:
+                pass
+        return tuple(paths)
+
+    def indexes_for_path(self, path: Path) -> _FixedInventoryIndexes:
+        row = self.connection.execute(
+            "SELECT ordinal, sample_count FROM fragment_sources WHERE path = ?",
+            (str(path),),
+        ).fetchone()
+        if row is None:
+            raise KeyError(path)
+        return _FixedInventoryIndexes(self, int(row[0]), int(row[1]))
+
+    def __getitem__(self, path: Path) -> _FixedInventoryIndexes:
+        return self.indexes_for_path(path)
+
+    def iter_indexes_sorted(self) -> Iterator[int]:
+        cursor = self.connection.execute(
+            "SELECT sample_index FROM fragment_indexes "
+            "ORDER BY sample_index, fragment_ordinal, position"
+        )
+        try:
+            for row in cursor:
+                yield int(row[0])
+        finally:
+            try:
+                cursor.close()
+            except BaseException:
+                pass
+
+
+def _pack_diagnostic(
+    writer: object,
+    message: str,
+    *,
+    event: str,
+    fields: Mapping[str, object],
+) -> None:
+    """Emit pack retention telemetry without changing pack control flow."""
+
+    try:
+        if callable(writer):
+            writer("materializer", message, event=event, fields=fields)
+    except BaseException:
+        # Diagnostics must never replace a source validation or commit error.
+        pass
+
+
+def _pack_rss() -> int | None:
+    try:
+        return process_max_rss_bytes()
+    except BaseException:
+        return None
+
+
+def _pack_index_limit(
+    count: int,
+    *,
+    context: str,
+    limit: int | None = None,
+) -> None:
+    if limit is None:
+        limit = _MAX_PACK_GROUP_INDEXES
+    if count <= limit:
+        return
+    _pack_diagnostic(
+        write_warning,
+        f"{context} exceeds bounded retention: count={count} limit={limit}",
+        event="materialization_pack_index_retention_limit",
+        fields={
+            "context": context,
+            "observed_count": count,
+            "retention_limit": limit,
+            "retention_bounded": True,
+            "memory_retention_bounded": True,
+            # The SQLite spool is intentionally allowed to grow with the
+            # source snapshot; only Python heap retention is bounded here.
+            "disk_retention_bounded": False,
+            "retention_backend": "sqlite_tempfile",
+            "process_max_rss_bytes": _pack_rss(),
+        },
+    )
+    raise ValueError(
+        f"{context} exceeds the supported limit of {limit} items."
+    )
+
+
+def _pack_path_limit(
+    count: int,
+    *,
+    context: str,
+    limit: int | None = None,
+) -> None:
+    if limit is None:
+        limit = _MAX_PACK_FRAGMENT_PATHS
+    if count <= limit:
+        return
+    _pack_diagnostic(
+        write_warning,
+        f"{context} exceeds bounded retention: count={count} limit={limit}",
+        event="materialization_pack_path_retention_limit",
+        fields={
+            "context": context,
+            "observed_count": count,
+            "retention_limit": limit,
+            "retention_bounded": True,
+            "memory_retention_bounded": True,
+            "disk_retention_bounded": True,
+            "process_max_rss_bytes": _pack_rss(),
+        },
+    )
+    raise ValueError(
+        f"{context} exceeds the supported limit of {limit} items."
+    )
+
+
+def _pack_group_indexes(
+    connection: sqlite3.Connection,
+    start: int,
+    stop: int,
+) -> list[int]:
+    """Read one output group's sorted indexes with a bounded heap window."""
+
+    cursors = [
+        connection.execute(
+            "SELECT sample_index FROM fragment_indexes "
+            "WHERE fragment_ordinal = ? ORDER BY position",
+            (ordinal,),
+        )
+        for ordinal in range(start, stop)
+    ]
+    indexes: list[int] = []
+    try:
+        streams = (
+            (int(row[0]) for row in cursor)
+            for cursor in cursors
+        )
+        for index in merge(*streams):
+            _pack_group_index_value(index)
+            _pack_index_limit(
+                len(indexes) + 1,
+                context="materialization pack output group indexes",
+            )
+            indexes.append(index)
+    finally:
+        for cursor in cursors:
+            try:
+                cursor.close()
+            except BaseException:
+                pass
+    return indexes
+
+
+def _pack_group_index_value(index: int) -> None:
+    if index < 0:
+        raise ValueError("Materialization fragment indexes must be non-negative.")
+    if index > _MAX_PACK_SAMPLE_INDEX:
+        _pack_diagnostic(
+            write_warning,
+            "materialization fragment index exceeds SQLite's bounded integer domain",
+            event="materialization_pack_index_value_limit",
+            fields={
+                "observed_index_bits": int.bit_length(index),
+                "index_value_limit": _MAX_PACK_SAMPLE_INDEX,
+                "retention_bounded": True,
+                "memory_retention_bounded": True,
+                "disk_retention_bounded": True,
+                "process_max_rss_bytes": _pack_rss(),
+            },
+        )
+        raise ValueError(
+            "Materialization fragment indexes must fit a signed 64-bit integer."
+        )
 
 
 def pack_materializer_fragments(
@@ -251,71 +635,197 @@ def _pack_fragments_to(
     max_shard_bytes: int | None,
     cache_permissions: WritePermissions | None,
 ) -> Path:
-    ordered = sorted(paths, key=_fragment_sort_key)
-    first_dataset_id, first_split, first_provenance = _fragment_identity(ordered[0])
-    fragment_indexes: dict[Path, Sequence[int]] = {}
-    for path in ordered:
-        dataset_id, split, provenance = _fragment_identity(path)
-        if (dataset_id, split, provenance) != (
-            first_dataset_id,
-            first_split,
-            first_provenance,
-        ):
-            raise ValueError(
-                f"Fragment {path} identity does not match the first fragment."
-            )
-        indexes = read_fragment_indexes(path, dataset_id=dataset_id, split=split)
-        fragment_indexes[path] = indexes
-        previous_index: int | None = None
-        for index in indexes:
-            if index < 0:
-                raise ValueError(
-                    "Materialization fragment indexes must be non-negative."
-                )
-            if previous_index is not None and index <= previous_index:
-                raise ValueError(
-                    "Materialization fragment indexes must be strictly increasing."
-                )
-            previous_index = index
-    previous_index = None
-    for index in merge(*(fragment_indexes[path] for path in ordered)):
-        if index == previous_index:
-            raise ValueError(f"Duplicate materialization fragment index {index}.")
-        previous_index = index
-
-    for start in range(0, len(ordered), group_size):
-        group = ordered[start : start + group_size]
-        indexes_tuple = tuple(
-            sorted(index for path in group for index in fragment_indexes[path])
+    _pack_path_limit(len(paths), context="variable pack source paths")
+    if group_size > _MAX_PACK_GROUP_SIZE:
+        _pack_index_limit(
+            group_size,
+            context="materialization pack group_size",
+            limit=_MAX_PACK_GROUP_SIZE,
         )
-        fragment_id = index_batch_id(indexes_tuple)
-        target = output_root / fragment_id
-
-        def write(root: Path) -> Path:
-            commit_store_roots(
-                root,
-                tuple(group),
-                dataset_id=first_dataset_id,
-                split=first_split,
-                provenance=first_provenance,
-                dense=False,
-                max_shard_samples=max_shard_samples or DEFAULT_MAX_SHARD_SAMPLES,
-                max_shard_bytes=max_shard_bytes,
-                copy_payloads=True,
+    ordered = sorted(paths, key=_fragment_sort_key)
+    if not ordered:
+        raise ValueError(f"No materialization fragments found: {source_root}")
+    first_dataset_id, first_split, first_provenance = _fragment_identity(ordered[0])
+    temporary_root = output_root.parent
+    with tempfile.TemporaryDirectory(
+        prefix=f".{output_root.name}-index-",
+        dir=str(temporary_root),
+    ) as temporary:
+        index_db = Path(temporary) / "indexes.sqlite3"
+        connection = sqlite3.connect(index_db)
+        retained_indexes = 0
+        try:
+            connection.execute("PRAGMA temp_store=FILE")
+            connection.execute(f"PRAGMA cache_size={-_PACK_INDEX_SPOOL_CACHE_KIB}")
+            connection.execute("PRAGMA mmap_size=0")
+            connection.execute(
+                "CREATE TABLE fragment_indexes ("
+                "fragment_ordinal INTEGER NOT NULL, "
+                "position INTEGER NOT NULL, "
+                "sample_index INTEGER PRIMARY KEY"
+                ")"
             )
-            write_json(
-                root / "fragment.json",
-                {
-                    "dataset_id": first_dataset_id,
-                    "split": first_split,
-                    "fragment_id": fragment_id,
-                    "sample_count": len(indexes_tuple),
-                    "sample_indexes": list(indexes_tuple),
+            connection.execute(
+                "CREATE INDEX fragment_indexes_ordinal_position "
+                "ON fragment_indexes(fragment_ordinal, position)"
+            )
+            _pack_diagnostic(
+                write_info,
+                "materialization pack index spool started",
+                event="materialization_pack_index_spool_started",
+                fields={
+                    "retention_backend": "sqlite_tempfile",
+                    "retention_bounded": True,
+                    "memory_retention_bounded": True,
+                    "disk_retention_bounded": False,
+                    "fragment_count": len(ordered),
+                    "group_size": group_size,
+                    "process_max_rss_bytes": _pack_rss(),
                 },
             )
-            return root
+            pending = 0
+            next_report = 4096
+            for ordinal, path in enumerate(ordered):
+                dataset_id, split, provenance = _fragment_identity(path)
+                if (dataset_id, split, provenance) != (
+                    first_dataset_id,
+                    first_split,
+                    first_provenance,
+                ):
+                    raise ValueError(
+                        f"Fragment {path} identity does not match the first fragment."
+                    )
+                indexes = read_fragment_indexes(
+                    path,
+                    dataset_id=dataset_id,
+                    split=split,
+                )
+                previous_index: int | None = None
+                for position, index in enumerate(indexes):
+                    _pack_group_index_value(index)
+                    if previous_index is not None and index <= previous_index:
+                        raise ValueError(
+                            f"Fragment {path} indexes must be strictly increasing."
+                        )
+                    previous_index = index
+                    try:
+                        connection.execute(
+                            "INSERT INTO fragment_indexes "
+                            "(fragment_ordinal, position, sample_index) VALUES (?, ?, ?)",
+                            (ordinal, position, index),
+                        )
+                    except sqlite3.IntegrityError as error:
+                        raise ValueError(
+                            f"Duplicate materialization fragment index {index}."
+                        ) from error
+                    retained_indexes += 1
+                    pending += 1
+                    if pending >= _PACK_INDEX_SPOOL_COMMIT_INTERVAL:
+                        connection.commit()
+                        pending = 0
+                    if retained_indexes >= next_report:
+                        try:
+                            spool_bytes = index_db.stat().st_size
+                        except OSError:
+                            spool_bytes = None
+                        _pack_diagnostic(
+                            write_info,
+                            "materialization pack index spool growth",
+                            event="materialization_pack_index_spool_growth",
+                            fields={
+                                "retained_index_count": retained_indexes,
+                                "fragment_count": len(ordered),
+                                "retention_backend": "sqlite_tempfile",
+                                "retention_bounded": True,
+                                "memory_retention_bounded": True,
+                                "disk_retention_bounded": False,
+                                "spool_bytes": spool_bytes,
+                                "process_max_rss_bytes": _pack_rss(),
+                            },
+                        )
+                        next_report = max(next_report * 4, retained_indexes + 1)
+            connection.commit()
 
-        replace_dir(target, write)
+            for start in range(0, len(ordered), group_size):
+                group = ordered[start : start + group_size]
+                indexes = _pack_group_indexes(connection, start, start + len(group))
+                fragment_id = index_batch_id(indexes)
+                target = output_root / fragment_id
+
+                def write(root: Path) -> Path:
+                    commit_store_roots(
+                        root,
+                        tuple(group),
+                        dataset_id=first_dataset_id,
+                        split=first_split,
+                        provenance=first_provenance,
+                        dense=False,
+                        max_shard_samples=max_shard_samples
+                        or DEFAULT_MAX_SHARD_SAMPLES,
+                        max_shard_bytes=max_shard_bytes,
+                        copy_payloads=True,
+                    )
+                    write_json(
+                        root / "fragment.json",
+                        {
+                            "dataset_id": first_dataset_id,
+                            "split": first_split,
+                            "fragment_id": fragment_id,
+                            "sample_count": len(indexes),
+                            "sample_indexes": indexes,
+                        },
+                    )
+                    return root
+
+                replace_dir(target, write)
+            _pack_diagnostic(
+                write_info,
+                "materialization pack index spool finished",
+                event="materialization_pack_index_spool_finished",
+                fields={
+                    "retained_index_count": retained_indexes,
+                    "fragment_count": len(ordered),
+                    "retention_backend": "sqlite_tempfile",
+                    "retention_bounded": True,
+                    "memory_retention_bounded": True,
+                    "disk_retention_bounded": False,
+                    "process_max_rss_bytes": _pack_rss(),
+                },
+            )
+        except BaseException as error:
+            _pack_diagnostic(
+                write_warning,
+                "materialization pack index spool failed",
+                event="materialization_pack_index_spool_error",
+                fields={
+                    "retained_index_count": retained_indexes,
+                    "fragment_count": len(ordered),
+                    "retention_backend": "sqlite_tempfile",
+                    "retention_bounded": True,
+                    "memory_retention_bounded": True,
+                    "disk_retention_bounded": False,
+                    "error_type": type(error).__name__[:128],
+                    "process_max_rss_bytes": _pack_rss(),
+                },
+            )
+            raise
+        finally:
+            try:
+                connection.close()
+            except BaseException as close_error:
+                _pack_diagnostic(
+                    write_warning,
+                    "materialization pack index spool cleanup failed",
+                    event="materialization_pack_index_spool_cleanup_error",
+                    fields={
+                        "retention_backend": "sqlite_tempfile",
+                        "retention_bounded": True,
+                        "memory_retention_bounded": True,
+                        "disk_retention_bounded": False,
+                        "error_type": type(close_error).__name__[:128],
+                        "process_max_rss_bytes": _pack_rss(),
+                    },
+                )
 
     resume = source_root / "resume.json"
     if resume.is_file():
@@ -339,34 +849,39 @@ def _pack_fixed_fragments_to(
     layout = read_fragment_layout(source_root)
     if layout is None:
         paths = fragment_paths(source_root)
+        _pack_path_limit(len(paths), context="fixed pack source paths")
         if not paths:
             raise ValueError(f"No materialization fragments found: {source_root}")
         (
             dataset_id,
             split,
             provenance,
-            indexes_by_path,
-        ) = _validate_fragment_sources(paths)
-        _validate_dense_indexes(indexes_by_path.values())
-        names = _write_fixed_partition(
-            output_root,
-            indexes_by_path,
-            dataset_id=dataset_id,
-            split=split,
-            provenance=provenance,
-            start=0,
-            stop=sum(len(indexes) for indexes in indexes_by_path.values()),
-            fragment_samples=fragment_samples,
-            max_shard_samples=max_shard_samples,
-            max_shard_bytes=max_shard_bytes,
-            cache_permissions=cache_permissions,
-        )
-        _write_fixed_layout(
-            output_root,
-            fragment_samples=fragment_samples,
-            sample_count=sum(len(indexes) for indexes in indexes_by_path.values()),
-            fixed_fragments=names,
-        )
+            inventory,
+        ) = _validate_fragment_sources(paths, temporary_root=output_root.parent)
+        try:
+            _validate_dense_indexes(inventory)
+            total = inventory.total_count()
+            names = _write_fixed_partition(
+                output_root,
+                inventory,
+                dataset_id=dataset_id,
+                split=split,
+                provenance=provenance,
+                start=0,
+                stop=total,
+                fragment_samples=fragment_samples,
+                max_shard_samples=max_shard_samples,
+                max_shard_bytes=max_shard_bytes,
+                cache_permissions=cache_permissions,
+            )
+            _write_fixed_layout(
+                output_root,
+                fragment_samples=fragment_samples,
+                sample_count=total,
+                fixed_fragments=names,
+            )
+        finally:
+            inventory.close()
         _copy_resume(source_root, output_root)
         return output_root
 
@@ -381,45 +896,51 @@ def _pack_fixed_fragments_to(
             stacklevel=3,
         )
         paths = fragment_paths(source_root)
+        _pack_path_limit(len(paths), context="fixed pack repartition source paths")
         (
             dataset_id,
             split,
             provenance,
-            indexes_by_path,
-        ) = _validate_fragment_sources(paths)
-        _validate_dense_indexes(indexes_by_path.values())
-        total = sum(len(indexes) for indexes in indexes_by_path.values())
-        names = _write_fixed_partition(
-            output_root,
-            indexes_by_path,
-            dataset_id=dataset_id,
-            split=split,
-            provenance=provenance,
-            start=0,
-            stop=total,
-            fragment_samples=fragment_samples,
-            max_shard_samples=max_shard_samples,
-            max_shard_bytes=max_shard_bytes,
-            cache_permissions=cache_permissions,
-        )
-        _write_fixed_layout(
-            output_root,
-            fragment_samples=fragment_samples,
-            sample_count=total,
-            fixed_fragments=names,
-        )
+            inventory,
+        ) = _validate_fragment_sources(paths, temporary_root=output_root.parent)
+        try:
+            _validate_dense_indexes(inventory)
+            total = inventory.total_count()
+            names = _write_fixed_partition(
+                output_root,
+                inventory,
+                dataset_id=dataset_id,
+                split=split,
+                provenance=provenance,
+                start=0,
+                stop=total,
+                fragment_samples=fragment_samples,
+                max_shard_samples=max_shard_samples,
+                max_shard_bytes=max_shard_bytes,
+                cache_permissions=cache_permissions,
+            )
+            _write_fixed_layout(
+                output_root,
+                fragment_samples=fragment_samples,
+                sample_count=total,
+                fixed_fragments=names,
+            )
+        finally:
+            inventory.close()
         _copy_resume(source_root, output_root)
         return output_root
 
     fixed_names = _layout_fixed_fragments(layout)
-    all_fixed = tuple(source_root / name for name in fixed_names)
-    for path in all_fixed:
+    _pack_path_limit(len(fixed_names), context="fixed layout fragment paths")
+    for name in fixed_names:
+        path = source_root / name
         if not path.is_dir():
             raise ValueError(f"Fixed fragment listed by layout is missing: {path}")
     old_count = _layout_sample_count(layout)
     old_tail_count = _layout_tail_count(layout)
     tail_name = _layout_tail_fragment(layout)
-    indexes_by_path: Mapping[Path, Sequence[int]] = {}
+    end = old_count
+    inventory: _FixedSourceInventory | None = None
     complete_names = fixed_names if old_tail_count == 0 else fixed_names[:-1]
     for name in complete_names:
         _copy_fragment_tree(source_root / name, output_root / name)
@@ -429,6 +950,10 @@ def _pack_fixed_fragments_to(
         if tail_name is None:
             raise ValueError("Fixed layout tail_count requires tail_fragment.")
         tail_path = source_root / tail_name
+        _pack_path_limit(
+            len(delta_paths) + 1,
+            context="fixed incremental source paths",
+        )
         delta_paths = (tail_path, *delta_paths)
         start = old_count - old_tail_count
     else:
@@ -439,26 +964,29 @@ def _pack_fixed_fragments_to(
             dataset_id,
             split,
             provenance,
-            indexes_by_path,
-        ) = _validate_fragment_sources(delta_paths)
-        _validate_dense_indexes(indexes_by_path.values(), start=start)
-        end = (
-            max(index for indexes in indexes_by_path.values() for index in indexes)
-            + 1
+            inventory,
+        ) = _validate_fragment_sources(
+            delta_paths,
+            temporary_root=output_root.parent,
         )
-        names = _write_fixed_partition(
-            output_root,
-            indexes_by_path,
-            dataset_id=dataset_id,
-            split=split,
-            provenance=provenance,
-            start=start,
-            stop=end,
-            fragment_samples=fragment_samples,
-            max_shard_samples=max_shard_samples,
-            max_shard_bytes=max_shard_bytes,
-            cache_permissions=cache_permissions,
-        )
+        try:
+            _validate_dense_indexes(inventory, start=start)
+            end = inventory.max_index() + 1
+            names = _write_fixed_partition(
+                output_root,
+                inventory,
+                dataset_id=dataset_id,
+                split=split,
+                provenance=provenance,
+                start=start,
+                stop=end,
+                fragment_samples=fragment_samples,
+                max_shard_samples=max_shard_samples,
+                max_shard_bytes=max_shard_bytes,
+                cache_permissions=cache_permissions,
+            )
+        finally:
+            inventory.close()
     else:
         if old_tail_count:
             # No new samples: retain the existing short tail verbatim.  It is
@@ -471,15 +999,7 @@ def _pack_fixed_fragments_to(
         names = ()
 
     fixed_output = tuple((*complete_names, *names))
-    total = old_count if not names else max(
-        old_count,
-        max(
-            index
-            for indexes in indexes_by_path.values()
-            for index in indexes
-        )
-        + 1,
-    )
+    total = old_count if not names else max(old_count, end)
     _write_fixed_layout(
         output_root,
         fragment_samples=fragment_samples,
@@ -601,49 +1121,144 @@ def _validate_fixed_layout_sources(
 
 def _validate_fragment_sources(
     paths: Sequence[Path],
-) -> tuple[str, str | None, Mapping[str, str], dict[Path, Sequence[int]]]:
+    *,
+    temporary_root: Path | None = None,
+) -> tuple[
+    str,
+    str | None,
+    Mapping[str, str],
+    _FixedSourceInventory,
+]:
+    _pack_path_limit(len(paths), context="fixed pack source paths")
     if not paths:
         raise ValueError("At least one materialization fragment is required.")
+    if temporary_root is None:
+        temporary_root = paths[0].parent
     first_dataset_id, first_split, first_provenance = _fragment_identity(paths[0])
-    indexes_by_path: dict[Path, Sequence[int]] = {}
-    for path in paths:
-        dataset_id, split, provenance = _fragment_identity(path)
-        if (dataset_id, split, provenance) != (
-            first_dataset_id,
-            first_split,
-            first_provenance,
-        ):
-            raise ValueError(
-                f"Fragment {path} identity does not match the first fragment."
+    inventory = _FixedSourceInventory(temporary_root)
+    _pack_diagnostic(
+        write_info,
+        "fixed materialization pack index spool started",
+        event="materialization_pack_fixed_index_spool_started",
+        fields={
+            "retention_backend": "sqlite_tempfile",
+            "retention_bounded": True,
+            "memory_retention_bounded": True,
+            "disk_retention_bounded": False,
+            "fragment_count": len(paths),
+            "process_max_rss_bytes": _pack_rss(),
+        },
+    )
+    try:
+        retained_indexes = 0
+        next_report = _PACK_INDEX_SPOOL_COMMIT_INTERVAL
+        for ordinal, path in enumerate(paths):
+            dataset_id, split, provenance = _fragment_identity(path)
+            if (dataset_id, split, provenance) != (
+                first_dataset_id,
+                first_split,
+                first_provenance,
+            ):
+                raise ValueError(
+                    f"Fragment {path} identity does not match the first fragment."
+                )
+            indexes = read_fragment_indexes(
+                path,
+                dataset_id=dataset_id,
+                split=split,
             )
-        indexes = read_fragment_indexes(
-            path,
-            dataset_id=dataset_id,
-            split=split,
+            previous: int | None = None
+            for index in indexes:
+                if index < 0:
+                    raise ValueError(
+                        "Materialization fragment indexes must be non-negative."
+                    )
+                if previous is not None and index <= previous:
+                    raise ValueError(
+                        f"Fragment {path} indexes must be strictly increasing."
+                    )
+                previous = index
+            inventory.add(ordinal, path, indexes)
+            retained_indexes += len(indexes)
+            if retained_indexes >= next_report:
+                _pack_diagnostic(
+                    write_info,
+                    "fixed materialization pack index spool growth",
+                    event="materialization_pack_fixed_index_spool_growth",
+                    fields={
+                        "retained_index_count": retained_indexes,
+                        "fragment_count": len(paths),
+                        "retention_backend": "sqlite_tempfile",
+                        "retention_bounded": True,
+                        "memory_retention_bounded": True,
+                        "disk_retention_bounded": False,
+                        "process_max_rss_bytes": _pack_rss(),
+                    },
+                )
+                next_report = max(next_report * 4, retained_indexes + 1)
+        inventory.finish()
+        _pack_diagnostic(
+            write_info,
+            "fixed materialization pack index spool finished",
+            event="materialization_pack_fixed_index_spool_finished",
+            fields={
+                "retained_index_count": inventory.total_count(),
+                "fragment_count": len(paths),
+                "retention_backend": "sqlite_tempfile",
+                "retention_bounded": True,
+                "memory_retention_bounded": True,
+                "disk_retention_bounded": False,
+                "process_max_rss_bytes": _pack_rss(),
+            },
         )
-        previous: int | None = None
-        for index in indexes:
-            if index < 0:
-                raise ValueError(
-                    "Materialization fragment indexes must be non-negative."
-                )
-            if previous is not None and index <= previous:
-                raise ValueError(
-                    f"Fragment {path} indexes must be strictly increasing."
-                )
-            previous = index
-        indexes_by_path[path] = indexes
-    return first_dataset_id, first_split, first_provenance, indexes_by_path
+    except BaseException as error:
+        _pack_diagnostic(
+            write_warning,
+            "fixed materialization pack index spool failed",
+            event="materialization_pack_fixed_index_spool_error",
+            fields={
+                "fragment_count": len(paths),
+                "retention_backend": "sqlite_tempfile",
+                "retention_bounded": True,
+                "memory_retention_bounded": True,
+                "disk_retention_bounded": False,
+                "error_type": type(error).__name__[:128],
+                "process_max_rss_bytes": _pack_rss(),
+            },
+        )
+        inventory.close()
+        raise
+    return first_dataset_id, first_split, first_provenance, inventory
 
 
 def _validate_dense_indexes(
-    indexes: Sequence[Sequence[int]] | object,
+    indexes: Iterable[Sequence[int]] | _FixedSourceInventory | object,
     *,
     start: int = 0,
 ) -> int:
-    values = tuple(indexes)  # type: ignore[arg-type]
     expected = start
-    for index in merge(*values):
+    if isinstance(indexes, _FixedSourceInventory):
+        merged: Iterable[int] = indexes.iter_indexes_sorted()
+    else:
+        values = (iter(value) for value in indexes)  # type: ignore[union-attr]
+        heap: list[tuple[int, int, Iterator[int]]] = []
+        for ordinal, stream in enumerate(values):
+            try:
+                heappush(heap, (next(stream), ordinal, stream))
+            except StopIteration:
+                continue
+
+        def merged_values() -> Iterator[int]:
+            while heap:
+                index, ordinal, stream = heappop(heap)
+                yield index
+                try:
+                    heappush(heap, (next(stream), ordinal, stream))
+                except StopIteration:
+                    pass
+
+        merged = merged_values()
+    for index in merged:
         if index != expected:
             if index < expected:
                 raise ValueError(f"Duplicate materialization fragment index {index}.")
@@ -661,7 +1276,7 @@ def _fixed_fragment_name(start: int, stop: int) -> str:
 
 def _write_fixed_partition(
     output_root: Path,
-    indexes_by_path: Mapping[Path, Sequence[int]],
+    indexes_by_path: _FixedSourceInventory,
     *,
     dataset_id: str,
     split: str | None,
@@ -676,19 +1291,11 @@ def _write_fixed_partition(
     if stop < start:
         raise ValueError("Fixed fragment stop must not precede start.")
     names: list[str] = []
-    source_indexes = tuple(indexes_by_path.items())
     for chunk_start in range(start, stop, fragment_samples):
         chunk_stop = min(stop, chunk_start + fragment_samples)
         name = _fixed_fragment_name(chunk_start, chunk_stop)
         target = output_root / name
-        chunk_paths = tuple(
-            path
-            for path, indexes in source_indexes
-            if (
-                (position := bisect_left(indexes, chunk_start)) < len(indexes)
-                and indexes[position] < chunk_stop
-            )
-        )
+        chunk_paths = indexes_by_path.paths_for_range(chunk_start, chunk_stop)
         if not chunk_paths:
             raise ValueError(
                 f"No source fragment covers fixed range [{chunk_start}, {chunk_stop})."
@@ -747,7 +1354,7 @@ def _write_fixed_partition(
 def _write_fixed_chunk_from_samples(
     root: Path,
     paths: Sequence[Path],
-    indexes_by_path: Mapping[Path, Sequence[int]],
+    indexes_by_path: _FixedSourceInventory,
     *,
     dataset_id: str,
     split: str | None,

@@ -14,6 +14,7 @@ from typing import Any, cast, overload
 
 from ..._io.parquet import pyarrow, read_rows, write_columns
 from ..._io.shard import BufferedShardWriter
+from ..._runtime.logging import process_max_rss_bytes, write_warning
 from ...store.jsonio import read_json, write_json
 from .._rule import label_file_id
 from ..types import JsonValue, _FilterMetricsRow, _Index, validate_metrics
@@ -21,6 +22,11 @@ from ..types import JsonValue, _FilterMetricsRow, _Index, validate_metrics
 _METRICS_SCHEMA_VERSION = 1
 _MAX_CACHED_INDEX_SHARDS = 8
 _MAX_CACHED_INDEX_VALUES = 8_000_000
+# A single shard must obey the same bound as the aggregate in-process index
+# cache.  Checking the Parquet metadata before constructing an ``array`` keeps
+# one malformed/oversized shard from bypassing the LRU's aggregate limit during
+# its first load.
+_MAX_INDEX_SHARD_VALUES = _MAX_CACHED_INDEX_VALUES
 _INDEX_BATCH_SIZE = 4096
 _MERGED_PAGE_SIZE = 4096
 _MAX_CACHED_MERGED_PAGES = 4
@@ -644,7 +650,16 @@ def _read_index_file(file: _IndexFile) -> array[int]:
         before = _fingerprint(file.path)
         if before != file.fingerprint:
             raise _partition_changed(file.path)
-        values = read_index_rows(file.path)
+        _guard_index_row_count(
+            file.count,
+            path=file.path,
+            limit=_MAX_INDEX_SHARD_VALUES,
+            source="manifest",
+        )
+        values = read_index_rows(
+            file.path,
+            max_values=_MAX_INDEX_SHARD_VALUES,
+        )
         after = _fingerprint(file.path)
     except FileNotFoundError as exc:
         raise _partition_changed(file.path) from exc
@@ -787,8 +802,107 @@ def _extend_index_buffer(buffer: array[int], indices: Sequence[int]) -> None:
     buffer.extend(indices)
 
 
-def read_index_rows(path: Path) -> array[int]:
-    return array("q", (int(row["index"]) for row in read_rows(path, columns=["index"])))
+def _guard_index_row_count(
+    count: int,
+    *,
+    path: Path,
+    limit: int,
+    source: str,
+) -> None:
+    """Reject an index shard before a full in-memory array is constructed."""
+
+    if count <= limit:
+        return
+    try:
+        write_warning(
+            "filter",
+            (
+                "filter index shard exceeds bounded in-memory materialization: "
+                f"path={path} source={source} count={count} limit={limit}"
+            ),
+            event="filter_index_shard_retention_limit",
+            fields={
+                "path": path,
+                "source": source,
+                "index_shard_row_limit": limit,
+                "observed_row_count": count,
+                "retention_bounded": True,
+                "memory_retention_bounded": True,
+                # The Parquet file is durable and may be larger than the
+                # in-memory cache; this guard only bounds heap retention.
+                "disk_retention_bounded": False,
+                "process_max_rss_bytes": process_max_rss_bytes(),
+            },
+        )
+    except BaseException:
+        # Logging is diagnostic-only and must never replace the limit error.
+        pass
+    raise ValueError(
+        "filter index shard exceeds the bounded row limit of "
+        f"{limit}: {path}"
+    )
+
+
+def _parquet_row_count(path: Path) -> int:
+    """Read a Parquet row count with a promptly closed native reader."""
+
+    _, parquet_module = pyarrow()
+    parquet = parquet_module.ParquetFile(path)
+    try:
+        metadata = parquet.metadata
+        if metadata is None:
+            raise ValueError(f"Filter index shard has no Parquet metadata: {path}")
+        return int(metadata.num_rows)
+    finally:
+        try:
+            parquet.close()
+        except BaseException:
+            pass
+
+
+def read_index_rows(
+    path: Path,
+    *,
+    max_values: int | None = None,
+) -> array[int]:
+    """Read one index shard under a hard heap-retention ceiling.
+
+    The metadata check is intentionally performed before ``array('q')`` is
+    populated.  The second per-row check protects against a file being
+    replaced or having inconsistent metadata between the two reads.
+    """
+
+    limit = _MAX_INDEX_SHARD_VALUES if max_values is None else max_values
+    if type(limit) is not int or isinstance(limit, bool) or limit <= 0:
+        raise ValueError("index row limit must be a positive integer.")
+    path = Path(path)
+    metadata_count = _parquet_row_count(path)
+    _guard_index_row_count(
+        metadata_count,
+        path=path,
+        limit=limit,
+        source="parquet_metadata",
+    )
+    values = array("q")
+    rows = read_rows(path, columns=["index"])
+    try:
+        for row_number, row in enumerate(rows, 1):
+            if row_number > limit:
+                _guard_index_row_count(
+                    row_number,
+                    path=path,
+                    limit=limit,
+                    source="row_scan",
+                )
+            values.append(int(row["index"]))
+    finally:
+        close = getattr(rows, "close", None)
+        if callable(close):
+            try:
+                close()
+            except BaseException:
+                pass
+    return values
 
 
 def write_index_rows(path: Path, indices: Sequence[int]) -> None:

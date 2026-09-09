@@ -11,13 +11,16 @@ from __future__ import annotations
 
 import json
 import hashlib
+import operator
 import os
 import sqlite3
 import threading
 import time
+import traceback
 import uuid
+import weakref
 from bisect import bisect_left
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import FrozenInstanceError, dataclass, field
@@ -26,8 +29,17 @@ from itertools import islice
 from math import isfinite
 from pathlib import Path
 from queue import Empty, Full, Queue
-from types import MappingProxyType
-from typing import Any, Iterator, Literal, NoReturn, Protocol, runtime_checkable
+from types import MappingProxyType, MemberDescriptorType
+from typing import (
+    Any,
+    Iterator,
+    Literal,
+    NoReturn,
+    Protocol,
+    SupportsIndex,
+    cast,
+    runtime_checkable,
+)
 
 import torch.distributed as dist
 
@@ -35,7 +47,7 @@ from .._io.files import StatFingerprint, atomic_write_text, stat_fingerprint
 from .._io.locking import FileLease, FileLock, FileLockError
 from .._io.permissions import make_directory
 from .._immutable import Immutable
-from .._runtime.logging import write_info, write_warning
+from .._runtime.logging import process_max_rss_bytes, write_info, write_warning
 from .._validation import positive_float
 
 
@@ -43,6 +55,74 @@ _NONBLOCKING_LOCK_TIMEOUT = 1e-6
 _NONBLOCKING_LOCAL_TIMEOUT = 0.01
 _NONBLOCKING_SQLITE_TIMEOUT_MS = 1
 _INDEX_BATCH_ROWS = 256
+# Active claims are an in-process point-query cache, not the source of truth.
+# A long-lived manifest can observe millions of distinct claim IDs over its
+# lifetime (especially when leases expire before a retry), so keep only a
+# bounded recent window.  Misses fall back to the indexed SQLite row.
+_MAX_ACTIVE_CLAIM_CACHE_ENTRIES = 4096
+# All manifest batch entry points are internal implementation helpers, but
+# they can still receive caller-owned iterables through legacy adapters. Keep
+# one shared hard ceiling so an accidental/infinite iterable fails after a
+# bounded probe rather than being materialized into several parallel lists.
+_MAX_COST_BATCH_ENTRIES = 4096
+# Configuration knobs that control planner/producer materialization use the
+# same entry ceiling.  Keep this alias next to the batch helper so sibling
+# modules cannot silently drift to a larger value.
+_MAX_COST_CONFIG_ENTRIES = _MAX_COST_BATCH_ENTRIES
+# Coverage helpers accept streams rather than an already-sized batch. Their
+# default must still be finite when called by a maintenance/test adapter that
+# cannot provide a trusted expected count. Producer/readiness paths pass an
+# explicit scope-derived limit and therefore retain support for large ranges.
+_MAX_COST_COVERAGE_SCAN_ENTRIES = _MAX_COST_BATCH_ENTRIES
+# A bucket can retain its active pool, the completed result, and one queued
+# future per prefetch slot.  Bound the product as well as each individual knob;
+# otherwise two individually "small" values could still retain millions of
+# index/record references.
+_MAX_COST_BUCKET_RESIDENT_ENTRIES = 65_536
+# Cost values and identity strings are caller-controlled inputs.  Keep their
+# encoded representation bounded before JSON/SQLite conversion can allocate a
+# proportional decimal/UTF-8 buffer.  The value cap deliberately leaves room
+# for the existing large-integer spool test while making pathological values
+# fail before ``int.to_bytes``/``json.dumps`` can copy them.
+_MAX_COST_VALUE_BYTES = 4 * 1024
+_MAX_COST_VALUE_BITS = _MAX_COST_VALUE_BYTES * 8
+# Exact consumer coverage uses one bit per declared scope entry. Keep that
+# mutable bitmap finite before a producer is constructed; a caller-controlled
+# ``range`` otherwise makes ``bytearray((len(scope) + 7) // 8)`` an OOM gate.
+# The limit is independent from the small control-plane batch limit so
+# million-row rank-local scopes remain supported while pathological inputs
+# fail explicitly with diagnostics.
+_MAX_COST_SCOPE_TRACKING_BYTES = 16 * 1024 * 1024
+_MAX_COST_SCOPE_TRACKING_ENTRIES = _MAX_COST_SCOPE_TRACKING_BYTES * 8
+# Unordered arbitrary sequences need a membership index for exact reports.
+# A Python frozenset has a much larger per-entry overhead than the bitmap, so
+# cap this path separately. Compact ``range`` declarations bypass the set.
+_MAX_COST_SCOPE_LOOKUP_ENTRIES = 262_144
+# Keep SQLite's process-local page cache finite when temporary tracking tables
+# are used for large readiness/uniqueness scans.
+_MAX_COST_SQLITE_CACHE_KIB = 1024
+# Process-group topology is used as a Python sequence/set size in a few
+# migration and rendezvous paths.  A hostile launcher value must fail before
+# ``range(world_size)`` (or an equivalent tuple) can allocate proportionally.
+_MAX_COST_WORLD_SIZE = _MAX_COST_CONFIG_ENTRIES
+_MAX_COST_STRING_BYTES = 64 * 1024
+_MAX_COST_SAMPLE_ID_BYTES = 16 * 1024
+_MAX_COST_JSONL_LINE_BYTES = 1 * 1024 * 1024
+_MAX_COST_CONTROL_FILE_BYTES = 1 * 1024 * 1024
+_MAX_METADATA_ENTRIES = 256
+_MAX_METADATA_STRING_BYTES = 16 * 1024
+_MAX_METADATA_TOTAL_BYTES = 256 * 1024
+# JSON control-plane payloads are copied into plain builtins before they are
+# serialized.  Bound the complete graph as well as each individual container;
+# otherwise a shallow fan-out of shared nested objects can still cause
+# exponential traversal/copying even when every node is locally small.
+_MAX_COST_JSON_DEPTH = 16
+_MAX_COST_JSON_NODES = 65_536
+# A healthy manifest has at most one artifact per rank.  Keep maintenance
+# directory scans bounded when a corrupt/hostile directory contains an
+# unbounded number of stale rank files; callers can remove/migrate them in an
+# explicit maintenance job after the diagnostic is emitted.
+_MAX_COST_ARTIFACT_FILES = 65_536
 _MAX_TAIL_REPAIR_BYTES = 64 * 1024
 _DEFAULT_PREFETCH_WINDOW = 256
 _DEFAULT_WAIT_TIMEOUT = 300.0
@@ -53,12 +133,1111 @@ _PRODUCER_SESSION_SCHEMA_VERSION = 1
 _PRODUCER_QUEUE_POLL_SECONDS = 0.1
 _PRODUCER_BATCH_SIZE = 32
 _DEFAULT_PUBLISH_BATCH_SIZE = 256
+_CONSUMER_REPORT_BATCH_SIZE = 4096
+# A reader can be constructed before a producer starts.  If no scope was
+# declared yet, exact reports cannot be validated or mapped to the fixed
+# bitset; retain only a small hand-off buffer and fail explicitly beyond it
+# instead of allowing an accidental infinite report stream to grow a set.
+_MAX_PRESTART_CONSUMED_INDEXES = 4096
+# Exact-consumption reporting is a telemetry boundary, but it still accepts
+# caller-owned iterators. A stream that keeps repeating an already-covered
+# index must not leave the caller blocked forever in ``report_consumed_indexes``.
+# Producers with a declared scope stop as soon as the fixed coverage bitmap is
+# complete; all other paths use these bounded scan/progress guards.
+_MAX_CONSUMER_REPORT_NO_PROGRESS_CHUNKS = 8
+_MAX_CONSUMER_REPORT_SCAN_ENTRIES = 65_536
+_CONSUMER_REPORT_RECENT_ENTRIES = 8_192
+# Failure objects can retain traceback/context-heavy exception payloads.  Keep
+# only a small in-memory preview; the complete failure record is durable in
+# SQLite and can be looked up by sample ID when needed.
+_DEFAULT_FAILURE_DETAIL_LIMIT = 128
+# Exception text is copied into the SQLite failure ledger and producer
+# snapshots.  Keep that diagnostic payload bounded even when a user callback
+# formats a very large object in ``__str__``.
+_MAX_FAILURE_MESSAGE_LENGTH = 16_384
+# Type names are diagnostic data too: Python permits assigning an arbitrarily
+# long ``__name__`` to a dynamically-created class.  Keep opaque previews
+# bounded independently from the exception message limit.
+_MAX_ERROR_TYPE_NAME_LENGTH = 128
+# Bucket pools are explicit read-side materializations, but a malformed or
+# failed pool must not copy an arbitrarily large index sequence into its
+# exception or diagnostic message.  Small pools retain the historical tuple
+# surface; larger pools expose only this preview plus ``index_count``.
+_MAX_BUCKET_INDEX_PREVIEW = 64
+# A bucket cause can retain traceback frames and their user objects.  The
+# original exception identity remains available for compatibility, while its
+# traceback/context links are detached before the bucket error is retained.
+_MAX_BUCKET_CAUSE_MESSAGE_LENGTH = 4_096
+# Do not inspect an untrusted exception's complete ``args`` tuple while
+# building diagnostics.  A callback can technically construct an exception
+# with millions of arguments (or a single argument whose ``__str__`` allocates
+# gigabytes); retain only a tiny, primitive-only preview.
+_MAX_ERROR_ARGS = 8
 _SCOPE_DIGEST_INDEX_CHUNK = 4096
 # A caller-owned cancellation Event cannot notify the producer condition
 # directly.  Bound condition waits while a cancel hook is present so bucket
 # shutdown is not delayed by a large producer/read poll interval.
 _READER_CANCEL_POLL_SECONDS = 0.05
 _UNSET = object()
+
+
+def _close_consumed_index_iterator(iterator: object | None) -> None:
+    """Best-effort close for a caller-owned exact-consumption iterator."""
+
+    if iterator is None:
+        return
+    try:
+        close = getattr(iterator, "close", None)
+    except BaseException:
+        return
+    if not callable(close):
+        return
+    try:
+        close()
+    except BaseException:
+        # Reporting a telemetry stream must not mask its validation/limit
+        # result with an unrelated cleanup failure. The limit diagnostic
+        # carries the authoritative failure context.
+        return
+
+
+def _bounded_cost_integer(
+    value: object,
+    *,
+    name: str = "cost",
+    require_positive: bool = False,
+    require_non_negative: bool = False,
+) -> int:
+    """Normalize an ``__index__`` value before any wide-int allocation.
+
+    Python integers are arbitrary precision.  That is useful for cost
+    arithmetic, but serialising a caller-controlled integer (``to_bytes``,
+    ``str`` or SQLite conversion) can otherwise allocate in proportion to an
+    attacker-sized bit length.  Keep one shared guard for the spool, planner,
+    and manifest entry points.
+    """
+
+    if require_positive and require_non_negative:
+        raise ValueError("integer sign constraints are mutually exclusive.")
+    if isinstance(value, bool):
+        raise TypeError(f"{name} must be an integer.")
+    try:
+        resolved = operator.index(cast(SupportsIndex, value))
+    except (TypeError, ValueError, OverflowError) as error:
+        raise TypeError(f"{name} must be an integer.") from error
+    # ``operator.index`` returns a plain ``int`` on supported Python versions,
+    # but use the descriptor explicitly in case a custom implementation
+    # returns an int subclass.
+    bits = int.bit_length(resolved)
+    if bits > _MAX_COST_VALUE_BITS:
+        event = (
+            "cost_value_limit_rejected"
+            if name == "cost"
+            else "cost_integer_limit_rejected"
+        )
+        _cost_limit_diagnostic(
+            f"{name} exceeds the bounded integer representation limit",
+            event=event,
+            fields={
+                "field": name,
+                "cost_value_bit_limit": _MAX_COST_VALUE_BITS,
+                "observed_bit_length": bits,
+                "retention_bounded": True,
+                "memory_retention_bounded": True,
+                "disk_retention_bounded": True,
+                "process_max_rss_bytes": _safe_process_max_rss_bytes(),
+            },
+        )
+        raise ValueError(
+            f"{name} exceeds the bounded integer representation limit of "
+            f"{_MAX_COST_VALUE_BITS} bits."
+        )
+    if require_positive and resolved <= 0:
+        raise ValueError(f"{name} must be a positive integer.")
+    if require_non_negative and resolved < 0:
+        raise ValueError(f"{name} must be a non-negative integer.")
+    return resolved
+
+
+def _bounded_world_size(value: object, *, name: str = "world_size") -> int:
+    """Validate topology size before rank-sized containers are constructed."""
+
+    resolved = _bounded_cost_integer(value, name=name, require_positive=True)
+    if resolved > _MAX_COST_WORLD_SIZE:
+        _cost_limit_diagnostic(
+            f"{name} exceeds the bounded topology-size limit",
+            event="cost_world_size_limit_rejected",
+            fields={
+                "field": name,
+                "world_size_limit": _MAX_COST_WORLD_SIZE,
+                "observed_world_size": resolved,
+                "retention_bounded": True,
+                "memory_retention_bounded": True,
+                "disk_retention_bounded": True,
+                "process_max_rss_bytes": _safe_process_max_rss_bytes(),
+            },
+        )
+        raise ValueError(
+            f"{name} must not exceed {_MAX_COST_WORLD_SIZE} to keep rank "
+            "metadata bounded."
+        )
+    return resolved
+
+
+def _scope_tracking_bytes(indexes: Sequence[int], *, label: str) -> int:
+    """Return the bounded byte size needed for exact scope coverage."""
+
+    try:
+        count = len(indexes)
+    except (TypeError, OverflowError) as error:
+        _cost_limit_diagnostic(
+            f"{label} cannot be represented safely",
+            event="cost_scope_tracking_limit_rejected",
+            fields={
+                "scope_tracking_entry_limit": _MAX_COST_SCOPE_TRACKING_ENTRIES,
+                "scope_tracking_byte_limit": _MAX_COST_SCOPE_TRACKING_BYTES,
+                "retention_bounded": True,
+                "memory_retention_bounded": True,
+                "disk_retention_bounded": True,
+                "error_type": _bounded_error_type_name(error),
+                "process_max_rss_bytes": _safe_process_max_rss_bytes(),
+            },
+        )
+        raise ValueError(f"{label} cannot be represented safely.") from error
+    count = _bounded_cost_integer(
+        count,
+        name=f"{label} count",
+        require_non_negative=True,
+    )
+    if count > _MAX_COST_SCOPE_TRACKING_ENTRIES:
+        _cost_limit_diagnostic(
+            f"{label} exceeds the bounded coverage bitmap limit",
+            event="cost_scope_tracking_limit_rejected",
+            fields={
+                "scope_tracking_entry_limit": _MAX_COST_SCOPE_TRACKING_ENTRIES,
+                "scope_tracking_byte_limit": _MAX_COST_SCOPE_TRACKING_BYTES,
+                "observed_scope_entry_count": count,
+                "retention_bounded": True,
+                "memory_retention_bounded": True,
+                "disk_retention_bounded": True,
+                "process_max_rss_bytes": _safe_process_max_rss_bytes(),
+            },
+        )
+        raise ValueError(
+            f"{label} exceeds the bounded coverage bitmap limit of "
+            f"{_MAX_COST_SCOPE_TRACKING_ENTRIES} entries."
+        )
+    return (count + 7) // 8
+
+
+def _coverage_scan_limit(value: int | None, *, label: str) -> int:
+    """Normalize a finite coverage-stream scan limit.
+
+    Readiness/completion normally know the size of the declared scope and pass
+    that value here. Private maintenance callers may omit it, so use a small
+    finite default rather than allowing a malformed generator to grow a
+    temporary SQLite table forever. The upper bound follows the exact
+    consumer-coverage bitmap limit, keeping the ``remaining + 1`` probe safe
+    for every accepted declaration.
+    """
+
+    if value is None:
+        return _MAX_COST_COVERAGE_SCAN_ENTRIES
+    limit = _non_negative_int(value, label)
+    if limit > _MAX_COST_SCOPE_TRACKING_ENTRIES:
+        _cost_limit_diagnostic(
+            f"{label} exceeds the bounded coverage scan limit",
+            event="cost_coverage_scan_limit_rejected",
+            fields={
+                "field": label,
+                "scan_entry_limit": _MAX_COST_SCOPE_TRACKING_ENTRIES,
+                "observed_entry_limit": limit,
+                "retention_bounded": True,
+                "memory_retention_bounded": True,
+                "disk_retention_bounded": True,
+                "process_max_rss_bytes": _safe_process_max_rss_bytes(),
+            },
+        )
+        raise ValueError(
+            f"{label} must not exceed {_MAX_COST_SCOPE_TRACKING_ENTRIES} entries."
+        )
+    return limit
+
+
+def _coverage_scan_limit_diagnostic(
+    *,
+    label: str,
+    limit: int,
+    observed: int,
+    manifest_path: Path,
+    rank: int,
+) -> None:
+    """Emit one bounded diagnostic before rejecting an overlong stream."""
+
+    _cost_limit_diagnostic(
+        f"{label} exceeded its bounded scan limit",
+        event="cost_coverage_scan_limit_rejected",
+        fields={
+            "field": label,
+            "scan_entry_limit": limit,
+            "observed_entry_count": observed,
+            "manifest_path": manifest_path,
+            "rank": rank,
+            "rank_id": rank,
+            "retention_bounded": True,
+            "memory_retention_bounded": True,
+            "disk_retention_bounded": True,
+            "process_max_rss_bytes": _safe_process_max_rss_bytes(),
+        },
+    )
+
+
+def _bounded_error_message(
+    error: BaseException,
+    *,
+    limit: int = _MAX_FAILURE_MESSAGE_LENGTH,
+) -> str:
+    """Render callback failures without trusting a user-defined ``__str__``.
+
+    ``str(exception)`` is normally convenient, but it invokes user code for
+    custom exception classes and can therefore retain or construct an
+    arbitrarily large object.  Format only a bounded prefix of primitive
+    ``args`` values; opaque values are represented by their type name.
+    """
+
+    if not isinstance(error, BaseException):
+        return "<non-exception>"
+    try:
+        if limit <= 0:
+            return ""
+    except BaseException:
+        limit = _MAX_FAILURE_MESSAGE_LENGTH
+
+    def type_name(value: object) -> str:
+        try:
+            name = type(value).__name__
+            if isinstance(name, str) and name:
+                return name[:_MAX_ERROR_TYPE_NAME_LENGTH]
+            return "object"
+        except BaseException:
+            return "object"
+
+    def format_arg(value: object, remaining: int) -> str:
+        # Exact built-in types avoid invoking overrides on subclasses.
+        if type(value) is str:
+            return cast(str, value)[:remaining]
+        if type(value) is bytes:
+            # Decode a bounded prefix; never call bytes.__repr__ on the whole
+            # payload, which would allocate in proportion to its size.
+            return cast(bytes, value)[:remaining].decode("utf-8", "replace")
+        if value is None or type(value) is bool:
+            return "None" if value is None else ("True" if value else "False")
+        if type(value) is int:
+            integer = cast(int, value)
+            # Decimal conversion of a very large integer allocates before a
+            # caller can slice the result.  Summarize values whose estimated
+            # decimal width exceeds the requested bound.
+            bits = integer.bit_length()
+            estimated_digits = max(1, (bits * 30103) // 100000 + 1)
+            if estimated_digits > remaining:
+                sign = "-" if integer < 0 else ""
+                return f"<{sign}int bits={bits}>"
+            try:
+                return str(integer)[:remaining]
+            except BaseException:
+                return f"<{type_name(value)}>"
+        if type(value) is float:
+            try:
+                return repr(cast(float, value))[:remaining]
+            except BaseException:
+                return "<float>"
+        if type(value) is complex:
+            try:
+                return repr(cast(complex, value))[:remaining]
+            except BaseException:
+                return "<complex>"
+        return f"<{type_name(value)}>"
+
+    try:
+        # Bypass a custom exception subclass' ``args`` property.  Accessing
+        # ``error.args`` directly can execute arbitrary user code before the
+        # bounded formatter gets a chance to limit the payload.
+        args_descriptor = cast(Any, BaseException.args)
+        args = args_descriptor.__get__(error, type(error))
+    except BaseException:
+        return f"<{type_name(error)}>"
+    if not isinstance(args, tuple):
+        return f"<{type_name(error)}>"
+    pieces: list[str] = []
+    used = 0
+    try:
+        for position, value in enumerate(args):
+            if position >= _MAX_ERROR_ARGS or used >= limit:
+                break
+            # Leave room for separators and the explicit truncation marker.
+            remaining = max(1, limit - used)
+            piece = format_arg(value, remaining)
+            if position:
+                piece = ", " + piece
+            piece = piece[:remaining]
+            pieces.append(piece)
+            used += len(piece)
+    except BaseException:
+        # A hostile tuple-like ``args`` implementation should not turn
+        # logging into a second failure path.
+        return f"<{type_name(error)}>"
+    return "".join(pieces)[:limit]
+
+
+def _bounded_error_type_name(value: object) -> str:
+    """Return a bounded diagnostic type name without invoking formatting code."""
+
+    try:
+        name = type(value).__name__
+    except BaseException:
+        return "object"
+    if not isinstance(name, str) or not name:
+        return "object"
+    return name[:_MAX_ERROR_TYPE_NAME_LENGTH]
+
+
+def _safe_process_max_rss_bytes() -> int | None:
+    """Read peak RSS for diagnostics without masking the real operation error."""
+
+    try:
+        return process_max_rss_bytes()
+    except BaseException:
+        return None
+
+
+def _detach_exception(error: BaseException) -> None:
+    """Drop traceback/context-heavy references from a retained exception.
+
+    The exception object itself is kept for compatibility by a few public
+    error wrappers.  Clearing inactive traceback frames and replacing
+    ``args`` with the bounded primitive preview prevents those wrappers from
+    becoming roots for callback-local object graphs.
+    """
+
+    try:
+        traceback.clear_frames(error.__traceback__)
+    except BaseException:
+        pass
+
+    # ``__slots__`` bypasses ``__dict__`` and is a common way for custom
+    # exception classes to retain the callback input directly. Only touch
+    # builtin member descriptors, so arbitrary descriptor code is never run;
+    # primitive fields remain readable while opaque payloads become a small
+    # type marker.
+    try:
+        for owner in type(error).__mro__:
+            slots = owner.__dict__.get("__slots__")
+            if isinstance(slots, str):
+                slot_names = (slots,)
+            elif isinstance(slots, tuple):
+                slot_names = slots
+            else:
+                continue
+            for slot_name in slot_names:
+                if not isinstance(slot_name, str) or slot_name in {
+                    "__dict__",
+                    "__weakref__",
+                }:
+                    continue
+                descriptor = owner.__dict__.get(slot_name)
+                if not isinstance(descriptor, MemberDescriptorType):
+                    continue
+                try:
+                    value = descriptor.__get__(error, type(error))
+                except AttributeError:
+                    continue
+                try:
+                    descriptor.__set__(
+                        error,
+                        _bounded_exception_arg(
+                            value,
+                            _MAX_BUCKET_CAUSE_MESSAGE_LENGTH,
+                        ),
+                    )
+                except BaseException:
+                    continue
+    except BaseException:
+        pass
+    try:
+        error.__traceback__ = None
+    except BaseException:
+        pass
+    try:
+        error.__context__ = None
+    except BaseException:
+        pass
+    try:
+        error.__cause__ = None
+    except BaseException:
+        pass
+    try:
+        # Use the base descriptor for both reads and writes so a subclass
+        # cannot retain an oversized payload behind an overridden property.
+        args_descriptor = cast(Any, BaseException.args)
+        args = args_descriptor.__get__(error, type(error))
+        if isinstance(args, tuple):
+            # Keep the public message stable for ordinary single-string
+            # exceptions while still dropping opaque/oversized arguments.
+            bounded = tuple(
+                _bounded_exception_arg(value, _MAX_BUCKET_CAUSE_MESSAGE_LENGTH)
+                for value in args[:_MAX_ERROR_ARGS]
+            )
+            args_descriptor.__set__(error, bounded)
+    except BaseException:
+        pass
+
+    # Custom exception classes frequently stash the original callback input
+    # in instance attributes.  Bound the dictionary itself as well: retaining
+    # an otherwise traceback-free exception must not keep an arbitrarily large
+    # payload graph alive.  Preserve a small primitive preview for ordinary
+    # errno/filename-style fields, then release every other attribute.
+    try:
+        attributes = object.__getattribute__(error, "__dict__")
+        if isinstance(attributes, dict):
+            bounded_attributes: dict[object, object] = {}
+            for key, value in islice(attributes.items(), _MAX_ERROR_ARGS * 8):
+                if type(key) is str:
+                    bounded_key = cast(str, key)[:128]
+                else:
+                    try:
+                        bounded_key = f"<{_bounded_error_type_name(key)}>"
+                    except BaseException:
+                        bounded_key = "<object>"
+                bounded_attributes[bounded_key] = _bounded_exception_arg(
+                    value,
+                    _MAX_BUCKET_CAUSE_MESSAGE_LENGTH,
+                )
+            attributes.clear()
+            attributes.update(bounded_attributes)
+    except BaseException:
+        pass
+
+
+def _bounded_exception_arg(value: object, limit: int) -> object:
+    """Return a safe, bounded value suitable for ``BaseException.args``."""
+
+    if type(value) is str:
+        return cast(str, value)[:limit]
+    if type(value) is bytes:
+        return cast(bytes, value)[:limit]
+    if value is None or type(value) is bool:
+        return value
+    if type(value) is int:
+        integer = cast(int, value)
+        estimated_digits = max(1, (integer.bit_length() * 30103) // 100000 + 1)
+        if estimated_digits <= limit:
+            return integer
+        return f"<{'-' if integer < 0 else ''}int bits={integer.bit_length()}>"
+    if type(value) is float or type(value) is complex:
+        return value
+    try:
+        try:
+            type_name = _bounded_error_type_name(value)
+        except BaseException:
+            type_name = "object"
+        return f"<{type_name}>"
+    except BaseException:
+        return "<object>"
+
+
+def _materialize_cost_batch(
+    values: Iterable[Any],
+    *,
+    label: str,
+    limit: int = _MAX_COST_BATCH_ENTRIES,
+) -> list[Any]:
+    """Materialize at most one bounded manifest batch.
+
+    The extra ``next`` probe detects an oversized/infinite source while
+    retaining no more than ``limit`` entries. This helper deliberately
+    returns a list because callers validate and partition the same batch a
+    few times under one short transaction; the hard ceiling makes those
+    copies bounded and observable instead of proportional to an untrusted
+    iterable.
+    """
+
+    # The helper is private but is reachable from compatibility adapters and
+    # tests.  Do not let a caller bypass the default ceiling by supplying a
+    # larger ``limit`` explicitly; that would restore the original
+    # ``tuple(iterable)`` failure mode under a different spelling.
+    limit = _bounded_positive_int(limit, "batch limit")
+    iterator: Iterator[Any] | None = None
+    materialized: list[Any] = []
+    try:
+        iterator = iter(values)
+        for _ in range(limit):
+            try:
+                materialized.append(next(iterator))
+            except StopIteration:
+                return materialized
+        try:
+            next(iterator)
+        except StopIteration:
+            return materialized
+        _cost_limit_diagnostic(
+            f"{label} exceeds the maximum batch size of {limit}",
+            event="cost_batch_materialization_limit_rejected",
+            fields={
+                "field": label,
+                "batch_entry_limit": limit,
+                "observed_entry_count": limit + 1,
+                "retention_bounded": True,
+                "memory_retention_bounded": True,
+                "disk_retention_bounded": True,
+                "process_max_rss_bytes": _safe_process_max_rss_bytes(),
+            },
+        )
+        raise ValueError(f"{label} exceeds the maximum batch size of {limit}.")
+    except BaseException:
+        # A rejected/infinite generator may otherwise retain a large caller
+        # graph through its suspended frame.  Close it before propagating and
+        # overwrite traceback locals that would retain the iterator or the
+        # original caller-owned iterable.  Cleanup is deliberately best
+        # effort so the original validation error remains authoritative.
+        active = iterator
+        iterator = None
+        values = ()
+        if active is not None:
+            try:
+                close = getattr(active, "close", None)
+            except BaseException:
+                close = None
+            if callable(close):
+                try:
+                    close()
+                except BaseException:
+                    pass
+            close = None
+        active = None
+        raise
+
+
+def _cost_limit_diagnostic(
+    message: str,
+    *,
+    event: str,
+    fields: Mapping[str, object],
+) -> None:
+    """Emit a bounded diagnostic for rejected caller-controlled payloads."""
+
+    # ``_write_cost_diagnostic`` is defined later in this module.  Calls only
+    # happen after module import, and the guard keeps diagnostics out of the
+    # operation's failure path when a log sink is unavailable.
+    try:
+        _write_cost_diagnostic(write_warning, message, event=event, fields=fields)
+    except BaseException:
+        pass
+
+
+def _bounded_cost_string(
+    value: object,
+    name: str,
+    *,
+    maximum: int = _MAX_COST_STRING_BYTES,
+) -> str:
+    """Validate a non-empty UTF-8 string without copying an oversized value."""
+
+    if not isinstance(value, str) or not value:
+        raise TypeError(f"{name} must be a non-empty string.")
+    # Use the built-in descriptors so a str subclass cannot override the size
+    # or encoding operation with an unbounded implementation.
+    try:
+        character_count = str.__len__(value)
+    except BaseException as error:
+        raise TypeError(f"{name} must be a non-empty string.") from error
+    if character_count > maximum:
+        _cost_limit_diagnostic(
+            f"{name} exceeds the bounded string limit of {maximum} bytes",
+            event="cost_string_limit_rejected",
+            fields={
+                "field": name,
+                "string_byte_limit": maximum,
+                "observed_character_count": character_count,
+                "retention_bounded": True,
+                "memory_retention_bounded": True,
+                "disk_retention_bounded": True,
+                "process_max_rss_bytes": _safe_process_max_rss_bytes(),
+            },
+        )
+        raise ValueError(f"{name} exceeds the bounded string limit of {maximum} bytes.")
+    try:
+        encoded = str.encode(value, "utf-8")
+    except UnicodeEncodeError as error:
+        raise ValueError(f"{name} must be valid UTF-8.") from error
+    if len(encoded) > maximum:
+        _cost_limit_diagnostic(
+            f"{name} exceeds the bounded string limit of {maximum} bytes",
+            event="cost_string_limit_rejected",
+            fields={
+                "field": name,
+                "string_byte_limit": maximum,
+                "observed_byte_count": len(encoded),
+                "retention_bounded": True,
+                "memory_retention_bounded": True,
+                "disk_retention_bounded": True,
+                "process_max_rss_bytes": _safe_process_max_rss_bytes(),
+            },
+        )
+        raise ValueError(f"{name} exceeds the bounded string limit of {maximum} bytes.")
+    # Return an exact builtin string so downstream JSON/SQLite code cannot
+    # invoke an overridden method on a caller-owned ``str`` subclass.
+    try:
+        return str.__str__(value)
+    except BaseException as error:
+        raise ValueError(f"{name} must be a valid string.") from error
+
+
+def _bounded_stored_text(
+    value: object,
+    name: str,
+    *,
+    maximum: int,
+) -> str:
+    """Read text from the sidecar without copying an oversized value.
+
+    Failure messages from old manifests may legitimately be empty, whereas
+    identity/sample fields must remain non-empty.  Keep that small distinction
+    while routing every stored string through the same byte ceiling.
+    """
+
+    if isinstance(value, str) and str.__len__(value) == 0:
+        return ""
+    return _bounded_cost_string(value, name, maximum=maximum)
+
+
+def _bounded_json_text(
+    path: Path,
+    *,
+    label: str,
+    maximum: int = _MAX_COST_CONTROL_FILE_BYTES,
+) -> str:
+    """Read one control-plane JSON file with a pre-parse byte ceiling."""
+
+    try:
+        size = path.stat().st_size
+    except FileNotFoundError:
+        raise
+    if size > maximum:
+        _cost_limit_diagnostic(
+            f"{label} exceeds the bounded file limit of {maximum} bytes",
+            event="cost_control_file_limit_rejected",
+            fields={
+                "path": path,
+                "file_byte_limit": maximum,
+                "observed_byte_count": size,
+                "retention_bounded": True,
+                "memory_retention_bounded": True,
+                "disk_retention_bounded": False,
+                "process_max_rss_bytes": _safe_process_max_rss_bytes(),
+            },
+        )
+        raise ValueError(f"{label} exceeds the bounded file limit of {maximum} bytes.")
+    with path.open("rb") as handle:
+        payload = handle.read(maximum + 1)
+    if len(payload) > maximum:
+        _cost_limit_diagnostic(
+            f"{label} exceeds the bounded file limit of {maximum} bytes",
+            event="cost_control_file_limit_rejected",
+            fields={
+                "path": path,
+                "file_byte_limit": maximum,
+                "observed_byte_count": maximum + 1,
+                "retention_bounded": True,
+                "memory_retention_bounded": True,
+                "disk_retention_bounded": False,
+                "process_max_rss_bytes": _safe_process_max_rss_bytes(),
+            },
+        )
+        raise ValueError(f"{label} exceeds the bounded file limit of {maximum} bytes.")
+    return payload.decode("utf-8")
+
+
+def _encode_bounded_control_json(
+    value: object,
+    *,
+    path: Path,
+    label: str,
+    maximum: int = _MAX_COST_CONTROL_FILE_BYTES,
+) -> str:
+    """Serialize one control-plane artifact under the same file budget."""
+
+    sanitized = _bounded_json_copy(value, label=label)
+    text = json.dumps(sanitized, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+    encoded_size = len(text.encode("utf-8"))
+    if encoded_size > maximum:
+        _cost_limit_diagnostic(
+            f"{label} exceeds the bounded file limit",
+            event="cost_control_file_write_limit_rejected",
+            fields={
+                "path": path,
+                "file_byte_limit": maximum,
+                "observed_byte_count": encoded_size,
+                "retention_bounded": True,
+                "memory_retention_bounded": True,
+                "disk_retention_bounded": True,
+                "process_max_rss_bytes": _safe_process_max_rss_bytes(),
+            },
+        )
+        raise ValueError(f"{label} exceeds the bounded file limit of {maximum} bytes.")
+    return text
+
+
+def _bounded_json_failure(
+    message: str,
+    *,
+    event: str,
+    label: str,
+    **fields: object,
+) -> NoReturn:
+    """Emit a bounded JSON rejection event and raise its validation error."""
+
+    _cost_limit_diagnostic(
+        message,
+        event=event,
+        fields={
+            "label": label[:_MAX_COST_STRING_BYTES],
+            "retention_bounded": True,
+            "memory_retention_bounded": True,
+            "disk_retention_bounded": True,
+            "process_max_rss_bytes": _safe_process_max_rss_bytes(),
+            **fields,
+        },
+    )
+    raise ValueError(message)
+
+
+def _bounded_json_copy(
+    value: object,
+    *,
+    label: str,
+    node_limit: int = _MAX_COST_JSON_NODES,
+    initial_depth: int = 0,
+) -> object:
+    """Copy a JSON payload into a bounded graph of plain Python values.
+
+    ``json.dumps`` accepts mapping/sequence subclasses and invokes their
+    iteration hooks directly.  Validating one graph and then serializing the
+    original graph therefore leaves a second, potentially unbounded traversal
+    in the write path.  This helper performs one bounded traversal, rejects
+    cycles/aliases, and returns only builtin containers for serialization.
+    """
+
+    if not isinstance(node_limit, int) or isinstance(node_limit, bool):
+        raise TypeError("JSON node limit must be an integer.")
+    if node_limit <= 0:
+        raise ValueError("JSON node limit must be positive.")
+    if not isinstance(initial_depth, int) or isinstance(initial_depth, bool):
+        raise TypeError("JSON depth must be an integer.")
+    if initial_depth < 0:
+        raise ValueError("JSON depth must be non-negative.")
+
+    nodes = 0
+    # Track only containers.  Repeated scalar values (for example interned
+    # ``None`` or short strings) are harmless and should not look like cycles.
+    visited_containers: set[int] = set()
+    active_containers: set[int] = set()
+
+    def reject(
+        message: str,
+        *,
+        event: str,
+        **fields: object,
+    ) -> NoReturn:
+        _bounded_json_failure(message, event=event, label=label, **fields)
+
+    def count_node(current: object, depth: int) -> None:
+        nonlocal nodes
+        if depth > _MAX_COST_JSON_DEPTH:
+            reject(
+                f"{label} exceeds the bounded JSON nesting depth.",
+                event="cost_json_depth_limit_rejected",
+                json_depth_limit=_MAX_COST_JSON_DEPTH,
+                observed_depth=depth,
+            )
+        nodes += 1
+        if nodes > node_limit:
+            reject(
+                f"{label} exceeds the bounded JSON node limit of {node_limit}.",
+                event="cost_json_node_limit_rejected",
+                json_node_limit=node_limit,
+                observed_node_count=nodes,
+            )
+
+    def scalar_key(key: object, key_label: str) -> object:
+        key_type = type(key)
+        if key_type is str:
+            return _bounded_cost_string(
+                key,
+                key_label,
+                maximum=_MAX_METADATA_STRING_BYTES,
+            )
+        if key_type is int:
+            try:
+                return _bounded_cost_integer(key, name=key_label)
+            except ValueError as error:
+                reject(
+                    f"{key_label} contains an oversized integer.",
+                    event="cost_json_integer_limit_rejected",
+                    error_type=type(error).__name__[:128],
+                )
+        if key_type is float:
+            if not isfinite(cast(float, key)):
+                raise ValueError(f"{key_label} must be finite.")
+            return key
+        if key is None or key_type is bool:
+            return key
+        raise TypeError(
+            f"{key_label} must be a JSON-compatible scalar key (string, integer, "
+            "finite float, boolean, or null)."
+        )
+
+    def visit(current: object, depth: int, current_label: str) -> object:
+        count_node(current, depth)
+        value_type = type(current)
+        if value_type is str:
+            return _bounded_cost_string(current, current_label)
+        if current is None or value_type is bool:
+            return current
+        if value_type is int:
+            return _bounded_cost_integer(current, name=current_label)
+        if value_type is float:
+            if not isfinite(cast(float, current)):
+                # Keep the historical JSON ``allow_nan`` behavior out of
+                # identity files; non-finite values are not portable JSON.
+                raise ValueError(f"{current_label} must be finite.")
+            return current
+
+        is_mapping = isinstance(current, Mapping)
+        is_sequence = (
+            isinstance(current, Sequence)
+            and value_type not in (str, bytes, bytearray, memoryview)
+        )
+        if not is_mapping and not is_sequence:
+            raise TypeError(f"{current_label} is not JSON serializable.")
+
+        marker = id(current)
+        if marker in active_containers:
+            reject(
+                f"{label} contains a cyclic JSON container.",
+                event="cost_json_cycle_rejected",
+                json_node_count=nodes,
+            )
+        if marker in visited_containers:
+            # Shared containers are expanded by ``json.dumps`` on each edge;
+            # rejecting aliases prevents a shallow DAG from multiplying into
+            # an exponential copy while keeping the serialized contract clear.
+            reject(
+                f"{label} contains a repeated JSON container.",
+                event="cost_json_alias_rejected",
+                json_node_count=nodes,
+            )
+        visited_containers.add(marker)
+        active_containers.add(marker)
+        try:
+            if is_mapping:
+                result: dict[object, object] = {}
+                if type(current) is dict:
+                    try:
+                        entry_count = len(cast(dict[object, object], current))
+                    except (TypeError, ValueError, OverflowError) as error:
+                        raise TypeError(f"{current_label} must be a mapping.") from error
+                    if entry_count > _MAX_METADATA_ENTRIES:
+                        reject(
+                            f"{current_label} exceeds the bounded entry limit of "
+                            f"{_MAX_METADATA_ENTRIES}.",
+                            event="cost_json_entry_limit_rejected",
+                            json_entry_limit=_MAX_METADATA_ENTRIES,
+                            observed_entry_count=entry_count,
+                        )
+                    entries: Iterable[tuple[object, object]] = dict.items(
+                        cast(dict[object, object], current)
+                    )
+                else:
+                    keys = _materialize_cost_batch(
+                        cast(Mapping[object, object], current),
+                        label=current_label,
+                        limit=_MAX_METADATA_ENTRIES,
+                    )
+                    entries = (
+                        (key, cast(Mapping[object, object], current)[key])
+                        for key in keys
+                    )
+                entry_count = 0
+                for raw_key, raw_child in entries:
+                    entry_count += 1
+                    if entry_count > _MAX_METADATA_ENTRIES:
+                        reject(
+                            f"{current_label} exceeds the bounded entry limit of "
+                            f"{_MAX_METADATA_ENTRIES}.",
+                            event="cost_json_entry_limit_rejected",
+                            json_entry_limit=_MAX_METADATA_ENTRIES,
+                            observed_entry_count=entry_count,
+                        )
+                    key = scalar_key(raw_key, f"{current_label} key")
+                    try:
+                        duplicate = key in result
+                    except BaseException as error:
+                        raise TypeError(f"{current_label} has an invalid key.") from error
+                    if duplicate:
+                        raise ValueError(f"{current_label} contains duplicate keys.")
+                    result[key] = visit(
+                        raw_child,
+                        depth + 1,
+                        f"{current_label} field",
+                    )
+                return result
+
+            children = _materialize_cost_batch(
+                cast(Iterable[object], current),
+                label=current_label,
+                limit=_MAX_METADATA_ENTRIES,
+            )
+            return [
+                visit(child, depth + 1, f"{current_label} item")
+                for child in children
+            ]
+        finally:
+            active_containers.discard(marker)
+
+    return visit(value, initial_depth, label)
+
+
+def _validate_bounded_json_payload(
+    value: object,
+    *,
+    label: str,
+    depth: int = 0,
+) -> None:
+    """Preflight JSON values while enforcing graph and scalar limits."""
+
+    # ``depth`` was part of the private helper's historical signature.  Keep
+    # accepting it for compatibility, but perform the traversal from the
+    # supplied depth so callers cannot bypass the nesting guard accidentally.
+    if depth < 0:
+        raise ValueError("JSON depth must be non-negative.")
+    if depth > _MAX_COST_JSON_DEPTH:
+        _bounded_json_failure(
+            f"{label} exceeds the bounded JSON nesting depth.",
+            event="cost_json_depth_limit_rejected",
+            label=label,
+            json_depth_limit=_MAX_COST_JSON_DEPTH,
+            observed_depth=depth,
+        )
+    _bounded_json_copy(value, label=label, initial_depth=depth)
+
+
+def _load_bounded_json(path: Path, *, label: str) -> object:
+    """Read, parse, and structurally bound one control-plane JSON artifact."""
+
+    # Apply the integer hook during parsing so a hostile decimal token cannot
+    # first become an arbitrarily wide Python bigint and only then be rejected
+    # by the structural copy below.
+    value = json.loads(
+        _bounded_json_text(path, label=label),
+        parse_int=_bounded_json_int,
+    )
+    return _bounded_json_copy(value, label=label)
+
+
+def _bounded_jsonl_line(
+    handle: Any,
+    path: Path,
+    *,
+    line_number: int,
+    maximum: int = _MAX_COST_JSONL_LINE_BYTES,
+) -> bytes:
+    """Read one JSONL row with a hard byte ceiling before decoding/parsing."""
+
+    raw_line = handle.readline(maximum + 1)
+    if len(raw_line) > maximum:
+        _cost_limit_diagnostic(
+            "cost JSONL row exceeds the bounded line limit",
+            event="cost_jsonl_line_limit_rejected",
+            fields={
+                "path": path,
+                "line_number": line_number,
+                "line_byte_limit": maximum,
+                "observed_byte_count": maximum + 1,
+                "retention_bounded": True,
+                "memory_retention_bounded": True,
+                "disk_retention_bounded": False,
+                "process_max_rss_bytes": _safe_process_max_rss_bytes(),
+            },
+        )
+        raise ValueError(
+            f"cost JSONL row exceeds the bounded line limit of {maximum} bytes: "
+            f"{path}:{line_number}"
+        )
+    return raw_line
+
+
+def _encode_bounded_jsonl_row(
+    value: object,
+    *,
+    path: Path,
+    label: str,
+    maximum: int = _MAX_COST_JSONL_LINE_BYTES,
+) -> bytes:
+    """Serialize one JSONL row and reject oversized output before writing."""
+
+    sanitized = _bounded_json_copy(value, label=label)
+    encoded = json.dumps(
+        sanitized,
+        ensure_ascii=False,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    if len(encoded) + 1 > maximum:
+        _cost_limit_diagnostic(
+            f"{label} exceeds the bounded line limit",
+            event="cost_jsonl_write_limit_rejected",
+            fields={
+                "path": path,
+                "line_byte_limit": maximum,
+                "observed_byte_count": len(encoded) + 1,
+                "retention_bounded": True,
+                "memory_retention_bounded": True,
+                "disk_retention_bounded": True,
+                "process_max_rss_bytes": _safe_process_max_rss_bytes(),
+            },
+        )
+        raise ValueError(
+            f"{label} exceeds the bounded line limit of {maximum} bytes."
+        )
+    return encoded + b"\n"
+
+
+def _bounded_json_int(token: str) -> int:
+    """Parse a JSON integer without creating an oversized Python bigint."""
+
+    if not isinstance(token, str):  # pragma: no cover - json supplies str
+        raise ValueError("JSON integer token must be text")
+    digits = token.lstrip("-")
+    # ``int(token)`` can allocate in proportion to the decimal width.  Reject
+    # clearly oversized tokens first; the exact bit check below handles the
+    # boundary without relying on a decimal conversion of a giant value.
+    maximum_decimal_digits = int(_MAX_COST_VALUE_BYTES * 8 * 0.302) + 2
+    if len(digits) > maximum_decimal_digits:
+        _cost_limit_diagnostic(
+            "JSON integer exceeds the bounded cost value limit",
+            event="cost_json_integer_limit_rejected",
+            fields={
+                "json_integer_digit_limit": maximum_decimal_digits,
+                "observed_digit_count": len(digits),
+                "retention_bounded": True,
+                "memory_retention_bounded": True,
+                "disk_retention_bounded": True,
+                "process_max_rss_bytes": _safe_process_max_rss_bytes(),
+            },
+        )
+        raise ValueError("JSON integer exceeds the bounded cost value limit")
+    value = int(token)
+    return _bounded_cost_integer(value, name="JSON integer")
+
 
 # These fields describe the local shard/session and must not be written into
 # the manifest-wide ``metadata.json`` context.  The manifest root is shared by
@@ -92,6 +1271,7 @@ def _local_shard_scope_digest(
 ) -> str:
     """Hash the canonical JSON identity without materializing its index list."""
 
+    metadata = _normalize_string_metadata(metadata)
     digest = hashlib.sha256()
     digest.update(b'{"dataset_revision":')
     digest.update(json.dumps(dataset_revision).encode("utf-8"))
@@ -221,12 +1401,63 @@ class LocalShardScope:
         selected = indexes if indexes is not None else indices
         if selected is None:
             raise TypeError("LocalShardScope requires indexes (or indices).")
-        # ``range`` is already replayable and immutable, and keeps canonical
-        # whole-shard declarations O(1) in resident memory. Other iterables are
-        # snapshotted so later caller mutation cannot alter ownership.
-        self.indexes = (
-            selected if isinstance(selected, (range, tuple)) else tuple(selected)
-        )
+        # ``range`` and ``tuple`` are already replayable and immutable, and
+        # keep canonical whole-shard declarations available without an extra
+        # copy.  A normal Sequence is snapshotted for mutation isolation.  An
+        # arbitrary one-pass iterable is probed through the shared hard cap so
+        # an accidental/infinite scope declaration cannot build an unbounded
+        # tuple before validation gets a chance to run.
+        if isinstance(selected, (range, tuple)):
+            self.indexes = selected
+        elif isinstance(selected, Sequence):
+            try:
+                self.indexes = tuple(
+                    _materialize_cost_batch(
+                        selected,
+                        label="local shard scope indexes",
+                        limit=_MAX_COST_CONFIG_ENTRIES,
+                    )
+                )
+            except ValueError as error:
+                _cost_limit_diagnostic(
+                    "local shard scope sequence exceeded its bounded materialization limit",
+                    event="cost_scope_materialization_truncated",
+                    fields={
+                        "scope_index_limit": _MAX_COST_CONFIG_ENTRIES,
+                        "retention_bounded": True,
+                        "disk_retention_bounded": False,
+                        "memory_retention_bounded": True,
+                        "error_type": _bounded_error_type_name(error),
+                        "error": _bounded_error_message(error, limit=500),
+                        "process_max_rss_bytes": _safe_process_max_rss_bytes(),
+                    },
+                )
+                raise
+        else:
+            try:
+                self.indexes = tuple(
+                    _materialize_cost_batch(
+                        selected,
+                        label="local shard scope indexes",
+                        limit=_MAX_COST_CONFIG_ENTRIES,
+                    )
+                )
+            except ValueError as error:
+                _write_cost_diagnostic(
+                    write_warning,
+                    "local shard scope iterable exceeded its bounded materialization limit",
+                    event="cost_scope_materialization_truncated",
+                    fields={
+                        "scope_index_limit": _MAX_COST_CONFIG_ENTRIES,
+                        "retention_bounded": True,
+                        "disk_retention_bounded": False,
+                        "memory_retention_bounded": True,
+                        "error_type": _bounded_error_type_name(error),
+                        "error": _bounded_error_message(error, limit=500),
+                        "process_max_rss_bytes": _safe_process_max_rss_bytes(),
+                    },
+                )
+                raise
         self.dataset_revision = dataset_revision
         self.rank_id = rank_id
         self.world_size = world_size
@@ -255,40 +1486,87 @@ class LocalShardScope:
 
     def __post_init__(self) -> None:
         indexes = self.indexes
+        # ``range`` can represent an astronomically large shard without
+        # allocating it, but ``len(range(...))`` raises ``OverflowError`` and
+        # later digest/serialization code would otherwise attempt unbounded
+        # integer formatting.  Reject that declaration before any such path.
+        try:
+            index_count = len(indexes)
+        except (TypeError, OverflowError) as error:
+            raise ValueError(
+                "local shard scope index count exceeds the bounded integer "
+                "range supported by the cost manifest."
+            ) from error
+        # Validate the eventual fixed-size consumer bitmap before walking the
+        # declaration or computing its digest.  In particular, a compact
+        # ``range`` can otherwise represent billions of entries while the
+        # digest loop keeps advancing until the process is effectively stuck.
+        _scope_tracking_bytes(indexes, label="local shard scope")
         strictly_increasing = True
         previous = -1
-        for index in indexes:
-            _non_negative_int(index, "local shard index")
-            if index <= previous:
-                strictly_increasing = False
-            previous = index
+        if isinstance(indexes, range):
+            # ``range`` is a compact, replayable declaration. Validate only
+            # its extrema instead of walking a potentially billion-row scope;
+            # every value lies between them because range steps are monotonic.
+            if index_count:
+                first = _bounded_cost_integer(
+                    indexes.start,
+                    name="local shard index",
+                    require_non_negative=True,
+                )
+                last = _bounded_cost_integer(
+                    indexes[-1],
+                    name="local shard index",
+                    require_non_negative=True,
+                )
+                if first < 0 or last < 0:  # pragma: no cover - guarded above
+                    raise ValueError("local shard indexes must be non-negative.")
+                strictly_increasing = indexes.step > 0
+        else:
+            for index in indexes:
+                _non_negative_int(index, "local shard index")
+                _bounded_cost_integer(
+                    index,
+                    name="local shard index",
+                    require_non_negative=True,
+                )
+                if index <= previous:
+                    strictly_increasing = False
+                previous = index
         # Canonical whole-shard scopes are increasing, so avoid an additional
         # O(N) set in the common multi-million-row path. Arbitrary caller-owned
         # order remains supported and receives the same strict uniqueness check.
         index_lookup: frozenset[int] | None = None
-        if not strictly_increasing:
+        if not strictly_increasing and not isinstance(indexes, range):
+            if index_count > _MAX_COST_SCOPE_LOOKUP_ENTRIES:
+                _cost_limit_diagnostic(
+                    "unordered local shard scope exceeds its membership limit",
+                    event="cost_scope_membership_limit_rejected",
+                    fields={
+                        "scope_membership_entry_limit": (
+                            _MAX_COST_SCOPE_LOOKUP_ENTRIES
+                        ),
+                        "observed_scope_entry_count": index_count,
+                        "retention_bounded": True,
+                        "memory_retention_bounded": True,
+                        "disk_retention_bounded": True,
+                        "process_max_rss_bytes": _safe_process_max_rss_bytes(),
+                    },
+                )
+                raise ValueError(
+                    "unordered local shard scope exceeds the bounded membership "
+                    f"limit of {_MAX_COST_SCOPE_LOOKUP_ENTRIES} entries."
+                )
             index_lookup = frozenset(indexes)
             if len(index_lookup) != len(indexes):
                 raise ValueError("local shard scope indexes must be unique.")
         _nonempty_string(self.dataset_revision, "dataset_revision")
         _nonempty_string(self.sharding_version, "sharding_version")
         rank_id = _non_negative_int(self.rank_id, "rank_id")
-        world_size = _positive_int(self.world_size, "world_size")
+        world_size = _bounded_world_size(self.world_size, name="world_size")
         if rank_id >= world_size:
             raise ValueError("rank_id must be smaller than world_size.")
-        if not isinstance(self.metadata, Mapping):
-            raise TypeError("local shard scope metadata must be a mapping.")
-        metadata = dict(self.metadata)
-        if any(
-            not isinstance(key, str)
-            or not key
-            or not isinstance(value, str)
-            or not value
-            for key, value in metadata.items()
-        ):
-            raise TypeError(
-                "local shard scope metadata must map non-empty strings to strings."
-            )
+        metadata = _normalize_string_metadata(self.metadata)
         self.indexes = indexes
         self.rank_id = rank_id
         self.world_size = world_size
@@ -352,14 +1630,61 @@ class LocalShardScope:
         return self.digest
 
     def to_dict(self, *, include_digest: bool = True) -> dict[str, object]:
+        try:
+            index_count = len(self.indexes)
+        except (TypeError, OverflowError) as error:
+            _cost_limit_diagnostic(
+                "local shard scope index count cannot be serialized safely",
+                event="cost_scope_serialization_rejected",
+                fields={
+                    "scope_index_limit": _MAX_COST_CONFIG_ENTRIES,
+                    "retention_bounded": True,
+                    "memory_retention_bounded": True,
+                    "disk_retention_bounded": True,
+                    "error_type": _bounded_error_type_name(error),
+                    "process_max_rss_bytes": _safe_process_max_rss_bytes(),
+                },
+            )
+            raise ValueError(
+                "local shard scope index count cannot be serialized safely."
+            ) from error
+        if index_count <= _MAX_COST_CONFIG_ENTRIES:
+            serialized_indexes: list[int] = list(self.indexes)
+            indexes_truncated = False
+        else:
+            # Keep the historical complete-list shape for ordinary scopes, but
+            # never duplicate a large range/tuple merely to construct a
+            # diagnostic or identity dictionary.  The digest remains the
+            # authoritative complete-scope identity.
+            serialized_indexes = list(
+                islice(iter(self.indexes), _MAX_BUCKET_INDEX_PREVIEW)
+            )
+            indexes_truncated = True
+            _cost_limit_diagnostic(
+                "local shard scope serialization returned a bounded preview",
+                event="cost_scope_serialization_truncated",
+                fields={
+                    "scope_index_limit": _MAX_COST_CONFIG_ENTRIES,
+                    "scope_index_count": index_count,
+                    "scope_index_preview_limit": _MAX_BUCKET_INDEX_PREVIEW,
+                    "indexes_truncated": True,
+                    "retention_bounded": True,
+                    "memory_retention_bounded": True,
+                    "disk_retention_bounded": True,
+                    "process_max_rss_bytes": _safe_process_max_rss_bytes(),
+                },
+            )
         result: dict[str, object] = {
-            "indexes": list(self.indexes),
+            "indexes": serialized_indexes,
             "dataset_revision": self.dataset_revision,
             "rank_id": self.rank_id,
             "world_size": self.world_size,
             "sharding_version": self.sharding_version,
             "metadata": dict(sorted(self.metadata.items())),
         }
+        if indexes_truncated:
+            result["index_count"] = index_count
+            result["indexes_truncated"] = True
         if include_digest:
             result["scope_digest"] = self.digest
         return result
@@ -376,6 +1701,10 @@ class LocalShardScope:
         if self._strictly_increasing:
             position = bisect_left(self.indexes, index)
             return position < len(self.indexes) and self.indexes[position] == index
+        if isinstance(self.indexes, range):
+            # Descending ranges are compact and provide constant-time native
+            # membership; do not expand them into a Python set.
+            return index in self.indexes
         lookup = self._index_lookup
         return lookup is not None and index in lookup
 
@@ -432,7 +1761,7 @@ class CostIdentity:
         if self.universe_id is not None:
             _nonempty_string(self.universe_id, "cost identity universe_id")
         rank_id = _non_negative_int(self.rank_id, "rank_id")
-        world_size = _positive_int(self.world_size, "world_size")
+        world_size = _bounded_world_size(self.world_size, name="world_size")
         if rank_id >= world_size:
             raise ValueError("rank_id must be smaller than world_size.")
         _nonempty_string(self.sharding_version, "sharding_version")
@@ -444,19 +1773,7 @@ class CostIdentity:
         ):
             if value is not None:
                 _nonempty_string(value, name)
-        if not isinstance(self.metadata, Mapping):
-            raise TypeError("cost identity metadata must be a mapping.")
-        metadata = dict(self.metadata)
-        if any(
-            not isinstance(key, str)
-            or not key
-            or not isinstance(value, str)
-            or not value
-            for key, value in metadata.items()
-        ):
-            raise TypeError(
-                "cost identity metadata must map non-empty strings to strings."
-            )
+        metadata = _normalize_string_metadata(self.metadata)
         self.rank_id = rank_id
         self.world_size = world_size
         self.metadata = MappingProxyType(metadata)
@@ -588,6 +1905,64 @@ class CostFailure:
     metadata: Mapping[str, str] = field(default_factory=dict)
 
 
+def _cost_failure_from_row(
+    row: Sequence[object],
+    *,
+    label: str,
+) -> CostFailure:
+    """Build a failure snapshot from one bounded SQLite row.
+
+    The sidecar is a recovery artifact and can outlive the process that wrote
+    it.  Do not let a corrupt/hand-edited TEXT value bypass the in-memory
+    diagnostic limits on the read path.
+    """
+
+    sample_id = _nonempty_string(row[0], f"{label} sample_id")
+    stage = _nonempty_string(row[1], f"{label} stage")
+    error_type = _nonempty_string(row[2], f"{label} error_type")
+    message = _bounded_stored_text(
+        row[3],
+        f"{label} message",
+        maximum=_MAX_FAILURE_MESSAGE_LENGTH,
+    )
+    attempts = _positive_int(row[4], f"{label} attempts")
+    index = None if row[5] is None else _non_negative_int(row[5], f"{label} index")
+    try:
+        created_at = float(cast(float | int | str, row[6]))
+    except (TypeError, ValueError, OverflowError) as error:
+        raise ValueError(f"{label} created_at must be numeric.") from error
+    return CostFailure(
+        sample_id=sample_id,
+        stage=stage,
+        error_type=error_type,
+        message=message,
+        attempts=attempts,
+        index=index,
+        created_at=created_at,
+        metadata=_decode_failure_metadata(row[7]),
+    )
+
+
+def _legacy_failure_from_row(
+    row: Sequence[object],
+    *,
+    label: str,
+) -> _LegacyFailureDetail:
+    """Build a bounded retryable failure snapshot from SQLite."""
+
+    return _LegacyFailureDetail(
+        sample_id=_nonempty_string(row[0], f"{label} sample_id"),
+        index=None if row[1] is None else _non_negative_int(row[1], f"{label} index"),
+        error_type=_nonempty_string(row[2], f"{label} error_type"),
+        message=_bounded_stored_text(
+            row[3],
+            f"{label} message",
+            maximum=_MAX_FAILURE_MESSAGE_LENGTH,
+        ),
+        created_at=float(cast(float | int | str, row[4])),
+    )
+
+
 class CostBucketError(RuntimeError):
     """A sticky failure while joining or sorting one length-bucket pool.
 
@@ -616,36 +1991,76 @@ class CostBucketError(RuntimeError):
         stage = _nonempty_string(stage, "bucket stage")
         if not isinstance(cause, BaseException):
             raise TypeError("cause must be an exception.")
-        if seed is not None and isinstance(seed, bool):
-            raise TypeError("seed must be an integer or None.")
-        if seed is not None and not isinstance(seed, int):
-            raise TypeError("seed must be an integer or None.")
+        if seed is not None:
+            if isinstance(seed, bool) or not isinstance(seed, int):
+                raise TypeError("seed must be an integer or None.")
+            seed = _bounded_cost_integer(seed, name="bucket seed")
         if rank_id is not None:
             rank_id = _non_negative_int(rank_id, "rank_id")
         if world_size is not None:
-            world_size = _positive_int(world_size, "world_size")
+            world_size = _bounded_world_size(world_size, name="world_size")
             if rank_id is not None and rank_id >= world_size:
                 raise ValueError("rank_id must be smaller than world_size.")
         if scope_digest is not None:
             scope_digest = _nonempty_string(scope_digest, "scope_digest")
-        normalized_indexes = tuple(
-            _non_negative_int(index, "bucket index") for index in indexes
+        try:
+            bounded_indexes = _materialize_cost_batch(
+                indexes,
+                label="cost bucket error indexes",
+                limit=_MAX_COST_CONFIG_ENTRIES,
+            )
+        except ValueError as error:
+            _write_cost_diagnostic(
+                write_warning,
+                "cost bucket error indexes exceeded the bounded materialization limit",
+                event="cost_bucket_error_index_retention_truncated",
+                fields={
+                    "index_limit": _MAX_COST_CONFIG_ENTRIES,
+                    "retention_bounded": True,
+                    "disk_retention_bounded": False,
+                    "memory_retention_bounded": True,
+                    "error_type": _bounded_error_type_name(error),
+                    "error": _bounded_error_message(error, limit=500),
+                    "process_max_rss_bytes": _safe_process_max_rss_bytes(),
+                },
+            )
+            raise
+        normalized_preview: list[int] = []
+        index_count = 0
+        for index in bounded_indexes:
+            normalized = _non_negative_int(index, "bucket index")
+            index_count += 1
+            if len(normalized_preview) < _MAX_BUCKET_INDEX_PREVIEW:
+                normalized_preview.append(normalized)
+        normalized_indexes = tuple(normalized_preview)
+        indexes_truncated = index_count > len(normalized_indexes)
+        cause_text = _bounded_error_message(
+            cause,
+            limit=_MAX_BUCKET_CAUSE_MESSAGE_LENGTH,
         )
+        if indexes_truncated:
+            index_text = (
+                f"indexes_preview={normalized_indexes!r}, index_count={index_count}"
+            )
+        else:
+            index_text = f"indexes={normalized_indexes!r}"
         message = (
             "cost bucket failed: "
             f"pool_id={pool_id!r}, epoch={epoch}, stage={stage!r}, "
-            f"indexes={normalized_indexes!r}: {cause}"
+            f"{index_text}: {cause_text}"
         )
         failure = CostFailure(
             sample_id=f"<bucket:{pool_id}>",
             stage=f"bucket.{stage}",
-            error_type=type(cause).__name__,
+            error_type=_bounded_error_type_name(cause),
             message=message,
             attempts=1,
             metadata={
                 "pool_id": pool_id,
                 "epoch": str(epoch),
                 "stage": stage,
+                "index_count": str(index_count),
+                "indexes_truncated": str(indexes_truncated).lower(),
                 **({} if seed is None else {"seed": str(seed)}),
                 **({} if rank_id is None else {"rank_id": str(rank_id)}),
                 **({} if world_size is None else {"world_size": str(world_size)}),
@@ -659,6 +2074,8 @@ class CostBucketError(RuntimeError):
         self.pool_id = pool_id
         self.epoch = epoch
         self.indexes = normalized_indexes
+        self.index_count = index_count
+        self.indexes_truncated = indexes_truncated
         self.stage = stage
         self.cause = cause
         self.seed = seed
@@ -666,6 +2083,10 @@ class CostBucketError(RuntimeError):
         self.world_size = world_size
         self.scope_digest = scope_digest
         RuntimeError.__init__(self, message)
+        # Retaining a traceback here can retain the callback's full local
+        # object graph.  Keep the original exception object for API/chaining
+        # compatibility but detach links that make it a long-lived root.
+        _detach_exception(cause)
 
 
 @dataclass(frozen=True)
@@ -712,6 +2133,12 @@ class CostProducerStatus:
     # used for shuffled/bucketed plans; legacy watermark callers retain the
     # conservative positional-prefix translation.
     consumer_coverage: int | None = None
+    # ``errors`` is an in-memory diagnostic preview.  Durable per-index
+    # failures remain queryable from the manifest even after this preview is
+    # truncated.
+    retained_error_count: int = 0
+    error_detail_limit: int = _DEFAULT_FAILURE_DETAIL_LIMIT
+    errors_truncated: bool = False
 
     @property
     def state(self) -> CostProducerPhase:
@@ -814,6 +2241,18 @@ class CostProducerStatus:
     def last_stage_error(self) -> CostFailure | None:
         return self.last_error
 
+    @property
+    def failure_detail_count(self) -> int:
+        """Total per-index failures observed by this producer."""
+
+        return self.failed_count
+
+    @property
+    def failure_details_truncated(self) -> bool:
+        """Whether ``errors`` contains only a bounded preview."""
+
+        return self.errors_truncated
+
 
 @dataclass(frozen=True)
 class CostReaderWaitEvent:
@@ -914,7 +2353,25 @@ class CostReaderStatus:
 # process-local gate per manifest prevents a ThreadPool warm from stampeding
 # those transactions (separate processes still coordinate through the file
 # locks below).
-_DURABLE_WRITE_LOCKS: dict[str, threading.Lock] = {}
+class _DurableWriteGate:
+    """Weakly-retained process-local write gate for one manifest path.
+
+    Manifest handles are often created for short-lived dataset revisions. A
+    strong global ``path -> Lock`` map would retain one lock forever for every
+    path ever touched, which is a small but genuinely unbounded leak in long
+    worker processes. The wrapper is weak-referenceable so idle gates vanish
+    once the last in-flight operation releases its local reference.
+    """
+
+    __slots__ = ("lock", "__weakref__")
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+
+
+_DURABLE_WRITE_LOCKS: weakref.WeakValueDictionary[str, _DurableWriteGate] = (
+    weakref.WeakValueDictionary()
+)
 _DURABLE_WRITE_LOCKS_GUARD = threading.Lock()
 
 
@@ -968,19 +2425,7 @@ class CostContext:
         _nonempty_string(self.signature, "cost context signature")
         if self.universe_id is not None:
             _nonempty_string(self.universe_id, "cost context universe_id")
-        if not isinstance(self.metadata, Mapping):
-            raise TypeError("cost context metadata must be a mapping.")
-        normalized = dict(self.metadata)
-        if any(
-            not isinstance(key, str)
-            or not key
-            or not isinstance(value, str)
-            or not value
-            for key, value in normalized.items()
-        ):
-            raise TypeError(
-                "cost context metadata must map non-empty strings to strings."
-            )
+        normalized = _normalize_string_metadata(self.metadata)
         self.metadata = MappingProxyType(normalized)
 
     def to_dict(self) -> dict[str, object]:
@@ -1066,12 +2511,16 @@ class CostSpec(Immutable):
         if isinstance(dependencies, (str, bytes)):
             raise TypeError("cost spec dependencies must be an iterable of strings.")
         try:
-            normalized_dependencies = tuple(dependencies)
+            normalized_dependencies = _materialize_cost_batch(
+                dependencies,
+                label="cost spec dependencies",
+                limit=_MAX_METADATA_ENTRIES,
+            )
         except TypeError as error:
             raise TypeError(
                 "cost spec dependencies must be an iterable of strings."
             ) from error
-        self.dependencies = normalized_dependencies
+        self.dependencies = cast(tuple[str, ...], tuple(normalized_dependencies))
         self.__post_init__()
         self.seal()
 
@@ -1081,20 +2530,22 @@ class CostSpec(Immutable):
         if self.domain not in {"row", "sample"}:
             raise ValueError("cost spec domain must be 'row' or 'sample'.")
         _nonempty_string(self.version, "cost spec version")
-        if not isinstance(self.metadata, Mapping):
-            raise TypeError("cost spec metadata must be a mapping.")
-        metadata = dict(self.metadata)
-        if any(
-            not isinstance(key, str)
-            or not key
-            or not isinstance(value, str)
-            or not value
-            for key, value in metadata.items()
-        ):
-            raise TypeError("cost spec metadata must map non-empty strings to strings.")
-        dependencies = tuple(self.dependencies)
-        if any(not isinstance(value, str) or not value for value in dependencies):
-            raise TypeError("cost spec dependencies must contain non-empty strings.")
+        metadata = _normalize_string_metadata(self.metadata)
+        try:
+            dependencies = tuple(
+                _bounded_cost_string(
+                    value,
+                    "cost spec dependency",
+                    maximum=_MAX_METADATA_STRING_BYTES,
+                )
+                for value in _materialize_cost_batch(
+                    self.dependencies,
+                    label="cost spec dependencies",
+                    limit=_MAX_METADATA_ENTRIES,
+                )
+            )
+        except (TypeError, ValueError):
+            raise
         self.metadata = MappingProxyType(metadata)
         self.dependencies = dependencies
         forbidden = {
@@ -1119,12 +2570,15 @@ class CostSpec(Immutable):
     ) -> CostSpec:
         """Declare a callback that consumes a lightweight cost row."""
 
+        # Pass the caller-owned iterable through the bounded constructor once;
+        # never eagerly tuple() an infinite dependency stream before the
+        # object can enforce its entry limit.
         return cls(
             provider=row_cost_fn,
             domain="row",
             version=version,
             metadata={} if metadata is None else metadata,
-            dependencies=tuple(dependencies),
+            dependencies=dependencies,
         )
 
     @classmethod
@@ -1143,7 +2597,7 @@ class CostSpec(Immutable):
             domain="sample",
             version=version,
             metadata={} if metadata is None else metadata,
-            dependencies=tuple(dependencies),
+            dependencies=dependencies,
         )
 
     @property
@@ -1230,6 +2684,48 @@ class _CostClaim:
     # rank-local producers attach their shard name so claims for identical
     # sample IDs on different ranks do not suppress one another.
     shard: str | None = None
+
+
+@dataclass(frozen=True)
+class _LegacyFailureDetail:
+    """Durable, retryable failure detail for the legacy demand worker."""
+
+    sample_id: str
+    error_type: str
+    message: str
+    index: int | None
+    created_at: float
+
+
+@dataclass(frozen=True)
+class _LegacyFailureCause:
+    """Small exception snapshot that cannot retain callback traceback frames."""
+
+    error_type: str
+    message: str
+
+    @classmethod
+    def from_error(cls, error: BaseException) -> _LegacyFailureCause:
+        if not isinstance(error, BaseException):
+            raise TypeError("legacy failure cause must be an exception.")
+        return cls(
+            error_type=_bounded_error_type_name(error),
+            message=_bounded_error_message(error),
+        )
+
+    def as_exception(self) -> RuntimeError:
+        return RuntimeError(f"{self.error_type}: {self.message}")
+
+
+@dataclass(frozen=True)
+class _CoverageGap:
+    """Bounded preview and total count for missing local coverage."""
+
+    preview: tuple[str, ...]
+    count: int
+
+    def __bool__(self) -> bool:
+        return self.count > 0
 
 
 @dataclass
@@ -1322,7 +2818,11 @@ class CostManifest:
         # opening a legacy manifest on a hot foreground path would parse every
         # historical JSONL row before the first lookup can return.
         if not self._index_path.exists() and not allow_scan:
-            legacy_logs = tuple(self.path.glob("costs.rank-*.jsonl"))
+            legacy_logs = _bounded_artifact_paths(
+                self.path,
+                "costs.rank-*.jsonl",
+                label="legacy cost shard listing",
+            )
             if legacy_logs or (self.path / "claims.jsonl").exists():
                 raise ValueError(
                     "cost manifest index is missing; opening this legacy "
@@ -1336,6 +2836,13 @@ class CostManifest:
             timeout=self.lock_wait_timeout,
             check_same_thread=False,
         )
+        # Readiness and migration paths use connection-local temporary tables
+        # for duplicate tracking. Keep those tables on disk and cap SQLite's
+        # process-local page cache before any temp table is created; otherwise
+        # a large scope can silently move its retention back onto the heap.
+        self._index.execute("PRAGMA temp_store=FILE")
+        self._index.execute(f"PRAGMA cache_size={-_MAX_COST_SQLITE_CACHE_KIB}")
+        self._index.execute("PRAGMA mmap_size=0")
         sqlite_timeout_ms = min(
             2_147_483_647,
             max(1, int(self.lock_wait_timeout * 1000.0)),
@@ -1349,9 +2856,15 @@ class CostManifest:
         # those paths quarantined so a nonblocking planner never publishes a
         # second row against an incompletely indexed manifest.
         self._unindexed_shards: set[Path] = set()
-        self._claims: dict[str, _CostClaim] = {}
-        self._local_claims: dict[tuple[str, str], _CostClaim] = {}
+        # These maps are a bounded recent-query cache.  SQLite's
+        # ``active_claims``/``local_active_claims`` tables remain authoritative
+        # so eviction never changes ownership semantics.
+        self._claims: OrderedDict[str, _CostClaim] = OrderedDict()
+        self._local_claims: OrderedDict[tuple[str, str], _CostClaim] = OrderedDict()
+        self._claim_cache_evicted_count = 0
+        self._claim_cache_truncation_logged = False
         self._claims_state: _ClaimState | None = None
+        self._covered_prefix_tracking_logged = False
         self._prepare_schema()
         # A context-only opener remains read-only, but once a group header
         # exists it must agree with the caller's root context and selected
@@ -1438,8 +2951,8 @@ class CostManifest:
         if not path.exists():
             return None
         try:
-            value = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, json.JSONDecodeError) as error:
+            value = _load_bounded_json(path, label="cost group identity")
+        except (OSError, UnicodeError, ValueError, json.JSONDecodeError) as error:
             raise CostManifestMismatch(
                 f"invalid cost group identity header: {path}"
             ) from error
@@ -1447,7 +2960,8 @@ class CostManifest:
             return _parse_group_identity(value)
         except (TypeError, ValueError) as error:
             raise CostManifestMismatch(
-                f"invalid cost group identity header: {path}: {error}"
+                "invalid cost group identity header: "
+                f"{path}: {_bounded_error_message(error, limit=1000)}"
             ) from error
 
     def _validate_group_context_if_present(self) -> _CostGroupIdentity | None:
@@ -1486,13 +3000,11 @@ class CostManifest:
                     committed = requested
                 atomic_write_text(
                     self._group_identity_path,
-                    json.dumps(
+                    _encode_bounded_control_json(
                         committed.to_dict(),
-                        ensure_ascii=False,
-                        indent=2,
-                        sort_keys=True,
-                    )
-                    + "\n",
+                        path=self._group_identity_path,
+                        label="cost group identity",
+                    ),
                     default_mode=0o666,
                 )
             _validate_group_identity(committed, requested)
@@ -1510,23 +3022,32 @@ class CostManifest:
         only when every rank in the declared world is represented and agrees.
         """
 
-        identity_paths = tuple(sorted(self.path.glob("identity.rank-*.json")))
+        identity_paths = _bounded_artifact_paths(
+            self.path,
+            "identity.rank-*.json",
+            label="legacy cost identity listing",
+        )
         raw_shards = {
             path.name
-            for path in self.path.glob("costs.rank-*.jsonl")
+            for path in _bounded_artifact_paths(
+                self.path,
+                "costs.rank-*.jsonl",
+                label="legacy cost shard listing",
+            )
             if (_file_state(path) or (0, 0, 0, 0, 0))[2] > 0
         }
         with self._local_lock(blocking=True):
-            indexed_shards = {
-                str(row[0])
-                for row in self._index.execute(
+            indexed_shards = _bounded_sqlite_text_set(
+                self._index.execute(
                     """
                     SELECT shard FROM cost_rows
                     UNION SELECT shard FROM failure_rows
                     UNION SELECT shard FROM local_failure_rows
+                    UNION SELECT shard FROM legacy_failure_rows
                     """
-                )
-            }
+                ),
+                label="indexed cost shard listing",
+            )
         state_shards = raw_shards | indexed_shards
         if not identity_paths and not state_shards:
             return None
@@ -1555,12 +3076,24 @@ class CostManifest:
                 )
             identities[rank_id] = identity
 
-        expected_ranks = set(range(requested.world_size))
-        if set(identities) != expected_ranks:
+        expected_world_size = requested.world_size
+        missing_ranks = [
+            rank_id
+            for rank_id in range(expected_world_size)
+            if rank_id not in identities
+        ]
+        unexpected_ranks = [
+            rank_id
+            for rank_id in identities
+            if rank_id < 0 or rank_id >= expected_world_size
+        ]
+        if missing_ranks or unexpected_ranks or len(identities) != expected_world_size:
             raise CostManifestMismatch(
                 "cannot migrate cost group identity without every rank header: "
-                f"expected_ranks={sorted(expected_ranks)!r}, "
-                f"found_ranks={sorted(identities)!r}."
+                f"expected_world_size={expected_world_size}, "
+                f"missing_ranks={missing_ranks[:_MAX_BUCKET_INDEX_PREVIEW]!r}, "
+                f"unexpected_ranks={unexpected_ranks[:_MAX_BUCKET_INDEX_PREVIEW]!r}, "
+                f"found_rank_count={len(identities)}."
             )
         for shard_name in state_shards:
             rank_id = _rank_from_artifact_name(
@@ -1597,15 +3130,17 @@ class CostManifest:
 
         if not isinstance(snapshot, Mapping):
             raise TypeError("producer session snapshot must be a mapping.")
+        bounded_snapshot = _bounded_mapping_copy(
+            cast(Mapping[object, object], snapshot),
+            label="producer session snapshot",
+        )
         atomic_write_text(
             self._producer_session_path,
-            json.dumps(
-                dict(snapshot),
-                ensure_ascii=False,
-                indent=2,
-                sort_keys=True,
-            )
-            + "\n",
+            _encode_bounded_control_json(
+                bounded_snapshot,
+                path=self._producer_session_path,
+                label="producer session marker",
+            ),
             default_mode=0o666,
         )
 
@@ -1626,14 +3161,20 @@ class CostManifest:
         if not path.exists():
             return None
         try:
-            value = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, json.JSONDecodeError) as error:
+            value = _load_bounded_json(path, label="producer session marker")
+        except (OSError, UnicodeError, ValueError, json.JSONDecodeError) as error:
             raise CostManifestMismatch(
                 f"invalid producer session marker: {path}"
             ) from error
         if not isinstance(value, Mapping):
             raise CostManifestMismatch(f"invalid producer session marker: {path}")
-        actual = dict(value)
+        actual = cast(
+            dict[str, Any],
+            _bounded_mapping_copy(
+                cast(Mapping[object, object], value),
+                label="producer session marker",
+            ),
+        )
         required_fields = {
             "schema_version",
             "session_id",
@@ -1688,7 +3229,10 @@ class CostManifest:
         world_size = actual.get("world_size")
         try:
             rank_id = _non_negative_int(rank_id, "producer session rank_id")
-            world_size = _positive_int(world_size, "producer session world_size")
+            world_size = _bounded_world_size(
+                world_size,
+                name="producer session world_size",
+            )
         except (TypeError, ValueError) as error:
             raise CostManifestMismatch(
                 f"invalid producer session marker rank/world_size: {path}"
@@ -1975,7 +3519,11 @@ class CostManifest:
         if type(local) is not bool:
             raise TypeError("local must be a boolean.")
         normalized = tuple(
-            _nonempty_string(sample_id, "sample_id") for sample_id in sample_ids
+            _nonempty_string(sample_id, "sample_id")
+            for sample_id in _materialize_cost_batch(
+                sample_ids,
+                label="cost lookup batch",
+            )
         )
         if not normalized:
             return {}
@@ -1996,8 +3544,8 @@ class CostManifest:
                     query += " AND shard = ?"
                     parameters = (*chunk, shard_name)
                 for row in self._index.execute(query, parameters):
-                    sample_id = str(row[0])
-                    cost = int(row[1])
+                    sample_id = _nonempty_string(row[0], "stored sample_id")
+                    cost = _positive_int(row[1], "stored cost")
                     previous = found.get(sample_id)
                     if previous is not None and previous != cost:
                         raise ValueError(
@@ -2018,7 +3566,11 @@ class CostManifest:
         if type(blocking) is not bool:
             raise TypeError("blocking must be a boolean.")
         normalized = tuple(
-            _nonempty_string(sample_id, "sample_id") for sample_id in sample_ids
+            _nonempty_string(sample_id, "sample_id")
+            for sample_id in _materialize_cost_batch(
+                sample_ids,
+                label="local cost lookup batch",
+            )
         )
         if not normalized:
             return {}
@@ -2035,8 +3587,8 @@ class CostManifest:
                     f"WHERE sample_id IN ({placeholders}) AND shard = ?",
                     parameters,
                 ):
-                    sample_id = str(row[0])
-                    cost = int(row[1])
+                    sample_id = _nonempty_string(row[0], "stored sample_id")
+                    cost = _positive_int(row[1], "stored cost")
                     previous = costs.get(sample_id)
                     if previous is not None and previous != cost:
                         raise ValueError(
@@ -2053,22 +3605,16 @@ class CostManifest:
                         parameters,
                     )
                 except sqlite3.OperationalError as error:
-                    if "no such table" in str(error).lower():
+                    if "no such table" in _bounded_error_message(error).lower():
                         rows = ()
                     else:
                         raise
                 for row in rows:
-                    sample_id = str(row[0])
-                    failures[sample_id] = CostFailure(
-                        sample_id=sample_id,
-                        stage=str(row[1]),
-                        error_type=str(row[2]),
-                        message=str(row[3]),
-                        attempts=int(row[4]),
-                        index=None if row[5] is None else int(row[5]),
-                        created_at=float(row[6]),
-                        metadata=_decode_failure_metadata(row[7]),
+                    failure = _cost_failure_from_row(
+                        row,
+                        label="stored local failure",
                     )
+                    failures[failure.sample_id] = failure
         return {
             sample_id: (costs.get(sample_id), None)
             if sample_id in costs
@@ -2137,20 +3683,14 @@ class CostManifest:
                     (self._shard_path.name, sample_id),
                 ).fetchone()
             except sqlite3.OperationalError as error:
-                if "no such table" in str(error).lower():
+                if "no such table" in _bounded_error_message(error).lower():
                     return None, None
                 raise
             if row is None:
                 return None, None
-            return None, CostFailure(
-                sample_id=str(row[0]),
-                stage=str(row[1]),
-                error_type=str(row[2]),
-                message=str(row[3]),
-                attempts=int(row[4]),
-                index=None if row[5] is None else int(row[5]),
-                created_at=float(row[6]),
-                metadata=_decode_failure_metadata(row[7]),
+            return None, _cost_failure_from_row(
+                row,
+                label="stored local failure",
             )
 
     def lookup_failure(self, sample_id: str) -> CostFailure | None:
@@ -2182,7 +3722,7 @@ class CostManifest:
                     (sample_id,),
                 ).fetchone()
             except sqlite3.OperationalError as error:
-                if "no such table" in str(error).lower():
+                if "no such table" in _bounded_error_message(error).lower():
                     # A concurrently opened legacy sidecar may not have run
                     # the tiny schema migration yet. Treat it as a bounded
                     # miss; the next opener will create the table.
@@ -2190,16 +3730,9 @@ class CostManifest:
                 raise
             if row is None:
                 return None
-            metadata = _decode_failure_metadata(row[7])
-            return CostFailure(
-                sample_id=str(row[0]),
-                stage=str(row[1]),
-                error_type=str(row[2]),
-                message=str(row[3]),
-                attempts=int(row[4]),
-                index=None if row[5] is None else int(row[5]),
-                created_at=float(row[6]),
-                metadata=metadata,
+            return _cost_failure_from_row(
+                row,
+                label="stored failure",
             )
 
     def _lookup_failure_local(
@@ -2241,21 +3774,146 @@ class CostManifest:
                     (self._shard_path.name, sample_id),
                 ).fetchone()
             except sqlite3.OperationalError as error:
-                if "no such table" in str(error).lower():
+                if "no such table" in _bounded_error_message(error).lower():
                     return None
                 raise
             if row is None:
                 return None
-            return CostFailure(
-                sample_id=str(row[0]),
-                stage=str(row[1]),
-                error_type=str(row[2]),
-                message=str(row[3]),
-                attempts=int(row[4]),
-                index=None if row[5] is None else int(row[5]),
-                created_at=float(row[6]),
-                metadata=_decode_failure_metadata(row[7]),
+            return _cost_failure_from_row(
+                row,
+                label="stored local failure",
             )
+
+    def _record_legacy_failure(
+        self,
+        sample_id: str,
+        *,
+        error: BaseException | str,
+        index: int | None = None,
+        blocking: bool = True,
+        local: bool = False,
+    ) -> None:
+        """Persist one retryable legacy-worker failure without its traceback.
+
+        The legacy demand path historically kept callback exceptions only in a
+        process-local dictionary.  This small SQLite ledger stores just the
+        bounded text needed to diagnose an evicted preview entry.  It is kept
+        separate from ``failure_rows``/``local_failure_rows`` so a background
+        prefetch error does not become a sticky terminal failure for explicit
+        ``compute_if_missing`` callers.
+        """
+
+        sample_id = _nonempty_string(sample_id, "sample_id")
+        if type(blocking) is not bool:
+            raise TypeError("blocking must be a boolean.")
+        if type(local) is not bool:
+            raise TypeError("local must be a boolean.")
+        if index is not None:
+            index = _non_negative_int(index, "legacy failure index")
+        if isinstance(error, BaseException):
+            error_type = _bounded_error_type_name(error)
+            message = _bounded_error_message(error)
+        else:
+            error_type = "CostProducerError"
+            message = _nonempty_string(error, "legacy failure message")
+        # Keep durable diagnostics bounded too.  Exception ``__str__`` can
+        # otherwise retain arbitrarily large user payloads in the sidecar.
+        message = message[:_MAX_FAILURE_MESSAGE_LENGTH]
+        created_at = time.time()
+        with self._local_lock(blocking=blocking):
+            # A callback can fail just as a competing legacy writer publishes
+            # the same sample. Never leave a retryable marker behind a
+            # durable cost; readers treat the cost as the authoritative state.
+            published = self._lookup_index(
+                sample_id,
+                shard=self._shard_path if local else None,
+            )
+            if published is not None:
+                self._index.execute(
+                    "DELETE FROM legacy_failure_rows WHERE shard = ? AND sample_id = ?",
+                    (self._shard_path.name, sample_id),
+                )
+                self._index.commit()
+                return
+            self._index.execute(
+                """
+                INSERT INTO legacy_failure_rows(
+                    shard, sample_id, local_index, error_type, message, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(shard, sample_id) DO UPDATE SET
+                    local_index = excluded.local_index,
+                    error_type = excluded.error_type,
+                    message = excluded.message,
+                    created_at = excluded.created_at
+                """,
+                (
+                    self._shard_path.name,
+                    sample_id,
+                    index,
+                    error_type,
+                    message,
+                    created_at,
+                ),
+            )
+            self._index.commit()
+
+    def _lookup_legacy_failure(
+        self,
+        sample_id: str,
+        *,
+        blocking: bool = True,
+    ) -> _LegacyFailureDetail | None:
+        """Look up a retryable legacy-worker failure by sample ID."""
+
+        sample_id = _nonempty_string(sample_id, "sample_id")
+        if type(blocking) is not bool:
+            raise TypeError("blocking must be a boolean.")
+        with self._local_lock(blocking=blocking):
+            try:
+                row = self._index.execute(
+                    """
+                    SELECT sample_id, local_index, error_type, message, created_at
+                    FROM legacy_failure_rows
+                    WHERE shard = ? AND sample_id = ?
+                    """,
+                    (self._shard_path.name, sample_id),
+                ).fetchone()
+            except sqlite3.OperationalError as error:
+                # Handles opened against a sidecar by an older process may
+                # briefly predate this additive table. Treat that as a miss;
+                # the next schema opener will create it.
+                if "no such table" in _bounded_error_message(error).lower():
+                    return None
+                raise
+        if row is None:
+            return None
+        return _legacy_failure_from_row(
+            row,
+            label="stored legacy failure",
+        )
+
+    def _clear_legacy_failure(
+        self,
+        sample_id: str,
+        *,
+        blocking: bool = True,
+    ) -> None:
+        """Remove a retryable legacy-worker marker after retry/publication."""
+
+        sample_id = _nonempty_string(sample_id, "sample_id")
+        if type(blocking) is not bool:
+            raise TypeError("blocking must be a boolean.")
+        with self._local_lock(blocking=blocking):
+            try:
+                self._index.execute(
+                    "DELETE FROM legacy_failure_rows WHERE shard = ? AND sample_id = ?",
+                    (self._shard_path.name, sample_id),
+                )
+            except sqlite3.OperationalError as error:
+                if "no such table" in _bounded_error_message(error).lower():
+                    return
+                raise
+            self._index.commit()
 
     def _record_failure_if_unpublished(
         self,
@@ -2283,12 +3941,12 @@ class CostManifest:
         if index is not None:
             index = _non_negative_int(index, "failure index")
         if isinstance(error, BaseException):
-            error_type = type(error).__name__
-            message = str(error)
+            error_type = _bounded_error_type_name(error)
+            message = _bounded_error_message(error)
         else:
             error_type = "CostProducerError"
             message = _nonempty_string(error, "failure message")
-        message = message[:16_384]
+        message = message[:_MAX_FAILURE_MESSAGE_LENGTH]
         normalized_metadata = _normalize_string_metadata(metadata)
         encoded_metadata = json.dumps(
             normalized_metadata,
@@ -2320,6 +3978,10 @@ class CostManifest:
                     # publication path for the normal winner-first order.
                     self._index.execute(
                         "DELETE FROM local_failure_rows WHERE shard = ? AND sample_id = ?",
+                        (shard_name, sample_id),
+                    )
+                    self._index.execute(
+                        "DELETE FROM legacy_failure_rows WHERE shard = ? AND sample_id = ?",
                         (shard_name, sample_id),
                     )
                     self._index.commit()
@@ -2356,15 +4018,9 @@ class CostManifest:
                 ).fetchone()
         if row is None:
             raise RuntimeError("failed to persist cost producer failure")
-        return CostFailure(
-            sample_id=str(row[0]),
-            stage=str(row[1]),
-            error_type=str(row[2]),
-            message=str(row[3]),
-            attempts=int(row[4]),
-            index=None if row[5] is None else int(row[5]),
-            created_at=float(row[6]),
-            metadata=_decode_failure_metadata(row[7]),
+        return _cost_failure_from_row(
+            row,
+            label="stored local failure",
         )
 
     def record_failure(
@@ -2409,12 +4065,12 @@ class CostManifest:
         if index is not None:
             index = _non_negative_int(index, "failure index")
         if isinstance(error, BaseException):
-            error_type = type(error).__name__
-            message = str(error)
+            error_type = _bounded_error_type_name(error)
+            message = _bounded_error_message(error)
         else:
             error_type = "CostProducerError"
             message = _nonempty_string(error, "failure message")
-        message = message[:16_384]
+        message = message[:_MAX_FAILURE_MESSAGE_LENGTH]
         normalized_metadata = _normalize_string_metadata(metadata)
         created_at = time.time()
         encoded_metadata = json.dumps(
@@ -2454,15 +4110,9 @@ class CostManifest:
             ).fetchone()
         if row is None:
             raise RuntimeError("failed to persist cost producer failure")
-        return CostFailure(
-            sample_id=str(row[0]),
-            stage=str(row[1]),
-            error_type=str(row[2]),
-            message=str(row[3]),
-            attempts=int(row[4]),
-            index=None if row[5] is None else int(row[5]),
-            created_at=float(row[6]),
-            metadata=_decode_failure_metadata(row[7]),
+        return _cost_failure_from_row(
+            row,
+            label="stored failure",
         )
 
     def clear_failure(self, sample_id: str, *, local: bool = False) -> None:
@@ -2477,9 +4127,21 @@ class CostManifest:
                     "DELETE FROM local_failure_rows WHERE shard = ? AND sample_id = ?",
                     (self._shard_path.name, sample_id),
                 )
+                self._index.execute(
+                    "DELETE FROM legacy_failure_rows WHERE shard = ? AND sample_id = ?",
+                    (self._shard_path.name, sample_id),
+                )
             else:
                 self._index.execute(
                     "DELETE FROM failure_rows WHERE sample_id = ?", (sample_id,)
+                )
+                # The legacy marker is retryable coordination state and may
+                # have been written by any rank that observed the same global
+                # sample. Clearing a global sticky failure should unblock all
+                # such retry previews, not leave one hidden marker behind.
+                self._index.execute(
+                    "DELETE FROM legacy_failure_rows WHERE sample_id = ?",
+                    (sample_id,),
                 )
             self._index.commit()
 
@@ -2514,7 +4176,9 @@ class CostManifest:
                             )
                     else:
                         self._append_cost_unlocked(sample_id, cost)
-                    current = self._claims.get(sample_id)
+                    # The active-claim cache is bounded; query the indexed
+                    # primary key so an evicted claim is still released.
+                    current = self._load_active_claim(sample_id)
                     if current is not None:
                         self._release_claim_unlocked(current)
 
@@ -2556,7 +4220,8 @@ class CostManifest:
             raise TypeError("blocking must be a boolean.")
         normalized: list[tuple[str, int]] = []
         seen: set[str] = set()
-        for entry in costs:
+        entries = _materialize_cost_batch(costs, label="cost publish batch")
+        for entry in entries:
             if not isinstance(entry, tuple) or len(entry) != 2:
                 raise TypeError("cost publish batch entries must be (sample_id, cost).")
             sample_id = _nonempty_string(entry[0], "sample_id")
@@ -2600,6 +4265,11 @@ class CostManifest:
                 elif cleanup_failures:
                     self._index.executemany(
                         "DELETE FROM local_failure_rows "
+                        "WHERE shard = ? AND sample_id = ?",
+                        cleanup_failures,
+                    )
+                    self._index.executemany(
+                        "DELETE FROM legacy_failure_rows "
                         "WHERE shard = ? AND sample_id = ?",
                         cleanup_failures,
                     )
@@ -2739,7 +4409,11 @@ class CostManifest:
         """Claim several missing samples with one claims-log transaction."""
 
         normalized = tuple(
-            _nonempty_string(sample_id, "sample_id") for sample_id in sample_ids
+            _nonempty_string(sample_id, "sample_id")
+            for sample_id in _materialize_cost_batch(
+                sample_ids,
+                label="cost claim batch",
+            )
         )
         if len(set(normalized)) != len(normalized):
             raise ValueError("cost claim batch requires unique sample IDs.")
@@ -2880,16 +4554,20 @@ class CostManifest:
                                 "manifest cost conflict for sample_id="
                                 f"{claim.sample_id!r}: existing={existing}, new={cost}."
                             )
-                        if local:
-                            # A previous waiter may have recorded a transient
-                            # local failure before this publication became
-                            # visible.  The durable cost is authoritative.
-                            self._index.execute(
-                                "DELETE FROM local_failure_rows "
-                                "WHERE shard = ? AND sample_id = ?",
-                                (shard_name, claim.sample_id),
-                            )
-                            self._index.commit()
+                        # A previous waiter may have recorded a transient
+                        # failure before this publication became visible. The
+                        # durable cost is authoritative in either namespace.
+                        self._index.execute(
+                            "DELETE FROM local_failure_rows "
+                            "WHERE shard = ? AND sample_id = ?",
+                            (self._shard_path.name, claim.sample_id),
+                        )
+                        self._index.execute(
+                            "DELETE FROM legacy_failure_rows "
+                            "WHERE shard = ? AND sample_id = ?",
+                            (self._shard_path.name, claim.sample_id),
+                        )
+                        self._index.commit()
                         return existing
                     if existing is not None:
                         if existing != cost:
@@ -2900,14 +4578,19 @@ class CostManifest:
                     else:
                         self._append_cost_unlocked(claim.sample_id, cost)
                     self._release_claim_unlocked(claim)
-                    if local and existing is not None:
+                    if existing is not None:
                         # ``existing`` bypasses ``_index_row`` above, so make
                         # the terminal cost/failure states mutually exclusive
                         # after the claim release transaction commits.
                         self._index.execute(
                             "DELETE FROM local_failure_rows "
                             "WHERE shard = ? AND sample_id = ?",
-                            (shard_name, claim.sample_id),
+                            (self._shard_path.name, claim.sample_id),
+                        )
+                        self._index.execute(
+                            "DELETE FROM legacy_failure_rows "
+                            "WHERE shard = ? AND sample_id = ?",
+                            (self._shard_path.name, claim.sample_id),
                         )
                         self._index.commit()
                     return cost
@@ -2925,7 +4608,10 @@ class CostManifest:
         source of truth and the existing refresh path replays them later.
         """
 
-        entries = tuple(claim_costs)
+        entries = _materialize_cost_batch(
+            claim_costs,
+            label="claimed cost publish batch",
+        )
         if type(blocking) is not bool:
             raise TypeError("blocking must be a boolean.")
         if not entries:
@@ -2984,8 +4670,12 @@ class CostManifest:
                                     "manifest cost conflict for sample_id="
                                     f"{claim.sample_id!r}: existing={existing}, new={cost}."
                                 )
-                            if local and shard_name is not None:
-                                cleanup_failures.add((shard_name, claim.sample_id))
+                            # Existing rows do not pass through ``_index_row``;
+                            # clear both failure ledgers explicitly.  Global
+                            # legacy claims belong to this handle's shard.
+                            cleanup_failures.add(
+                                (self._shard_path.name, claim.sample_id)
+                            )
                             results[claim.sample_id] = existing
                             continue
                         if existing is not None and existing != cost:
@@ -3003,8 +4693,10 @@ class CostManifest:
                         if shard_name is not None:
                             event["shard"] = shard_name
                         release_events.append(event)
-                        if local and shard_name is not None and existing is not None:
-                            cleanup_failures.add((shard_name, claim.sample_id))
+                        if existing is not None:
+                            cleanup_failures.add(
+                                (self._shard_path.name, claim.sample_id)
+                            )
                         results[claim.sample_id] = cost
 
                     if not to_append and not release_events and not cleanup_failures:
@@ -3020,6 +4712,11 @@ class CostManifest:
                                 "WHERE shard = ? AND sample_id = ?",
                                 (shard_name, sample_id),
                             )
+                            self._index.execute(
+                                "DELETE FROM legacy_failure_rows "
+                                "WHERE shard = ? AND sample_id = ?",
+                                (shard_name, sample_id),
+                            )
                         self._index.commit()
                         return results
 
@@ -3028,15 +4725,14 @@ class CostManifest:
                     shard_before = _file_state(self._shard_path)
                     shard_cursor_current = _cursor_matches(shard_previous, shard_before)
                     if to_append:
-                        with self._shard_path.open("a", encoding="utf-8") as handle:
+                        with self._shard_path.open("ab") as handle:
                             for claim, cost in to_append:
                                 handle.write(
-                                    json.dumps(
+                                    _encode_bounded_jsonl_row(
                                         {"sample_id": claim.sample_id, "cost": cost},
-                                        ensure_ascii=False,
-                                        separators=(",", ":"),
+                                        path=self._shard_path,
+                                        label="cost manifest row",
                                     )
-                                    + "\n"
                                 )
                             handle.flush()
                     shard_fingerprint = _file_state(self._shard_path)
@@ -3048,15 +4744,14 @@ class CostManifest:
                         claims_previous, claims_before
                     )
                     if release_events:
-                        with self._claims_path.open("a", encoding="utf-8") as handle:
+                        with self._claims_path.open("ab") as handle:
                             for event in release_events:
                                 handle.write(
-                                    json.dumps(
+                                    _encode_bounded_jsonl_row(
                                         event,
-                                        ensure_ascii=False,
-                                        separators=(",", ":"),
+                                        path=self._claims_path,
+                                        label="cost claim event",
                                     )
-                                    + "\n"
                                 )
                             handle.flush()
                     claims_fingerprint = _file_state(self._claims_path)
@@ -3069,6 +4764,11 @@ class CostManifest:
                         for shard_name, sample_id in cleanup_failures:
                             self._index.execute(
                                 "DELETE FROM local_failure_rows "
+                                "WHERE shard = ? AND sample_id = ?",
+                                (shard_name, sample_id),
+                            )
+                            self._index.execute(
+                                "DELETE FROM legacy_failure_rows "
                                 "WHERE shard = ? AND sample_id = ?",
                                 (shard_name, sample_id),
                             )
@@ -3242,48 +4942,112 @@ class CostManifest:
                 ).fetchone()
             return 0 if row is None else int(row[0])
 
-    def _missing_local_coverage(self, sample_ids: Iterable[str]) -> tuple[str, ...]:
+    def _missing_local_coverage(
+        self,
+        sample_ids: Iterable[str],
+        *,
+        preview_limit: int = 8,
+        max_entries: int | None = None,
+    ) -> _CoverageGap:
         """Return local sample IDs with neither a cost nor a sticky failure.
 
         Explicit producers call this once at the whole-shard terminal boundary
         as an integrity check.  It is intentionally separate from the normal
         reader point-lookup path. Input IDs are already uniqueness-checked by
-        the producer; consume them in bounded chunks so completion does not
-        materialize additional whole-shard tuples/sets.
+        the producer; consume them in bounded chunks and retain only a short
+        preview so completion does not materialize an additional whole-shard
+        list.
         """
 
-        iterator = iter(sample_ids)
-        missing: list[str] = []
-        with self._local_lock(blocking=True):
-            # Refresh only this rank's shard.  Other ranks may be appending
-            # concurrently and cannot affect this producer's local coverage.
-            with self._shard_lock(self._shard_path, blocking=True):
-                self._refresh_owned_shard_for_append(blocking=True)
-            shard_name = self._shard_path.name
-            # Stay below SQLite's common 999-parameter limit.
-            chunk_size = 500
-            while raw_chunk := tuple(islice(iterator, chunk_size)):
-                chunk = tuple(
-                    _nonempty_string(sample_id, "sample_id") for sample_id in raw_chunk
-                )
-                placeholders = ",".join("?" for _ in chunk)
-                parameters = (shard_name, *chunk)
-                rows = self._index.execute(
-                    "SELECT sample_id FROM cost_rows "
-                    f"WHERE shard = ? AND sample_id IN ({placeholders})",
-                    parameters,
-                )
-                covered = {str(row[0]) for row in rows}
-                failure_rows = self._index.execute(
-                    "SELECT sample_id FROM local_failure_rows "
-                    f"WHERE shard = ? AND sample_id IN ({placeholders})",
-                    parameters,
-                )
-                covered.update(str(row[0]) for row in failure_rows)
-                missing.extend(
-                    sample_id for sample_id in chunk if sample_id not in covered
-                )
-        return tuple(missing)
+        preview_limit = _non_negative_int(preview_limit, "missing preview limit")
+        if preview_limit > _MAX_COST_CONFIG_ENTRIES:
+            _cost_limit_diagnostic(
+                "missing preview limit exceeds the bounded configuration limit",
+                event="cost_config_limit_rejected",
+                fields={
+                    "field": "missing preview limit",
+                    "config_limit": _MAX_COST_CONFIG_ENTRIES,
+                    "observed_value": preview_limit,
+                    "retention_bounded": True,
+                    "memory_retention_bounded": True,
+                    "disk_retention_bounded": True,
+                    "process_max_rss_bytes": _safe_process_max_rss_bytes(),
+                },
+            )
+            raise ValueError(
+                "missing preview limit must not exceed "
+                f"{_MAX_COST_CONFIG_ENTRIES} to keep cost buffers bounded."
+            )
+        scan_limit = _coverage_scan_limit(
+            max_entries,
+            label="missing local coverage scan",
+        )
+        iterator: Iterator[object] | None = None
+        preview: list[str] = []
+        missing_count = 0
+        try:
+            iterator = iter(sample_ids)
+            with self._local_lock(blocking=True):
+                # Refresh only this rank's shard. Other ranks may be appending
+                # concurrently and cannot affect this producer's local coverage.
+                with self._shard_lock(self._shard_path, blocking=True):
+                    self._refresh_owned_shard_for_append(blocking=True)
+                shard_name = self._shard_path.name
+                # Stay below SQLite's common 999-parameter limit. Probe one
+                # extra value at the finite boundary so an infinite stream is
+                # rejected before it can grow the temporary query state.
+                chunk_size = 500
+                scanned = 0
+                while True:
+                    remaining = scan_limit - scanned
+                    raw_chunk = tuple(islice(iterator, min(chunk_size, remaining + 1)))
+                    if not raw_chunk:
+                        break
+                    if len(raw_chunk) > remaining:
+                        _coverage_scan_limit_diagnostic(
+                            label="missing local coverage scan",
+                            limit=scan_limit,
+                            observed=scanned + len(raw_chunk),
+                            manifest_path=self.path,
+                            rank=self.rank,
+                        )
+                        raise ValueError(
+                            "missing local coverage sample-ID stream exceeds the "
+                            f"bounded scan limit of {scan_limit} entries."
+                        )
+                    scanned += len(raw_chunk)
+                    chunk = tuple(
+                        _nonempty_string(sample_id, "sample_id")
+                        for sample_id in raw_chunk
+                    )
+                    placeholders = ",".join("?" for _ in chunk)
+                    parameters = (shard_name, *chunk)
+                    rows = self._index.execute(
+                        "SELECT sample_id FROM cost_rows "
+                        f"WHERE shard = ? AND sample_id IN ({placeholders})",
+                        parameters,
+                    )
+                    covered = {
+                        _nonempty_string(row[0], "stored sample_id") for row in rows
+                    }
+                    failure_rows = self._index.execute(
+                        "SELECT sample_id FROM local_failure_rows "
+                        f"WHERE shard = ? AND sample_id IN ({placeholders})",
+                        parameters,
+                    )
+                    covered.update(
+                        _nonempty_string(row[0], "stored failure sample_id")
+                        for row in failure_rows
+                    )
+                    for sample_id in chunk:
+                        if sample_id in covered:
+                            continue
+                        missing_count += 1
+                        if len(preview) < preview_limit:
+                            preview.append(sample_id)
+        finally:
+            _close_consumed_index_iterator(iterator)
+        return _CoverageGap(tuple(preview), missing_count)
 
     def _begin_producer_scope_tracking(self) -> None:
         """Create the connection-local spill table used by one producer."""
@@ -3303,7 +5067,11 @@ class CostManifest:
         """Spill one bounded sample-ID batch and reject cross-batch duplicates."""
 
         normalized = tuple(
-            _nonempty_string(sample_id, "sample_id") for sample_id in sample_ids
+            _nonempty_string(sample_id, "sample_id")
+            for sample_id in _materialize_cost_batch(
+                sample_ids,
+                label="producer scope sample-ID batch",
+            )
         )
         if not normalized:
             return
@@ -3315,7 +5083,7 @@ class CostManifest:
         placeholders = ",".join("?" for _ in normalized)
         with self._local_lock(blocking=True):
             existing = tuple(
-                str(row[0])
+                _nonempty_string(row[0], "stored scope sample_id")
                 for row in self._index.execute(
                     "SELECT sample_id FROM producer_scope_sample_ids "
                     f"WHERE sample_id IN ({placeholders})",
@@ -3341,7 +5109,7 @@ class CostManifest:
                 "SELECT sample_id FROM producer_scope_sample_ids"
             )
             for row in rows:
-                yield str(row[0])
+                yield _nonempty_string(row[0], "stored scope sample_id")
 
     def _clear_producer_scope_tracking(self) -> None:
         """Drop the connection-local scope table after terminal validation."""
@@ -3361,6 +5129,7 @@ class CostManifest:
         *,
         local: bool = False,
         shard: Path | str | None = None,
+        max_entries: int | None = None,
     ) -> int:
         """Return the contiguous prefix present in the durable index.
 
@@ -3386,55 +5155,168 @@ class CostManifest:
         if shard_name is not None and not shard_name:
             raise TypeError("cost shard must be a non-empty path or string.")
 
-        source = iter(sample_ids)
+        # Readiness can inspect a whole rank-local shard. Record the bounded
+        # implementation once per handle so operators can distinguish this
+        # path from the historical append-only Python set without producing a
+        # log line for every readiness probe.
+        if not self._covered_prefix_tracking_logged:
+            self._covered_prefix_tracking_logged = True
+            _write_cost_diagnostic(
+                write_info,
+                "cost readiness uses disk-backed duplicate tracking",
+                event="cost_readiness_tracking_enabled",
+                fields={
+                    "manifest_path": self.path,
+                    "rank": self.rank,
+                    "rank_id": self.rank,
+                    "consumer_tracking_backend": "sqlite_temp_table",
+                    "retention_scope": "disk",
+                    "retention_bounded": True,
+                    "disk_retention_bounded": False,
+                    "memory_retention_bounded": True,
+                    "query_chunk_size": _INDEX_BATCH_ROWS,
+                    "python_chunk_id_limit": _INDEX_BATCH_ROWS,
+                    "process_max_rss_bytes": _safe_process_max_rss_bytes(),
+                },
+            )
+
+        scan_limit = _coverage_scan_limit(
+            max_entries,
+            label="covered prefix scan",
+        )
+        source: Iterator[object] | None = None
         covered = 0
-        seen: set[str] = set()
-        with self._local_lock():
-            if shard_name == self._shard_path.name:
-                with self._shard_lock(blocking=True):
-                    self._refresh_owned_shard_for_append(blocking=True)
-            else:
-                self._refresh_unlocked(blocking=True)
-            while True:
-                chunk = tuple(islice(source, _INDEX_BATCH_ROWS))
-                if not chunk:
-                    return covered
-                normalized = tuple(
-                    _nonempty_string(sample_id, "sample_id") for sample_id in chunk
+        tracked_id_count = 0
+        next_tracking_log = _INDEX_BATCH_ROWS
+        try:
+            source = iter(sample_ids)
+            with self._local_lock():
+                if shard_name == self._shard_path.name:
+                    with self._shard_lock(blocking=True):
+                        self._refresh_owned_shard_for_append(blocking=True)
+                else:
+                    self._refresh_unlocked(blocking=True)
+                # Duplicate detection used to retain a Python set for the
+                # entire readiness stream. Keep the exact check, but spill the
+                # seen IDs to a connection-local SQLite temp table so a large
+                # dataset does not grow the foreground process heap. Only the
+                # current query chunk is materialized in Python.
+                self._index.execute("PRAGMA temp_store=FILE")
+                self._index.execute(
+                    "CREATE TEMP TABLE IF NOT EXISTS _covered_prefix_seen ("
+                    "sample_id TEXT PRIMARY KEY) WITHOUT ROWID"
                 )
-                for sample_id in normalized:
-                    if sample_id in seen:
+                self._index.execute("DELETE FROM _covered_prefix_seen")
+                self._index.commit()
+                while True:
+                    remaining = scan_limit - tracked_id_count
+                    chunk = tuple(islice(source, min(_INDEX_BATCH_ROWS, remaining + 1)))
+                    if not chunk:
+                        return covered
+                    if len(chunk) > remaining:
+                        _coverage_scan_limit_diagnostic(
+                            label="covered prefix scan",
+                            limit=scan_limit,
+                            observed=tracked_id_count + len(chunk),
+                            manifest_path=self.path,
+                            rank=self.rank,
+                        )
+                        raise ValueError(
+                            "cost readiness sample-ID stream exceeds the bounded "
+                            f"scan limit of {scan_limit} entries."
+                        )
+                    normalized = tuple(
+                        _nonempty_string(sample_id, "sample_id") for sample_id in chunk
+                    )
+                    chunk_seen: set[str] = set()
+                    duplicate_in_chunk: str | None = None
+                    for sample_id in normalized:
+                        if sample_id in chunk_seen:
+                            duplicate_in_chunk = sample_id
+                            break
+                        chunk_seen.add(sample_id)
+                    try:
+                        self._index.executemany(
+                            "INSERT INTO _covered_prefix_seen(sample_id) VALUES (?)",
+                            ((sample_id,) for sample_id in normalized),
+                        )
+                    except sqlite3.IntegrityError as error:
+                        # Keep the diagnostic itself bounded to the current
+                        # chunk; the SQLite constraint also catches repeats
+                        # that occur across chunk boundaries.
+                        duplicate = duplicate_in_chunk
+                        if duplicate is None:
+                            duplicate = "<duplicate in a previous chunk>"
                         raise ValueError(
                             "cost readiness requires unique sample IDs; "
-                            f"duplicate sample_id={sample_id!r}."
+                            f"duplicate sample_id={duplicate!r}."
+                        ) from error
+                    tracked_id_count += len(normalized)
+                    if tracked_id_count >= next_tracking_log:
+                        while next_tracking_log <= tracked_id_count:
+                            next_tracking_log *= 4
+                        _write_cost_diagnostic(
+                            write_info,
+                            "cost readiness duplicate tracker grew on disk",
+                            event="cost_readiness_tracking_growth",
+                            fields={
+                                "manifest_path": self.path,
+                                "rank": self.rank,
+                                "rank_id": self.rank,
+                                "consumer_tracking_backend": "sqlite_temp_table",
+                                "retention_scope": "disk",
+                                "retention_bounded": True,
+                                "disk_retention_bounded": False,
+                                "memory_retention_bounded": True,
+                                "tracked_id_count": tracked_id_count,
+                                "covered_id_count": covered,
+                                "query_chunk_size": _INDEX_BATCH_ROWS,
+                                "python_chunk_id_limit": _INDEX_BATCH_ROWS,
+                                "process_max_rss_bytes": _safe_process_max_rss_bytes(),
+                            },
                         )
-                    seen.add(sample_id)
-                placeholders = ",".join("?" for _ in normalized)
-                query = f"""
-                    SELECT sample_id, cost
-                    FROM cost_rows
-                    WHERE sample_id IN ({placeholders})
-                """
-                params: tuple[object, ...] = normalized
-                if shard_name is not None:
-                    query += " AND shard = ?"
-                    params = (*normalized, shard_name)
-                rows = self._index.execute(query, params)
-                costs_by_id: dict[str, int] = {}
-                for row in rows:
-                    sample_id = str(row[0])
-                    cost = int(row[1])
-                    previous = costs_by_id.get(sample_id)
-                    if previous is not None and previous != cost:
-                        raise ValueError(
-                            "manifest contains conflicting costs for "
-                            f"sample_id={sample_id!r}."
-                        )
-                    costs_by_id[sample_id] = cost
-                for sample_id in normalized:
-                    if sample_id not in costs_by_id:
-                        return covered
-                    covered += 1
+                    placeholders = ",".join("?" for _ in normalized)
+                    query = f"""
+                        SELECT sample_id, cost
+                        FROM cost_rows
+                        WHERE sample_id IN ({placeholders})
+                    """
+                    params: tuple[object, ...] = normalized
+                    if shard_name is not None:
+                        query += " AND shard = ?"
+                        params = (*normalized, shard_name)
+                    rows = self._index.execute(query, params)
+                    costs_by_id: dict[str, int] = {}
+                    for row in rows:
+                        sample_id = _nonempty_string(row[0], "stored sample_id")
+                        cost = _positive_int(row[1], "stored cost")
+                        previous = costs_by_id.get(sample_id)
+                        if previous is not None and previous != cost:
+                            raise ValueError(
+                                "manifest contains conflicting costs for "
+                                f"sample_id={sample_id!r}."
+                            )
+                        costs_by_id[sample_id] = cost
+                    for sample_id in normalized:
+                        if sample_id not in costs_by_id:
+                            return covered
+                        covered += 1
+        finally:
+            _close_consumed_index_iterator(source)
+            # The manifest connection is shared by reader/producer threads;
+            # keep temporary-table cleanup under the same re-entrant local
+            # lock as its queries. Cleanup must not replace a readiness or
+            # duplicate error, and the table disappears when the handle
+            # closes even if this best-effort drop cannot run.
+            with self._local_lock(blocking=True):
+                try:
+                    self._index.execute("DROP TABLE IF EXISTS _covered_prefix_seen")
+                    self._index.commit()
+                except sqlite3.Error:
+                    try:
+                        self._index.rollback()
+                    except sqlite3.Error:
+                        pass
 
     def _prepare_schema(self) -> None:
         """Initialize a missing schema without serializing ready openers."""
@@ -3485,15 +5367,24 @@ class CostManifest:
                     "SELECT name FROM sqlite_master "
                     "WHERE type = 'table' AND name = 'failure_rows'"
                 ).fetchone()
+                legacy_failures = self._index.execute(
+                    "SELECT name FROM sqlite_master "
+                    "WHERE type = 'table' AND name = 'legacy_failure_rows'"
+                ).fetchone()
             except sqlite3.OperationalError as error:
-                detail = str(error).lower()
+                detail = _bounded_error_message(error).lower()
                 if "no such table" in detail or "locked" in detail:
                     return False
                 raise
         finally:
             self._index.execute(f"PRAGMA busy_timeout={self._sqlite_timeout_ms}")
 
-        if current is None or stats is None or failures is None:
+        if (
+            current is None
+            or stats is None
+            or failures is None
+            or legacy_failures is None
+        ):
             return False
         if current[0] != str(self.index_schema_version):
             raise ValueError(
@@ -3509,8 +5400,11 @@ class CostManifest:
         }
         if self._metadata_path.exists():
             try:
-                actual = json.loads(self._metadata_path.read_text(encoding="utf-8"))
-            except json.JSONDecodeError as error:
+                actual = _load_bounded_json(
+                    self._metadata_path,
+                    label="cost manifest metadata",
+                )
+            except (OSError, UnicodeError, ValueError, json.JSONDecodeError) as error:
                 raise ValueError(
                     f"invalid cost manifest metadata: {self._metadata_path}"
                 ) from error
@@ -3543,7 +5437,11 @@ class CostManifest:
             return
         atomic_write_text(
             self._metadata_path,
-            json.dumps(expected, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+            _encode_bounded_control_json(
+                expected,
+                path=self._metadata_path,
+                label="cost manifest metadata",
+            ),
             default_mode=0o666,
         )
 
@@ -3558,8 +5456,8 @@ class CostManifest:
         if not path.exists():
             return None
         try:
-            actual = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, json.JSONDecodeError) as error:
+            actual = _load_bounded_json(path, label="cost manifest identity")
+        except (OSError, UnicodeError, ValueError, json.JSONDecodeError) as error:
             raise CostManifestMismatch(
                 f"invalid cost manifest identity: {path}"
             ) from error
@@ -3634,13 +5532,11 @@ class CostManifest:
                     # a non-empty identity value in place.
                     atomic_write_text(
                         self._identity_path,
-                        json.dumps(
+                        _encode_bounded_control_json(
                             selected.to_dict(),
-                            ensure_ascii=False,
-                            indent=2,
-                            sort_keys=True,
-                        )
-                        + "\n",
+                            path=self._identity_path,
+                            label="cost manifest identity",
+                        ),
                         default_mode=0o666,
                     )
             else:
@@ -3656,6 +5552,11 @@ class CostManifest:
                 if legacy_rows is None:
                     legacy_rows = self._index.execute(
                         "SELECT 1 FROM local_failure_rows WHERE shard = ? LIMIT 1",
+                        (self._shard_path.name,),
+                    ).fetchone()
+                if legacy_rows is None:
+                    legacy_rows = self._index.execute(
+                        "SELECT 1 FROM legacy_failure_rows WHERE shard = ? LIMIT 1",
                         (self._shard_path.name,),
                     ).fetchone()
                 if legacy_rows is not None:
@@ -3679,13 +5580,11 @@ class CostManifest:
                     )
                 atomic_write_text(
                     self._identity_path,
-                    json.dumps(
+                    _encode_bounded_control_json(
                         identity.to_dict(),
-                        ensure_ascii=False,
-                        indent=2,
-                        sort_keys=True,
-                    )
-                    + "\n",
+                        path=self._identity_path,
+                        label="cost manifest identity",
+                    ),
                     default_mode=0o666,
                 )
                 selected = identity
@@ -3894,6 +5793,22 @@ class CostManifest:
             ) WITHOUT ROWID;
             CREATE INDEX IF NOT EXISTS local_failure_rows_by_sample
                 ON local_failure_rows (sample_id);
+            -- Process-local legacy demand failures are durable coordination
+            -- markers, not sticky user-visible failures.  They let a bounded
+            -- in-memory preview recover an evicted exception without causing
+            -- duplicate work; explicit ``compute_if_missing`` clears them
+            -- before retrying, preserving the legacy retry contract.
+            CREATE TABLE IF NOT EXISTS legacy_failure_rows (
+                shard TEXT NOT NULL,
+                sample_id TEXT NOT NULL,
+                local_index INTEGER,
+                error_type TEXT NOT NULL,
+                message TEXT NOT NULL,
+                created_at REAL NOT NULL,
+                PRIMARY KEY (shard, sample_id)
+            ) WITHOUT ROWID;
+            CREATE INDEX IF NOT EXISTS legacy_failure_rows_by_sample
+                ON legacy_failure_rows (sample_id);
             CREATE TABLE IF NOT EXISTS local_active_claims (
                 shard TEXT NOT NULL,
                 sample_id TEXT NOT NULL,
@@ -3950,29 +5865,63 @@ class CostManifest:
             FROM shard_state
             """
         )
-        self._shard_state = {
-            self.path / str(shard): _ShardState(
-                fingerprint=(
-                    int(device),
-                    int(inode),
-                    int(size),
-                    int(mtime_ns),
-                    int(ctime_ns),
-                ),
-                offset=int(offset),
-                line_number=int(line_number),
-            )
-            for (
-                shard,
-                device,
-                inode,
-                size,
-                mtime_ns,
-                ctime_ns,
-                offset,
-                line_number,
-            ) in rows
-        }
+        loaded: dict[Path, _ShardState] = {}
+        try:
+            for _ in range(_MAX_COST_ARTIFACT_FILES):
+                row = rows.fetchone()
+                if row is None:
+                    self._shard_state = loaded
+                    return
+                (
+                    shard,
+                    device,
+                    inode,
+                    size,
+                    mtime_ns,
+                    ctime_ns,
+                    offset,
+                    line_number,
+                ) = row
+                shard_name = _bounded_cost_string(shard, "stored cost shard")
+                # Only the basename is a valid manifest shard identity.  In
+                # addition to avoiding path escapes, this keeps malformed
+                # database rows from creating arbitrarily many distinct Path
+                # keys that bypass the artifact scan bound.
+                if Path(shard_name).name != shard_name:
+                    raise ValueError("stored cost shard must be a basename.")
+                loaded[self.path / shard_name] = _ShardState(
+                    fingerprint=(
+                        int(device),
+                        int(inode),
+                        int(size),
+                        int(mtime_ns),
+                        int(ctime_ns),
+                    ),
+                    offset=int(offset),
+                    line_number=int(line_number),
+                )
+            if rows.fetchone() is not None:
+                _cost_limit_diagnostic(
+                    "stored cost shard state exceeds the bounded artifact limit",
+                    event="cost_artifact_count_limit_rejected",
+                    fields={
+                        "artifact_count_limit": _MAX_COST_ARTIFACT_FILES,
+                        "observed_artifact_count": _MAX_COST_ARTIFACT_FILES + 1,
+                        "retention_bounded": True,
+                        "memory_retention_bounded": True,
+                        "disk_retention_bounded": False,
+                        "process_max_rss_bytes": _safe_process_max_rss_bytes(),
+                    },
+                )
+                raise ValueError(
+                    "stored cost shard state exceeds the bounded artifact count."
+                )
+            self._shard_state = loaded
+        finally:
+            try:
+                rows.close()
+            except BaseException:
+                pass
 
     def _load_shard_state(self, shard: Path) -> _ShardState | None:
         """Load one durable shard cursor without scanning every rank."""
@@ -4065,30 +6014,153 @@ class CostManifest:
     def _load_active_claims(self) -> None:
         """Refresh only the indexed active-claim snapshot."""
 
+        # This method is used only by the explicit full-log/migration opener.
+        # Still build the maps through the same bounded cache helper: a stale
+        # manifest may contain a very large active-claim table and a migration
+        # must not turn that table into a second unbounded Python allocation.
+        self._claims = OrderedDict[str, _CostClaim]()
+        self._local_claims = OrderedDict[tuple[str, str], _CostClaim]()
+        now = time.time()
         rows = self._index.execute(
             "SELECT sample_id, token, expires_at FROM active_claims"
         )
-        self._claims = {
-            str(sample_id): _CostClaim(
-                sample_id=str(sample_id),
-                token=str(token),
+        for sample_id, token, expires_at in rows:
+            claim = _CostClaim(
+                # SQLite rows are normally plain TEXT. Validate and bound
+                # them before retaining a claim object so a corrupt sidecar
+                # cannot force an oversized ``str(value)`` allocation during
+                # the explicit migration/full-log load path.
+                sample_id=_bounded_cost_string(sample_id, "stored claim sample_id"),
+                token=_bounded_cost_string(token, "stored claim token"),
                 expires_at=float(expires_at),
             )
-            for sample_id, token, expires_at in rows
-        }
+            if claim.expires_at > now:
+                self._cache_active_claim(claim)
 
         local_rows = self._index.execute(
             "SELECT shard, sample_id, token, expires_at FROM local_active_claims"
         )
-        self._local_claims = {
-            (str(shard), str(sample_id)): _CostClaim(
-                sample_id=str(sample_id),
-                token=str(token),
+        for shard, sample_id, token, expires_at in local_rows:
+            claim = _CostClaim(
+                sample_id=_bounded_cost_string(
+                    sample_id,
+                    "stored local claim sample_id",
+                ),
+                token=_bounded_cost_string(token, "stored local claim token"),
                 expires_at=float(expires_at),
-                shard=str(shard),
+                shard=_bounded_cost_string(shard, "stored claim shard"),
             )
-            for shard, sample_id, token, expires_at in local_rows
-        }
+            if claim.expires_at > now:
+                self._cache_active_claim(claim)
+
+    def _cache_active_claim(self, claim: _CostClaim) -> None:
+        """Cache one claim while keeping the process-local map bounded."""
+
+        if not isinstance(claim, _CostClaim):
+            raise TypeError("claim must be a CostManifest claim.")
+        if claim.shard is None:
+            cache: OrderedDict[Any, _CostClaim] = cast(
+                OrderedDict[Any, _CostClaim], self._claims
+            )
+            key: object = claim.sample_id
+        else:
+            cache = cast(
+                OrderedDict[Any, _CostClaim],
+                self._local_claims,
+            )
+            key = (claim.shard, claim.sample_id)
+        cache.pop(key, None)
+        cache[key] = claim
+        while len(cache) > _MAX_ACTIVE_CLAIM_CACHE_ENTRIES:
+            cache.popitem(last=False)
+            self._claim_cache_evicted_count += 1
+            if not self._claim_cache_truncation_logged:
+                self._claim_cache_truncation_logged = True
+                _write_cost_diagnostic(
+                    write_warning,
+                    "cost manifest active-claim cache reached its bounded limit",
+                    event="cost_claim_cache_retention_truncated",
+                    fields={
+                        "manifest_path": self.path,
+                        "rank": self.rank,
+                        "claim_namespace": (
+                            "global" if claim.shard is None else "rank_local"
+                        ),
+                        "active_claim_cache_limit": _MAX_ACTIVE_CLAIM_CACHE_ENTRIES,
+                        "active_claim_cache_total_limit": (
+                            2 * _MAX_ACTIVE_CLAIM_CACHE_ENTRIES
+                        ),
+                        "active_claim_cache_evicted_count": (
+                            self._claim_cache_evicted_count
+                        ),
+                        "retention_bounded": True,
+                        "retention_upper_bound": (2 * _MAX_ACTIVE_CLAIM_CACHE_ENTRIES),
+                        "process_max_rss_bytes": _safe_process_max_rss_bytes(),
+                    },
+                )
+
+    def _purge_expired_active_claim(
+        self,
+        *,
+        sample_id: str,
+        token: str,
+        expires_at: float,
+        local: bool,
+        shard_name: str | None,
+    ) -> None:
+        """Best-effortly remove one expired indexed claim.
+
+        Expiry is a logical availability boundary, so deleting this derived
+        SQLite row cannot change ownership semantics.  The append-only claim
+        log remains the recovery source of truth; a later replay simply
+        re-evaluates the timestamp and the next point lookup filters it again.
+        Do not commit a caller-owned transaction (claim-log replay may be in
+        the middle of one), but commit standalone probe cleanup promptly.
+        """
+
+        had_transaction = self._index.in_transaction
+        try:
+            if local:
+                if shard_name is None:
+                    return
+                self._index.execute(
+                    """
+                    DELETE FROM local_active_claims
+                    WHERE shard = ? AND sample_id = ? AND token = ?
+                      AND expires_at <= ?
+                    """,
+                    (shard_name, sample_id, token, expires_at),
+                )
+            else:
+                self._index.execute(
+                    """
+                    DELETE FROM active_claims
+                    WHERE sample_id = ? AND token = ? AND expires_at <= ?
+                    """,
+                    (sample_id, token, expires_at),
+                )
+            if not had_transaction:
+                self._index.commit()
+        except BaseException as error:
+            if not had_transaction:
+                try:
+                    self._index.rollback()
+                except BaseException:
+                    pass
+            _write_cost_diagnostic(
+                write_warning,
+                "could not purge expired cost claim cache row",
+                event="cost_claim_cache_cleanup_error",
+                fields={
+                    "manifest_path": self.path,
+                    "rank": self.rank,
+                    "sample_id": sample_id,
+                    "local": local,
+                    "error_type": _bounded_error_type_name(error),
+                    "error": _bounded_error_message(error, limit=500),
+                    "retention_bounded": True,
+                },
+            )
 
     def _load_active_claim(
         self,
@@ -4117,11 +6189,21 @@ class CostManifest:
                 return None
             claim = _CostClaim(
                 sample_id=sample_id,
-                token=str(row[0]),
+                token=_nonempty_string(row[0], "stored claim token"),
                 expires_at=float(row[1]),
                 shard=shard_name,
             )
-            self._local_claims[key] = claim
+            if claim.expires_at <= time.time():
+                self._local_claims.pop(key, None)
+                self._purge_expired_active_claim(
+                    sample_id=sample_id,
+                    token=claim.token,
+                    expires_at=claim.expires_at,
+                    local=True,
+                    shard_name=shard_name,
+                )
+                return None
+            self._cache_active_claim(claim)
             return claim
 
         row = self._index.execute(
@@ -4133,10 +6215,20 @@ class CostManifest:
             return None
         claim = _CostClaim(
             sample_id=sample_id,
-            token=str(row[0]),
+            token=_nonempty_string(row[0], "stored claim token"),
             expires_at=float(row[1]),
         )
-        self._claims[sample_id] = claim
+        if claim.expires_at <= time.time():
+            self._claims.pop(sample_id, None)
+            self._purge_expired_active_claim(
+                sample_id=sample_id,
+                token=claim.token,
+                expires_at=claim.expires_at,
+                local=False,
+                shard_name=None,
+            )
+            return None
+        self._cache_active_claim(claim)
         return claim
 
     def _claim_shard_name(self, shard: str | None = None) -> str:
@@ -4144,9 +6236,7 @@ class CostManifest:
 
         if shard is None:
             return self._shard_path.name
-        if not isinstance(shard, str) or not shard:
-            raise TypeError("claim shard must be a non-empty string.")
-        return shard
+        return _nonempty_string(shard, "claim shard")
 
     def _lookup_index(
         self,
@@ -4154,11 +6244,15 @@ class CostManifest:
         *,
         shard: Path | str | None = None,
     ) -> int | None:
+        # Iterate the point-lookup cursor instead of calling ``fetchall``.
+        # A malformed/legacy manifest can contain the same sample in many
+        # shards; materializing every matching row here would turn that
+        # duplicate count into a transient memory spike on every lookup.
         if shard is None:
             rows = self._index.execute(
                 "SELECT cost FROM cost_rows WHERE sample_id = ?",
                 (sample_id,),
-            ).fetchall()
+            )
         else:
             shard_name = shard.name if isinstance(shard, Path) else shard
             if not isinstance(shard_name, str) or not shard_name:
@@ -4169,15 +6263,26 @@ class CostManifest:
                 WHERE sample_id = ? AND shard = ?
                 """,
                 (sample_id, shard_name),
-            ).fetchall()
-        if not rows:
-            return None
-        cost = int(rows[0][0])
-        if any(int(row[0]) != cost for row in rows[1:]):
-            raise ValueError(
-                f"manifest contains conflicting costs for sample_id={sample_id!r}."
             )
-        return cost
+        try:
+            first = rows.fetchone()
+            if first is None:
+                return None
+            cost = int(first[0])
+            for row in rows:
+                if int(row[0]) != cost:
+                    raise ValueError(
+                        "manifest contains conflicting costs for "
+                        f"sample_id={sample_id!r}."
+                    )
+            return cost
+        finally:
+            # Explicitly release the cursor even when a malformed duplicate
+            # row raises; otherwise a retained traceback can keep SQLite's
+            # result set and connection-side buffers alive.
+            close = getattr(rows, "close", None)
+            if callable(close):
+                close()
 
     def _index_row(self, sample_id: str, shard: Path, cost: int) -> None:
         shard_name = shard.name
@@ -4201,6 +6306,10 @@ class CostManifest:
         # later reopen/replay cannot resurrect the stale failure.
         self._index.execute(
             "DELETE FROM local_failure_rows WHERE shard = ? AND sample_id = ?",
+            (shard_name, sample_id),
+        )
+        self._index.execute(
+            "DELETE FROM legacy_failure_rows WHERE shard = ? AND sample_id = ?",
             (shard_name, sample_id),
         )
         if existing is None:
@@ -4268,6 +6377,10 @@ class CostManifest:
         removed = 0 if row is None else int(row[0])
         self._index.execute("DELETE FROM cost_rows WHERE shard = ?", (shard.name,))
         self._index.execute("DELETE FROM shard_state WHERE shard = ?", (shard.name,))
+        self._index.execute(
+            "DELETE FROM legacy_failure_rows WHERE shard = ?",
+            (shard.name,),
+        )
         if removed:
             self._index.execute(
                 """
@@ -4547,6 +6660,34 @@ class CostManifest:
 
         if not costs:
             return
+        normalized_rows: list[tuple[str, int]] = []
+        for entry in _materialize_cost_batch(
+            costs,
+            label="cost manifest row batch",
+        ):
+            if not isinstance(entry, (tuple, list)) or len(entry) != 2:
+                raise TypeError("cost manifest rows must be (sample_id, cost) pairs.")
+            normalized_rows.append(
+                (
+                    _nonempty_string(entry[0], "sample_id"),
+                    _positive_int(entry[1], "cost"),
+                )
+            )
+        normalized_cleanup: list[tuple[str, str]] = []
+        for entry in _materialize_cost_batch(
+            cleanup_failures,
+            label="cost failure cleanup batch",
+        ):
+            if not isinstance(entry, (tuple, list)) or len(entry) != 2:
+                raise TypeError(
+                    "cost failure cleanup rows must be (shard, sample_id) pairs."
+                )
+            normalized_cleanup.append(
+                (
+                    _nonempty_string(entry[0], "failure shard"),
+                    _nonempty_string(entry[1], "sample_id"),
+                )
+            )
         _repair_incomplete_tail(self._shard_path)
         # Reload the durable cursor while the caller still owns the shard
         # lock.  A sibling process may have appended a row after this object
@@ -4558,15 +6699,14 @@ class CostManifest:
             self._shard_state[self._shard_path] = previous
         before = _file_state(self._shard_path)
         cursor_current = _cursor_matches(previous, before)
-        with self._shard_path.open("a", encoding="utf-8") as handle:
-            for sample_id, cost in costs:
+        with self._shard_path.open("ab") as handle:
+            for sample_id, cost in normalized_rows:
                 handle.write(
-                    json.dumps(
+                    _encode_bounded_jsonl_row(
                         {"sample_id": sample_id, "cost": cost},
-                        ensure_ascii=False,
-                        separators=(",", ":"),
+                        path=self._shard_path,
+                        label="cost manifest row",
                     )
-                    + "\n"
                 )
             handle.flush()
         fingerprint = _file_state(self._shard_path)
@@ -4575,16 +6715,21 @@ class CostManifest:
                 fingerprint=fingerprint,
                 offset=fingerprint[2],
                 line_number=(0 if previous is None else previous.line_number)
-                + len(costs),
+                + len(normalized_rows),
             )
             try:
                 self._index.execute("BEGIN")
-                self._index_rows(costs, self._shard_path)
-                if cleanup_failures:
+                self._index_rows(normalized_rows, self._shard_path)
+                if normalized_cleanup:
                     self._index.executemany(
                         "DELETE FROM local_failure_rows "
                         "WHERE shard = ? AND sample_id = ?",
-                        cleanup_failures,
+                        normalized_cleanup,
+                    )
+                    self._index.executemany(
+                        "DELETE FROM legacy_failure_rows "
+                        "WHERE shard = ? AND sample_id = ?",
+                        normalized_cleanup,
                     )
                 if cursor_current:
                     self._save_shard_state(self._shard_path, state)
@@ -4616,6 +6761,10 @@ class CostManifest:
         )
         self._index.executemany(
             "DELETE FROM local_failure_rows WHERE shard = ? AND sample_id = ?",
+            ((shard_name, sample_id) for sample_id, _cost in costs),
+        )
+        self._index.executemany(
+            "DELETE FROM legacy_failure_rows WHERE shard = ? AND sample_id = ?",
             ((shard_name, sample_id) for sample_id, _cost in costs),
         )
 
@@ -4652,13 +6801,35 @@ class CostManifest:
     ) -> None:
         """Append claim events and advance the claim cursor in one commit."""
 
-        normalized = tuple(events)
+        normalized = _materialize_cost_batch(
+            events,
+            label="cost claim event batch",
+        )
         if not normalized:
             return
-        payloads = tuple(
-            json.dumps(event, ensure_ascii=False, separators=(",", ":"))
-            for event in normalized
-        )
+        # Validate the scalar fields before opening the append file.  Claim
+        # events are generated internally, but this boundary is also used by
+        # migration/test adapters and must not serialize an unbounded caller
+        # supplied sample ID or token.
+        validated_events: list[dict[str, object]] = []
+        for event in normalized:
+            if not isinstance(event, Mapping):
+                raise TypeError("cost claim events must be mappings.")
+            validated = cast(
+                dict[str, object],
+                _bounded_mapping_copy(
+                    cast(Mapping[object, object], event),
+                    label="cost claim event",
+                ),
+            )
+            for field_name in ("op", "sample_id", "token", "shard"):
+                if field_name in validated and validated[field_name] is not None:
+                    validated[field_name] = _nonempty_string(
+                        validated[field_name],
+                        f"claim {field_name}",
+                    )
+            validated_events.append(validated)
+        normalized = validated_events
         _repair_incomplete_tail(self._claims_path)
         # As with cost shards, do not let a stale claim cursor jump over an
         # event appended by another process.  The active-claim row can still
@@ -4668,9 +6839,19 @@ class CostManifest:
         self._claims_state = previous
         before = _file_state(self._claims_path)
         cursor_current = _cursor_matches(previous, before)
-        with self._claims_path.open("a", encoding="utf-8") as handle:
-            for payload in payloads:
-                handle.write(payload + "\n")
+        with self._claims_path.open("ab") as handle:
+            # Serialize and release one event at a time.  The entry count is
+            # bounded above, but individual sample metadata can still be large;
+            # retaining a parallel tuple of every JSON payload needlessly
+            # doubles the batch's peak memory.
+            for event in normalized:
+                handle.write(
+                    _encode_bounded_jsonl_row(
+                        event,
+                        path=self._claims_path,
+                        label="cost claim event",
+                    )
+                )
             handle.flush()
         fingerprint = _file_state(self._claims_path)
         if fingerprint is None:
@@ -4746,8 +6927,16 @@ class CostManifest:
             if shard_name is None:  # pragma: no cover - guarded by ``local``
                 return
             current = self._local_claims.get((shard_name, claim.sample_id))
+            if current is None:
+                current = self._load_active_claim(
+                    claim.sample_id,
+                    local=True,
+                    shard=shard_name,
+                )
         else:
             current = self._claims.get(claim.sample_id)
+            if current is None:
+                current = self._load_active_claim(claim.sample_id)
         if current is None or current.token != claim.token:
             return
         event: dict[str, object] = {
@@ -4770,7 +6959,11 @@ class CostManifest:
         if type(blocking) is not bool:
             raise TypeError("blocking must be a boolean.")
         snapshots: list[tuple[Path, StatFingerprint]] = []
-        for shard in sorted(self.path.glob("costs.rank-*.jsonl")):
+        for shard in _bounded_artifact_paths(
+            self.path,
+            "costs.rank-*.jsonl",
+            label="cost shard listing",
+        ):
             fingerprint = _file_state(shard)
             if fingerprint is not None:
                 snapshots.append((shard, fingerprint))
@@ -4813,7 +7006,11 @@ class CostManifest:
         # lets rank 0 and rank 1 refresh concurrently; SQLite serializes only
         # the short index transactions performed by _read_shard().
         snapshots = []
-        for shard in sorted(self.path.glob("costs.rank-*.jsonl")):
+        for shard in _bounded_artifact_paths(
+            self.path,
+            "costs.rank-*.jsonl",
+            label="cost shard listing",
+        ):
             fingerprint = _file_state(shard)
             if fingerprint is not None:
                 snapshots.append((shard, fingerprint))
@@ -4872,7 +7069,11 @@ class CostManifest:
         # nonblocking publisher must quarantine itself until maintenance has
         # indexed that suffix; extra direct computation is safe and bounded.
         current_snapshots: list[tuple[Path, StatFingerprint]] = []
-        for shard in sorted(self.path.glob("costs.rank-*.jsonl")):
+        for shard in _bounded_artifact_paths(
+            self.path,
+            "costs.rank-*.jsonl",
+            label="cost shard listing",
+        ):
             fingerprint = _file_state(shard)
             if fingerprint is not None:
                 current_snapshots.append((shard, fingerprint))
@@ -4993,7 +7194,11 @@ class CostManifest:
 
                 try:
                     while True:
-                        raw_line = handle.readline()
+                        raw_line = _bounded_jsonl_line(
+                            handle,
+                            self._claims_path,
+                            line_number=line_number + 1,
+                        )
                         if not raw_line:
                             break
                         if not raw_line.endswith(b"\n"):
@@ -5005,7 +7210,7 @@ class CostManifest:
                             continue
                         line = raw_line.decode("utf-8")
                         try:
-                            event = json.loads(line)
+                            event = json.loads(line, parse_int=_bounded_json_int)
                         except json.JSONDecodeError as error:
                             raise ValueError(
                                 "invalid cost claim row: "
@@ -5017,6 +7222,10 @@ class CostManifest:
                         if isinstance(event, Mapping):
                             sample_id = event.get("sample_id")
                             if isinstance(sample_id, str) and sample_id:
+                                sample_id = _nonempty_string(
+                                    sample_id,
+                                    "sample_id",
+                                )
                                 raw_shard = event.get("shard")
                                 shard_name = (
                                     None
@@ -5075,7 +7284,7 @@ class CostManifest:
             )
             claim = _CostClaim(sample_id, token, expires_at, shard_name)
             if shard_name is None:
-                self._claims[sample_id] = claim
+                self._cache_active_claim(claim)
                 self._index.execute(
                     """
                     INSERT INTO active_claims(sample_id, token, expires_at)
@@ -5087,7 +7296,7 @@ class CostManifest:
                     (claim.sample_id, claim.token, claim.expires_at),
                 )
             else:
-                self._local_claims[(shard_name, sample_id)] = claim
+                self._cache_active_claim(claim)
                 self._index.execute(
                     """
                     INSERT INTO local_active_claims(shard, sample_id, token, expires_at)
@@ -5105,9 +7314,14 @@ class CostManifest:
             )
             if shard_name is None:
                 current = self._claims.get(sample_id)
+                if current is None:
+                    # The in-process cache is intentionally bounded.  Recover
+                    # an evicted claim from the indexed primary key before
+                    # deciding whether this renewal is owned by the token.
+                    current = self._load_active_claim(sample_id)
                 if current is not None and current.token == token:
                     renewed = _CostClaim(sample_id, token, expires_at)
-                    self._claims[sample_id] = renewed
+                    self._cache_active_claim(renewed)
                     self._index.execute(
                         """
                         UPDATE active_claims
@@ -5118,9 +7332,15 @@ class CostManifest:
                     )
             else:
                 current = self._local_claims.get((shard_name, sample_id))
+                if current is None:
+                    current = self._load_active_claim(
+                        sample_id,
+                        local=True,
+                        shard=shard_name,
+                    )
                 if current is not None and current.token == token:
                     renewed = _CostClaim(sample_id, token, expires_at, shard_name)
-                    self._local_claims[(shard_name, sample_id)] = renewed
+                    self._cache_active_claim(renewed)
                     self._index.execute(
                         """
                         UPDATE local_active_claims
@@ -5133,8 +7353,16 @@ class CostManifest:
         if operation == "release":
             if shard_name is None:
                 current = self._claims.get(sample_id)
+                if current is None:
+                    current = self._load_active_claim(sample_id)
             else:
                 current = self._local_claims.get((shard_name, sample_id))
+                if current is None:
+                    current = self._load_active_claim(
+                        sample_id,
+                        local=True,
+                        shard=shard_name,
+                    )
             if current is not None and current.token == token:
                 if shard_name is None:
                     self._claims.pop(sample_id, None)
@@ -5194,7 +7422,11 @@ class CostManifest:
 
                 try:
                     while True:
-                        raw_line = handle.readline()
+                        raw_line = _bounded_jsonl_line(
+                            handle,
+                            shard,
+                            line_number=line_number + 1,
+                        )
                         if not raw_line:
                             break
                         if not raw_line.endswith(b"\n"):
@@ -5206,7 +7438,7 @@ class CostManifest:
                             continue
                         line = raw_line.decode("utf-8")
                         try:
-                            row = json.loads(line)
+                            row = json.loads(line, parse_int=_bounded_json_int)
                         except json.JSONDecodeError as error:
                             raise ValueError(
                                 f"invalid cost manifest row: {shard}:{line_number}"
@@ -5715,6 +7947,45 @@ class CostReader:
                     if self.producer is producer:
                         return producer, producer._change_generation
 
+    def _binding_snapshot(self) -> tuple[CostProducer | None, str | None]:
+        """Capture the producer and rank-local namespace used by one lookup.
+
+        Reader binding is committed while holding ``self._lock``.  Taking the
+        producer pointer and scope digest in the same critical section keeps a
+        batch probe from pairing a pre-attachment producer with a post-
+        attachment namespace (or vice versa).
+        """
+
+        with self._lock:
+            scope = self.scope
+            return (
+                self.producer,
+                None if scope is None else scope.digest,
+            )
+
+    def _binding_matches(
+        self,
+        producer: CostProducer | None,
+        scope_digest: str | None,
+    ) -> bool:
+        """Return whether a lookup snapshot still describes this reader."""
+
+        with self._lock:
+            return self._binding_matches_locked(producer, scope_digest)
+
+    def _binding_matches_locked(
+        self,
+        producer: CostProducer | None,
+        scope_digest: str | None,
+    ) -> bool:
+        """Check a binding snapshot while ``self._lock`` is already held."""
+
+        scope = self.scope
+        return self.producer is producer and (
+            (scope is None and scope_digest is None)
+            or (scope is not None and scope.digest == scope_digest)
+        )
+
     def try_get(self, index: int) -> int | None:
         """Return a published cost immediately, or ``None`` on a miss."""
 
@@ -5744,21 +8015,38 @@ class CostReader:
         *,
         timeout: float | None = None,
         cancel_event: threading.Event | None = None,
+        # ``wait_for`` uses these private hints after a successful batched
+        # lookup has already established that this index was absent.  Keeping
+        # the hint on the original implementation preserves the public
+        # ``get`` signature for callers that replace/override it, while
+        # closing the publication race between the batch probe and this
+        # point-query.
+        _initial_miss: bool = False,
+        _initial_miss_producer_status: CostProducerStatus | None = None,
+        _initial_miss_scope_position: int | None = None,
     ) -> int:
         """Return a durable cost, waiting only up to ``timeout`` seconds."""
 
         if cancel_event is not None and not isinstance(cancel_event, threading.Event):
             raise TypeError("cancel_event must be a threading.Event or None.")
+        if type(_initial_miss) is not bool:
+            raise TypeError("_initial_miss must be a boolean.")
         self._validate_open()
         resolved = self._validate_index(index)
         sample_id = self._sample_id(resolved)
         wait_timeout = self.wait_timeout if timeout is None else _timeout(timeout)
         deadline = time.monotonic() + wait_timeout
         started = time.monotonic()
-        waited = False
-        miss_producer_status: CostProducerStatus | None = None
-        miss_scope_position: int | None = None
-        miss_snapshot_taken = False
+        waited = _initial_miss
+        miss_producer_status: CostProducerStatus | None = (
+            _initial_miss_producer_status if _initial_miss else None
+        )
+        miss_scope_position: int | None = (
+            _initial_miss_scope_position if _initial_miss else None
+        )
+        # A successful batch lookup has already taken the first miss snapshot.
+        # Do not overwrite it with a post-publication hit's producer status.
+        miss_snapshot_taken = _initial_miss
         wait_warning_emitted = False
         completed_missing_since: float | None = None
         while True:
@@ -5989,7 +8277,13 @@ class CostReader:
         timeout: float | None = None,
         cancel_event: threading.Event | None = None,
     ) -> dict[int, int]:
-        """Return every requested cost under one group deadline."""
+        """Return every requested cost under one group deadline.
+
+        The request iterable is probed through the shared bounded batch
+        helper before any sample-id conversion or manifest lookup.  This
+        keeps accidental/infinite caller streams from retaining an
+        unbounded request set in the reader.
+        """
 
         if cancel_event is not None and not isinstance(cancel_event, threading.Event):
             raise TypeError("cancel_event must be a threading.Event or None.")
@@ -5998,7 +8292,14 @@ class CostReader:
             raise CostProducerCancelled("cost reader wait was cancelled")
         wait_timeout = self.wait_timeout if timeout is None else _timeout(timeout)
         deadline = time.monotonic() + wait_timeout
-        normalized = tuple(self._validate_index(index) for index in indexes)
+        normalized = tuple(
+            self._validate_index(index)
+            for index in _materialize_cost_batch(
+                indexes,
+                label="cost reader wait_for indexes",
+                limit=_MAX_COST_BATCH_ENTRIES,
+            )
+        )
         if len(set(normalized)) != len(normalized):
             raise ValueError("cost reader wait_for requires unique indexes.")
         if not normalized:
@@ -6008,14 +8309,28 @@ class CostReader:
         # falling back to the existing per-index wait state machine. The
         # fallback keeps cold publication, terminal failures, cancellation,
         # and deadline diagnostics byte-for-byte on their established path.
-        producer = self.producer
+        # Synchronize a deferred attachment before selecting the namespace for
+        # the warm batch probe. A source may bind its producer concurrently
+        # with this call; the probe must never pair a pre-bind ``local=False``
+        # decision with a post-bind rank-local reader.
+        self._sync_producer_declaration()
+        producer, binding_scope_digest = self._binding_snapshot()
         producer_status = None if producer is None else producer.status()
         sample_ids = tuple(self._sample_id(index) for index in normalized)
         if cancel_event is not None and cancel_event.is_set():
             raise CostProducerCancelled("cost reader wait was cancelled")
         self._validate_open()
         cached: dict[str, int] = {}
-        if self._identity_ready_for_read(producer_status):
+        batch_lookup_succeeded = False
+        # Binding is immutable after the first successful attachment, but a
+        # reader can race that one transition (or a deferred scope handshake).
+        # Retry the bounded batch probe once when its namespace changes while
+        # SQLite is being queried; never return rows from the stale namespace.
+        for _binding_attempt in range(2):
+            if not self._identity_ready_for_read(producer_status):
+                break
+            producer, binding_scope_digest = self._binding_snapshot()
+            producer_status = None if producer is None else producer.status()
             with self._lock:
                 local = self.scope is not None
             try:
@@ -6026,35 +8341,90 @@ class CostReader:
                         local=local,
                     )
                 )
+                batch_lookup_succeeded = True
             except _CostManifestBusy:
                 cached = {}
-            if cancel_event is not None and cancel_event.is_set():
-                raise CostProducerCancelled("cost reader wait was cancelled")
-            self._validate_open()
-            if len(cached) == len(sample_ids) and all(
+                break
+            if self._binding_matches(producer, binding_scope_digest):
+                break
+            # The result was queried against a namespace that is no longer
+            # attached to this reader.  Discard it before any hit accounting
+            # or fallback use; a second attempt observes the committed bind.
+            cached = {}
+            batch_lookup_succeeded = False
+            if _binding_attempt == 0:
+                self._sync_producer_declaration()
+                producer, binding_scope_digest = self._binding_snapshot()
+                producer_status = None if producer is None else producer.status()
+        if cancel_event is not None and cancel_event.is_set():
+            raise CostProducerCancelled("cost reader wait was cancelled")
+        self._validate_open()
+        with self._lock:
+            stable_batch = self._binding_matches_locked(
+                producer, binding_scope_digest
+            )
+            complete_batch = len(cached) == len(sample_ids) and all(
                 sample_id in cached for sample_id in sample_ids
-            ):
+            )
+            if batch_lookup_succeeded and stable_batch and complete_batch:
                 self._record_request_batch(len(normalized))
-                if cancel_event is not None and cancel_event.is_set():
-                    raise CostProducerCancelled("cost reader wait was cancelled")
-                self._validate_open()
-                return {
+                result = {
                     index: cached[sample_id]
                     for index, sample_id in zip(normalized, sample_ids, strict=True)
                 }
+            else:
+                result = None
+        if result is not None:
+            if cancel_event is not None and cancel_event.is_set():
+                raise CostProducerCancelled("cost reader wait was cancelled")
+            self._validate_open()
+            return result
         published: dict[int, int] = {}
         for index, sample_id in zip(normalized, sample_ids, strict=True):
-            value = cached.get(sample_id)
+            with self._lock:
+                stable_binding = self._binding_matches_locked(
+                    producer, binding_scope_digest
+                )
+                value = cached.get(sample_id) if stable_binding else None
+            if value is None and not stable_binding:
+                # A bind that happened after the stable-probe check invalidates
+                # every remaining cached value.  Point ``get`` calls below
+                # re-snapshot the current producer/namespace independently.
+                cached = {}
+                batch_lookup_succeeded = False
             if value is not None:
                 published[index] = value
                 self._record_request(waited=False, elapsed=0.0)
                 continue
             remaining = max(0.0, deadline - time.monotonic())
-            published[index] = self.get(
-                index,
-                timeout=remaining,
-                cancel_event=cancel_event,
+            # If the bounded batch probe completed successfully, absence from
+            # its result is an observed miss even when a producer publishes the
+            # row before the fallback point lookup starts.  Pass that fact to
+            # the built-in implementation so telemetry remains deterministic.
+            # An instance/subclass override may intentionally expose the old
+            # narrower ``get`` signature; call it without private hints rather
+            # than changing its dispatch contract.
+            known_miss = batch_lookup_succeeded and sample_id not in cached
+            get_method = self.get
+            is_builtin_get = (
+                getattr(get_method, "__self__", None) is self
+                and getattr(get_method, "__func__", None) is CostReader.get
             )
+            if known_miss and is_builtin_get:
+                published[index] = get_method(
+                    index,
+                    timeout=remaining,
+                    cancel_event=cancel_event,
+                    _initial_miss=True,
+                    _initial_miss_producer_status=producer_status,
+                    _initial_miss_scope_position=self._scope_position(index),
+                )
+            else:
+                published[index] = get_method(
+                    index,
+                    timeout=remaining,
+                    cancel_event=cancel_event,
+                )
         return published
 
     def _wait_for_cancelable(
@@ -6091,28 +8461,168 @@ class CostReader:
         """Record exact indexes consumed by shuffled or bucketed plans."""
 
         self._validate_open()
-        normalized = tuple(_non_negative_int(index, "index") for index in indexes)
-        if not normalized:
-            return
         self._sync_producer_declaration()
         with self._lock:
-            scope = self.scope
             producer = self.producer
-            outside = (
-                ()
-                if scope is None
-                else tuple(
-                    index for index in dict.fromkeys(normalized) if index not in scope
-                )
-            )
-            if outside:
-                assert scope is not None
-                raise CostScopeError(
-                    "consumed indexes are outside the declared rank-local scope: "
-                    f"indexes={outside[:8]!r}, scope_digest={scope.digest}."
-                )
-        if producer is not None:
-            producer._report_consumed_indexes(normalized)
+            scope = self.scope
+        # Materialize neither the caller's iterable nor the validated stream.
+        # Keep an explicit iterator reference so a producer that reaches full
+        # scope coverage (or a bounded rejection) can close a suspended
+        # generator and release its caller-owned frame immediately.
+        source_iterator: Iterator[object] | None = iter(indexes)
+
+        def validated_indexes() -> Iterator[int]:
+            nonlocal source_iterator
+            active = source_iterator
+            source_iterator = None
+            if active is None:
+                return
+            try:
+                for raw_index in active:
+                    index = _non_negative_int(raw_index, "index")
+                    if scope is not None and index not in scope:
+                        raise CostScopeError(
+                            "consumed indexes are outside the declared rank-local scope: "
+                            f"indexes=({index!r},), scope_digest={scope.digest}."
+                        )
+                    yield index
+            finally:
+                _close_consumed_index_iterator(active)
+
+        validated: Iterator[int] | None = validated_indexes()
+        try:
+            if producer is not None:
+                # Keep the report stream bounded end-to-end. The producer
+                # consumes this generator in fixed-size chunks and owns the
+                # coverage lock; it also stops when a declared scope is full.
+                producer._report_consumed_indexes(validated)
+                return
+
+            # A detached reader has no consumer state to update, but still
+            # validates the stream so scope mistakes fail at the reporting
+            # boundary. Use a bounded recent-index window to detect a stream
+            # that repeats forever, plus a hard scan ceiling for streams whose
+            # pattern keeps changing without making useful progress.
+            recent: OrderedDict[int, None] = OrderedDict()
+            tracked_scope: set[int] | None = None
+            scope_size: int | None = None
+            if scope is not None:
+                scope_size = len(scope)
+                if scope_size <= _MAX_CONSUMER_REPORT_SCAN_ENTRIES:
+                    tracked_scope = set()
+            reported = 0
+            no_progress_chunks = 0
+            while True:
+                chunk = tuple(islice(validated, _CONSUMER_REPORT_BATCH_SIZE))
+                if not chunk:
+                    break
+                next_reported = reported + len(chunk)
+                if next_reported > _MAX_CONSUMER_REPORT_SCAN_ENTRIES:
+                    _write_cost_diagnostic(
+                        write_warning,
+                        "detached consumed-index reporting exceeded its bounded scan limit",
+                        event="cost_consumer_tracking_limit_rejected",
+                        fields={
+                            "reported_index_count": next_reported,
+                            "scan_entry_limit": _MAX_CONSUMER_REPORT_SCAN_ENTRIES,
+                            "retention_bounded": True,
+                            "memory_retention_bounded": True,
+                            "disk_retention_bounded": True,
+                            "reader_mode": "detached",
+                            "scope_digest": (
+                                None if scope is None else scope.digest
+                            ),
+                            "process_max_rss_bytes": _safe_process_max_rss_bytes(),
+                        },
+                    )
+                    raise CostScopeError(
+                        "detached consumed-index reporting exceeded the bounded "
+                        f"scan limit of {_MAX_CONSUMER_REPORT_SCAN_ENTRIES} entries."
+                    )
+                if tracked_scope is not None:
+                    before = len(tracked_scope)
+                    tracked_scope.update(chunk)
+                    progress = len(tracked_scope) - before
+                    complete = len(tracked_scope) >= (scope_size or 0)
+                else:
+                    progress = 0
+                    for index in chunk:
+                        if index not in recent:
+                            progress += 1
+                        recent[index] = None
+                        recent.move_to_end(index)
+                        while len(recent) > _CONSUMER_REPORT_RECENT_ENTRIES:
+                            recent.popitem(last=False)
+                    complete = False
+                reported = next_reported
+                if progress == 0:
+                    no_progress_chunks += 1
+                else:
+                    no_progress_chunks = 0
+                if complete:
+                    _write_cost_diagnostic(
+                        write_info,
+                        "detached consumed-index reporting stopped at complete scope coverage",
+                        event="cost_consumer_tracking_scope_complete",
+                        fields={
+                            "reported_index_count": reported,
+                            "scope_entry_count": scope_size,
+                            "remaining_stream_ignored": True,
+                            "retention_bounded": True,
+                            "memory_retention_bounded": True,
+                            "disk_retention_bounded": True,
+                            "reader_mode": "detached",
+                            "scope_digest": scope.digest if scope is not None else None,
+                            "process_max_rss_bytes": _safe_process_max_rss_bytes(),
+                        },
+                    )
+                    break
+                if no_progress_chunks >= _MAX_CONSUMER_REPORT_NO_PROGRESS_CHUNKS:
+                    _write_cost_diagnostic(
+                        write_warning,
+                        "detached consumed-index reporting made no coverage progress",
+                        event="cost_consumer_tracking_no_progress",
+                        fields={
+                            "reported_index_count": reported,
+                            "no_progress_chunks": no_progress_chunks,
+                            "no_progress_chunk_limit": (
+                                _MAX_CONSUMER_REPORT_NO_PROGRESS_CHUNKS
+                            ),
+                            "report_batch_size": _CONSUMER_REPORT_BATCH_SIZE,
+                            "retention_bounded": True,
+                            "memory_retention_bounded": True,
+                            "disk_retention_bounded": True,
+                            "reader_mode": "detached",
+                            "scope_digest": (
+                                None if scope is None else scope.digest
+                            ),
+                            "process_max_rss_bytes": _safe_process_max_rss_bytes(),
+                        },
+                    )
+                    raise CostScopeError(
+                        "detached consumed-index reporting made no coverage progress "
+                        f"for {_MAX_CONSUMER_REPORT_NO_PROGRESS_CHUNKS} chunks; "
+                        "stop reporting duplicate indexes."
+                    )
+                if len(chunk) < _CONSUMER_REPORT_BATCH_SIZE:
+                    break
+        finally:
+            active_validated = validated
+            validated = None
+            if active_validated is not None:
+                _close_consumed_index_iterator(active_validated)
+            active_validated = None
+            # If the delegated producer rejected before it ever started the
+            # validation generator, that generator's ``finally`` block never
+            # runs. Close the original iterator explicitly in that narrow
+            # case as well; once the generator starts it clears this reference
+            # and owns the close operation itself.
+            active_source = source_iterator
+            source_iterator = None
+            _close_consumed_index_iterator(active_source)
+            # Avoid retaining a caller-owned iterable through an exception
+            # traceback after the bounded report has returned or failed.
+            indexes = ()
 
     def declare_epoch(self, epoch: int, *, order_id: str, seed: int) -> None:
         """Record read-side ordering metadata without changing cost scope."""
@@ -6122,6 +8632,7 @@ class CostReader:
         order_id = _nonempty_string(order_id, "order_id")
         if isinstance(seed, bool) or not isinstance(seed, int):
             raise TypeError("seed must be an integer.")
+        seed = _bounded_cost_integer(seed, name="reader seed")
         with self._lock:
             if self._epoch > resolved_epoch:
                 raise ValueError("cost reader epoch cannot move backwards.")
@@ -6823,6 +9334,7 @@ class CostProducer:
         allow_degraded: bool = False,
         row_fn: Callable[[int], Any] | None = None,
         max_retries: int | None = None,
+        failure_detail_limit: int = _DEFAULT_FAILURE_DETAIL_LIMIT,
     ) -> None:
         if not isinstance(manifest, CostManifest):
             raise TypeError("manifest must be a CostManifest.")
@@ -6875,7 +9387,7 @@ class CostProducer:
             raise TypeError("sample_fn requires a sample-domain CostSpec.")
         if scope is not None and not isinstance(scope, LocalShardScope):
             scope = LocalShardScope(
-                tuple(scope),
+                scope,
                 rank_id=manifest.rank,
                 world_size=_world_size(),
             )
@@ -6889,7 +9401,7 @@ class CostProducer:
             retries = max_retries
         retries = _non_negative_int(retries, "retries")
         publish_retries = _non_negative_int(publish_retries, "publish_retries")
-        publish_batch_size = _positive_int(
+        publish_batch_size = _bounded_positive_int(
             publish_batch_size,
             "publish_batch_size",
         )
@@ -6900,6 +9412,10 @@ class CostProducer:
         claim_timeout = positive_float("claim_timeout", claim_timeout)
         poll_interval = positive_float("poll_interval", poll_interval)
         warn_after = _finite_non_negative_float(warn_after, "warn_after")
+        failure_detail_limit = _bounded_positive_int(
+            failure_detail_limit,
+            "failure_detail_limit",
+        )
         if type(allow_degraded) is not bool:
             raise TypeError("allow_degraded must be a boolean.")
         self.manifest = manifest
@@ -6916,6 +9432,7 @@ class CostProducer:
         self.wait_timeout = wait_timeout
         self.claim_timeout = claim_timeout
         self.poll_interval = poll_interval
+        self.failure_detail_limit = failure_detail_limit
         self.warn_after = warn_after
         # Strict coverage is the default: a durable per-index failure must
         # make the producer terminally FAILED so orchestration cannot mistake
@@ -6957,19 +9474,26 @@ class CostProducer:
         self._consumer_watermark = -1
         self._legacy_consumer_watermark = -1
         self._consumer_coverage = 0
-        # Keep arbitrary/pre-start reports in a set, then use a compact bitset
-        # for the common increasing whole-shard scope once production starts.
-        # A Python set of 19M sample indexes is hundreds of MB; the equivalent
-        # bitset is roughly 2.4 MB and preserves exact shuffled coverage.
+        # Keep only a bounded hand-off set when no scope was declared yet.  As
+        # soon as an initial scope is known, reports use the fixed-size bitset
+        # directly, including the pre-start reader path.
         self._consumed_indexes: set[int] = set()
-        self._consumed_bits: bytearray | None = None
+        self._consumed_bits: bytearray | None = (
+            None
+            if scope is None
+            else bytearray(
+                _scope_tracking_bytes(
+                    scope.indexes,
+                    label="producer scope coverage",
+                )
+            )
+        )
         self._consumed_bit_count = 0
         self._exact_bit_floor_position = 0
         self._scope_index_order: Sequence[int] | None = None
         # Resolve sample IDs in the worker as its cursor advances.  Eagerly
         # materializing them in start() delays the first publication by O(N)
         # and calls user code before the producer thread owns the lifecycle.
-        self._scope_sample_id_set: set[str] = set()
         self._started_at: float | None = None
         self._first_published_at: float | None = None
         self._completed_at: float | None = None
@@ -6980,13 +9504,23 @@ class CostProducer:
         self._last_consumed_coverage = 0
         self._last_error: CostFailure | None = None
         self._errors: dict[int, CostFailure] = {}
+        self._error_order: deque[int] = deque()
+        self._failure_detail_seen_count = 0
+        self._failure_detail_evicted_count = 0
+        self._failure_detail_truncation_logged = False
+        self._next_error_retention_log = 1
         self._stage_metrics: dict[str, CostStageStats] = {}
         self._reader: CostReader | None = None
         # ``_reader`` is the canonical convenience view returned by
         # ``producer.reader()``. Keep all explicitly attached readers too so
         # startup can fail fast on a scope/identity mismatch even when a
         # caller constructed ``CostReader(producer=...)`` directly.
-        self._readers: list[CostReader] = []
+        # Readers are caller-owned views. Retaining them strongly here would
+        # make every short-lived ``CostReader(producer=...)`` a permanent
+        # producer child unless callers remembered to close it explicitly.
+        # Keep weak references for startup validation and close-time fanout;
+        # the canonical ``_reader`` below remains strong by design.
+        self._readers: weakref.WeakSet[CostReader] = weakref.WeakSet()
         # The session id changes on every successful ``start``.  It binds the
         # durable marker to one producer lifecycle so a previous terminal
         # snapshot can never be reused for a replacement producer.
@@ -7023,7 +9557,7 @@ class CostProducer:
             raise TypeError("CostProducer.start requires a LocalShardScope.")
         if not isinstance(selected_scope, LocalShardScope):
             selected_scope = LocalShardScope(
-                tuple(selected_scope),
+                selected_scope,
                 rank_id=self.manifest.rank,
                 world_size=_world_size(),
             )
@@ -7159,37 +9693,64 @@ class CostProducer:
                         attached_reader.identity = normalized_identity
             self._scope = selected_scope
             self._identity = normalized_identity
-            self._scope_sample_id_set.clear()
+            # Exact consumption is tracked by a fixed-size bitset for every
+            # declared scope. Increasing scopes use binary search; arbitrary
+            # scopes scan their immutable declaration when translating reports.
+            # No sorted/index-position copy is retained, so the only mutable
+            # coverage storage is one bit per declared scope entry.
             self._scope_index_order = (
                 selected_scope.indexes if selected_scope._strictly_increasing else None
             )
             pending_consumed = self._consumed_indexes
+            pending_bits = self._consumed_bits
+            pending_bit_count = self._consumed_bit_count
+            pending_scope = self._initial_scope
             self._consumed_indexes = set()
-            self._consumed_bits = None
+            self._consumed_bits = bytearray(
+                _scope_tracking_bytes(
+                    selected_scope.indexes,
+                    label="producer scope coverage",
+                )
+            )
             self._consumed_bit_count = 0
             self._exact_bit_floor_position = 0
-            if selected_scope._strictly_increasing:
-                self._consumed_bits = bytearray((len(selected_scope) + 7) // 8)
-                for index in pending_consumed:
-                    position = bisect_left(selected_scope.indexes, index)
-                    if (
-                        position < len(selected_scope)
-                        and selected_scope.indexes[position] == index
-                    ):
+            if (
+                pending_bits is not None
+                and pending_scope is not None
+                and pending_scope.digest == selected_scope.digest
+            ):
+                # Deferred readers can transfer the existing fixed-size map
+                # directly when start uses the declared initial scope.
+                self._consumed_bits = pending_bits
+                self._consumed_bit_count = pending_bit_count
+            elif pending_bits is not None and pending_scope is not None:
+                # If start intentionally replaces the initial scope, translate
+                # the already reported positions once and release the old map.
+                for old_position, index in enumerate(pending_scope.indexes):
+                    old_byte, old_bit = divmod(old_position, 8)
+                    if not pending_bits[old_byte] & (1 << old_bit):
+                        continue
+                    position = self._scope_position_locked(selected_scope, index)
+                    if position is not None:
                         self._mark_consumed_position_locked(position)
-                if self._legacy_consumer_watermark >= 0:
+            if pending_consumed:
+                for index in pending_consumed:
+                    position = self._scope_position_locked(selected_scope, index)
+                    if position is not None:
+                        self._mark_consumed_position_locked(position)
+            if self._legacy_consumer_watermark >= 0:
+                if selected_scope._strictly_increasing:
                     self._clear_exact_bits_before_locked(
-                        bisect_left(
-                            selected_scope.indexes,
+                        self._scope_prefix_count_locked(
+                            selected_scope,
                             self._legacy_consumer_watermark,
                         )
                     )
-            else:
-                self._consumed_indexes = {
-                    index
-                    for index in pending_consumed
-                    if index >= self._legacy_consumer_watermark
-                }
+                else:
+                    self._clear_exact_bits_below_raw_locked(
+                        selected_scope,
+                        self._legacy_consumer_watermark,
+                    )
             self._consumer_coverage = self._consumer_coverage_locked()
             self._lag_since = None
             self._last_slow_warning_at = None
@@ -7223,6 +9784,31 @@ class CostProducer:
                 self._session_started_at = None
                 raise
             self._notify_change_locked()
+        _write_cost_diagnostic(
+            write_info,
+            "cost producer started local shard",
+            event="cost_producer_started",
+            fields={
+                "rank": self.manifest.rank,
+                "rank_id": self.manifest.rank,
+                "producer_phase": CostProducerPhase.STARTING.value,
+                "scope_digest": selected_scope.digest,
+                "scope_index_count": len(selected_scope),
+                "scope_index_storage": (
+                    "range"
+                    if isinstance(selected_scope.indexes, range)
+                    else _bounded_error_type_name(selected_scope.indexes)
+                ),
+                "publication_buffer_limit": self.publish_batch_size,
+                "config_entry_limit": _MAX_COST_CONFIG_ENTRIES,
+                "failure_detail_retention_bounded": True,
+                "failure_detail_limit": self.failure_detail_limit,
+                "failure_detail_upper_bound": self.failure_detail_limit,
+                "failure_detail_count": 0,
+                "failure_detail_evicted_count": 0,
+                "process_max_rss_bytes": _safe_process_max_rss_bytes(),
+            },
+        )
         return self
 
     def _register_reader(self, reader: CostReader) -> None:
@@ -7305,17 +9891,13 @@ class CostProducer:
                 )
             if current_identity is not None and reader_identity is None:
                 reader.identity = current_identity
-        if reader not in self._readers:
-            self._readers.append(reader)
+        self._readers.add(reader)
 
     def _unregister_reader(self, reader: CostReader) -> None:
         """Remove a closed reader from startup validation bookkeeping."""
 
         with self._condition:
-            try:
-                self._readers.remove(reader)
-            except ValueError:
-                pass
+            self._readers.discard(reader)
             self._notify_change_locked()
 
     def reader(self) -> CostReader:
@@ -7378,6 +9960,9 @@ class CostProducer:
                 degraded=self._failed_count > 0,
                 cancel_requested=self._cancel_event.is_set(),
                 consumer_coverage=self._consumer_coverage,
+                retained_error_count=len(self._errors),
+                error_detail_limit=self.failure_detail_limit,
+                errors_truncated=self._failure_detail_evicted_count > 0,
             )
 
     def wait(self, timeout: float | None = None) -> CostProducerStatus:
@@ -7724,8 +10309,8 @@ class CostProducer:
             self._last_error = CostFailure(
                 sample_id="<producer>",
                 stage=terminal_stage,
-                error_type=type(error).__name__,
-                message=str(error),
+                error_type=_bounded_error_type_name(error),
+                message=_bounded_error_message(error),
                 attempts=1,
                 index=self._current_index,
                 created_at=time.time(),
@@ -7743,8 +10328,8 @@ class CostProducer:
             self._last_error = CostFailure(
                 sample_id="<producer>",
                 stage="session_marker",
-                error_type=type(marker_error).__name__,
-                message=str(marker_error),
+                error_type=_bounded_error_type_name(marker_error),
+                message=_bounded_error_message(marker_error),
                 attempts=1,
                 index=self._current_index,
                 created_at=time.time(),
@@ -7765,8 +10350,8 @@ class CostProducer:
                     "rank": self.manifest.rank,
                     "rank_id": self.manifest.rank,
                     "requested_phase": phase.value,
-                    "error_type": type(marker_error).__name__,
-                    "error": str(marker_error)[:500],
+                    "error_type": _bounded_error_type_name(marker_error),
+                    "error": _bounded_error_message(marker_error, limit=500),
                     "index": self._current_index,
                     "scope_digest": (
                         None if self._scope is None else self._scope.digest
@@ -7859,8 +10444,6 @@ class CostProducer:
                             )
                         if self._cancel_event.is_set():
                             raise CostProducerCancelled("cost producer cancelled")
-                        with self._condition:
-                            self._scope_sample_id_set.add(candidate_sample_id)
                         if candidate_sample_id in scope_sample_ids:
                             raise CostScopeError(
                                 "local shard scope maps more than one index to the same "
@@ -7874,8 +10457,6 @@ class CostProducer:
                             scope_sample_ids
                         )
                         scope_sample_ids.clear()
-                        with self._condition:
-                            self._scope_sample_id_set.clear()
                     with self._condition:
                         self._current_index = candidates[0][0]
                         self._current_stage = "lookup"
@@ -7907,8 +10488,6 @@ class CostProducer:
                         )
                     if self._cancel_event.is_set():
                         raise CostProducerCancelled("cost producer cancelled")
-                    with self._condition:
-                        self._scope_sample_id_set.add(sample_id)
                     if sample_id in scope_sample_ids:
                         raise CostScopeError(
                             "local shard scope maps more than one index to the same "
@@ -7921,8 +10500,6 @@ class CostProducer:
                             scope_sample_ids
                         )
                         scope_sample_ids.clear()
-                        with self._condition:
-                            self._scope_sample_id_set.clear()
                 with self._condition:
                     self._current_index = index
                     self._current_stage = "lookup"
@@ -7978,8 +10555,6 @@ class CostProducer:
             if scope_sample_ids:
                 self.manifest._record_producer_scope_sample_ids(scope_sample_ids)
                 scope_sample_ids.clear()
-                with self._condition:
-                    self._scope_sample_id_set.clear()
             self._validate_completion()
             with self._condition:
                 terminal_phase = (
@@ -8045,15 +10620,31 @@ class CostProducer:
             )
         try:
             missing = self.manifest._missing_local_coverage(
-                self.manifest._iter_producer_scope_sample_ids()
+                self.manifest._iter_producer_scope_sample_ids(),
+                max_entries=total,
             )
             if missing:
-                preview = missing[:8]
-                suffix = "..." if len(missing) > len(preview) else ""
+                preview = missing.preview
+                suffix = "..." if missing.count > len(preview) else ""
+                _write_cost_diagnostic(
+                    write_warning,
+                    "cost producer completion found missing durable coverage",
+                    event="cost_producer_coverage_gap",
+                    fields={
+                        "rank": self.manifest.rank,
+                        "rank_id": self.manifest.rank,
+                        "scope_digest": scope.digest,
+                        "missing_count": missing.count,
+                        "missing_preview": preview,
+                        "missing_preview_limit": 8,
+                        "missing_preview_truncated": missing.count > len(preview),
+                        "process_max_rss_bytes": _safe_process_max_rss_bytes(),
+                    },
+                )
                 raise CostProducerError(
                     "cost producer reached the end of its cursor without durable "
                     "coverage for local sample IDs "
-                    f"{preview!r}{suffix}; total_missing={len(missing)}, "
+                    f"{preview!r}{suffix}; total_missing={missing.count}, "
                     f"scope_digest={scope.digest}."
                 )
         finally:
@@ -8190,7 +10781,8 @@ class CostProducer:
             # computed batch across retries and fail explicitly if its deadline
             # expires rather than recomputing or silently degrading.
             raise CostProducerError(
-                f"manifest batch publication failed for indexes={indexes!r}: {error}"
+                "manifest batch publication failed for "
+                f"indexes={indexes!r}: {_bounded_error_message(error, limit=1000)}"
             ) from error
         missing = tuple(
             sample_id for sample_id, _cost in costs if sample_id not in published
@@ -8411,6 +11003,9 @@ class CostProducer:
         with self._condition:
             failure_stage = self._current_stage
             failure_index = self._current_index
+            retained_failure_detail_count = len(self._errors)
+            failure_detail_count = self._failure_detail_seen_count
+            failure_detail_evicted_count = self._failure_detail_evicted_count
         with self._condition:
             self._finish_terminal_locked(CostProducerPhase.FAILED, error=error)
         _write_cost_diagnostic(
@@ -8420,11 +11015,18 @@ class CostProducer:
             fields={
                 "rank": self.manifest.rank,
                 "rank_id": self.manifest.rank,
-                "error_type": type(error).__name__,
-                "error": str(error)[:500],
+                "error_type": _bounded_error_type_name(error),
+                "error": _bounded_error_message(error, limit=500),
                 "stage": failure_stage,
                 "index": failure_index,
                 "scope_digest": None if self._scope is None else self._scope.digest,
+                "retained_failure_detail_count": retained_failure_detail_count,
+                "failure_detail_retention_bounded": True,
+                "failure_detail_limit": self.failure_detail_limit,
+                "failure_detail_upper_bound": self.failure_detail_limit,
+                "failure_detail_count": failure_detail_count,
+                "failure_detail_evicted_count": failure_detail_evicted_count,
+                "process_max_rss_bytes": _safe_process_max_rss_bytes(),
             },
         )
 
@@ -8437,7 +11039,15 @@ class CostProducer:
             lease.close()
 
     def _emit_completion_diagnostic(self) -> None:
-        status = self.status()
+        with self._condition:
+            scope = self._scope
+            published_count = self._published_count
+            failed_count = self._failed_count
+            retained_failure_detail_count = len(self._errors)
+            failure_detail_count = self._failure_detail_seen_count
+            failure_detail_evicted_count = self._failure_detail_evicted_count
+            started_at = self._started_at
+            completed_at = self._completed_at
         _write_cost_diagnostic(
             write_info,
             "cost producer completed local shard",
@@ -8445,15 +11055,22 @@ class CostProducer:
             fields={
                 "rank": self.manifest.rank,
                 "rank_id": self.manifest.rank,
-                "published_count": status.published_count,
-                "failed_count": status.failed_count,
-                "total_count": status.total_count,
+                "published_count": published_count,
+                "failed_count": failed_count,
+                "total_count": 0 if scope is None else len(scope),
                 "publish_batch_size": self.publish_batch_size,
-                "scope_digest": status.scope_digest,
+                "retained_failure_detail_count": retained_failure_detail_count,
+                "failure_detail_retention_bounded": True,
+                "failure_detail_limit": self.failure_detail_limit,
+                "failure_detail_upper_bound": self.failure_detail_limit,
+                "failure_detail_count": failure_detail_count,
+                "failure_detail_evicted_count": failure_detail_evicted_count,
+                "process_max_rss_bytes": _safe_process_max_rss_bytes(),
+                "scope_digest": None if scope is None else scope.digest,
                 "elapsed_seconds": (
                     None
-                    if status.started_at is None or status.completed_at is None
-                    else status.completed_at - status.started_at
+                    if started_at is None or completed_at is None
+                    else completed_at - started_at
                 ),
             },
         )
@@ -8476,6 +11093,38 @@ class CostProducer:
         self._change_generation += 1
         self._condition.notify_all()
 
+    def _scope_position_locked(
+        self,
+        scope: LocalShardScope,
+        index: int,
+    ) -> int | None:
+        """Resolve a raw index to its declaration position with O(1) memory."""
+
+        if scope._strictly_increasing:
+            position = bisect_left(scope.indexes, index)
+            if position < len(scope) and scope.indexes[position] == index:
+                return position
+            return None
+        # An arbitrary-order scope already owns a compact membership set for
+        # validation.  Do not retain another index->position dictionary: scan
+        # the immutable declaration when translating the occasional exact
+        # report.  The bitset remains fixed at one bit per scope entry.
+        for position, candidate in enumerate(scope.indexes):
+            if candidate == index:
+                return position
+        return None
+
+    def _scope_prefix_count_locked(
+        self,
+        scope: LocalShardScope,
+        watermark: int,
+    ) -> int:
+        """Count declared raw indexes below a watermark without sorting."""
+
+        if scope._strictly_increasing:
+            return bisect_left(scope.indexes, watermark)
+        return sum(index < watermark for index in scope.indexes)
+
     def _report_consumed(self, watermark: int) -> None:
         """Update the legacy rank-local consumer high-water mark."""
 
@@ -8486,12 +11135,25 @@ class CostProducer:
                 self._legacy_consumer_watermark = watermark
                 # Exact indexes below the legacy watermark are already
                 # covered by that prefix. Keep a set union, not two counters.
-                if (
-                    self._consumed_bits is not None
-                    and self._scope_index_order is not None
+                if self._consumed_bits is not None and (
+                    self._scope is not None or self._initial_scope is not None
                 ):
-                    boundary = bisect_left(self._scope_index_order, watermark)
-                    self._clear_exact_bits_before_locked(boundary)
+                    selected_scope = (
+                        self._scope if self._scope is not None else self._initial_scope
+                    )
+                    if selected_scope is not None:
+                        if selected_scope._strictly_increasing:
+                            self._clear_exact_bits_before_locked(
+                                self._scope_prefix_count_locked(
+                                    selected_scope,
+                                    watermark,
+                                )
+                            )
+                        else:
+                            self._clear_exact_bits_below_raw_locked(
+                                selected_scope,
+                                watermark,
+                            )
                 elif self._consumed_indexes:
                     self._consumed_indexes = {
                         index for index in self._consumed_indexes if index >= watermark
@@ -8512,71 +11174,236 @@ class CostProducer:
     def _report_consumed_indexes(self, indexes: Iterable[int]) -> None:
         """Update consumer coverage from exact, potentially shuffled indexes."""
 
-        normalized = tuple(_non_negative_int(index, "index") for index in indexes)
-        if not normalized:
-            return
-        with self._condition:
-            if self._closed:
-                raise RuntimeError("CostProducer is closed.")
-            scope = self._scope
-            if scope is None and self._phase is CostProducerPhase.IDLE:
-                scope = self._initial_scope
-            if scope is not None:
-                outside = tuple(
-                    index for index in dict.fromkeys(normalized) if index not in scope
-                )
-                if outside:
-                    raise CostScopeError(
-                        "consumed indexes are outside the producer scope: "
-                        f"indexes={outside[:8]!r}, "
-                        f"scope_digest={scope.digest}."
+        iterator: Iterator[object] | None = iter(indexes)
+        reported = 0
+        no_progress_chunks = 0
+        try:
+            while True:
+                chunk: list[int] = []
+                exhausted = False
+                active_iterator = iterator
+                if active_iterator is None:
+                    break
+                try:
+                    for _ in range(_CONSUMER_REPORT_BATCH_SIZE):
+                        try:
+                            raw_index = next(active_iterator)
+                        except StopIteration:
+                            exhausted = True
+                            break
+                        chunk.append(_non_negative_int(raw_index, "index"))
+                finally:
+                    # Do not keep the last caller-owned value alive across a
+                    # limit/validation failure; the bounded chunk is enough
+                    # for diagnostics and coverage updates.
+                    raw_index = None
+                if not chunk:
+                    break
+                with self._condition:
+                    if self._closed:
+                        raise RuntimeError("CostProducer is closed.")
+                    scope = self._scope
+                    if scope is None and self._phase is CostProducerPhase.IDLE:
+                        scope = self._initial_scope
+                    before_coverage = self._consumer_coverage
+                    if scope is not None:
+                        outside = tuple(
+                            index
+                            for index in dict.fromkeys(chunk)
+                            if index not in scope
+                        )
+                        if outside:
+                            raise CostScopeError(
+                                "consumed indexes are outside the producer scope: "
+                                f"indexes={outside[:8]!r}, "
+                                f"scope_digest={scope.digest}."
+                            )
+                    if self._consumed_bits is not None and scope is not None:
+                        self._mark_consumed_chunk_locked(scope, chunk)
+                    else:
+                        retained = {
+                            index
+                            for index in chunk
+                            if index >= self._legacy_consumer_watermark
+                        }
+                        new_count = len(retained.difference(self._consumed_indexes))
+                        if (
+                            len(self._consumed_indexes) + new_count
+                            > _MAX_PRESTART_CONSUMED_INDEXES
+                        ):
+                            _write_cost_diagnostic(
+                                write_warning,
+                                "unscoped consumed-index reports exceeded the bounded hand-off limit",
+                                event="cost_producer_consumer_tracking_error",
+                                fields={
+                                    "rank": self.manifest.rank,
+                                    "rank_id": self.manifest.rank,
+                                    "reported_index_count": reported + len(chunk),
+                                    "retained_index_count": len(self._consumed_indexes),
+                                    "retention_bounded": True,
+                                    "retention_limit": _MAX_PRESTART_CONSUMED_INDEXES,
+                                    "consumer_tracking_backend": "bounded_prestart_set",
+                                    "process_max_rss_bytes": _safe_process_max_rss_bytes(),
+                                },
+                            )
+                            raise CostScopeError(
+                                "exact consumed-index reports require a declared scope "
+                                f"or at most {_MAX_PRESTART_CONSUMED_INDEXES} pending indexes; "
+                                "declare the producer scope before reporting an unbounded stream."
+                            )
+                        self._consumed_indexes.update(retained)
+                    self._consumer_coverage = self._consumer_coverage_locked()
+                    after_coverage = self._consumer_coverage
+                    now = time.monotonic()
+                    if self._first_consumed_at is None:
+                        self._first_consumed_at = now
+                    if self._consumer_coverage > self._last_consumed_coverage:
+                        self._last_consumed_at = now
+                        self._last_consumed_coverage = self._consumer_coverage
+                    self._notify_change_locked()
+                reported += len(chunk)
+                if after_coverage > before_coverage:
+                    no_progress_chunks = 0
+                else:
+                    no_progress_chunks += 1
+                self._maybe_report_lag()
+
+                # A declared scope has a fixed-size bitmap. Once every
+                # declared index is covered, consuming the rest of a caller's
+                # iterable can only retain/execute duplicate values. Stop now
+                # and let the finally block close a suspended generator.
+                if scope is not None and after_coverage >= len(scope):
+                    _write_cost_diagnostic(
+                        write_info,
+                        "cost producer consumed-index reporting reached complete scope coverage",
+                        event="cost_producer_consumer_tracking_scope_complete",
+                        fields={
+                            "rank": self.manifest.rank,
+                            "rank_id": self.manifest.rank,
+                            "reported_index_count": reported,
+                            "scope_entry_count": len(scope),
+                            "remaining_stream_ignored": True,
+                            "retention_bounded": True,
+                            "memory_retention_bounded": True,
+                            "disk_retention_bounded": True,
+                            "consumer_tracking_backend": (
+                                "bytearray_bitset"
+                                if self._consumed_bits is not None
+                                else "bounded_prestart_set"
+                            ),
+                            "scope_digest": scope.digest,
+                            "process_max_rss_bytes": _safe_process_max_rss_bytes(),
+                        },
                     )
-            if self._consumed_bits is not None and scope is not None:
-                for index in normalized:
-                    position = bisect_left(scope.indexes, index)
-                    if (
-                        position < len(scope)
-                        and scope.indexes[position] == index
-                        and position >= self._exact_bit_floor_position
-                    ):
-                        self._mark_consumed_position_locked(position)
-            else:
-                self._consumed_indexes.update(
-                    index
-                    for index in normalized
-                    if index >= self._legacy_consumer_watermark
-                )
-            self._consumer_coverage = self._consumer_coverage_locked()
-            now = time.monotonic()
-            if self._first_consumed_at is None:
-                self._first_consumed_at = now
-            if self._consumer_coverage > self._last_consumed_coverage:
-                self._last_consumed_at = now
-                self._last_consumed_coverage = self._consumer_coverage
-            self._notify_change_locked()
-        self._maybe_report_lag()
+                    break
+                if no_progress_chunks >= _MAX_CONSUMER_REPORT_NO_PROGRESS_CHUNKS:
+                    _write_cost_diagnostic(
+                        write_warning,
+                        "cost producer consumed-index reporting made no coverage progress",
+                        event="cost_producer_consumer_tracking_no_progress",
+                        fields={
+                            "rank": self.manifest.rank,
+                            "rank_id": self.manifest.rank,
+                            "reported_index_count": reported,
+                            "no_progress_chunks": no_progress_chunks,
+                            "no_progress_chunk_limit": (
+                                _MAX_CONSUMER_REPORT_NO_PROGRESS_CHUNKS
+                            ),
+                            "report_batch_size": _CONSUMER_REPORT_BATCH_SIZE,
+                            "consumer_coverage": after_coverage,
+                            "scope_entry_count": (
+                                None if scope is None else len(scope)
+                            ),
+                            "retention_bounded": True,
+                            "memory_retention_bounded": True,
+                            "disk_retention_bounded": True,
+                            "consumer_tracking_backend": (
+                                "bytearray_bitset"
+                                if self._consumed_bits is not None
+                                else "bounded_prestart_set"
+                            ),
+                            "scope_digest": (
+                                None if scope is None else scope.digest
+                            ),
+                            "process_max_rss_bytes": _safe_process_max_rss_bytes(),
+                        },
+                    )
+                    raise CostScopeError(
+                        "cost producer consumed-index reporting made no coverage "
+                        f"progress for {_MAX_CONSUMER_REPORT_NO_PROGRESS_CHUNKS} "
+                        "chunks; stop reporting duplicate indexes."
+                    )
+                if exhausted or len(chunk) < _CONSUMER_REPORT_BATCH_SIZE:
+                    break
+        finally:
+            active_iterator = iterator
+            iterator = None
+            _close_consumed_index_iterator(active_iterator)
+            active_iterator = None
+            indexes = ()
+        if reported:
+            _write_cost_diagnostic(
+                write_info,
+                "cost producer consumed-index report applied in bounded chunks",
+                event="cost_producer_consumer_tracking_report",
+                fields={
+                    "rank": self.manifest.rank,
+                    "rank_id": self.manifest.rank,
+                    "reported_index_count": reported,
+                    "report_batch_size": _CONSUMER_REPORT_BATCH_SIZE,
+                    "consumer_tracking_retention_bounded": self._consumed_bits
+                    is not None,
+                    "consumer_tracking_backend": (
+                        "bytearray_bitset"
+                        if self._consumed_bits is not None
+                        else "bounded_prestart_set"
+                    ),
+                    "process_max_rss_bytes": _safe_process_max_rss_bytes(),
+                },
+            )
+
+    def _mark_consumed_chunk_locked(
+        self,
+        scope: LocalShardScope,
+        indexes: Sequence[int],
+    ) -> None:
+        """Mark one bounded report batch in the fixed-size coverage bitset."""
+
+        if scope._strictly_increasing:
+            for index in indexes:
+                position = self._scope_position_locked(scope, index)
+                if position is not None and position >= self._exact_bit_floor_position:
+                    self._mark_consumed_position_locked(position)
+            return
+        wanted = {
+            index for index in indexes if index >= self._legacy_consumer_watermark
+        }
+        if not wanted:
+            return
+        # Resolve all positions in one declaration pass. ``wanted`` is bounded
+        # by the report chunk size, and no index->position table is retained.
+        for position, candidate in enumerate(scope.indexes):
+            if candidate in wanted:
+                self._mark_consumed_position_locked(position)
+                wanted.remove(candidate)
+                if not wanted:
+                    break
 
     def _consumer_coverage_locked(self) -> int:
         """Return distinct legacy-prefix plus exact-index coverage."""
 
         legacy_watermark = self._legacy_consumer_watermark
         scope = self._scope
+        if scope is None and self._phase is CostProducerPhase.IDLE:
+            scope = self._initial_scope
         if scope is None:
-            # Before start, the raw watermark is provisional. Exact indexes
-            # below it have already been removed from the retained set.
+            # Without a declared scope the raw watermark is provisional. The
+            # bounded pre-start hand-off set is the only exact state available.
             legacy_coverage = max(0, legacy_watermark)
         elif legacy_watermark < 0:
             legacy_coverage = 0
         else:
-            order = self._scope_index_order
-            if order is None:
-                order = (
-                    scope.indexes
-                    if scope._strictly_increasing
-                    else tuple(sorted(scope.indexes))
-                )
-                self._scope_index_order = order
-            legacy_coverage = bisect_left(order, legacy_watermark)
+            legacy_coverage = self._scope_prefix_count_locked(scope, legacy_watermark)
         if self._consumed_bits is not None:
             return legacy_coverage + self._consumed_bit_count
         return legacy_coverage + len(self._consumed_indexes)
@@ -8621,6 +11448,29 @@ class CostProducer:
                 self._consumed_bit_count -= 1
             position += 1
         self._exact_bit_floor_position = boundary
+
+    def _clear_exact_bits_below_raw_locked(
+        self,
+        scope: LocalShardScope,
+        watermark: int,
+    ) -> None:
+        """Clear exact bits subsumed by a raw watermark in arbitrary order."""
+
+        bits = self._consumed_bits
+        if bits is None:
+            return
+        # Declaration order is intentionally preserved for the cursor, so a
+        # raw prefix is not a contiguous bit range for shuffled scopes. Scan
+        # the immutable scope and clear only matching bits; this uses constant
+        # additional memory and avoids retaining a sorted O(N) copy.
+        for position, index in enumerate(scope.indexes):
+            if index >= watermark:
+                continue
+            byte_index, bit_index = divmod(position, 8)
+            mask = 1 << bit_index
+            if bits[byte_index] & mask:
+                bits[byte_index] &= ~mask
+                self._consumed_bit_count -= 1
 
     def _report_reader_wait(self, elapsed: float, *, index: int | None) -> None:
         """Report a reader wait that crossed the producer's warning budget."""
@@ -8810,11 +11660,92 @@ class CostProducer:
         return "schedule"
 
     def _remember_error(self, index: int, failure: CostFailure) -> None:
-        """Store one per-index failure under the status lock."""
+        """Store one per-index failure in a bounded status preview.
 
+        The manifest has already persisted the complete failure, so retaining
+        every ``CostFailure`` object here would only duplicate potentially
+        large messages/metadata.  Keep the newest entries for local status
+        diagnostics and expose truncation through the status snapshot.
+        """
+
+        growth_fields: dict[str, object] | None = None
+        truncation_fields: dict[str, object] | None = None
         with self._condition:
-            self._errors[index] = failure
+            is_new = index not in self._errors
+            if not is_new:
+                # A repeated lookup can refresh a detail without consuming a
+                # new preview slot or changing the recency order.
+                self._errors[index] = failure
+            else:
+                if len(self._errors) >= self.failure_detail_limit:
+                    evicted_index = self._error_order.popleft()
+                    self._errors.pop(evicted_index, None)
+                    self._failure_detail_evicted_count += 1
+                    if not self._failure_detail_truncation_logged:
+                        self._failure_detail_truncation_logged = True
+                        truncation_fields = {
+                            "rank": self.manifest.rank,
+                            "rank_id": self.manifest.rank,
+                            "index": index,
+                            "evicted_index": evicted_index,
+                            "retained_failure_detail_count": len(self._errors),
+                            "failure_detail_count": self._failure_detail_seen_count + 1,
+                            "failure_detail_evicted_count": self._failure_detail_evicted_count,
+                            "failure_detail_retention_bounded": True,
+                            "failure_detail_limit": self.failure_detail_limit,
+                            "failure_detail_upper_bound": self.failure_detail_limit,
+                            "scope_digest": (
+                                None if self._scope is None else self._scope.digest
+                            ),
+                            "process_max_rss_bytes": _safe_process_max_rss_bytes(),
+                        }
+                self._errors[index] = failure
+                self._error_order.append(index)
+            if is_new:
+                self._failure_detail_seen_count += 1
+            retained = len(self._errors)
+            if retained >= self._next_error_retention_log:
+                while self._next_error_retention_log <= retained:
+                    self._next_error_retention_log = (
+                        1024
+                        if self._next_error_retention_log < 1024
+                        else self._next_error_retention_log * 4
+                    )
+                growth_fields = {
+                    "rank": self.manifest.rank,
+                    "rank_id": self.manifest.rank,
+                    "index": index,
+                    "stage": failure.stage,
+                    "retained_failure_detail_count": retained,
+                    "failure_detail_count": self._failure_detail_seen_count,
+                    "failure_detail_evicted_count": self._failure_detail_evicted_count,
+                    "failure_detail_retention_bounded": True,
+                    "failure_detail_limit": self.failure_detail_limit,
+                    "failure_detail_upper_bound": self.failure_detail_limit,
+                    "status_snapshot_copies_failure_details": True,
+                    "scope_digest": (
+                        None if self._scope is None else self._scope.digest
+                    ),
+                    "scope_index_count": (
+                        0 if self._scope is None else len(self._scope)
+                    ),
+                    "process_max_rss_bytes": _safe_process_max_rss_bytes(),
+                }
             self._notify_change_locked()
+        if growth_fields is not None:
+            _write_cost_diagnostic(
+                write_warning,
+                "cost producer retained failure-detail table is growing",
+                event="cost_producer_failure_retention_growth",
+                fields=growth_fields,
+            )
+        if truncation_fields is not None:
+            _write_cost_diagnostic(
+                write_warning,
+                "cost producer failure-detail preview reached its configured limit",
+                event="cost_producer_failure_retention_truncated",
+                fields=truncation_fields,
+            )
 
 
 @runtime_checkable
@@ -8843,6 +11774,7 @@ class ManifestCostSource:
         producer: CostProducer | None = None,
         scope: LocalShardScope | None = None,
         identity: CostIdentity | CostContext | None = None,
+        failure_detail_limit: int = _DEFAULT_FAILURE_DETAIL_LIMIT,
     ) -> None:
         if not isinstance(manifest, CostManifest):
             raise TypeError("manifest must be a CostManifest.")
@@ -8856,6 +11788,24 @@ class ManifestCostSource:
             raise TypeError("prefetch_window must be an integer.")
         if prefetch_window < 0:
             raise ValueError("prefetch_window must be non-negative.")
+        if prefetch_window > _MAX_COST_CONFIG_ENTRIES:
+            _cost_limit_diagnostic(
+                "prefetch_window exceeds the bounded configuration limit",
+                event="cost_config_limit_rejected",
+                fields={
+                    "field": "prefetch_window",
+                    "config_limit": _MAX_COST_CONFIG_ENTRIES,
+                    "observed_value": prefetch_window,
+                    "retention_bounded": True,
+                    "memory_retention_bounded": True,
+                    "disk_retention_bounded": True,
+                    "process_max_rss_bytes": _safe_process_max_rss_bytes(),
+                },
+            )
+            raise ValueError(
+                "prefetch_window must not exceed "
+                f"{_MAX_COST_CONFIG_ENTRIES} to keep cost buffers bounded."
+            )
         if producer is not None and not isinstance(producer, CostProducer):
             raise TypeError("producer must be a CostProducer or None.")
         if scope is not None and not isinstance(scope, LocalShardScope):
@@ -8894,6 +11844,10 @@ class ManifestCostSource:
         claim_timeout = positive_float("claim_timeout", claim_timeout)
         wait_timeout = positive_float("wait_timeout", wait_timeout)
         poll_interval = positive_float("poll_interval", poll_interval)
+        failure_detail_limit = _bounded_positive_int(
+            failure_detail_limit,
+            "failure_detail_limit",
+        )
         self.manifest = manifest
         self.cost_fn = cost_fn
         self.sample_id = sample_id
@@ -8902,10 +11856,19 @@ class ManifestCostSource:
         self.claim_timeout = claim_timeout
         self.wait_timeout = wait_timeout
         self.poll_interval = poll_interval
+        self.failure_detail_limit = failure_detail_limit
         self._producer_lock = threading.Lock()
         self._producer_queue: Queue[int] = Queue(maxsize=max(1, prefetch_window))
         self._producer_pending: set[int] = set()
-        self._producer_errors: dict[int, BaseException] = {}
+        # Never retain user exception objects here: an exception carries its
+        # traceback, whose frames can keep arbitrary callback locals alive.
+        # The durable ledger and this bounded text snapshot preserve the
+        # diagnostic contract without retaining those object graphs.
+        self._producer_errors: dict[int, _LegacyFailureCause] = {}
+        self._producer_error_seen_count = 0
+        self._producer_error_evicted_count = 0
+        self._producer_error_truncation_logged = False
+        self._next_producer_error_retention_log = 1
         self._producer_thread: threading.Thread | None = None
         self._producer_closed = threading.Event()
         self._cost_row: Callable[[int], Any] | None = None
@@ -9227,6 +12190,66 @@ class ManifestCostSource:
         scope, _identity = self._sync_reader_declaration()
         return scope is not None
 
+    def _clear_legacy_failure(
+        self,
+        sample_id: str,
+        *,
+        blocking: bool = True,
+    ) -> None:
+        """Clear one retryable background failure marker best-effort."""
+
+        try:
+            _manifest_call(
+                lambda: self.manifest._clear_legacy_failure(
+                    sample_id,
+                    blocking=blocking,
+                )
+            )
+        except _CostManifestBusy:
+            # A marker is advisory coordination state.  A busy cleanup can be
+            # retried by the next direct call; never turn a successful cost
+            # publication into a user-visible lock error.
+            return
+
+    def _legacy_failure_for_sample(
+        self,
+        sample_id: str,
+        *,
+        blocking: bool = False,
+    ) -> _LegacyFailureDetail | None:
+        """Return a durable retryable legacy failure, if the probe is free."""
+
+        try:
+            return _manifest_call(
+                lambda: self.manifest._lookup_legacy_failure(
+                    sample_id,
+                    blocking=blocking,
+                )
+            )
+        except _CostManifestBusy:
+            # Nonblocking probes are advisory.  The caller's normal bounded
+            # wait path remains responsible for the definitive lookup.
+            return None
+
+    def _legacy_failure_for_index(
+        self,
+        index: int,
+        *,
+        sample_id: str | None = None,
+        blocking: bool = False,
+    ) -> _LegacyFailureDetail | None:
+        """Look up a durable retryable failure for an indexed request."""
+
+        resolved_sample_id = (
+            _nonempty_string(sample_id, "sample_id")
+            if sample_id is not None
+            else _nonempty_string(self.sample_id(index), "sample_id")
+        )
+        return self._legacy_failure_for_sample(
+            resolved_sample_id,
+            blocking=blocking,
+        )
+
     def get(
         self,
         index: int,
@@ -9401,6 +12424,7 @@ class ManifestCostSource:
                 covered = self.manifest._covered_prefix(
                     requested,
                     local=declared_scope is not None,
+                    max_entries=target_count - start,
                 )
                 self._ready_frontier += covered
                 if self.manifest._revision != revision:
@@ -9457,6 +12481,11 @@ class ManifestCostSource:
                 "ManifestCostSource has no cost_fn; attach an explicit "
                 "CostProducer or call only its read-only methods."
             )
+        # A legacy background failure is a retryable coordination marker, not
+        # the sticky failure contract exposed by ``failure_rows``.  Explicit
+        # demand computation therefore clears it before checking terminal
+        # sticky state, preserving the historical retry behavior.
+        self._clear_legacy_failure(sample_id, blocking=blocking)
         existing_failure = _manifest_call(
             lambda: _call_manifest_method(
                 self._failure_lookup_method(),
@@ -9486,6 +12515,7 @@ class ManifestCostSource:
             # lease acquisition.  Recheck both terminal states while holding
             # the lease so an explicit producer cannot start between this
             # decision and the callback.
+            self._clear_legacy_failure(sample_id, blocking=blocking)
             existing_failure = _manifest_call(
                 lambda: _call_manifest_method(
                     self._failure_lookup_method(),
@@ -9706,7 +12736,10 @@ class ManifestCostSource:
         resolved_index = _non_negative_int(index, "index")
         sample_id = _nonempty_string(self.sample_id(resolved_index), "sample_id")
         try:
-            return self._try_compute(sample_id, row, blocking=blocking)
+            result = self._try_compute(sample_id, row, blocking=blocking)
+            if result is not None:
+                self._clear_producer_error(resolved_index)
+            return result
         except (_CostManifestBusy, _CostProducerLeaseBusy):
             return None
 
@@ -9759,6 +12792,24 @@ class ManifestCostSource:
                 if delay > 0.0:
                     time.sleep(delay)
                 continue
+            # A publication can become visible between the last polling
+            # iteration and the deadline. Take one final point lookup before
+            # consulting the compatibility failure preview so a stale marker
+            # cannot turn a successful cross-rank publication into an error.
+            try:
+                cached = _manifest_call(
+                    lambda: _call_manifest_method(
+                        self._lookup_method(),
+                        sample_id,
+                        blocking=False,
+                    )
+                )
+            except _CostManifestBusy:
+                cached = None
+            if cached is not None:
+                self._clear_producer_error(index)
+                self._record_wait(index, time.monotonic() - started)
+                return cached
             self._raise_producer_error(index)
             elapsed = time.monotonic() - started
             _write_cost_diagnostic(
@@ -9790,8 +12841,58 @@ class ManifestCostSource:
             )
         if not self.prefetch_enabled:
             return 0
+        iterator = iter(indexes)
+        try:
+            return self._prefetch_indexes_from_iterator(iterator)
+        finally:
+            # The planner frequently passes a generator that owns row/payload
+            # state.  Release it on exhaustion, cancellation, validation
+            # failure, or a user callback exception; this is cleanup only and
+            # never replaces the operation's original outcome.
+            _close_consumed_index_iterator(iterator)
+
+    def _prefetch_indexes_from_iterator(self, iterator: Iterator[object]) -> int:
+        """Run the bounded legacy prefetch loop on an owned iterator."""
+
         accepted = 0
-        for index in indexes:
+        # A legacy caller may pass a generator whose every candidate is
+        # already cached/claimed.  Scanning until ``accepted`` reaches the
+        # window would then retain no list but could still run forever on an
+        # infinite source, tying up the planner thread indefinitely.  Consume
+        # lazily so a successful early window keeps its historical short-circuit,
+        # while rejecting a source that cannot produce an accepted candidate
+        # within the shared bound.
+        scanned = 0
+        while accepted < self.prefetch_window:
+            try:
+                index = next(iterator)
+            except StopIteration:
+                break
+            scanned += 1
+            if scanned > _MAX_COST_BATCH_ENTRIES:
+                _cost_limit_diagnostic(
+                    "legacy cost prefetch index stream exceeds the bounded scan limit",
+                    event="cost_batch_materialization_limit_rejected",
+                    fields={
+                        "field": "legacy cost prefetch index batch",
+                        "batch_entry_limit": _MAX_COST_BATCH_ENTRIES,
+                        "observed_entry_count": scanned,
+                        "retention_bounded": True,
+                        "memory_retention_bounded": True,
+                        "disk_retention_bounded": True,
+                        "process_max_rss_bytes": _safe_process_max_rss_bytes(),
+                    },
+                )
+                close = getattr(iterator, "close", None)
+                if callable(close):
+                    try:
+                        close()
+                    except BaseException:
+                        pass
+                raise ValueError(
+                    "legacy cost prefetch index batch exceeds the maximum "
+                    f"batch size of {_MAX_COST_BATCH_ENTRIES}."
+                )
             if accepted >= self.prefetch_window:
                 break
             resolved = _non_negative_int(index, "index")
@@ -9804,6 +12905,17 @@ class ManifestCostSource:
                         blocking=False,
                     )
                 )
+                durable_failure = _manifest_call(
+                    lambda: _call_manifest_method(
+                        self._failure_lookup_method(),
+                        sample_id,
+                        blocking=False,
+                    )
+                )
+                legacy_failure = self._legacy_failure_for_sample(
+                    sample_id,
+                    blocking=False,
+                )
                 active = _manifest_call(
                     lambda: _call_manifest_method(
                         self.manifest._has_active_claim,
@@ -9814,7 +12926,12 @@ class ManifestCostSource:
                 )
             except _CostManifestBusy:
                 continue
-            if cached is not None or active:
+            if (
+                cached is not None
+                or durable_failure is not None
+                or legacy_failure is not None
+                or active
+            ):
                 continue
             if self._prefetch_submit is not None:
                 accepted += int(self._prefetch_submit(resolved))
@@ -9858,6 +12975,7 @@ class ManifestCostSource:
                 published = None
                 waited = True
             if published is not None:
+                self._clear_producer_error(resolved_index)
                 if waited:
                     self._record_wait(resolved_index, time.monotonic() - started)
                 return published
@@ -9914,18 +13032,58 @@ class ManifestCostSource:
                 reader.close()
 
     def _submit_internal(self, index: int) -> bool:
+        # A bounded in-memory preview may have evicted this index.  Consult
+        # the durable failure table before accepting it again so a sticky
+        # failure can never be recomputed merely because its preview expired.
+        resolved_index = _non_negative_int(index, "index")
+        sample_id = _nonempty_string(
+            self.sample_id(resolved_index),
+            "sample_id",
+        )
+        # Resolve the hook before taking ``_producer_lock``.  The normal source
+        # selector synchronizes deferred reader declarations and would
+        # deadlock if invoked while that lock is held.
+        failure_method = self._failure_lookup_method()
+        if (
+            self._durable_failure_for_index(
+                resolved_index,
+                sample_id=sample_id,
+                failure_method=failure_method,
+            )
+            is not None
+        ):
+            return False
+        if self._legacy_failure_for_sample(sample_id, blocking=False) is not None:
+            return False
         with self._producer_lock:
             if self._producer_closed.is_set():
                 return False
-            if index in self._producer_errors or index in self._producer_pending:
+            if (
+                resolved_index in self._producer_errors
+                or resolved_index in self._producer_pending
+            ):
                 return False
             if self._cost_row is None:
                 return False
+            # The worker records the durable legacy marker before it updates
+            # the bounded in-memory preview. Recheck under the submission lock
+            # to close the probe/eviction race without retaining another set.
+            if (
+                self._durable_failure_for_index(
+                    resolved_index,
+                    sample_id=sample_id,
+                    failure_method=failure_method,
+                )
+                is not None
+            ):
+                return False
+            if self._legacy_failure_for_sample(sample_id, blocking=False) is not None:
+                return False
             try:
-                self._producer_pending.add(index)
-                self._producer_queue.put_nowait(index)
+                self._producer_pending.add(resolved_index)
+                self._producer_queue.put_nowait(resolved_index)
             except Full:
-                self._producer_pending.remove(index)
+                self._producer_pending.remove(resolved_index)
                 return False
             # Enqueue before starting/restarting the worker. This closes the
             # empty-queue exit race where a worker could observe no work,
@@ -9939,6 +13097,36 @@ class ManifestCostSource:
                 )
                 self._producer_thread.start()
             return True
+
+    def _durable_failure_for_index(
+        self,
+        index: int,
+        *,
+        sample_id: str | None = None,
+        failure_method: Callable[..., Any] | None = None,
+        blocking: bool = False,
+    ) -> CostFailure | None:
+        """Return a durable failure for an index, when the nonblocking probe succeeds."""
+
+        sample_id = (
+            _nonempty_string(sample_id, "sample_id")
+            if sample_id is not None
+            else _nonempty_string(self.sample_id(index), "sample_id")
+        )
+        if failure_method is None:
+            failure_method = self._failure_lookup_method()
+        try:
+            return _manifest_call(
+                lambda: _call_manifest_method(
+                    failure_method,
+                    sample_id,
+                    blocking=blocking,
+                )
+            )
+        except _CostManifestBusy:
+            # A busy probe is advisory; the worker/request path will perform a
+            # bounded retry and must not reject unrelated prefetch work.
+            return None
 
     def _produce_batch(self, indexes: list[int]) -> dict[int, BaseException]:
         """Run one legacy batch under the shared rank writer lease."""
@@ -10142,8 +13330,9 @@ class ManifestCostSource:
                 for item in batch:
                     error = errors.get(item)
                     if error is not None:
-                        with self._producer_lock:
-                            self._producer_errors.setdefault(item, error)
+                        retained_error_count = self._remember_producer_error(
+                            item, error
+                        )
                         try:
                             write_warning(
                                 "cost",
@@ -10151,10 +13340,19 @@ class ManifestCostSource:
                                 event="cost_producer_error",
                                 fields={
                                     "index": item,
-                                    "error_type": type(error).__name__,
-                                    "error": str(error)[:500],
+                                    "error_type": _bounded_error_type_name(error),
+                                    "error": _bounded_error_message(error, limit=500),
                                     "manifest_path": self.manifest.path,
                                     "rank": self.manifest.rank,
+                                    "retained_error_count": retained_error_count,
+                                    "error_retention_bounded": True,
+                                    "error_detail_limit": self.failure_detail_limit,
+                                    "error_retention_upper_bound": self.failure_detail_limit,
+                                    "error_detail_count": self._producer_error_seen_count,
+                                    "error_detail_evicted_count": (
+                                        self._producer_error_evicted_count
+                                    ),
+                                    "process_max_rss_bytes": _safe_process_max_rss_bytes(),
                                 },
                             )
                         except BaseException:
@@ -10171,6 +13369,122 @@ class ManifestCostSource:
                 if self._producer_thread is threading.current_thread():
                     self._producer_thread = None
 
+    def _remember_producer_error(self, index: int, error: BaseException) -> int:
+        """Retain a bounded compatibility-path exception preview."""
+
+        # Persist the lightweight detail before publishing the in-memory
+        # preview.  Submission checks can then safely reject an index even if
+        # its exception object is evicted immediately afterwards.  Failure to
+        # write this advisory ledger must not kill the worker; the bounded
+        # local preview remains available for the current process.
+        try:
+            sample_id = _nonempty_string(self.sample_id(index), "sample_id")
+        except BaseException as sample_id_error:
+            sample_id = None
+            _write_cost_diagnostic(
+                write_warning,
+                "could not derive sample ID for legacy cost failure ledger",
+                event="cost_source_failure_ledger_error",
+                fields={
+                    "index": index,
+                    "error_type": _bounded_error_type_name(sample_id_error),
+                    "error": _bounded_error_message(sample_id_error, limit=500),
+                    "manifest_path": self.manifest.path,
+                    "rank": self.manifest.rank,
+                },
+            )
+        if sample_id is not None:
+            try:
+                _manifest_call(
+                    lambda: self.manifest._record_legacy_failure(
+                        sample_id,
+                        error=error,
+                        index=index,
+                        blocking=True,
+                        local=self._local_namespace,
+                    )
+                )
+            except BaseException as ledger_error:
+                _write_cost_diagnostic(
+                    write_warning,
+                    "could not persist legacy cost failure detail",
+                    event="cost_source_failure_ledger_error",
+                    fields={
+                        "index": index,
+                        "sample_id": sample_id,
+                        "error_type": _bounded_error_type_name(ledger_error),
+                        "error": _bounded_error_message(ledger_error, limit=500),
+                        "manifest_path": self.manifest.path,
+                        "rank": self.manifest.rank,
+                    },
+                )
+
+        # Snapshot only after the ledger attempt so the temporary snapshot
+        # itself is not live while SQLite serializes the same error text.
+        snapshot = _LegacyFailureCause.from_error(error)
+        growth_fields: dict[str, object] | None = None
+        truncation_fields: dict[str, object] | None = None
+        with self._producer_lock:
+            if index in self._producer_errors:
+                self._producer_errors[index] = snapshot
+            else:
+                if len(self._producer_errors) >= self.failure_detail_limit:
+                    evicted_index = next(iter(self._producer_errors))
+                    self._producer_errors.pop(evicted_index)
+                    self._producer_error_evicted_count += 1
+                    if not self._producer_error_truncation_logged:
+                        self._producer_error_truncation_logged = True
+                        truncation_fields = {
+                            "index": index,
+                            "evicted_index": evicted_index,
+                            "retained_error_count": self.failure_detail_limit,
+                            "error_detail_count": self._producer_error_seen_count + 1,
+                            "error_detail_evicted_count": self._producer_error_evicted_count,
+                            "error_retention_bounded": True,
+                            "error_detail_limit": self.failure_detail_limit,
+                            "error_retention_upper_bound": self.failure_detail_limit,
+                            "manifest_path": self.manifest.path,
+                            "rank": self.manifest.rank,
+                            "process_max_rss_bytes": _safe_process_max_rss_bytes(),
+                        }
+                self._producer_errors[index] = snapshot
+            self._producer_error_seen_count += 1
+            retained_error_count = len(self._producer_errors)
+            if retained_error_count >= self._next_producer_error_retention_log:
+                while self._next_producer_error_retention_log <= retained_error_count:
+                    self._next_producer_error_retention_log = (
+                        1024
+                        if self._next_producer_error_retention_log < 1024
+                        else self._next_producer_error_retention_log * 4
+                    )
+                growth_fields = {
+                    "index": index,
+                    "retained_error_count": retained_error_count,
+                    "error_detail_count": self._producer_error_seen_count,
+                    "error_detail_evicted_count": self._producer_error_evicted_count,
+                    "error_retention_bounded": True,
+                    "error_detail_limit": self.failure_detail_limit,
+                    "error_retention_upper_bound": self.failure_detail_limit,
+                    "manifest_path": self.manifest.path,
+                    "rank": self.manifest.rank,
+                    "process_max_rss_bytes": _safe_process_max_rss_bytes(),
+                }
+        if growth_fields is not None:
+            _write_cost_diagnostic(
+                write_warning,
+                "legacy cost source retained failure table is growing",
+                event="cost_source_failure_retention_growth",
+                fields=growth_fields,
+            )
+        if truncation_fields is not None:
+            _write_cost_diagnostic(
+                write_warning,
+                "legacy cost source failure preview reached its configured limit",
+                event="cost_source_failure_retention_truncated",
+                fields=truncation_fields,
+            )
+        return retained_error_count
+
     def _discard_pending_work(self) -> None:
         """Drop queued process-local work after the worker has stopped."""
 
@@ -10185,8 +13499,40 @@ class ManifestCostSource:
                     self._producer_queue.task_done()
 
     def _raise_producer_error(self, index: int) -> None:
+        # Direct maintenance/test callers can arrive after another rank has
+        # published the cost but before the local compatibility marker is
+        # cleared. Costs are authoritative, so suppress a stale preview in
+        # that case as well as in the normal wait loop.
+        try:
+            sample_id = _nonempty_string(self.sample_id(index), "sample_id")
+            cached = _manifest_call(
+                lambda: _call_manifest_method(
+                    self._lookup_method(),
+                    sample_id,
+                    blocking=False,
+                )
+            )
+        except _CostManifestBusy:
+            cached = None
+        if cached is not None:
+            self._clear_producer_error(index)
+            return
+        durable_failure = self._durable_failure_for_index(index)
+        if durable_failure is not None:
+            raise CostProductionError.from_failure(durable_failure)
         with self._producer_lock:
-            error = self._producer_errors.get(index)
+            snapshot = self._producer_errors.get(index)
+        error: BaseException | None = (
+            None if snapshot is None else snapshot.as_exception()
+        )
+        if error is None:
+            detail = self._legacy_failure_for_index(index, blocking=False)
+            if detail is not None:
+                # Reconstruct only a small exception wrapper when the original
+                # preview was evicted. The durable record remains available
+                # after process restart and preserves the wrapper/message
+                # contract without retaining callback traceback frames.
+                error = RuntimeError(f"{detail.error_type}: {detail.message}")
         if error is not None:
             raise RuntimeError(
                 f"background cost producer failed for index={index}."
@@ -10195,6 +13541,11 @@ class ManifestCostSource:
     def _clear_producer_error(self, index: int) -> None:
         with self._producer_lock:
             self._producer_errors.pop(index, None)
+        try:
+            sample_id = _nonempty_string(self.sample_id(index), "sample_id")
+        except BaseException:
+            return
+        self._clear_legacy_failure(sample_id, blocking=True)
 
     def _record_wait(self, index: int, elapsed: float) -> None:
         with self._wait_stats_lock:
@@ -10240,7 +13591,7 @@ def _write_cost_diagnostic(
 
     try:
         writer("cost", message, event=event, fields=fields)
-    except Exception:
+    except BaseException:
         return
 
 
@@ -10257,21 +13608,24 @@ def _durable_write_gate(
         raise TypeError("blocking must be a boolean.")
     key = str(manifest.path.expanduser().resolve())
     with _DURABLE_WRITE_LOCKS_GUARD:
-        gate = _DURABLE_WRITE_LOCKS.setdefault(key, threading.Lock())
+        gate = _DURABLE_WRITE_LOCKS.get(key)
+        if gate is None:
+            gate = _DurableWriteGate()
+            _DURABLE_WRITE_LOCKS[key] = gate
     if not blocking:
-        acquired = gate.acquire(blocking=False)
+        acquired = gate.lock.acquire(blocking=False)
     elif deadline is None:
-        gate.acquire()
+        gate.lock.acquire()
         acquired = True
     else:
         remaining = deadline - time.monotonic()
-        acquired = remaining > 0.0 and gate.acquire(timeout=remaining)
+        acquired = remaining > 0.0 and gate.lock.acquire(timeout=remaining)
     if not acquired:
         raise _CostManifestBusy("cost manifest durable write gate is busy")
     try:
         yield
     finally:
-        gate.release()
+        gate.lock.release()
 
 
 def _manifest_call(operation: Callable[[], Any]) -> Any:
@@ -10282,7 +13636,7 @@ def _manifest_call(operation: Callable[[], Any]) -> Any:
     except (FileLockError, TimeoutError) as error:
         raise _CostManifestBusy("cost manifest is busy") from error
     except sqlite3.OperationalError as error:
-        if "locked" in str(error).lower():
+        if "locked" in _bounded_error_message(error).lower():
             raise _CostManifestBusy("cost manifest index is busy") from error
         raise
 
@@ -10302,7 +13656,9 @@ def _call_manifest_method(
         # provide a pre-split implementation without the optional keyword.
         # Retry only for that precise signature mismatch; never hide a real
         # TypeError raised by the operation body.
-        if "unexpected keyword argument 'blocking'" not in str(error):
+        if "unexpected keyword argument 'blocking'" not in _bounded_error_message(
+            error
+        ):
             raise
         return method(*args, **kwargs)
 
@@ -10337,6 +13693,75 @@ def _file_state(path: Path) -> StatFingerprint | None:
     except FileNotFoundError:
         return None
     return stat_fingerprint(stat)
+
+
+def _bounded_artifact_paths(
+    root: Path,
+    pattern: str,
+    *,
+    label: str,
+    limit: int = _MAX_COST_ARTIFACT_FILES,
+) -> tuple[Path, ...]:
+    """Enumerate manifest artifacts without retaining an unbounded listing."""
+
+    paths: list[Path] = []
+    iterator = iter(root.glob(pattern))
+    for _ in range(limit):
+        try:
+            paths.append(next(iterator))
+        except StopIteration:
+            return tuple(sorted(paths))
+    try:
+        next(iterator)
+    except StopIteration:
+        return tuple(sorted(paths))
+    _cost_limit_diagnostic(
+        f"{label} exceeds the bounded artifact count of {limit}",
+        event="cost_artifact_count_limit_rejected",
+        fields={
+            "artifact_pattern": pattern,
+            "artifact_count_limit": limit,
+            "observed_artifact_count": limit + 1,
+            "retention_bounded": True,
+            "memory_retention_bounded": True,
+            "disk_retention_bounded": False,
+            "process_max_rss_bytes": _safe_process_max_rss_bytes(),
+        },
+    )
+    raise ValueError(f"{label} exceeds the bounded artifact count of {limit}.")
+
+
+def _bounded_sqlite_text_set(
+    cursor: Any,
+    *,
+    label: str,
+    limit: int = _MAX_COST_ARTIFACT_FILES,
+) -> set[str]:
+    """Consume a SQLite text column without retaining an unbounded set."""
+
+    values: set[str] = set()
+    for _ in range(limit):
+        row = cursor.fetchone()
+        if row is None:
+            return values
+        if not row:
+            continue
+        values.add(_bounded_cost_string(row[0], label))
+    if cursor.fetchone() is not None:
+        _cost_limit_diagnostic(
+            f"{label} exceeds the bounded artifact count of {limit}",
+            event="cost_artifact_count_limit_rejected",
+            fields={
+                "artifact_count_limit": limit,
+                "observed_artifact_count": limit + 1,
+                "retention_bounded": True,
+                "memory_retention_bounded": True,
+                "disk_retention_bounded": False,
+                "process_max_rss_bytes": _safe_process_max_rss_bytes(),
+            },
+        )
+        raise ValueError(f"{label} exceeds the bounded artifact count of {limit}.")
+    return values
 
 
 def _repair_incomplete_tail(path: Path) -> None:
@@ -10462,15 +13887,24 @@ def _cursor_matches(
 def _rank() -> int:
     try:
         if dist.is_available() and dist.is_initialized():
-            return _non_negative_int(dist.get_rank(), "DDP rank")
+            return _bounded_cost_integer(
+                dist.get_rank(),
+                name="DDP rank",
+                require_non_negative=True,
+            )
     except RuntimeError:
         # A process group can be torn down while a child is starting. The
         # launcher environment remains the next reliable identity source.
         pass
     value = os.environ.get("RANK", "0")
     try:
-        return _non_negative_int(int(value), "RANK")
-    except ValueError as error:
+        value = _bounded_cost_string(value, "RANK", maximum=32)
+        return _bounded_cost_integer(
+            int(value),
+            name="RANK",
+            require_non_negative=True,
+        )
+    except (TypeError, ValueError) as error:
         raise ValueError("RANK must be an integer.") from error
 
 
@@ -10479,20 +13913,32 @@ def _world_size() -> int:
 
     try:
         if dist.is_available() and dist.is_initialized():
-            return _positive_int(dist.get_world_size(), "DDP world size")
+            return _bounded_world_size(
+                dist.get_world_size(),
+                name="DDP world size",
+            )
     except RuntimeError:
         pass
     value = os.environ.get("WORLD_SIZE", "1")
     try:
-        return _positive_int(int(value), "WORLD_SIZE")
+        value = _bounded_cost_string(value, "WORLD_SIZE", maximum=32)
+        return _bounded_world_size(int(value), name="WORLD_SIZE")
     except (TypeError, ValueError) as error:
         raise ValueError("WORLD_SIZE must be a positive integer.") from error
 
 
 def _nonempty_string(value: object, name: str) -> str:
-    if not isinstance(value, str) or not value:
-        raise TypeError(f"{name} must be a non-empty string.")
-    return value
+    # Sample IDs are copied into SQLite keys, transient lookup dictionaries,
+    # and JSONL rows.  Keep them below the tighter dedicated cap so one
+    # planner-sized batch cannot retain hundreds of megabytes merely through
+    # caller-controlled identifier text.  Other identity/control strings use
+    # the broader generic bound.
+    maximum = (
+        _MAX_COST_SAMPLE_ID_BYTES
+        if name == "sample_id"
+        else _MAX_COST_STRING_BYTES
+    )
+    return _bounded_cost_string(value, name, maximum=maximum)
 
 
 def _normalize_string_metadata(
@@ -10502,13 +13948,135 @@ def _normalize_string_metadata(
         return {}
     if not isinstance(metadata, Mapping):
         raise TypeError("metadata must be a mapping.")
-    normalized = dict(metadata)
-    if any(
-        not isinstance(key, str) or not key or not isinstance(value, str) or not value
-        for key, value in normalized.items()
-    ):
-        raise TypeError("metadata must map non-empty strings to strings.")
+    normalized: dict[str, str] = {}
+    total_bytes = 0
+    # Avoid ``dict(metadata)`` and ``metadata.items()`` on arbitrary Mapping
+    # implementations: either operation may eagerly materialize an unbounded
+    # key/value stream.  Built-in dicts can use their lazy descriptor; other
+    # mappings are consumed one key at a time through the Mapping protocol.
+    try:
+        if type(metadata) is dict:
+            iterator: Iterator[object] = iter(dict.items(metadata))
+            pair_mode = True
+        else:
+            iterator = iter(metadata)
+            pair_mode = False
+    except BaseException as error:
+        raise TypeError("metadata must be a mapping.") from error
+
+    for _ in range(_MAX_METADATA_ENTRIES):
+        try:
+            raw = next(iterator)
+        except StopIteration:
+            break
+        except BaseException as error:
+            raise TypeError("metadata must be a mapping.") from error
+        try:
+            if pair_mode:
+                key, value = cast(tuple[object, object], raw)
+            else:
+                key = raw
+                value = metadata[key]  # type: ignore[index]
+        except BaseException as error:
+            raise TypeError("metadata must map non-empty strings to strings.") from error
+        key = _bounded_cost_string(
+            key,
+            "metadata key",
+            maximum=_MAX_METADATA_STRING_BYTES,
+        )
+        value = _bounded_cost_string(
+            value,
+            f"metadata value for {key!r}",
+            maximum=_MAX_METADATA_STRING_BYTES,
+        )
+        key_bytes = len(str.encode(key, "utf-8"))
+        value_bytes = len(str.encode(value, "utf-8"))
+        total_bytes += key_bytes + value_bytes
+        if total_bytes > _MAX_METADATA_TOTAL_BYTES:
+            _cost_limit_diagnostic(
+                "metadata exceeds the bounded aggregate byte limit",
+                event="cost_metadata_limit_rejected",
+                fields={
+                    "metadata_entry_limit": _MAX_METADATA_ENTRIES,
+                    "metadata_total_byte_limit": _MAX_METADATA_TOTAL_BYTES,
+                    "observed_entry_count": len(normalized) + 1,
+                    "observed_byte_count": total_bytes,
+                    "retention_bounded": True,
+                    "memory_retention_bounded": True,
+                    "disk_retention_bounded": True,
+                    "process_max_rss_bytes": _safe_process_max_rss_bytes(),
+                },
+            )
+            raise ValueError(
+                "metadata exceeds the bounded aggregate byte limit of "
+                f"{_MAX_METADATA_TOTAL_BYTES} bytes."
+            )
+        if key in normalized:
+            raise ValueError(f"metadata contains duplicate key {key!r}.")
+        normalized[key] = value
+    else:
+        try:
+            next(iterator)
+        except StopIteration:
+            pass
+        except BaseException as error:
+            raise TypeError("metadata must be a mapping.") from error
+        else:
+            _cost_limit_diagnostic(
+                "metadata exceeds the bounded entry limit",
+                event="cost_metadata_limit_rejected",
+                fields={
+                    "metadata_entry_limit": _MAX_METADATA_ENTRIES,
+                    "metadata_total_byte_limit": _MAX_METADATA_TOTAL_BYTES,
+                    "observed_entry_count": _MAX_METADATA_ENTRIES + 1,
+                    "retention_bounded": True,
+                    "memory_retention_bounded": True,
+                    "disk_retention_bounded": True,
+                    "process_max_rss_bytes": _safe_process_max_rss_bytes(),
+                },
+            )
+            raise ValueError(
+                "metadata exceeds the bounded entry limit of "
+                f"{_MAX_METADATA_ENTRIES} entries."
+            )
     return normalized
+
+
+def _bounded_mapping_copy(
+    value: Mapping[object, object],
+    *,
+    label: str,
+    limit: int = _MAX_METADATA_ENTRIES,
+) -> dict[object, object]:
+    """Copy a mapping through a bounded key iterator."""
+
+    if not isinstance(value, Mapping):
+        raise TypeError(f"{label} must be a mapping.")
+    try:
+        if type(value) is dict:
+            if len(value) > limit:
+                raise ValueError(f"{label} exceeds the bounded entry limit of {limit}.")
+            return {key: item for key, item in dict.items(value)}
+        keys = _materialize_cost_batch(value, label=label, limit=limit)
+        result: dict[object, object] = {}
+        for key in keys:
+            if key in result:
+                raise ValueError(f"{label} contains duplicate keys.")
+            result[key] = value[key]
+        return result
+    except ValueError:
+        _cost_limit_diagnostic(
+            f"{label} exceeded the bounded entry limit",
+            event="cost_mapping_limit_rejected",
+            fields={
+                "mapping_entry_limit": limit,
+                "retention_bounded": True,
+                "memory_retention_bounded": True,
+                "disk_retention_bounded": True,
+                "process_max_rss_bytes": _safe_process_max_rss_bytes(),
+            },
+        )
+        raise
 
 
 def _group_identity(identity: CostIdentity) -> _CostGroupIdentity:
@@ -10597,7 +14165,7 @@ def _planner_group_identity(
     if not isinstance(identity, (CostIdentity, CostContext)):
         raise TypeError("identity must be CostIdentity, CostContext, or None.")
     if world_size is not None:
-        world_size = _positive_int(world_size, "planner world_size")
+        world_size = _bounded_world_size(world_size, name="planner world_size")
 
     metadata = dict(identity.metadata)
 
@@ -10634,9 +14202,9 @@ def _planner_group_identity(
     metadata_world_size = metadata.pop("world_size", None)
     if metadata_world_size is not None:
         try:
-            parsed_world_size = _positive_int(
+            parsed_world_size = _bounded_world_size(
                 int(metadata_world_size),
-                "cost identity metadata world_size",
+                name="cost identity metadata world_size",
             )
         except (TypeError, ValueError) as error:
             raise CostManifestMismatch(
@@ -10735,7 +14303,14 @@ def _parse_group_identity(value: object) -> _CostGroupIdentity:
         "cost_fn_version",
         "metadata",
     }
-    if set(value) != required_fields:
+    try:
+        bounded_value = _bounded_mapping_copy(
+            cast(Mapping[object, object], value),
+            label="group identity",
+        )
+    except (TypeError, ValueError):
+        raise
+    if set(bounded_value) != required_fields:
         raise ValueError(
             "group identity fields do not match schema: "
             f"expected={sorted(required_fields)!r}, found={sorted(value)!r}"
@@ -10748,11 +14323,12 @@ def _parse_group_identity(value: object) -> _CostGroupIdentity:
         raise ValueError(
             f"unsupported group identity schema_version: {schema_version!r}"
         )
+    value = bounded_value
     signature = _nonempty_string(value.get("signature"), "group signature")
     universe_id = value.get("universe_id")
     if universe_id is not None:
         universe_id = _nonempty_string(universe_id, "group universe_id")
-    world_size = _positive_int(value.get("world_size"), "group world_size")
+    world_size = _bounded_world_size(value.get("world_size"), name="group world_size")
     dataset_revision = _nonempty_string(
         value.get("dataset_revision"),
         "group dataset_revision",
@@ -10984,8 +14560,14 @@ def _rank_from_artifact_name(
     if not name.startswith(prefix) or not name.endswith(suffix):
         raise CostManifestMismatch(f"invalid {label} filename: {name!r}")
     raw_rank = name[len(prefix) : len(name) - len(suffix)]
+    if not raw_rank or len(raw_rank) > 32 or not raw_rank.isascii() or not raw_rank.isdigit():
+        raise CostManifestMismatch(f"invalid {label} filename: {name!r}")
     try:
-        return _non_negative_int(int(raw_rank), f"{label} rank")
+        return _bounded_cost_integer(
+            int(raw_rank),
+            name=f"{label} rank",
+            require_non_negative=True,
+        )
     except (TypeError, ValueError) as error:
         raise CostManifestMismatch(f"invalid {label} filename: {name!r}") from error
 
@@ -11013,8 +14595,11 @@ def _contexts_compatible(expected: object, actual: object) -> bool:
         actual_metadata, Mapping
     ):
         return False
-    expected_metadata = dict(expected_metadata)
-    actual_metadata = dict(actual_metadata)
+    try:
+        expected_metadata = _normalize_string_metadata(expected_metadata)
+        actual_metadata = _normalize_string_metadata(actual_metadata)
+    except (TypeError, ValueError):
+        return False
     ordinary_keys = (
         set(expected_metadata) | set(actual_metadata)
     ) - _ROOT_OPTIONAL_IDENTITY_FIELDS
@@ -11170,6 +14755,24 @@ def _decode_failure_metadata(value: object) -> dict[str, str]:
     if not isinstance(value, str) or not value:
         return {}
     try:
+        if str.__len__(value) > _MAX_METADATA_TOTAL_BYTES:
+            _cost_limit_diagnostic(
+                "durable failure metadata exceeds the bounded decode limit",
+                event="cost_failure_metadata_limit_rejected",
+                fields={
+                    "metadata_total_byte_limit": _MAX_METADATA_TOTAL_BYTES,
+                    "retention_bounded": True,
+                    "memory_retention_bounded": True,
+                    "disk_retention_bounded": True,
+                    "process_max_rss_bytes": _safe_process_max_rss_bytes(),
+                },
+            )
+            return {}
+        if len(str.encode(value, "utf-8")) > _MAX_METADATA_TOTAL_BYTES:
+            return {}
+    except (UnicodeError, TypeError):
+        return {}
+    try:
         decoded = json.loads(value)
     except (TypeError, json.JSONDecodeError):
         return {}
@@ -11204,7 +14807,11 @@ def _non_negative_int(value: object, name: str) -> int:
         raise TypeError(f"{name} must be a non-negative integer.")
     if value < 0:
         raise ValueError(f"{name} must be a non-negative integer.")
-    return value
+    return _bounded_cost_integer(
+        value,
+        name=name,
+        require_non_negative=True,
+    )
 
 
 def _positive_int(value: object, name: str) -> int:
@@ -11212,7 +14819,69 @@ def _positive_int(value: object, name: str) -> int:
         raise TypeError(f"{name} must be a positive integer.")
     if value <= 0:
         raise ValueError(f"{name} must be a positive integer.")
-    return value
+    return _bounded_cost_integer(
+        value,
+        name=name,
+        require_positive=True,
+    )
+
+
+def _bounded_positive_int(
+    value: object,
+    name: str,
+    *,
+    maximum: int = _MAX_COST_CONFIG_ENTRIES,
+) -> int:
+    """Validate a positive count and reject unbounded allocation settings."""
+
+    resolved = _positive_int(value, name)
+    if resolved > maximum:
+        _cost_limit_diagnostic(
+            f"{name} exceeds the bounded configuration limit",
+            event="cost_config_limit_rejected",
+            fields={
+                "field": name,
+                "config_limit": maximum,
+                "observed_value": resolved,
+                "retention_bounded": True,
+                "memory_retention_bounded": True,
+                "disk_retention_bounded": True,
+                "process_max_rss_bytes": _safe_process_max_rss_bytes(),
+            },
+        )
+        raise ValueError(
+            f"{name} must not exceed {maximum} to keep cost buffers bounded."
+        )
+    return resolved
+
+
+def _bounded_non_negative_int(
+    value: object,
+    name: str,
+    *,
+    maximum: int = _MAX_COST_CONFIG_ENTRIES,
+) -> int:
+    """Validate a non-negative count against the shared cost hard cap."""
+
+    resolved = _non_negative_int(value, name)
+    if resolved > maximum:
+        _cost_limit_diagnostic(
+            f"{name} exceeds the bounded configuration limit",
+            event="cost_config_limit_rejected",
+            fields={
+                "field": name,
+                "config_limit": maximum,
+                "observed_value": resolved,
+                "retention_bounded": True,
+                "memory_retention_bounded": True,
+                "disk_retention_bounded": True,
+                "process_max_rss_bytes": _safe_process_max_rss_bytes(),
+            },
+        )
+        raise ValueError(
+            f"{name} must not exceed {maximum} to keep cost buffers bounded."
+        )
+    return resolved
 
 
 def _finite_positive_float(value: object, name: str) -> float:

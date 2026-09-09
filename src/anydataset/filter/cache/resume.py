@@ -10,8 +10,9 @@ from __future__ import annotations
 
 import os
 from array import array
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from pathlib import Path
+from typing import TypeVar
 
 from ..._runtime.resume import (
     CompactIndexes,
@@ -20,6 +21,7 @@ from ..._runtime.resume import (
     index_batch_id,
     resume_dir,
 )
+from ..._runtime.logging import process_max_rss_bytes, write_warning
 from ..._io.atomic import replace_dir
 from ..._io.permissions import make_directory, permissions_value, use_permissions
 from ...permissions import WritePermissions
@@ -37,6 +39,11 @@ _METRICS_FILE = "metrics.parquet"
 _RESUME_DIR = "filter"
 _FRAGMENT_SCHEMA_VERSION = 1
 _RESUME_SCHEMA_VERSION = 2
+_MAX_FILTER_RESUME_FRAGMENTS = 1_000_000
+_MAX_FILTER_RESUME_INDEXES = 1_000_000
+_MAX_FILTER_RESUME_PARTITIONS = 65_536
+_MAX_FILTER_RESUME_METRICS = 1_000_000
+_FilterItem = TypeVar("_FilterItem")
 
 
 def prepare_filter_resume_dir(
@@ -71,11 +78,12 @@ def cleanup_filter_resume_dir(cache_path: Path) -> None:
 
 def completed_filter_indexes(path: Path, *, expected: int) -> CompactIndexes:
     fragments = _filter_fragment_dirs(path)
-    cache_entries: list[tuple[str, array[int]]] = []
-    for fragment in tuple(sorted(fragments, key=_fragment_sort_key)):
-        fragment_indexes = _fragment_scan_indexes(fragment)
-        cache_entries.append((fragment.name, fragment_indexes))
-    return compact_completed_index_entries(cache_entries, expected=expected)
+
+    def cache_entries() -> Iterable[tuple[str, array[int]]]:
+        for fragment in sorted(fragments, key=_fragment_sort_key):
+            yield fragment.name, _fragment_scan_indexes(fragment)
+
+    return compact_completed_index_entries(cache_entries(), expected=expected)
 
 
 def write_filter_fragment(
@@ -85,7 +93,20 @@ def write_filter_fragment(
 ) -> None:
     if not scan_indexes:
         raise ValueError("filter resume fragment indexes must not be empty.")
-    ordered = tuple(sorted(int(index) for index in scan_indexes))
+    if isinstance(scan_indexes, Collection):
+        _guard_filter_count(
+            len(scan_indexes),
+            _MAX_FILTER_RESUME_INDEXES,
+            "filter resume fragment indexes",
+        )
+        values: Iterable[int] = scan_indexes
+    else:
+        values = _bounded_filter_items(
+            scan_indexes,
+            limit=_MAX_FILTER_RESUME_INDEXES,
+            context="filter resume fragment indexes",
+        )
+    ordered = tuple(sorted(int(index) for index in values))
     if len(set(ordered)) != len(ordered):
         raise ValueError("filter resume fragment indexes must be unique.")
     fragment_id = index_batch_id(ordered)
@@ -102,13 +123,20 @@ def filter_fragments(path: Path) -> tuple[Path, ...]:
 def _filter_fragment_dirs(path: Path) -> tuple[Path, ...]:
     if not path.is_dir():
         return ()
-    return tuple(
-        child
-        for child in path.iterdir()
-        if child.is_dir()
-        if not child.name.startswith(".")
-        if (child / "fragment.json").is_file()
-    )
+    fragments: list[Path] = []
+    for child in path.iterdir():
+        if not child.is_dir() or child.name.startswith("."):
+            continue
+        if not (child / "fragment.json").is_file():
+            continue
+        fragments.append(child)
+        if len(fragments) > _MAX_FILTER_RESUME_FRAGMENTS:
+            _guard_filter_count(
+                len(fragments),
+                _MAX_FILTER_RESUME_FRAGMENTS,
+                "filter resume fragments",
+            )
+    return tuple(fragments)
 
 
 def iter_filter_fragment_chunks(
@@ -127,14 +155,32 @@ def _write_fragment(
     chunk: _FilterChunk,
 ) -> None:
     partitions = []
+    _guard_filter_count(
+        len(chunk.partitions),
+        _MAX_FILTER_RESUME_PARTITIONS,
+        "filter resume partition entries",
+    )
+    total_partition_indexes = 0
     for label, indexes in chunk.partitions.items():
+        partition_count = len(indexes)
+        _guard_filter_count(
+            partition_count,
+            _MAX_FILTER_RESUME_INDEXES,
+            "filter resume partition indexes",
+        )
+        total_partition_indexes += partition_count
+        _guard_filter_count(
+            total_partition_indexes,
+            _MAX_FILTER_RESUME_INDEXES,
+            "filter resume partition indexes",
+        )
         relpath = Path("partitions") / f"{len(partitions):06d}.parquet"
         write_index_rows(path / relpath, indexes)
         partitions.append(
             {
                 "label": label,
                 "file": relpath.as_posix(),
-                "count": len(indexes),
+                "count": partition_count,
             }
         )
     metrics_file = None
@@ -190,6 +236,11 @@ def _stored_resume_metadata(path: Path) -> Mapping[str, object] | None:
 def _read_fragment_chunk(path: Path, *, metrics: bool) -> _FilterChunk:
     data = _read_fragment_manifest(path)
     scan_count = _fragment_scan_count(data)
+    _guard_filter_count(
+        scan_count,
+        _MAX_FILTER_RESUME_INDEXES,
+        "filter resume fragment indexes",
+    )
     partitions: dict[str, array[int]] = {}
     labels_by_index: dict[int, str] = {}
     for item in _fragment_partitions(data):
@@ -198,8 +249,23 @@ def _read_fragment_chunk(path: Path, *, metrics: bool) -> _FilterChunk:
             raise ValueError(
                 f"Duplicate filter resume fragment partition label: {label!r}."
             )
-        indexes = read_index_rows(path / str(item["file"]))
-        if _count(item["count"], "partition count") != len(indexes):
+        partition_count = _count(item["count"], "partition count")
+        _guard_filter_count(
+            partition_count,
+            _MAX_FILTER_RESUME_INDEXES,
+            "filter resume partition indexes",
+        )
+        if len(labels_by_index) + partition_count > _MAX_FILTER_RESUME_INDEXES:
+            _guard_filter_count(
+                len(labels_by_index) + partition_count,
+                _MAX_FILTER_RESUME_INDEXES,
+                "filter resume partition indexes",
+            )
+        indexes = read_index_rows(
+            path / str(item["file"]),
+            max_values=_MAX_FILTER_RESUME_INDEXES,
+        )
+        if partition_count != len(indexes):
             raise ValueError(f"Filter resume fragment {path} partition count mismatch.")
         partitions[label] = indexes
         for index in indexes:
@@ -244,11 +310,19 @@ def _fragment_metric_rows(
         raise ValueError("Filter resume fragment metrics must be a mapping.")
     raw_file = metrics.get("file")
     count = _count(metrics.get("count", 0), "metrics count")
+    _guard_filter_count(count, _MAX_FILTER_RESUME_METRICS, "filter resume metrics")
     if raw_file is None:
         if count != 0:
             raise ValueError("Filter resume fragment metrics count mismatch.")
         return ()
-    rows = tuple(_metric_row(row) for row in read_metric_rows(path / str(raw_file)))
+    rows = tuple(
+        _metric_row(row)
+        for row in _bounded_filter_items(
+            read_metric_rows(path / str(raw_file)),
+            limit=_MAX_FILTER_RESUME_METRICS,
+            context="filter resume metrics",
+        )
+    )
     if len(rows) != count:
         raise ValueError("Filter resume fragment metrics count mismatch.")
     return rows
@@ -275,6 +349,11 @@ def _fragment_sort_key(path: Path) -> tuple[int, str]:
         raise ValueError(
             "Filter resume fragment scan_indexes must be a non-empty list."
         )
+    _guard_filter_count(
+        len(raw),
+        _MAX_FILTER_RESUME_INDEXES,
+        "filter resume fragment indexes",
+    )
     if _fragment_scan_count(data) != len(raw):
         raise ValueError("Filter resume fragment scan_count mismatch.")
     return min(_scan_index(value) for value in raw), path.name
@@ -285,9 +364,17 @@ def _fragment_scan_indexes(path: Path) -> array[int]:
     raw = data.get("scan_indexes")
     if not isinstance(raw, list):
         raise ValueError("Filter resume fragment scan_indexes must be a list.")
+    _guard_filter_count(
+        len(raw),
+        _MAX_FILTER_RESUME_INDEXES,
+        "filter resume fragment indexes",
+    )
     if _fragment_scan_count(data) != len(raw):
         raise ValueError("Filter resume fragment scan_count mismatch.")
-    stored = read_index_rows(path / _INDEXES_FILE)
+    stored = read_index_rows(
+        path / _INDEXES_FILE,
+        max_values=_MAX_FILTER_RESUME_INDEXES,
+    )
     if len(raw) != len(stored) or any(
         _scan_index(value) != stored[position] for position, value in enumerate(raw)
     ):
@@ -318,6 +405,11 @@ def _fragment_partitions(data: Mapping[str, object]) -> Sequence[Mapping[str, ob
     raw = data.get("partitions")
     if not isinstance(raw, list):
         raise ValueError("Filter resume fragment partitions must be a list.")
+    _guard_filter_count(
+        len(raw),
+        _MAX_FILTER_RESUME_PARTITIONS,
+        "filter resume partition entries",
+    )
     return tuple(_partition_entry(item) for item in raw)
 
 
@@ -337,3 +429,44 @@ def _count(value: object, name: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         raise ValueError(f"Filter resume fragment {name} must be non-negative.")
     return value
+
+
+def _bounded_filter_items(
+    values: Iterable[_FilterItem], *, limit: int, context: str
+) -> Iterable[_FilterItem]:
+    source = iter(values)
+    try:
+        for item_number, value in enumerate(source, 1):
+            if item_number > limit:
+                _guard_filter_count(item_number, limit, context)
+            yield value
+    finally:
+        close = getattr(source, "close", None)
+        if callable(close):
+            try:
+                close()
+            except BaseException:
+                pass
+
+
+def _guard_filter_count(count: int, limit: int, context: str) -> None:
+    if count <= limit:
+        return
+    try:
+        write_warning(
+            "filter",
+            f"{context} exceeds bounded retention: count={count} limit={limit}",
+            event="filter_resume_retention_limit",
+            fields={
+                "context": context,
+                "observed_count": count,
+                "retention_limit": limit,
+                "retention_bounded": True,
+                "memory_retention_bounded": True,
+                "disk_retention_bounded": True,
+                "process_max_rss_bytes": process_max_rss_bytes(),
+            },
+        )
+    except BaseException:
+        pass
+    raise ValueError(f"{context} exceeds the supported limit of {limit}.")

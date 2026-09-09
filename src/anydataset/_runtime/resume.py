@@ -34,6 +34,28 @@ _CLEANUP_RESUME_RETRY_ERRNOS = {
     errno.ENOTEMPTY,
     errno.EBUSY,
 }
+
+# Resume helpers are frequently fed by user supplied iterables.  Keep
+# materialization and derived identifiers bounded so an accidental infinite
+# iterable cannot pin a worker forever or exhaust process memory.  Large,
+# production-scale coverage is represented by ``CompactIndexes``/``range``
+# and therefore does not hit these guards.
+_MAX_RESUME_MATERIALIZED_ITEMS = 1_000_000
+_MAX_RESUME_SLICE_ITEMS = 1_000_000
+_MAX_RESUME_BATCH_ITEMS = 1_000_000
+_MAX_INDEX_BATCH_ID_ITEMS = 1_000_000
+# A compaction heap retains one iterator head per fragment.  Bound the number
+# of fragment rows accepted so an unbounded metadata source cannot grow this
+# heap indefinitely (ordinary large coverage should use fewer, larger rows).
+_MAX_RESUME_FRAGMENT_ENTRIES = 1_000_000
+# A corrupt fragment can claim an arbitrarily long monotonically increasing
+# index stream.  Keep one fragment's validation/merge path bounded as well;
+# callers with larger dense coverage should use the fixed-layout prefix form.
+_MAX_RESUME_FRAGMENT_INDEXES = 1_000_000
+# Batch identifiers include the first/last index and a decimal digest.  Bound
+# the integer width before ``str``/formatting can allocate proportional to a
+# caller-controlled arbitrary-precision value.
+_MAX_RESUME_INDEX_BITS = 4096
 if hasattr(errno, "ESTALE"):
     _CLEANUP_RESUME_RETRY_ERRNOS.add(errno.ESTALE)
 
@@ -138,9 +160,56 @@ def dataset_sample_count(dataset: Any, *, context: str) -> int:
 def validate_completed_indexes(indexes: Iterable[int], expected: int) -> frozenset[int]:
     _validate_expected(expected)
     if isinstance(indexes, frozenset):
+        # The frozenset fast path used to bypass the materialization guard.
+        # Reject an oversized caller-owned set before any downstream helper can
+        # retain another reference or iterate its entire contents.
+        try:
+            completed_count = frozenset.__len__(indexes)
+        except BaseException as error:
+            _guard_resume_count(
+                _MAX_RESUME_MATERIALIZED_ITEMS + 1,
+                _MAX_RESUME_MATERIALIZED_ITEMS,
+                "completed indexes",
+            )
+            raise AssertionError("unreachable") from error
+        if completed_count > _MAX_RESUME_MATERIALIZED_ITEMS:
+            _guard_resume_count(
+                completed_count,
+                _MAX_RESUME_MATERIALIZED_ITEMS,
+                "completed indexes",
+            )
         completed = indexes
     else:
-        completed = frozenset(_validated_completed_indexes(indexes))
+        values = _validated_completed_indexes(indexes)
+        # Collections already own their memory; for one-shot iterators avoid
+        # unbounded ``frozenset`` growth by probing one item beyond the cap.
+        if isinstance(indexes, Collection):
+            # Converting a caller-owned collection to a frozenset duplicates
+            # its storage. Reject an oversized collection before that second
+            # allocation; callers with large virtual coverage should use
+            # ``CompactIndexes`` instead.
+            try:
+                collection_count = len(indexes)
+            except (TypeError, OverflowError) as error:
+                _guard_resume_count(
+                    _MAX_RESUME_MATERIALIZED_ITEMS + 1,
+                    _MAX_RESUME_MATERIALIZED_ITEMS,
+                    "completed indexes",
+                )
+                raise AssertionError("unreachable") from error
+            if collection_count > _MAX_RESUME_MATERIALIZED_ITEMS:
+                _guard_resume_count(
+                    collection_count,
+                    _MAX_RESUME_MATERIALIZED_ITEMS,
+                    "completed indexes",
+                )
+        else:
+            values = _bounded_resume_items(
+                values,
+                limit=_MAX_RESUME_MATERIALIZED_ITEMS,
+                context="completed indexes",
+            )
+        completed = frozenset(values)
     extra: int | None = None
     for index in completed:
         if isinstance(index, bool) or not isinstance(index, int):
@@ -188,7 +257,20 @@ class CompactIndexes(Sequence[int]):
             raise ValueError("prefix_stop must be within the expected universe.")
         packed = array("q")
         previous = prefix_stop - 1
-        for value in suffix:
+        values: Iterable[int] = suffix
+        if isinstance(suffix, Collection):
+            _validate_collection_size(
+                suffix,
+                limit=_MAX_RESUME_MATERIALIZED_ITEMS,
+                context="compact suffix indexes",
+            )
+        else:
+            values = _bounded_resume_items(
+                suffix,
+                limit=_MAX_RESUME_MATERIALIZED_ITEMS,
+                context="compact suffix indexes",
+            )
+        for value in values:
             if isinstance(value, bool) or not isinstance(value, int):
                 raise ValueError("Completed fragment indexes must be integers.")
             if value < prefix_stop or value >= expected:
@@ -247,6 +329,7 @@ class CompactIndexes(Sequence[int]):
     def __getitem__(self, index: int | slice) -> int | tuple[int, ...]:
         if isinstance(index, slice):
             positions = range(len(self))[index]
+            _guard_resume_count(len(positions), _MAX_RESUME_SLICE_ITEMS, "compact index slice")
             return tuple(self[position] for position in positions)
         position = index
         if position < 0:
@@ -360,6 +443,7 @@ class ComplementIndexes(Sequence[int]):
     def __getitem__(self, index: int | slice) -> int | tuple[int, ...]:
         if isinstance(index, slice):
             positions = range(len(self))[index]
+            _guard_resume_count(len(positions), _MAX_RESUME_SLICE_ITEMS, "missing index slice")
             return tuple(self[position] for position in positions)
         if index < 0:
             index += len(self)
@@ -409,23 +493,60 @@ def pending_batch(
     batch: Iterable[tuple[int, T]],
     completed: Collection[int],
 ) -> tuple[tuple[int, T], ...]:
-    return tuple((index, value) for index, value in batch if index not in completed)
+    pending: list[tuple[int, T]] = []
+    for item_number, item in enumerate(batch, 1):
+        if item_number > _MAX_RESUME_BATCH_ITEMS:
+            _guard_resume_count(item_number, _MAX_RESUME_BATCH_ITEMS, "pending batch")
+        index, value = item
+        if index not in completed:
+            pending.append((index, value))
+    return tuple(pending)
 
 
 def index_batch_id(indexes: Sequence[int], *, prefix: str = "batch") -> str:
     validate_path_segment("batch id prefix", prefix)
-    if not indexes:
+    digest_builder = hashlib.sha256()
+    first: int | None = None
+    last: int | None = None
+    count = 0
+    for index in indexes:
+        count += 1
+        if count > _MAX_INDEX_BATCH_ID_ITEMS:
+            _guard_resume_count(count, _MAX_INDEX_BATCH_ID_ITEMS, "batch id indexes")
+        if isinstance(index, bool) or not isinstance(index, int):
+            raise ValueError("batch indexes must be integers.")
+        index_text = _bounded_resume_index_text(index, context="batch index")
+        if first is None:
+            first = index
+        else:
+            digest_builder.update(b",")
+        # ``index_text`` was width-checked before decimal conversion.
+        digest_builder.update(index_text.encode("ascii"))
+        last = index
+    if first is None or last is None:
         raise ValueError("batch indexes must not be empty.")
-    text = ",".join(str(index) for index in indexes)
-    digest = hashlib.sha256(text.encode("ascii")).hexdigest()[:16]
-    return f"{prefix}-{indexes[0]:012d}-{indexes[-1]:012d}-{digest}"
+    digest = digest_builder.hexdigest()[:16]
+    first_text = _bounded_resume_index_text(first, context="batch index")
+    last_text = _bounded_resume_index_text(last, context="batch index")
+    return f"{prefix}-{first_text.zfill(12)}-{last_text.zfill(12)}-{digest}"
+
+
+def _bounded_resume_index_text(index: int, *, context: str) -> str:
+    """Render an index only after bounding its arbitrary-precision width."""
+
+    bit_length = int.bit_length(index)
+    if bit_length > _MAX_RESUME_INDEX_BITS:
+        _guard_resume_count(bit_length, _MAX_RESUME_INDEX_BITS, context)
+    # ``index`` is a builtin/int subclass already validated by the caller;
+    # converting through the builtin avoids an overridden ``__str__``.
+    return str(int(index))
 
 
 def format_index_ranges(indexes: Sequence[int], *, limit: int = 8) -> str:
     def format_range(start: int, end: int | None) -> str:
         if end is None or end == start:
-            return str(start)
-        return f"{start}-{end}"
+            return _resume_index_preview(start)
+        return f"{_resume_index_preview(start)}-{_resume_index_preview(end)}"
 
     ranges: list[str] = []
     position = 0
@@ -446,6 +567,18 @@ def format_index_ranges(indexes: Sequence[int], *, limit: int = 8) -> str:
     if position < len(indexes):
         ranges.append("...")
     return ",".join(ranges)
+
+
+def _resume_index_preview(index: int) -> str:
+    """Render a bounded diagnostic preview without failing the log path."""
+
+    try:
+        bits = int.bit_length(index)
+        if bits > _MAX_RESUME_INDEX_BITS:
+            return f"<int bits={bits}>"
+        return str(int(index))
+    except BaseException:
+        return "<int>"
 
 
 def log_resume_summary(
@@ -486,18 +619,101 @@ def log_resume_summary(
 
 
 def compact_completed_index_entries(
-    entries: Iterable[tuple[str, Sequence[int]]],
+    entries: Iterable[tuple[str, Iterable[int]]],
     *,
     expected: int,
 ) -> CompactIndexes:
-    """Compact authoritative fragment index rows into one validated sequence."""
+    """Compact authoritative fragment index rows into one validated sequence.
+
+    Fragment rows are merged incrementally.  The previous implementation
+    copied every row into a per-fragment ``array`` and then allocated a second
+    ``ordered`` array, doubling the peak retention and delaying duplicate
+    detection until all input had been consumed.  The streaming merge keeps
+    one look-ahead index per active fragment and emits the compact result as it
+    goes.
+    """
 
     _validate_expected(expected)
-    arrays: list[array[int]] = []
-    for _fragment_id, indexes in entries:
-        packed = array("q")
-        last_fragment_index: int | None = None
-        for value in indexes:
+    # Keep only one iterator head per fragment.  This is equivalent to
+    # ``heapq.merge`` but avoids materializing all fragment rows before the
+    # first duplicate/range error can be reported.
+    heap: list[tuple[int, int, Iterator[int]]] = []
+    active: dict[int, Iterator[int]] = {}
+    next_sequence = 0
+    entry_iterator: Iterator[tuple[str, Iterable[int]]] | None = None
+    try:
+        entry_iterator = iter(entries)
+        for fragment_number, (_fragment_id, indexes) in enumerate(
+            entry_iterator, 1
+        ):
+            if fragment_number > _MAX_RESUME_FRAGMENT_ENTRIES:
+                _guard_resume_count(
+                    fragment_number,
+                    _MAX_RESUME_FRAGMENT_ENTRIES,
+                    "resume fragment entries",
+                )
+            iterator = _validated_fragment_indexes(indexes, expected)
+            active[id(iterator)] = iterator
+            first = next(iterator, None)
+            if first is not None:
+                heapq.heappush(heap, (first, next_sequence, iterator))
+                next_sequence += 1
+            else:
+                _close_resume_iterator(iterator)
+                active.pop(id(iterator), None)
+
+        suffix = array("q")
+        prefix_stop = 0
+        last_index: int | None = None
+        while heap:
+            index, _sequence, iterator = heapq.heappop(heap)
+            if index == last_index:
+                raise ValueError(f"Duplicate resume index {index}.")
+            # Preserve a dense prefix virtually so a fully covered dataset does
+            # not require an explicit 8-byte entry for every sample.
+            if index == prefix_stop:
+                prefix_stop += 1
+            else:
+                suffix.append(index)
+            last_index = index
+            following = next(iterator, None)
+            if following is not None:
+                heapq.heappush(heap, (following, next_sequence, iterator))
+                next_sequence += 1
+            else:
+                _close_resume_iterator(iterator)
+                active.pop(id(iterator), None)
+
+        if prefix_stop:
+            # ``suffix`` is locally owned and will not be mutated after return;
+            # adopting it avoids copying the explicit tail a second time.
+            return CompactIndexes._from_prefix_array(expected, prefix_stop, suffix)
+        return CompactIndexes(expected, suffix)
+    finally:
+        # A duplicate, malformed row, or consumer cancellation can leave both
+        # the entry stream and one or more fragment generators live.  Close all
+        # of them without masking the authoritative validation error.
+        for iterator in tuple(active.values()):
+            _close_resume_iterator(iterator)
+        _close_resume_iterator(entry_iterator)
+
+
+def _validated_fragment_indexes(
+    indexes: Iterable[int], expected: int
+) -> Iterator[int]:
+    """Yield one fragment's indexes while validating order and bounds."""
+
+    last_fragment_index: int | None = None
+    source: Iterator[int] | None = None
+    try:
+        source = iter(indexes)
+        for item_number, value in enumerate(source, 1):
+            if item_number > _MAX_RESUME_FRAGMENT_INDEXES:
+                _guard_resume_count(
+                    item_number,
+                    _MAX_RESUME_FRAGMENT_INDEXES,
+                    "resume fragment indexes",
+                )
             index = _completed_index(value)
             if index < 0 or index >= expected:
                 raise ValueError(
@@ -507,19 +723,10 @@ def compact_completed_index_entries(
                 raise ValueError(
                     "Completed fragment indexes must be strictly increasing."
                 )
-            packed.append(index)
             last_fragment_index = index
-        if packed:
-            arrays.append(packed)
-
-    ordered = array("q")
-    last_index: int | None = None
-    for index in heapq.merge(*arrays):
-        if index == last_index:
-            raise ValueError(f"Duplicate resume index {index}.")
-        ordered.append(index)
-        last_index = index
-    return CompactIndexes(expected, ordered)
+            yield index
+    finally:
+        _close_resume_iterator(source)
 
 
 def _completed_index(value: object) -> int:
@@ -536,7 +743,84 @@ def _validate_expected(expected: int) -> None:
 
 
 def _validated_completed_indexes(indexes: Iterable[int]) -> Iterator[int]:
-    for index in indexes:
-        if isinstance(index, bool) or not isinstance(index, int):
-            raise ValueError("Completed fragment indexes must be integers.")
-        yield index
+    source: Iterator[int] | None = None
+    try:
+        source = iter(indexes)
+        for index in source:
+            if isinstance(index, bool) or not isinstance(index, int):
+                raise ValueError("Completed fragment indexes must be integers.")
+            yield index
+    finally:
+        _close_resume_iterator(source)
+
+
+def _bounded_resume_items(
+    values: Iterable[T],
+    *,
+    limit: int,
+    context: str,
+) -> Iterator[T]:
+    """Yield at most ``limit`` items, rejecting an oversized iterable.
+
+    One item beyond the limit is requested intentionally: this catches an
+    infinite source without retaining the unbounded prefix in a container.
+    """
+
+    source: Iterator[T] | None = None
+    try:
+        source = iter(values)
+        for item_number, value in enumerate(source, 1):
+            if item_number > limit:
+                _guard_resume_count(item_number, limit, context)
+            yield value
+    finally:
+        _close_resume_iterator(source)
+
+
+def _validate_collection_size(
+    values: Collection[object], *, limit: int, context: str
+) -> None:
+    """Reject a caller-owned collection before a second materialization."""
+
+    try:
+        count = len(values)
+    except (TypeError, OverflowError) as error:
+        _guard_resume_count(limit + 1, limit, context)
+        raise AssertionError("unreachable") from error
+    if count > limit:
+        _guard_resume_count(count, limit, context)
+
+
+def _close_resume_iterator(value: object | None) -> None:
+    """Close a caller iterator best-effort without changing the main error."""
+
+    if value is None:
+        return
+    try:
+        close = getattr(value, "close", None)
+    except BaseException:
+        return
+    if not callable(close):
+        return
+    try:
+        close()
+    except BaseException:
+        # Iterator cleanup is defensive; a close failure must not hide a
+        # validation, duplicate, or retention-limit error.
+        pass
+
+
+def _guard_resume_count(count: int, limit: int, context: str) -> None:
+    if count <= limit:
+        return
+    try:
+        write_warning(
+            "resume",
+            f"{context} exceeds bounded retention limit: count={count} limit={limit}",
+            event="resume_retention_limit",
+            fields={"context": context, "count": count, "limit": limit},
+        )
+    except BaseException:
+        # Diagnostics are strictly best-effort; preserve the bounded failure.
+        pass
+    raise ValueError(f"{context} exceeds the supported limit of {limit} items.")

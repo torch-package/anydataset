@@ -151,6 +151,33 @@ it is not a reader-demand queue. A producer can serve multiple readers on the
 same identity, and closing one reader does not stop it. Only an explicit
 orchestrator `cancel`/`close` ends production.
 
+Several retention structures are intentionally visible in diagnostics. A
+one-pass iterable supplied to the cost-aware planner writes every consumed
+prefix value to a temporary SQLite spool so later epochs can perform indexed
+lookups without retaining the prefix in the Python heap. Its in-process
+retention is bounded by the SQLite page cache, while durable disk retention is
+bounded only by the dataset length, not by the planning window;
+`retention_bounded=true`, `disk_retention_bounded=false`, and
+`memory_retention_bounded=true` identify those separate bounds,
+and the temporary spool is removed when the adapter closes or is collected.
+`cost_iterable_cache_error` reports spool allocation, read, or write failures
+before the original exception is re-raised.
+Failure details use a different policy: `CostProducerStatus.errors` and the legacy
+`ManifestCostSource` producer map retain only a bounded recent preview (128
+entries by default, configurable with `failure_detail_limit`). The complete
+failure record remains authoritative in SQLite and is looked up by sample ID
+when a preview entry has been evicted. The legacy preview stores only bounded
+exception type/message snapshots, never original exception or traceback frame
+objects. `failed_count`,
+`retained_error_count`, and `errors_truncated` distinguish total failures from
+the in-memory preview. `cost_iterable_cache_*`,
+`cost_producer_failure_retention_growth`,
+`cost_producer_failure_retention_truncated`,
+`cost_source_failure_retention_growth`, and
+`cost_source_failure_retention_truncated` events report these counts and peak
+RSS at geometric milestones. They are diagnostics about memory policy, not a
+claim that the durable manifest is incomplete.
+
 `cancel()` is a prompt cancellation request: it wakes readers immediately but
 cannot forcibly interrupt an arbitrary `cost_row` or `cost_fn` callback. The
 rank-local producer lease remains held until that callback exits and the worker

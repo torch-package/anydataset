@@ -95,7 +95,7 @@ audio、target audio、source text 和 target text。是否把这些字段用于
 
 当前内置 preset 是 `MNIST`、`CIFAR10`、`FLEURS`、`LIBRISPEECH_ASR`、
 `LIBRITTS`、`COMMON_VOICE`、`COVOST2`、`CVSS_T`、`EMILIA`、`ESC50`、`NSYNTH`、`FSD50K`、
-`UNIST` 和 `WMT19`，全部为 map-style，通过 `AnyDataset.preset()` 创建。新增 preset 时只把物理
+`UNIST`、`SEED_TTS` 和 `WMT19`，全部为 map-style，通过 `AnyDataset.preset()` 创建。新增 preset 时只把物理
 `Spec` 和 raw row 到 canonical `Sample` 的映射放进 preset；过滤、模型编码、训练采样
 权重等业务规则留在调用方或更高层模块。Hugging Face `streaming=True` 被显式拒绝。
 
@@ -402,7 +402,11 @@ count/preflight；因此首步不会遍历整个 local-shard，后续 planner co
 model group。缺少 planner group 时直接报错，不会退化到 epoch 全量扫描。
 
 显式设置 `distributed_plan_sync="epoch"` 仍可用于保守运行；它会在首个 batch 前生成完整
-rank-local plans，并以 warning/audit 标出“full rank-local planning”。
+rank-local plans，并把 plans 按帧 pickle 到进程临时目录，仅在回放时保留一个反序列化
+plan。pickle 直接流式写入/读取 spool，单个序列化 plan 限制为 16 MiB，避免单帧重新形成
+无界内存峰值。该模式要求 plan 可 pickle；临时磁盘 spool 在 iterator 关闭时删除，并以
+warning/audit 标出完整 rank-local planning。无法 pickle 的 plan 会沿 rank-synchronized
+planning error 路径失败。
 
 需要跨 dataset loader 和 materializer 复用 planner 参数时，使用公开的不可变
 `anydataset.dataset.CostBatching`；它只包含 `cost_aggregation`、`planning_window`、

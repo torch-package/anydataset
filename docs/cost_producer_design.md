@@ -266,11 +266,15 @@ producer (and wakes readers) instead of allowing a reader to treat the row as
 missing.
 
 Bucket failures raise `CostBucketError` carrying `pool_id`, epoch/order
-identity, the affected indexes, and the failing stage (`join` or `sort`).
+identity, a bounded preview of the affected indexes, and the failing stage
+(`join` or `sort`). For pools larger than the in-memory preview cap,
+`index_count` and `indexes_truncated` report the complete pool size without
+retaining the full index sequence in the exception or diagnostic record.
 Generated pool IDs include rank, epoch/seed, bucket configuration version, and
 pool number; the structured error also carries the scope digest. The original
-reader/producer exception is available as `cause`, and the failure cannot be
-converted into an empty bucket. Producer cancellation remains the typed
+reader/producer exception identity is available as `cause` without retaining
+its traceback frames, and the failure cannot be converted into an empty bucket.
+Producer cancellation remains the typed
 `CostProducerCancelled` outcome rather than being wrapped as a bucket error.
 Producer death and terminal errors wake every blocked reader. All waits have finite,
 configurable deadlines; timeout diagnostics include rank, scope, producer

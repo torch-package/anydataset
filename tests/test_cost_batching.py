@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import gc
 import inspect
 import json
 import random
 import threading
 import time
-from collections.abc import Sequence
+import weakref
+from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from pathlib import Path
@@ -31,9 +33,11 @@ from anydataset.dataset import (
     LoadingPlan,
     MapStyleABC,
 )
-from anydataset.dataset._ddp import plan_counts, synchronized_plans
+from anydataset.dataset._ddp import _local_plans, plan_counts, synchronized_plans
 from anydataset.dataset.batching import (
     _MAX_CALLABLE_COST_CACHE,
+    _MAX_BUCKET_INDEX_PREVIEW,
+    _MAX_COST_SLICE_ENTRIES,
     _MAX_ITERABLE_COST_CATCH_UP,
     _CallableCosts,
     _IterableCosts,
@@ -508,6 +512,54 @@ def test_legacy_records_adapter_does_not_replace_busy_prefetch_candidates() -> N
     assert source.prefetched == []
 
 
+def test_records_closes_caller_owned_index_iterator_on_early_close() -> None:
+    class Indexes:
+        def __init__(self) -> None:
+            self.values = iter((0, 1, 2))
+            self.closed = False
+
+        def __iter__(self):
+            return self
+
+        def __next__(self) -> int:
+            return next(self.values)
+
+        def close(self) -> None:
+            self.closed = True
+
+    indexes = Indexes()
+    records = _records(None, indexes, planning_window=2)
+    assert next(records) == _Record(index=0, cost=1)
+    records.close()
+    assert indexes.closed is True
+
+
+def test_local_plans_closes_caller_owned_iterator_on_early_close() -> None:
+    class Plans:
+        def __init__(self) -> None:
+            self.values = iter((1, 2, 3))
+            self.closed = False
+
+        def __iter__(self):
+            return self
+
+        def __next__(self) -> int:
+            return next(self.values)
+
+        def close(self) -> None:
+            self.closed = True
+
+    plans = Plans()
+    stream = _local_plans(
+        plans,
+        before_yield=None,
+        plan_count_out=None,
+    )
+    assert next(stream) == 1
+    stream.close()
+    assert plans.closed is True
+
+
 def test_explicit_producer_advances_the_complete_scope_without_loader_requests(
     tmp_path: Path,
 ) -> None:
@@ -900,6 +952,38 @@ def test_callable_cost_cache_is_bounded_and_reuses_small_epochs() -> None:
     assert len(large_calls) == sample_count + 1
 
 
+def test_cost_sequence_slices_are_bounded() -> None:
+    class ExplicitRows:
+        def __init__(self, values: Sequence[int]) -> None:
+            self.values = tuple(values)
+
+        def __len__(self) -> int:
+            return len(self.values)
+
+        def __getitem__(self, index: int) -> int:
+            return self.values[index]
+
+        def cost_row(self, index: int) -> int:
+            return self.values[index]
+
+    callable_costs = _CallableCosts(
+        ExplicitRows(range(_MAX_COST_SLICE_ENTRIES + 1)),
+        lambda row: row + 1,
+    )
+    with pytest.raises(ValueError, match="bounded materialization limit"):
+        callable_costs[:]
+    assert callable_costs[:3] == (1, 2, 3)
+
+    iterable_costs = _IterableCosts(
+        iter(range(_MAX_COST_SLICE_ENTRIES + 1)),
+        sample_count=_MAX_COST_SLICE_ENTRIES + 1,
+    )
+    with pytest.raises(ValueError, match="bounded materialization limit"):
+        iterable_costs[:]
+    assert iterable_costs[:3] == (0, 1, 2)
+    iterable_costs.close()
+
+
 def test_accepts_plain_iterable_costs() -> None:
     loader = (
         _dataset([4, 1, 3, 2])
@@ -964,6 +1048,361 @@ def test_plain_iterable_costs_validate_length_after_epoch() -> None:
         _IterableCosts(iter((1, 2)), sample_count=3)[2]
 
 
+def test_plain_iterable_cost_retention_growth_is_diagnosed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    diagnostics: list[dict[str, object]] = []
+
+    def capture(_writer, _message, *, event, fields) -> None:
+        diagnostics.append({"event": event, **dict(fields)})
+
+    monkeypatch.setattr(batching_module, "_write_cost_diagnostic", capture)
+    costs = _IterableCosts(iter([1] * 4096), sample_count=4096)
+
+    assert costs[0] == 1
+    assert costs[1023] == 1
+    assert costs[4095] == 1
+    costs.validate_complete()
+
+    enabled = [
+        record
+        for record in diagnostics
+        if record["event"] == "cost_iterable_cache_enabled"
+    ]
+    growth = [
+        record
+        for record in diagnostics
+        if record["event"] == "cost_iterable_cache_growth"
+    ]
+    assert len(enabled) == 1
+    assert [record["retained_cost_count"] for record in growth] == [
+        1,
+        1024,
+        4096,
+        4096,
+    ]
+    assert all(record["retention_bounded"] is True for record in growth)
+    assert all(record["disk_retention_bounded"] is False for record in growth)
+    assert all(record["memory_retention_bounded"] is True for record in growth)
+    assert growth[-1]["validated"] is True
+
+
+def test_plain_iterable_costs_use_random_access_disk_spool_and_cleanup() -> None:
+    huge = 2**10_000 + 123
+    costs = _IterableCosts(iter((huge, 7, 11)), sample_count=3)
+
+    assert costs[0] == huge
+    assert costs[2] == 11
+    assert not hasattr(costs, "_values")
+    assert costs._spool_directory is not None
+    spool_path = Path(costs._spool_directory.name)
+    assert spool_path.is_dir()
+
+    costs.close()
+    assert not spool_path.exists()
+    costs.close()
+    with pytest.raises(RuntimeError, match="iterable costs are closed"):
+        costs[0]
+
+
+def test_plain_iterable_cost_spool_gc_removes_directory() -> None:
+    costs = _IterableCosts(iter((1, 2)), sample_count=2)
+    costs[0]
+    assert costs._spool_directory is not None
+    spool_path = Path(costs._spool_directory.name)
+    reference = weakref.ref(costs)
+    del costs
+    gc.collect()
+
+    assert reference() is None
+    assert not spool_path.exists()
+
+
+def test_plain_iterable_cost_spool_gc_closes_source() -> None:
+    class Values:
+        closed = 0
+
+        def __iter__(self):
+            return iter((1,))
+
+        def close(self):
+            self.closed += 1
+
+    values = Values()
+    costs = _IterableCosts(values, sample_count=1)
+    costs[0]
+    reference = weakref.ref(costs)
+    del costs
+    gc.collect()
+
+    assert reference() is None
+    assert values.closed == 1
+
+
+def test_plain_iterable_cost_close_releases_unstarted_iterator() -> None:
+    class Values:
+        closed = False
+
+        def __iter__(self):
+            return iter((1,))
+
+        def close(self):
+            self.closed = True
+
+    values = Values()
+    costs = _IterableCosts(values, sample_count=1)
+    costs.close()
+    assert values.closed is True
+
+
+def test_batch_sampler_close_releases_iterable_cost_spool() -> None:
+    source = iter((1, 2))
+    sampler = batching_module._BatchSampler(
+        _dataset([0, 1]),
+        costs=source,
+        max_batch_memory=2,
+        sampler=None,
+        shuffle=False,
+        seed=0,
+        epoch=0,
+    )
+    costs = sampler.costs
+    assert isinstance(costs, _IterableCosts)
+    costs[0]
+    spool_path = Path(costs._spool_directory.name)  # type: ignore[union-attr]
+
+    sampler.close()
+
+    assert not spool_path.exists()
+    with pytest.raises(RuntimeError, match="iterable costs are closed"):
+        costs[0]
+
+
+def test_plain_iterable_cost_spool_is_thread_safe() -> None:
+    costs = _IterableCosts(iter(range(256)), sample_count=256)
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        values = list(executor.map(costs.__getitem__, range(256)))
+    assert values == list(range(256))
+    costs.close()
+
+
+def test_plain_iterable_cost_spool_failure_is_logged(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    diagnostics: list[dict[str, object]] = []
+
+    def capture(_writer, _message, *, event, fields) -> None:
+        diagnostics.append({"event": event, **dict(fields)})
+
+    def fail_connect(*_args, **_kwargs):
+        raise OSError("temporary directory unavailable")
+
+    monkeypatch.setattr(batching_module, "_write_cost_diagnostic", capture)
+    monkeypatch.setattr(batching_module.sqlite3, "connect", fail_connect)
+    costs = _IterableCosts(iter((1,)), sample_count=1)
+
+    with pytest.raises(OSError, match="temporary directory unavailable"):
+        costs[0]
+
+    failures = [
+        record
+        for record in diagnostics
+        if record["event"] == "cost_iterable_cache_error"
+    ]
+    assert failures
+    assert failures[-1]["error_type"] == "OSError"
+
+
+def test_plain_iterable_cost_encoding_failure_is_terminal_and_releases_source(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    diagnostics: list[dict[str, object]] = []
+
+    def capture(_writer, _message, *, event, fields) -> None:
+        diagnostics.append({"event": event, **dict(fields)})
+
+    class Values:
+        next_count = 0
+        close_count = 0
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            self.next_count += 1
+            return object() if self.next_count == 1 else 7
+
+        def close(self) -> None:
+            self.close_count += 1
+
+    monkeypatch.setattr(batching_module, "_write_cost_diagnostic", capture)
+    values = Values()
+    costs = _IterableCosts(values, sample_count=2)
+
+    with pytest.raises(TypeError) as first:
+        costs[0]
+    assert values.next_count == 1
+    assert values.close_count == 1
+    assert costs._spool_connection is None
+    assert costs._spool_directory is None
+
+    with pytest.raises(RuntimeError, match="terminal failure state") as repeated:
+        costs[0]
+    assert str(first.value) in str(repeated.value)
+    assert values.next_count == 1
+    assert values.close_count == 1
+    costs.close()
+
+    terminal = [
+        record
+        for record in diagnostics
+        if record["event"] == "cost_iterable_source_terminal_failure"
+    ]
+    assert len(terminal) == 1
+    assert terminal[0]["source_position"] == 0
+    assert terminal[0]["operation"] == "spool_append"
+    assert terminal[0]["error_type"] == "TypeError"
+    assert terminal[0]["resources_released"] is True
+    assert terminal[0]["terminal"] is True
+
+
+def test_plain_iterable_cost_short_source_is_terminal_and_releases_spool() -> None:
+    class Values:
+        close_count = 0
+
+        def __init__(self) -> None:
+            self._values = iter((1,))
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            return next(self._values)
+
+        def close(self) -> None:
+            self.close_count += 1
+
+    source = Values()
+    costs = _IterableCosts(source, sample_count=2)
+    assert costs[0] == 1
+    assert costs._spool_directory is not None
+    spool_path = Path(costs._spool_directory.name)
+
+    with pytest.raises(ValueError, match="costs and dataset must have equal length"):
+        costs[1]
+
+    assert source.close_count == 1
+    assert costs._spool_connection is None
+    assert costs._spool_directory is None
+    assert not spool_path.exists()
+    with pytest.raises(RuntimeError, match="terminal failure state"):
+        costs[0]
+    assert source.close_count == 1
+
+
+@pytest.mark.parametrize("failure", ["read", "decode", "commit"])
+def test_plain_iterable_cost_spool_failures_are_terminal_and_release_resources(
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+) -> None:
+    real_connect = batching_module.sqlite3.connect
+    diagnostics: list[dict[str, object]] = []
+
+    def capture(_writer, _message, *, event, fields) -> None:
+        diagnostics.append({"event": event, **dict(fields)})
+
+    class Connection:
+        def __init__(self, *args, **kwargs) -> None:
+            self.connection = real_connect(*args, **kwargs)
+            self.fail_read = False
+            self.fail_commit = False
+
+        def execute(self, statement, parameters=()):
+            if self.fail_read and statement.startswith("SELECT"):
+                raise OSError("forced spool read failure")
+            return self.connection.execute(statement, parameters)
+
+        def commit(self) -> None:
+            if self.fail_commit:
+                raise OSError("forced spool commit failure")
+            self.connection.commit()
+
+        def close(self) -> None:
+            self.connection.close()
+
+    connections: list[Connection] = []
+
+    def connect(*args, **kwargs):
+        connection = Connection(*args, **kwargs)
+        connections.append(connection)
+        return connection
+
+    class Values:
+        close_count = 0
+
+        def __init__(self) -> None:
+            self._values = iter((7,))
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            return next(self._values)
+
+        def close(self) -> None:
+            self.close_count += 1
+
+    monkeypatch.setattr(batching_module, "_write_cost_diagnostic", capture)
+    monkeypatch.setattr(batching_module.sqlite3, "connect", connect)
+    source = Values()
+    costs = _IterableCosts(source, sample_count=1)
+    assert costs[0] == 7
+    assert len(connections) == 1
+    connection = connections[0]
+    assert costs._spool_directory is not None
+    spool_path = Path(costs._spool_directory.name)
+
+    def read_cost() -> int:
+        return costs[0]
+
+    if failure == "read":
+        connection.fail_read = True
+        operation = read_cost
+    elif failure == "decode":
+        connection.execute("UPDATE costs SET value = ?", (b"",))
+        operation = read_cost
+    else:
+        connection.fail_commit = True
+        operation = costs.validate_complete
+
+    with pytest.raises((OSError, RuntimeError), match="spool|invalid value"):
+        operation()
+
+    assert source.close_count == 1
+    assert costs._spool_connection is None
+    assert costs._spool_directory is None
+    assert not spool_path.exists()
+    with pytest.raises(RuntimeError, match="terminal failure state"):
+        costs[0]
+    assert source.close_count == 1
+    terminal = [
+        record
+        for record in diagnostics
+        if record["event"] == "cost_iterable_source_terminal_failure"
+    ]
+    assert len(terminal) == 1
+    assert (
+        terminal[0]["operation"]
+        == {
+            "read": "spool_read",
+            "decode": "spool_decode",
+            "commit": "spool_commit",
+        }[failure]
+    )
+    assert terminal[0]["resources_released"] is True
+    assert terminal[0]["memory_retention_bounded"] is True
+
+
 def test_plain_iterable_costs_bound_far_away_lookup() -> None:
     consumed: list[int] = []
 
@@ -981,13 +1420,22 @@ def test_plain_iterable_costs_bound_far_away_lookup() -> None:
 def test_empty_dataset_does_not_probe_plain_iterable_costs() -> None:
     consumed: list[int] = []
 
-    def values():
-        consumed.append(0)
-        yield 1
+    class Values:
+        closed = False
 
-    costs = _IterableCosts(values(), sample_count=0)
+        def __iter__(self):
+            consumed.append(0)
+            yield 1
+
+        def close(self) -> None:
+            self.closed = True
+
+    values = Values()
+    costs = _IterableCosts(values, sample_count=0)
     costs.validate_complete()
     assert consumed == []
+    assert values.closed is True
+    assert costs._source_input == ()
 
 
 def test_padded_max_enforces_padded_batch_cost() -> None:
@@ -1330,6 +1778,82 @@ def test_reader_planner_does_not_report_consumption_for_sparse_order() -> None:
     assert reader.consumed == []
 
 
+def test_reader_cost_consumption_reports_are_forwarded_in_bounded_chunks() -> None:
+    class Reader:
+        cost_row_required = False
+
+        def __init__(self) -> None:
+            self.chunks: list[tuple[int, ...]] = []
+            self.source_counts_at_report: list[int] = []
+
+        def report_consumed_indexes(self, indexes) -> None:
+            self.chunks.append(tuple(indexes))
+            self.source_counts_at_report.append(len(source_values))
+
+    batch_size = batching_module._CONSUMED_INDEX_REPORT_BATCH_SIZE
+    source_values: list[int] = []
+
+    def indexes():
+        for index in range(batch_size * 2 + 1):
+            source_values.append(index)
+            yield index
+
+    reader = Reader()
+    costs = _CallableCosts(_CostRowDataset([]), reader)
+    costs.report_consumed_indexes(indexes())
+
+    assert [len(chunk) for chunk in reader.chunks] == [batch_size, batch_size, 1]
+    assert reader.source_counts_at_report == [
+        batch_size,
+        batch_size * 2,
+        batch_size * 2 + 1,
+    ]
+    assert tuple(index for chunk in reader.chunks for index in chunk) == tuple(
+        range(batch_size * 2 + 1)
+    )
+
+
+def test_reader_cost_consumption_rejects_infinite_duplicate_source_and_closes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    diagnostics: list[dict[str, object]] = []
+
+    def capture(_writer, _message, *, event, fields) -> None:
+        diagnostics.append({"event": event, **dict(fields)})
+
+    class Reader:
+        cost_row_required = False
+
+        def report_consumed_indexes(self, indexes) -> None:
+            # The adapter must pass finite chunks even when the caller source
+            # itself never terminates.
+            tuple(indexes)
+
+    closed = False
+
+    def indexes():
+        nonlocal closed
+        try:
+            while True:
+                yield 5
+        finally:
+            closed = True
+
+    monkeypatch.setattr(batching_module, "_write_cost_diagnostic", capture)
+    monkeypatch.setattr(batching_module, "_CONSUMED_INDEX_REPORT_BATCH_SIZE", 8)
+    monkeypatch.setattr(batching_module, "_MAX_CONSUMER_REPORT_NO_PROGRESS_CHUNKS", 2)
+    costs = _CallableCosts(_CostRowDataset([]), Reader())
+
+    with pytest.raises(ValueError, match="no coverage progress"):
+        costs.report_consumed_indexes(indexes())
+
+    assert closed is True
+    assert any(
+        record["event"] == "cost_consumer_tracking_no_progress"
+        for record in diagnostics
+    )
+
+
 def test_reader_costs_wait_for_planning_window_once() -> None:
     class Reader:
         cost_row_required = False
@@ -1384,6 +1908,50 @@ def test_reader_wait_result_reuses_costs_without_point_lookups() -> None:
         for record in _records(costs, range(5), planning_window=3)
     ] == [(0, 1), (1, 2), (2, 3), (3, 4), (4, 5)]
     assert reader.waits == [(0, 1, 2), (3, 4)]
+
+
+def test_reader_wait_result_mapping_is_bounded_and_diagnosed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class OversizedMapping(Mapping[int, int]):
+        def __iter__(self):
+            return iter(range(batching_module._MAX_COST_BATCH_ENTRIES + 1))
+
+        def __len__(self) -> int:
+            return batching_module._MAX_COST_BATCH_ENTRIES + 1
+
+        def __getitem__(self, index: int) -> int:
+            return index + 1
+
+    class Reader:
+        cost_row_required = False
+
+        def wait_for(self, indexes, *, timeout=None):
+            del indexes, timeout
+            return OversizedMapping()
+
+    diagnostics: list[dict[str, object]] = []
+
+    def capture(_writer, _message, *, event, fields) -> None:
+        diagnostics.append({"event": event, **dict(fields)})
+
+    monkeypatch.setattr(batching_module, "_write_cost_diagnostic", capture)
+    costs = _CallableCosts(_CostRowDataset([1]), Reader())
+
+    with pytest.raises(ValueError, match="maximum batch size"):
+        costs.wait_for((0,))
+
+    truncations = [
+        record
+        for record in diagnostics
+        if record["event"] == "cost_reader_result_retention_truncated"
+    ]
+    assert len(truncations) == 1
+    assert truncations[0]["observed_entry_count"] == (
+        batching_module._MAX_COST_BATCH_ENTRIES + 1
+    )
+    assert truncations[0]["retention_bounded"] is True
+    assert truncations[0]["memory_retention_bounded"] is True
 
 
 def test_length_bucket_reuses_reader_wait_result_without_point_lookups() -> None:
@@ -1539,6 +2107,49 @@ def test_length_bucket_error_keeps_pool_context_and_cause() -> None:
     assert error.stage == "join"
     assert isinstance(error.cause, TimeoutError)
     assert error.__cause__ is error.cause
+
+
+def test_length_bucket_error_bounds_large_indexes_and_cause_traceback() -> None:
+    cause: BaseException
+    try:
+        raise RuntimeError("pool callback failed")
+    except RuntimeError as raised:
+        cause = raised
+    error = CostBucketError(
+        pool_id="large-pool",
+        epoch=1,
+        indexes=range(_MAX_BUCKET_INDEX_PREVIEW * 4),
+        stage="join",
+        cause=cause,
+    )
+
+    assert error.cause is cause
+    assert len(error.indexes) == _MAX_BUCKET_INDEX_PREVIEW
+    assert error.index_count == _MAX_BUCKET_INDEX_PREVIEW * 4
+    assert error.indexes_truncated is True
+    assert "index_count=256" in str(error)
+    # A retained bucket exception must not keep callback frames and their
+    # potentially large locals alive.
+    assert cause.__traceback__ is None
+    assert cause.__context__ is None
+
+
+def test_length_bucket_error_bounds_exception_slot_payload() -> None:
+    class SlotError(RuntimeError):
+        __slots__ = ("payload",)
+
+    cause = SlotError("pool callback failed")
+    cause.payload = [object() for _ in range(10_000)]
+    error = CostBucketError(
+        pool_id="slot-pool",
+        epoch=1,
+        indexes=(0,),
+        stage="join",
+        cause=cause,
+    )
+
+    assert error.cause is cause
+    assert cause.payload == "<list>"
 
 
 def test_length_bucket_producer_cancellation_is_not_wrapped() -> None:
@@ -2124,6 +2735,85 @@ def test_length_bucket_slow_warnings_are_throttled_and_scoped(
     assert diagnostics[0]["blocks_train_loop"] is False
     assert diagnostics[2]["execution_scope"] == "foreground"
     assert diagnostics[2]["blocks_train_loop"] is True
+
+
+def test_length_bucket_diagnostics_bound_large_index_preview(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    diagnostics: list[dict[str, object]] = []
+
+    def record_diagnostic(writer, message, *, event, fields) -> None:
+        del writer, message
+        diagnostics.append({"event": event, **fields})
+
+    monkeypatch.setattr(
+        batching_module,
+        "_write_cost_diagnostic",
+        record_diagnostic,
+    )
+
+    class Source:
+        warn_after = 0.01
+
+    costs = _CallableCosts(_CostRowDataset([]), Source())
+    indexes = tuple(range(_MAX_BUCKET_INDEX_PREVIEW * 4))
+    batching_module._report_bucket_stage_slow(
+        costs,
+        telemetry=LengthBucketTelemetry(),
+        pool_id="large-pool",
+        epoch=1,
+        pool_number=0,
+        indexes=indexes,
+        stage="join",
+        elapsed=0.02,
+    )
+
+    diagnostic = diagnostics[0]
+    assert diagnostic["indexes"] == indexes[:_MAX_BUCKET_INDEX_PREVIEW]
+    assert diagnostic["index_count"] == len(indexes)
+    assert diagnostic["indexes_truncated"] is True
+
+
+def test_length_bucket_logs_bounded_pool_configuration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    diagnostics: list[dict[str, object]] = []
+
+    def record_diagnostic(writer, message, *, event, fields) -> None:
+        del writer, message
+        diagnostics.append({"event": event, **fields})
+
+    monkeypatch.setattr(
+        batching_module,
+        "_write_cost_diagnostic",
+        record_diagnostic,
+    )
+
+    records = tuple(
+        _length_bucket_records(
+            None,
+            range(6),
+            order=LengthBucketOrder(
+                pool_size=2,
+                shuffle_ties=False,
+                prefetch_pools=1,
+            ),
+            seed=3,
+            epoch=2,
+        )
+    )
+
+    assert len(records) == 6
+    configs = [
+        record
+        for record in diagnostics
+        if record["event"] == "cost_bucket_buffer_config"
+    ]
+    assert len(configs) == 1
+    assert configs[0]["pool_size"] == 2
+    assert configs[0]["prefetched_pool_limit"] == 2
+    assert configs[0]["resident_pool_entry_reference_upper_bound"] == 8
+    assert configs[0]["retention_bounded"] is True
 
 
 def test_length_bucket_pool_ids_are_unique_across_loader_iterations() -> None:
@@ -3636,6 +4326,136 @@ def test_distributed_planning_runs_count_sync_before_first_yield_only() -> None:
     assert [plan.records[0].index for plan in remaining] == list(range(1, 65))
 
 
+def test_epoch_plan_retention_diagnostic_reports_full_rank_local_materialization(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    diagnostics: list[dict[str, object]] = []
+
+    def capture(_writer, _message, *, event, fields) -> None:
+        diagnostics.append({"event": event, **dict(fields)})
+
+    monkeypatch.setattr(dataset_ddp, "_write_plan_retention_diagnostic", capture)
+
+    plans = [
+        _Plan(records=(_Record(index=index, cost=1),), cost=1) for index in range(65)
+    ]
+    with (
+        mock.patch("anydataset.dataset._ddp.dist.is_available", return_value=True),
+        mock.patch("anydataset.dataset._ddp.dist.is_initialized", return_value=True),
+        mock.patch("anydataset.dataset._ddp.dist.get_world_size", return_value=2),
+        mock.patch("anydataset.dataset._ddp.dist.get_rank", return_value=0),
+        mock.patch("anydataset.dataset._ddp.plan_counts", return_value=(65, 65)),
+    ):
+        assert len(list(synchronized_plans(plans, drop_tail=True, mode="epoch"))) == 65
+
+    assert [record["event"] for record in diagnostics] == [
+        "cost_plan_epoch_retention_started",
+        "cost_plan_epoch_retention_growth",
+        "cost_plan_epoch_retention_finished",
+    ]
+    assert diagnostics[0]["retained_plan_count"] == 0
+    assert diagnostics[1]["retained_plan_count"] == 1
+    assert diagnostics[-1]["retained_plan_count"] == 65
+    assert diagnostics[-1]["status"] == "ready"
+    assert diagnostics[-1]["retention_bounded"] is True
+    assert diagnostics[-1]["memory_retention_bounded"] is True
+    assert diagnostics[-1]["retention_backend"] == "pickle_framed_sqlite_index"
+    assert diagnostics[-1]["spool_bytes"] > 0
+
+
+def test_epoch_plan_spool_replays_balanced_prefix_without_heap_retention() -> None:
+    plans = [
+        _Plan(records=(_Record(index=index, cost=cost),), cost=cost)
+        for index, cost in enumerate((8, 2, 6, 4))
+    ]
+
+    with (
+        mock.patch("anydataset.dataset._ddp.dist.is_available", return_value=True),
+        mock.patch("anydataset.dataset._ddp.dist.is_initialized", return_value=True),
+        mock.patch("anydataset.dataset._ddp.dist.get_world_size", return_value=2),
+        mock.patch("anydataset.dataset._ddp.dist.get_rank", return_value=0),
+        mock.patch("anydataset.dataset._ddp.plan_counts", return_value=(4, 4)),
+    ):
+        result = list(
+            synchronized_plans(
+                plans,
+                drop_tail=True,
+                mode="epoch",
+                balance_key=lambda plan: plan.cost,
+            )
+        )
+
+    assert [plan.records[0].index for plan in result] == [1, 3, 2, 0]
+
+
+def test_epoch_plan_spool_streams_pickle_without_payload_bytes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def reject_buffered_pickle(*_args, **_kwargs):
+        raise AssertionError("epoch spool must stream pickle payloads")
+
+    monkeypatch.setattr(dataset_ddp.pickle, "dumps", reject_buffered_pickle)
+    monkeypatch.setattr(dataset_ddp.pickle, "loads", reject_buffered_pickle)
+    spool = dataset_ddp._EpochPlanSpool()
+    try:
+        plan = _Plan(records=(_Record(index=3, cost=7),), cost=7)
+        spool.append(plan, balance_key=plan.cost)
+        spool.finish()
+
+        assert list(spool.iter_prefix(1, balanced=True)) == [plan]
+    finally:
+        spool.close()
+
+
+def test_epoch_plan_spool_rejects_oversized_single_frame_before_replay(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(dataset_ddp, "_MAX_EPOCH_PLAN_FRAME_BYTES", 32)
+    spool = dataset_ddp._EpochPlanSpool()
+    try:
+        with pytest.raises(ValueError, match="bounded frame limit"):
+            spool.append("x" * 1024)
+
+        assert spool.count == 0
+        assert spool.bytes_written == 0
+    finally:
+        spool.close()
+
+
+def test_epoch_plan_spool_rejects_oversized_balance_key_before_encoding(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(dataset_ddp, "_MAX_EPOCH_PLAN_BALANCE_KEY_BYTES", 1)
+    spool = dataset_ddp._EpochPlanSpool()
+    try:
+        with pytest.raises(ValueError, match="bounded encoding limit"):
+            spool.append(1, balance_key=1 << 16)
+
+        assert spool.count == 0
+        assert spool.bytes_written == 0
+    finally:
+        spool.close()
+
+
+def test_epoch_plan_spool_rejects_unpickleable_plan_through_count_sync() -> None:
+    def unpickleable() -> object:
+        return lambda: None
+
+    with (
+        mock.patch("anydataset.dataset._ddp.dist.is_available", return_value=True),
+        mock.patch("anydataset.dataset._ddp.dist.is_initialized", return_value=True),
+        mock.patch("anydataset.dataset._ddp.dist.get_world_size", return_value=2),
+        mock.patch("anydataset.dataset._ddp.dist.get_rank", return_value=0),
+        mock.patch(
+            "anydataset.dataset._ddp.plan_counts", return_value=(-1, 1)
+        ) as counts,
+        pytest.raises(TypeError, match="requires pickleable plans"),
+    ):
+        list(synchronized_plans((unpickleable(),), drop_tail=True, mode="epoch"))
+
+    counts.assert_called_once_with(-1, 2)
+
+
 def test_single_rank_process_group_keeps_planning_lazy() -> None:
     consumed: list[int] = []
 
@@ -3975,8 +4795,16 @@ def test_distributed_planning_rejects_invalid_negative_counts() -> None:
     assert consumed == list(range(8))
 
 
-def test_distributed_planning_rethrows_local_error_after_count_sync() -> None:
+def test_distributed_planning_rethrows_local_error_after_count_sync(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     consumed: list[int] = []
+    diagnostics: list[dict[str, object]] = []
+
+    def capture(_writer, _message, *, event, fields) -> None:
+        diagnostics.append({"event": event, **dict(fields)})
+
+    monkeypatch.setattr(dataset_ddp, "_write_plan_retention_diagnostic", capture)
 
     def plans():
         for index in range(2):
@@ -3999,6 +4827,13 @@ def test_distributed_planning_rethrows_local_error_after_count_sync() -> None:
 
     assert consumed == [0, 1]
     collective.assert_called_once_with(-1, 2)
+    finished = next(
+        record
+        for record in diagnostics
+        if record["event"] == "cost_plan_epoch_retention_finished"
+    )
+    assert finished["retained_plan_count"] == 2
+    assert finished["status"] == "error"
 
 
 def test_distributed_planning_allows_all_empty_ranks() -> None:

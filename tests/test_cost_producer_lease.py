@@ -148,7 +148,6 @@ def test_cost_producer_holds_rank_lease_during_slow_callback(tmp_path: Path) -> 
         assert rows == [0]
         assert manifest.lookup("sample-0") == 7
         assert not manifest._has_active_claim("sample-0", local=True)
-        assert producer._scope_sample_id_set == set()
     finally:
         release.set()
         producer.close(drain=False)
@@ -777,6 +776,109 @@ def test_degraded_completion_requires_explicit_opt_in(tmp_path: Path) -> None:
         assert status.degraded
         with pytest.raises(CostProductionError, match="cost production failed"):
             producer.reader().get(0, timeout=1.0)
+    finally:
+        producer.close(drain=False)
+        manifest.close()
+
+
+def test_cost_producer_failure_retention_growth_is_diagnosed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[tuple[str, dict[str, object]]] = []
+
+    def capture(
+        _writer: Any,
+        message: str,
+        *,
+        event: str,
+        fields: Any,
+    ) -> None:
+        events.append((event, {"message": message, **dict(fields)}))
+
+    monkeypatch.setattr(cost_module, "_write_cost_diagnostic", capture)
+    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
+    producer = CostProducer(
+        manifest,
+        lambda _row: (_ for _ in ()).throw(ValueError("bad cost")),
+        lambda index: f"sample-{index}",
+        lambda _index: object(),
+        scope=LocalShardScope(range(3), rank_id=0, world_size=1),
+        retries=0,
+        allow_degraded=True,
+        publish_batch_size=1,
+        poll_interval=0.001,
+    ).start()
+    try:
+        status = producer.wait(timeout=2.0)
+        assert status.phase is CostProducerPhase.COMPLETED
+        growth = [
+            fields
+            for event, fields in events
+            if event == "cost_producer_failure_retention_growth"
+        ]
+        assert len(growth) == 1
+        assert growth[0]["retained_failure_detail_count"] == 1
+        assert growth[0]["failure_detail_retention_bounded"] is True
+        assert growth[0]["failure_detail_limit"] == 128
+        assert growth[0]["status_snapshot_copies_failure_details"] is True
+        started = [
+            fields for event, fields in events if event == "cost_producer_started"
+        ]
+        assert len(started) == 1
+        assert started[0]["scope_index_count"] == 3
+        assert started[0]["publication_buffer_limit"] == 1
+    finally:
+        producer.close(drain=False)
+        manifest.close()
+
+
+def test_cost_producer_failure_preview_is_bounded_and_durable_rows_remain(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[tuple[str, dict[str, object]]] = []
+
+    def capture(
+        _writer: Any,
+        message: str,
+        *,
+        event: str,
+        fields: Any,
+    ) -> None:
+        events.append((event, {"message": message, **dict(fields)}))
+
+    monkeypatch.setattr(cost_module, "_write_cost_diagnostic", capture)
+    manifest = CostManifest(tmp_path / "bounded", CostContext("v1"), rank=0)
+    scope = LocalShardScope(range(3), rank_id=0, world_size=1)
+    producer = CostProducer(
+        manifest,
+        lambda _row: (_ for _ in ()).throw(ValueError("bad cost")),
+        lambda index: f"sample-{index}",
+        lambda _index: object(),
+        scope=scope,
+        retries=0,
+        allow_degraded=True,
+        publish_batch_size=1,
+        failure_detail_limit=2,
+        poll_interval=0.001,
+    ).start()
+    try:
+        status = producer.wait(timeout=2.0)
+        assert status.phase is CostProducerPhase.COMPLETED
+        assert status.failed_count == 3
+        assert status.retained_error_count == 2
+        assert status.error_detail_limit == 2
+        assert status.errors_truncated
+        assert [failure.index for failure in status.errors] == [1, 2]
+        assert manifest._lookup_failure_local("sample-0", blocking=True) is not None
+        truncations = [
+            fields
+            for event, fields in events
+            if event == "cost_producer_failure_retention_truncated"
+        ]
+        assert len(truncations) == 1
+        assert truncations[0]["failure_detail_limit"] == 2
     finally:
         producer.close(drain=False)
         manifest.close()

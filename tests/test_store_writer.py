@@ -456,7 +456,10 @@ class DatasetWriterTest(unittest.TestCase):
                 for call in read_samples.call_args_list
                 if Path(call.args[0]).parent == root
             ]
-            self.assertEqual(len(merged_scans), 1)
+            # One scan writes the canonical sample manifest and one fresh
+            # scan supplies the view indexes.  View-index scans are kept
+            # per-view so no all-refs run table is retained in memory.
+            self.assertEqual(len(merged_scans), 2)
 
             indexes = [entry.sample_index for entry in read_samples_manifest(output)]
             self.assertEqual(indexes, [0, 1, 2])
@@ -1081,23 +1084,81 @@ class DatasetWriterTest(unittest.TestCase):
                 list(range(total)),
             )
 
-    def test_index_runs_preserve_irregular_distributions(self):
-        indexes = (0, 3, 6, 8, 9, 10, 14, 20, 26, 27, 28)
-        runs = store_parts._IndexRuns()
-
-        for index in indexes:
-            runs.add(index)
-
-        self.assertEqual(tuple(runs), indexes)
-        self.assertEqual(
-            runs._runs,
-            [
-                [0, 3, 3],
-                [8, 1, 3],
-                [14, 6, 3],
-                [27, 1, 2],
-            ],
+    def test_sample_indexes_for_ref_streams_and_closes_reader(self):
+        ref = (Role.DEFAULT, Modality.AUDIO)
+        entries = (
+            SampleManifestEntry(
+                sample_id="sample-0",
+                sample_index=0,
+                items=((ref, {}),),
+            ),
+            SampleManifestEntry(
+                sample_id="sample-1",
+                sample_index=1,
+                items=(),
+            ),
         )
+        consumed: list[int] = []
+        closed: list[bool] = []
+
+        def rows():
+            try:
+                for entry in entries:
+                    consumed.append(entry.sample_index)
+                    yield entry
+            finally:
+                closed.append(True)
+
+        with mock.patch.object(
+            store_parts,
+            "read_samples_manifest",
+            side_effect=lambda _root: rows(),
+        ):
+            indexes = store_parts._sample_indexes_for_ref(Path("root"), ref)
+            self.assertEqual(next(indexes), 0)
+            self.assertEqual(consumed, [0])
+            indexes.close()
+
+        self.assertEqual(closed, [True])
+
+    def test_fixed_fragment_strict_validation_keeps_dense_range(self):
+        path = Path("fixed-fragment")
+        metadata = {
+            "dataset_id": "toy-audio",
+            "split": None,
+            "fragment_id": path.name,
+            "sample_start": 10,
+            "sample_count": 3,
+        }
+        manifest = DatasetManifest(
+            dataset_id="toy-audio",
+            sample_count=3,
+            schema_version=store_parts.STORE_SCHEMA_VERSION,
+        )
+
+        with (
+            mock.patch.object(
+                store_parts,
+                "read_store_manifest",
+                return_value=manifest,
+            ),
+            mock.patch.object(store_parts, "_validate_manifest_sample_count"),
+            mock.patch.object(
+                store_parts,
+                "_validate_fragment_sample_manifest",
+            ) as validate_manifest,
+        ):
+            info = store_parts._read_fixed_fragment_info(
+                path,
+                metadata,
+                dataset_id="toy-audio",
+                split=None,
+                validate_manifest=True,
+            )
+
+        self.assertIsInstance(info.indexes, range)
+        self.assertEqual(info.indexes, range(10, 13))
+        validate_manifest.assert_called_once_with(path, range(10, 13))
 
     def test_fragment_commit_bounds_manifest_merge_fan_in(self):
         with tempfile.TemporaryDirectory() as tmpdir:

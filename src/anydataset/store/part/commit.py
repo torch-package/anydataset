@@ -22,7 +22,7 @@ from ..._io.permissions import (
     make_directory,
     touch,
 )
-from ..._runtime.logging import write_warning
+from ..._runtime.logging import process_max_rss_bytes, write_warning
 from ..._runtime.resume import (
     CompactIndexes,
     compact_completed_index_entries,
@@ -92,6 +92,7 @@ _FRAGMENT_VALIDATION_VERSION = 3
 _FRAGMENT_VALIDATION_FILENAME = ".payload-validation.json"
 _FRAGMENT_VALIDATION_LOCK_DIRNAME = ".validation-locks"
 _FRAGMENT_VALIDATION_LOCK_TIMEOUT = 3600.0
+_MAX_COMMIT_PATHS = 1_000_000
 
 
 @dataclass(frozen=True)
@@ -104,7 +105,10 @@ class _FragmentInfo:
     maximum: int
     provenance: Mapping[str, str]
     index_digest: str
-    indexes: tuple[int, ...] | None = None
+    # Variable fragments use a compact tuple only while validating one input;
+    # fixed fragments can expose a lazy range so strict validation never
+    # expands a large dense interval into millions of Python integers.
+    indexes: Sequence[int] | None = None
     payloads_validated: bool = False
 
 
@@ -143,29 +147,6 @@ def _commit_provenance(
     if input_provenance is not None and normalized != input_provenance:
         raise ValueError("Explicit commit provenance does not match input provenance.")
     return normalized
-
-
-class _IndexRuns:
-    def __init__(self) -> None:
-        self._runs: list[list[int]] = []
-
-    def add(self, index: int) -> None:
-        if not self._runs:
-            self._runs.append([index, 1, 1])
-            return
-        start, step, count = self._runs[-1]
-        if count == 1:
-            self._runs[-1][1] = index - start
-            self._runs[-1][2] = 2
-            return
-        if index == start + step * count:
-            self._runs[-1][2] += 1
-            return
-        self._runs.append([index, 1, 1])
-
-    def __iter__(self) -> Iterator[int]:
-        for start, step, count in self._runs:
-            yield from range(start, start + step * count, step)
 
 
 def commit_store_parts(
@@ -426,6 +407,7 @@ def commit_fragment_part(
     progress: CommitProgress | None = None,
 ) -> Path:
     validate_shard(num_shards, shard_id)
+    _guard_commit_count(len(fragments), "explicit fragment paths")
     if max_shard_samples is not None:
         max_shard_samples = positive_int(
             "max_shard_samples",
@@ -551,8 +533,7 @@ def compact_completed_fragment_indexes(
         overlap = next((index for index in delta if index < packed), None)
         if overlap is not None:
             raise ValueError(
-                "Variable fragment index overlaps the fixed prefix: "
-                f"{overlap}."
+                f"Variable fragment index overlaps the fixed prefix: {overlap}."
             )
         return CompactIndexes.with_prefix(expected, packed, delta)
     paths = fragment_paths(root)
@@ -654,7 +635,9 @@ def _validate_fixed_fragment_sources(
         if metadata.get("split") != split:
             raise ValueError(f"Fixed fragment {path} split does not match {split!r}.")
         if metadata.get("fragment_id") != name:
-            raise ValueError(f"Fixed fragment metadata id does not match its name: {path}")
+            raise ValueError(
+                f"Fixed fragment metadata id does not match its name: {path}"
+            )
         if (
             type(metadata.get("sample_start")) is not int
             or metadata.get("sample_start") != expected_start
@@ -683,8 +666,7 @@ def _validate_fixed_fragment_sources(
             )
         if manifest.split != split:
             raise ValueError(
-                f"Fixed fragment store manifest split does not match metadata: "
-                f"{path}"
+                f"Fixed fragment store manifest split does not match metadata: {path}"
             )
         if manifest.sample_count != expected_count:
             raise ValueError(
@@ -904,7 +886,9 @@ def _commit_fixed_layout_fragments_to_tmp(
     """
 
     fixed_infos = tuple(
-        info for info in fragment_infos if "sample_start" in fragment_metadata(info.path)
+        info
+        for info in fragment_infos
+        if "sample_start" in fragment_metadata(info.path)
     )
     if not fixed_infos:
         return _commit_roots_to_tmp(
@@ -917,9 +901,7 @@ def _commit_fixed_layout_fragments_to_tmp(
             sample_start=sample_start,
             views=None,
             dense=True,
-            repack_max_shard_samples=(
-                max_shard_samples or DEFAULT_MAX_SHARD_SAMPLES
-            ),
+            repack_max_shard_samples=(max_shard_samples or DEFAULT_MAX_SHARD_SAMPLES),
             repack_max_shard_bytes=max_shard_bytes,
             progress=progress,
             copy_payloads=True,
@@ -978,9 +960,7 @@ def _commit_fixed_layout_fragments_to_tmp(
                     dataset_id=dataset_id,
                     split=split,
                     views=None,
-                    max_shard_samples=(
-                        max_shard_samples or DEFAULT_MAX_SHARD_SAMPLES
-                    ),
+                    max_shard_samples=(max_shard_samples or DEFAULT_MAX_SHARD_SAMPLES),
                     max_shard_bytes=max_shard_bytes,
                     provenance=provenance,
                 )
@@ -993,23 +973,34 @@ def _commit_fixed_layout_fragments_to_tmp(
                 touch(dataset_ready_path(target))
             normalized.append(target)
 
-        return _commit_roots_to_tmp(
+        # Normalized fixed roots are still a potentially large fan-in.  Route
+        # them through the same bounded merge tree as ordinary roots instead
+        # of handing every temporary store to one Parquet merge at once.
+        with _bounded_store_roots(
             root,
             tuple(normalized),
             dataset_id=dataset_id,
             split=split,
             provenance=provenance,
-            expected_sample_count=expected_sample_count,
-            sample_start=sample_start,
-            views=None,
-            dense=True,
-            repack_max_shard_samples=(
-                max_shard_samples or DEFAULT_MAX_SHARD_SAMPLES
-            ),
-            repack_max_shard_bytes=max_shard_bytes,
             progress=progress,
-            copy_payloads=True,
-        )
+        ) as bounded:
+            return _commit_roots_to_tmp(
+                root,
+                bounded,
+                dataset_id=dataset_id,
+                split=split,
+                provenance=provenance,
+                expected_sample_count=expected_sample_count,
+                sample_start=sample_start,
+                views=None,
+                dense=True,
+                repack_max_shard_samples=(
+                    max_shard_samples or DEFAULT_MAX_SHARD_SAMPLES
+                ),
+                repack_max_shard_bytes=max_shard_bytes,
+                progress=progress,
+                copy_payloads=True,
+            )
 
 
 def _write_committed_view_manifests(
@@ -1028,51 +1019,62 @@ def _write_committed_view_manifests(
     selected_views = views if views is not None else _store_views(stores)
     if not selected_views:
         return
-    sample_indexes_by_ref = _sample_indexes_by_ref(root)
     for view in selected_views:
-        if repack_max_shard_samples is not None or repack_max_shard_bytes is not None:
-            repack = True
-            view_count, expected_view_count = _write_repacked_view_manifest(
-                root,
-                stores,
-                view,
-                sample_indexes_by_ref.get(view[:2], ()),
-                max_shard_samples=repack_max_shard_samples,
-                max_shard_bytes=repack_max_shard_bytes,
-                shard_prefix=shard_prefix,
-                sample_start=sample_start,
-                sample_stop=sample_stop,
-                progress=progress,
-            )
-            shards: Mapping[str, int] = {}
-        else:
-            repack = False
-            view_count, expected_view_count, shards = _write_ordered_view_manifest(
-                root,
-                stores,
-                view,
-                sample_indexes_by_ref.get(view[:2], ()),
-                sample_start=sample_start,
-                sample_stop=sample_stop,
-                progress=progress,
-            )
-        if view_count != expected_view_count:
-            raise ValueError(
-                f"View {view_path(view)} sample count {view_count} "
-                f"does not match item count {expected_view_count}."
-            )
-        if not repack:
-            for store in stores:
-                _copy_view_shards(
-                    store,
+        # Scan the canonical sample manifest for this view only.  Keeping a
+        # generator per view avoids retaining one index list (or a run table)
+        # for every role/modality across the whole commit.  A fresh scan is
+        # intentional when several views share the same item reference: the
+        # readers stay bounded and are closed as soon as that view finishes.
+        sample_indexes = _sample_indexes_for_ref(root, view[:2])
+        try:
+            if (
+                repack_max_shard_samples is not None
+                or repack_max_shard_bytes is not None
+            ):
+                repack = True
+                view_count, expected_view_count = _write_repacked_view_manifest(
                     root,
+                    stores,
                     view,
-                    shards=shards,
+                    sample_indexes,
+                    max_shard_samples=repack_max_shard_samples,
+                    max_shard_bytes=repack_max_shard_bytes,
+                    shard_prefix=shard_prefix,
+                    sample_start=sample_start,
+                    sample_stop=sample_stop,
                     progress=progress,
-                    copy_payloads=copy_payloads,
                 )
-            _validate_copied_view_shards(root, view, shards)
-        touch(view_ready_path(root, view))
+                shards: Mapping[str, int] = {}
+            else:
+                repack = False
+                view_count, expected_view_count, shards = _write_ordered_view_manifest(
+                    root,
+                    stores,
+                    view,
+                    sample_indexes,
+                    sample_start=sample_start,
+                    sample_stop=sample_stop,
+                    progress=progress,
+                )
+            if view_count != expected_view_count:
+                raise ValueError(
+                    f"View {view_path(view)} sample count {view_count} "
+                    f"does not match item count {expected_view_count}."
+                )
+            if not repack:
+                for store in stores:
+                    _copy_view_shards(
+                        store,
+                        root,
+                        view,
+                        shards=shards,
+                        progress=progress,
+                        copy_payloads=copy_payloads,
+                    )
+                _validate_copied_view_shards(root, view, shards)
+            touch(view_ready_path(root, view))
+        finally:
+            _close_commit_iterator(sample_indexes)
 
 
 def _write_committed_dataset_manifest(
@@ -1202,12 +1204,13 @@ def _write_ordered_view_manifest(
             )
         )
     )
-    current = _next_entry(entries)
+    current: ViewManifestEntry | None = None
     count = 0
     expected_count = 0
     pending = 0
     shards: dict[str, int] = {}
     try:
+        current = _next_entry(entries)
         for sample_index in sample_indexes:
             source_index = sample_start + sample_index
             expected_count += 1
@@ -1248,6 +1251,8 @@ def _write_ordered_view_manifest(
     except Exception:
         writer.abort()
         raise
+    finally:
+        _close_commit_iterator(entries)
     return count, expected_count, shards
 
 
@@ -1280,16 +1285,23 @@ def _write_repacked_view_manifest(
             )
         )
     )
-    current = _next_sourced_entry(entries)
+    try:
+        current = _next_sourced_entry(entries)
+    except BaseException:
+        _close_commit_iterator(entries)
+        raise
     if first_index is None:
-        if sample_start == 0 and current is not None:
-            raise ValueError(
-                f"View {view_path(view)} has unexpected sample_index "
-                f"{current[1].sample_index}."
-            )
-        writer = view_manifest_writer(root, view)
-        writer.close()
-        return 0, 0
+        try:
+            if sample_start == 0 and current is not None:
+                raise ValueError(
+                    f"View {view_path(view)} has unexpected sample_index "
+                    f"{current[1].sample_index}."
+                )
+            writer = view_manifest_writer(root, view)
+            writer.close()
+            return 0, 0
+        finally:
+            _close_commit_iterator(entries)
 
     writer = ViewWriter(
         root,
@@ -1344,21 +1356,45 @@ def _write_repacked_view_manifest(
         raise
     finally:
         payloads.close()
+        _close_commit_iterator(entries)
     return count, expected_count
 
 
-def _sample_indexes_by_ref(
+def _sample_indexes_for_ref(
     root: Path,
-) -> dict[tuple[Role, Modality], _IndexRuns]:
-    indexes: dict[tuple[Role, Modality], _IndexRuns] = {}
-    for entry in read_samples_manifest(root):
-        for item_ref in {item_ref for item_ref, _meta in entry.items}:
-            runs = indexes.get(item_ref)
-            if runs is None:
-                runs = _IndexRuns()
-                indexes[item_ref] = runs
-            runs.add(entry.sample_index)
-    return indexes
+    item_ref: tuple[Role, Modality],
+) -> Iterator[int]:
+    """Yield sample indexes containing ``item_ref`` with constant heap use."""
+
+    samples = iter(read_samples_manifest(root))
+    try:
+        for entry in samples:
+            # ``items`` should contain one entry per ref, but ``any`` also
+            # preserves the historical de-duplication behavior for malformed
+            # rows that repeat a ref within one sample.
+            if any(ref == item_ref for ref, _meta in entry.items):
+                yield entry.sample_index
+    finally:
+        _close_commit_iterator(samples)
+
+
+def _close_commit_iterator(value: object | None) -> None:
+    """Close an owned iterator without masking the commit result."""
+
+    if value is None:
+        return
+    try:
+        close = getattr(value, "close", None)
+    except BaseException:
+        return
+    if not callable(close):
+        return
+    try:
+        close()
+    except BaseException:
+        # Reader cleanup is defensive.  A native close failure must not hide
+        # a manifest or payload validation error already in flight.
+        pass
 
 
 def _merged_sample_entries(
@@ -1642,6 +1678,8 @@ def _selected_fragment_paths(
     selected: list[Path] = []
     seen: set[str] = set()
     for raw in paths:
+        if len(selected) >= _MAX_COMMIT_PATHS:
+            _guard_commit_count(len(selected) + 1, "explicit fragment paths")
         path = Path(raw).expanduser()
         if path.is_absolute():
             candidates = (path,)
@@ -1692,6 +1730,7 @@ def _fragment_infos_from_paths(
     validate_manifests: bool = False,
     validate_payloads: bool = False,
 ) -> tuple[_FragmentInfo, ...]:
+    _guard_commit_count(len(fragments), "fragment paths")
     infos: list[_FragmentInfo] = []
     for fragment in fragments:
         info = _validated_fragment_info(
@@ -1727,6 +1766,32 @@ def _fragment_info_roots(
         validate_payloads=validate_payloads,
     )
     return infos, tuple(info.path for info in infos)
+
+
+def _guard_commit_count(count: int, context: str) -> None:
+    if count <= _MAX_COMMIT_PATHS:
+        return
+    try:
+        write_warning(
+            "store",
+            f"{context} exceeds bounded retention: count={count} "
+            f"limit={_MAX_COMMIT_PATHS}",
+            event="commit_retention_limit",
+            fields={
+                "context": context,
+                "observed_count": count,
+                "retention_limit": _MAX_COMMIT_PATHS,
+                "retention_bounded": True,
+                "memory_retention_bounded": True,
+                "disk_retention_bounded": True,
+                "process_max_rss_bytes": process_max_rss_bytes(),
+            },
+        )
+    except BaseException:
+        pass
+    raise ValueError(
+        f"{context} exceeds the supported limit of {_MAX_COMMIT_PATHS} items."
+    )
 
 
 def _read_metadata(path: Path, kind: str) -> Mapping[str, object]:
@@ -1792,9 +1857,16 @@ def _validate_parts(
             raise ValueError(f"Duplicate materialized part for shard_id {shard_id}.")
         shard_ids.add(shard_id)
         _put_progress(progress, "validate", 1)
-    if num_shards is not None and shard_ids != set(range(num_shards)):
-        missing = sorted(set(range(num_shards)) - shard_ids)
-        raise ValueError(f"Missing materialized part for shard_id {missing[0]}.")
+    if num_shards is not None and len(shard_ids) != num_shards:
+        # Do not construct ``set(range(num_shards))`` from untrusted metadata;
+        # a corrupt part can otherwise turn validation into an OOM allocation.
+        missing = next(
+            (shard_id for shard_id in range(num_shards) if shard_id not in shard_ids),
+            None,
+        )
+        if missing is None:
+            raise ValueError("Materialized parts contain an unexpected shard set.")
+        raise ValueError(f"Missing materialized part for shard_id {missing}.")
     provenance = _common_provenance(provenances, kind="Part")
     if provenance is None:
         raise RuntimeError("Part validation requires at least one input.")
@@ -1885,9 +1957,9 @@ def _read_fixed_fragment_info(
         raise ValueError(f"Fragment {path} sample count does not match its metadata.")
     _validate_manifest_sample_count(path, count, kind="Fragment")
 
-    indexes: tuple[int, ...] | None = None
+    indexes: range | None = None
     if validate_manifest:
-        indexes = tuple(range(start, start + count))
+        indexes = range(start, start + count)
         _validate_fragment_sample_manifest(path, indexes)
     return _FragmentInfo(
         path=path,
@@ -2190,26 +2262,32 @@ def _validate_manifest_sample_count(path: Path, expected: int, *, kind: str) -> 
         )
 
 
-def _validate_fragment_sample_manifest(path: Path, indexes: tuple[int, ...]) -> None:
+def _validate_fragment_sample_manifest(
+    path: Path,
+    indexes: Iterable[int],
+) -> None:
     """Perform the opt-in row-by-row fragment/sample index check."""
 
     samples = iter(read_samples_manifest(path))
-    for expected in indexes:
-        try:
-            sample = next(samples)
-        except StopIteration as exc:
-            raise ValueError(
-                f"Fragment {path} sample indexes do not match its metadata."
-            ) from exc
-        if sample.sample_index != expected:
-            raise ValueError(
-                f"Fragment {path} sample indexes do not match its metadata."
-            )
     try:
-        next(samples)
-    except StopIteration:
-        return
-    raise ValueError(f"Fragment {path} sample indexes do not match its metadata.")
+        for expected in indexes:
+            try:
+                sample = next(samples)
+            except StopIteration as exc:
+                raise ValueError(
+                    f"Fragment {path} sample indexes do not match its metadata."
+                ) from exc
+            if sample.sample_index != expected:
+                raise ValueError(
+                    f"Fragment {path} sample indexes do not match its metadata."
+                )
+        try:
+            next(samples)
+        except StopIteration:
+            return
+        raise ValueError(f"Fragment {path} sample indexes do not match its metadata.")
+    finally:
+        _close_commit_iterator(samples)
 
 
 def _validate_copied_view_shards(

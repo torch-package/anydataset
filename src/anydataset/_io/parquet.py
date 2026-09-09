@@ -70,8 +70,19 @@ def read_rows(
 ) -> Iterator[dict[str, Any]]:
     _, pq = pyarrow()
     parquet = pq.ParquetFile(path)
-    for batch in parquet.iter_batches(batch_size=4096, columns=columns):
-        yield from batch.to_pylist()
+    # ``read_rows`` is a generator and callers commonly stop it early.  Keep
+    # the ParquetFile lifetime tied to the generator rather than relying on
+    # cyclic GC to release the native reader and its buffers.
+    try:
+        for batch in parquet.iter_batches(batch_size=4096, columns=columns):
+            yield from batch.to_pylist()
+    finally:
+        try:
+            parquet.close()
+        except BaseException:
+            # A close failure must not replace a row/decoding exception that
+            # is already propagating from the generator.
+            pass
 
 
 def write_columns(

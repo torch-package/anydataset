@@ -15,6 +15,15 @@
   preserve the same summary fields without requiring consumers to replay a
   mixed event stream.
 
+The runtime log files are bounded retention stores. `events.jsonl` and each
+human-readable source log rotate at 16 MiB and retain four numbered backups;
+the active file can exceed the threshold only by one already-bounded event or
+message. Reports retain at most 256 recent JSON files and 256 MiB in total.
+Older reports are removed after a successful write, so high-frequency cost
+diagnostics cannot make the run directory grow without limit. These limits are
+process-local housekeeping safeguards and do not change the durable cost
+manifest or resume artifacts.
+
 The runtime logging helpers do not configure Python's root logger and do not
 store sample-level audit metrics. Per-sample filter decisions and metrics remain
 part of filter cache artifacts; store provenance remains part of store
@@ -71,6 +80,64 @@ collective wait. `plan_sync_done` is emitted only after count validation passes.
 `plan_sync_error.stage` locates the failure as `local_planning`,
 `count_collective`, `remote_planning`, `count_validation`, or `rank_balance`;
 the same record includes `counts`, `local_count`, `error_type`, and `error`.
+
+Cost-planner retention diagnostics are emitted even when the audit sink is not
+configured. `cost_iterable_cache_enabled` identifies a one-pass iterable cost
+source whose consumed prefix is retained in a temporary SQLite spool for later
+index lookups; `cost_iterable_cache_growth` records geometric retained-prefix
+milestones. Both carry `retention_bounded=true` for the in-process footprint,
+`disk_retention_bounded=false` (the disk prefix still grows with the dataset),
+`memory_retention_bounded=true`, `retention_scope="disk"`, `cost_cache_backend`,
+`retained_cost_count`, the dataset-length upper bound, and
+`process_max_rss_bytes` when the host exposes peak RSS. The
+`planner_iterator_opened` audit event repeats the cost-cache kind, backend and
+memory bound so the retention policy is visible alongside each planner
+operation. The temporary spool is removed when the adapter is explicitly
+closed or garbage-collected. A spool allocation/read/write failure emits
+`cost_iterable_cache_error` before the original error is re-raised.
+
+Length-bucket and readiness guards expose their own bounded-memory contracts.
+`cost_bucket_buffer_config` is emitted once per bucket iterator and records
+`pool_size`, the prefetched-pool limit, and a conservative upper bound on
+resident pool-entry references. `cost_readiness_tracking_enabled` is emitted
+once per manifest handle when exact readiness checking first spills duplicate
+IDs to a SQLite temporary table; geometric
+`cost_readiness_tracking_growth` events then report the on-disk ID count,
+fixed Python query-chunk limit, and peak process RSS. These events never carry
+the full pool or sample-ID stream. Their `disk_retention_bounded=false` field
+means the temporary table may grow to the readiness request size, while
+`memory_retention_bounded=true` describes the process heap.
+
+`cost_producer_failure_retention_growth` and
+`cost_source_failure_retention_growth` (the legacy demand path) report the
+in-memory per-index failure-detail previews. Those previews are bounded to 128
+entries by default (or the configured `failure_detail_limit`); complete
+failure rows remain authoritative in SQLite, and the legacy source preview
+retains only bounded exception type/message snapshots rather than traceback
+frames. When the cap is crossed,
+`cost_producer_failure_retention_truncated` or
+`cost_source_failure_retention_truncated` records the first eviction.
+`CostProducerStatus.errors_truncated` and `retained_error_count` expose the
+same state to in-process callers. `process_max_rss_bytes` is a peak,
+process-wide counter rather than an allocation delta, and is `null` when
+unavailable.
+
+Explicit `distributed_plan_sync="epoch"` serializes every rank-local plan to a
+temporary framed pickle spool before yielding the first batch. Pickles stream
+directly to and from that file, and each serialized plan is limited to 16 MiB,
+so neither a parallel payload `bytes` object nor an unbounded single frame can
+defeat the heap bound. Only one deserialized plan is retained in Python memory
+at a time; the temporary disk file still grows with the epoch and is deleted
+when the iterator closes.
+`cost_plan_epoch_retention_started`, periodic
+`cost_plan_epoch_retention_growth`, and
+`cost_plan_epoch_retention_finished` bracket that work and include rank,
+retained-plan count, `retention_bounded=true`,
+`retention_backend="pickle_framed_sqlite_index"`, `max_plan_frame_bytes`, and
+peak RSS. Plans that
+cannot be pickled fail through the normal rank-synchronized planning error
+path. Use the default window mode for large plans when disk spooling and the
+full-epoch startup latency are not intentional.
 
 Dataset setup collectives use the same `collective_start`/`collective_done`/
 `collective_error` schema as anytrain. The helper events are named

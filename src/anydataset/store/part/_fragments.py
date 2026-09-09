@@ -6,7 +6,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Sequence, cast
 
-from ..._runtime.logging import write_warning
+from ..._runtime.logging import process_max_rss_bytes, write_warning
 from ..jsonio import read_json
 from .writer import fragment_json_path
 
@@ -250,6 +250,7 @@ def _guard_fragment_count(count: int, limit: int, context: str) -> None:
                 "retention_bounded": True,
                 "memory_retention_bounded": True,
                 "disk_retention_bounded": True,
+                "process_max_rss_bytes": process_max_rss_bytes(),
             },
         )
     except BaseException:

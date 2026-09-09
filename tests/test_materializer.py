@@ -6,6 +6,7 @@ import pickle
 import stat
 import tempfile
 import unittest
+from collections.abc import Sequence
 from collections import deque
 from contextlib import redirect_stdout
 from dataclasses import dataclass
@@ -94,6 +95,28 @@ class ViewMaterializerTest(unittest.TestCase):
                 max_batch_memory=1,
                 cost_batching=CostBatching(drop_oversized=True),
             )
+
+    def test_materializer_keeps_cost_sequence_lazy(self):
+        class _NoIterationSequence(Sequence[int]):
+            def __len__(self) -> int:
+                return 1
+
+            def __getitem__(self, index: int) -> int:
+                if index != 0:
+                    raise IndexError(index)
+                return 1
+
+            def __iter__(self):
+                raise AssertionError("materializer must not snapshot costs")
+
+        costs = _NoIterationSequence()
+        materializer = ViewMaterializer(
+            "unused",
+            costs=costs,
+            max_batch_memory=1,
+        )
+
+        self.assertIs(materializer.costs, costs)
 
     def test_parallel_workers_keep_configured_fragment_size(self):
         self.assertEqual(_parallel_fragment_samples(1024, 1), 1024)

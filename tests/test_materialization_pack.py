@@ -435,6 +435,59 @@ def test_pack_materializer_fragments_merges_indexes_and_keeps_resume(tmp_path: P
     assert source.is_dir()
 
 
+def test_pack_materializer_fragments_bounds_group_size_before_source_scan(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    def fail_logging(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("diagnostic sink failed")
+
+    monkeypatch.setattr(pack_module, "write_warning", fail_logging)
+    with pytest.raises(ValueError, match="group_size"):
+        pack_module._pack_fragments_to(
+            tmp_path / "packed",
+            tmp_path / "source",
+            (),
+            group_size=pack_module._MAX_PACK_GROUP_SIZE + 1,
+            max_shard_samples=None,
+            max_shard_bytes=None,
+            cache_permissions=None,
+        )
+
+
+def test_pack_materializer_fragments_bounds_explicit_source_paths(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(pack_module, "_MAX_PACK_FRAGMENT_PATHS", 1)
+    with pytest.raises(ValueError, match="variable pack source paths"):
+        pack_module._pack_fragments_to(
+            tmp_path / "packed",
+            tmp_path / "source",
+            (tmp_path / "fragment-0", tmp_path / "fragment-1"),
+            group_size=1,
+            max_shard_samples=None,
+            max_shard_bytes=None,
+            cache_permissions=None,
+        )
+
+
+def test_fixed_pack_bounds_chunk_source_fan_in(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(pack_module, "_MAX_PACK_FIXED_CHUNK_PATHS", 1)
+    inventory = pack_module._FixedSourceInventory(tmp_path)
+    try:
+        inventory.add(0, tmp_path / "fragment-0", (0,))
+        inventory.add(1, tmp_path / "fragment-1", (1,))
+        inventory.finish()
+        with pytest.raises(ValueError, match="fixed output chunk source fan-in"):
+            inventory.paths_for_range(0, 2)
+    finally:
+        inventory.close()
+
+
 def test_pack_materializer_fragments_cleanup_source_after_publish(
     tmp_path: Path,
 ):

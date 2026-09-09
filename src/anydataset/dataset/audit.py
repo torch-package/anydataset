@@ -20,7 +20,7 @@ import socket
 import sys
 import threading
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import (
     Callable,
     Iterable,
@@ -54,6 +54,15 @@ _AUDIT_FLUSH_INTERVAL_ENV = "ANYDATASET_AUDIT_FLUSH_INTERVAL"
 _DEFAULT_KEEP_STEPS = 128
 _DEFAULT_FLUSH_INTERVAL = 1.0
 _MAX_EVENTS_PER_SINK = 8192
+# Collective occurrence numbers are only a diagnostic correlation aid.  Keep
+# the call-site tracker bounded so dynamic run/source names cannot turn an
+# otherwise long-lived training process into a dictionary retention root.
+_MAX_COLLECTIVE_OCCURRENCES = 4096
+# Worker finalizers retain a bound method to their sink until process exit.
+# A worker normally owns one sink, but integrations may repeatedly construct
+# loaders/sinks in one long-lived worker. Bound this registry as well and run
+# evicted finalizers immediately so the sink is not leaked merely by eviction.
+_MAX_WORKER_SINK_FINALIZERS = 256
 _LOGGER = logging.getLogger(__name__)
 _SINK_OWNED_FIELDS = frozenset(
     {
@@ -85,9 +94,16 @@ _audit_step: int | None = None
 _dataset_read_sequence = itertools.count()
 _dataloader_iterator_sequence = itertools.count()
 _fetch_sequence = itertools.count()
-_collective_occurrences: dict[tuple[str | None, str, str], tuple[object, int]] = {}
+_collective_occurrences: OrderedDict[
+    tuple[str | None, str, str], tuple[object, int]
+] = OrderedDict()
 _collective_occurrence_lock = threading.Lock()
-_worker_sink_finalizers: dict[tuple[int, int], Finalize] = {}
+_collective_occurrence_evicted_count = 0
+_collective_occurrence_truncation_logged = False
+_worker_sink_finalizers: OrderedDict[tuple[int, int], Finalize] = OrderedDict()
+_worker_sink_finalizers_lock = threading.Lock()
+_worker_sink_finalizer_evicted_count = 0
+_worker_sink_finalizer_truncation_logged = False
 _hostname = socket.gethostname()
 _T = TypeVar("_T")
 AuditFields = Mapping[str, object]
@@ -411,7 +427,11 @@ def _dataloader_cost_producer_fork_guard(
 def _after_fork_env_sink() -> None:
     global _cached_pid, _cached_sink_lock, _cost_producer_fork_lock
     global _collective_occurrences, _collective_occurrence_lock
-    global _worker_sink_finalizers
+    global _collective_occurrence_evicted_count
+    global _collective_occurrence_truncation_logged
+    global _worker_sink_finalizers, _worker_sink_finalizers_lock
+    global _worker_sink_finalizer_evicted_count
+    global _worker_sink_finalizer_truncation_logged
     _cached_sink_lock = threading.Lock()
     _cost_producer_fork_lock = threading.RLock()
     _cached_pid = None if _cached_sink is None else os.getpid()
@@ -419,8 +439,13 @@ def _after_fork_env_sink() -> None:
     # occurrence tracker as well so worker-side call sites cannot deadlock or
     # reuse parent occurrence numbers.
     _collective_occurrence_lock = threading.Lock()
-    _collective_occurrences = {}
-    _worker_sink_finalizers = {}
+    _collective_occurrences = OrderedDict()
+    _collective_occurrence_evicted_count = 0
+    _collective_occurrence_truncation_logged = False
+    _worker_sink_finalizers_lock = threading.Lock()
+    _worker_sink_finalizers = OrderedDict()
+    _worker_sink_finalizer_evicted_count = 0
+    _worker_sink_finalizer_truncation_logged = False
 
 
 if hasattr(os, "register_at_fork"):
@@ -689,12 +714,30 @@ def _next_collective_occurrence(
 ) -> int:
     """Keep occurrence ids aligned for a given call site and step."""
 
+    global _collective_occurrence_evicted_count
+    global _collective_occurrence_truncation_logged
     key = (run_id, name, source or "anydataset")
     with _collective_occurrence_lock:
         previous_step, occurrence = _collective_occurrences.get(key, (step, 0))
         if previous_step != step:
             occurrence = 0
         _collective_occurrences[key] = (step, occurrence + 1)
+        _collective_occurrences.move_to_end(key)
+        if len(_collective_occurrences) > _MAX_COLLECTIVE_OCCURRENCES:
+            _collective_occurrences.popitem(last=False)
+            _collective_occurrence_evicted_count += 1
+            if not _collective_occurrence_truncation_logged:
+                _collective_occurrence_truncation_logged = True
+                try:
+                    _LOGGER.warning(
+                        "collective occurrence tracker reached its bounded "
+                        "retention limit; evicting oldest call-site entries "
+                        "(limit=%d)",
+                        _MAX_COLLECTIVE_OCCURRENCES,
+                    )
+                except BaseException:
+                    # Logging is advisory and must never affect a collective.
+                    pass
     return occurrence
 
 
@@ -1385,10 +1428,40 @@ def audit_worker_init(worker_id: int, *, sink: AuditSink | None = None) -> None:
 def _register_worker_sink_finalizer(sink: AuditSink) -> None:
     """Flush worker records before multiprocessing exits with ``os._exit``."""
 
+    global _worker_sink_finalizer_evicted_count
+    global _worker_sink_finalizer_truncation_logged
     key = (os.getpid(), id(sink))
-    if key in _worker_sink_finalizers:
-        return
-    _worker_sink_finalizers[key] = Finalize(None, sink.close, exitpriority=10)
+    evicted: Finalize | None = None
+    log_eviction = False
+    with _worker_sink_finalizers_lock:
+        existing = _worker_sink_finalizers.get(key)
+        if existing is not None:
+            _worker_sink_finalizers.move_to_end(key)
+            return
+        _worker_sink_finalizers[key] = Finalize(None, sink.close, exitpriority=10)
+        if len(_worker_sink_finalizers) > _MAX_WORKER_SINK_FINALIZERS:
+            _old_key, evicted = _worker_sink_finalizers.popitem(last=False)
+            _worker_sink_finalizer_evicted_count += 1
+            if not _worker_sink_finalizer_truncation_logged:
+                _worker_sink_finalizer_truncation_logged = True
+                log_eviction = True
+    if evicted is not None:
+        try:
+            evicted()
+        except BaseException:
+            # Sink cleanup is diagnostic-only and must not break worker init.
+            pass
+        if log_eviction:
+            try:
+                _LOGGER.warning(
+                    "worker audit sink finalizer registry reached its bounded "
+                    "retention limit; evicted and flushed the oldest sink "
+                    "(limit=%d, evicted=%d)",
+                    _MAX_WORKER_SINK_FINALIZERS,
+                    _worker_sink_finalizer_evicted_count,
+                )
+            except BaseException:
+                pass
 
 
 class _AuditWorkerInit:

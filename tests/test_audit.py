@@ -4,6 +4,7 @@ import json
 import multiprocessing
 import os
 import stat
+from collections import OrderedDict
 from pathlib import Path
 from threading import Event, Thread
 from types import SimpleNamespace
@@ -953,6 +954,37 @@ def test_worker_init_registers_process_exit_flush(tmp_path: Path) -> None:
     assert [record["event"] for record in records] == ["worker_init"]
 
 
+def test_collective_occurrence_tracker_has_bounded_retention(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Dynamic run/source names must not grow the process-global tracker."""
+
+    occurrences: OrderedDict[tuple[str | None, str, str], tuple[object, int]] = (
+        OrderedDict()
+    )
+    monkeypatch.setattr(audit_module, "_collective_occurrences", occurrences)
+    monkeypatch.setattr(audit_module, "_collective_occurrence_evicted_count", 0)
+    monkeypatch.setattr(
+        audit_module,
+        "_collective_occurrence_truncation_logged",
+        False,
+    )
+
+    limit = audit_module._MAX_COLLECTIVE_OCCURRENCES
+    for index in range(limit + 17):
+        audit_module._next_collective_occurrence(
+            f"name-{index}",
+            "dynamic-source",
+            0,
+            f"run-{index}",
+        )
+
+    assert len(occurrences) == limit
+    assert audit_module._collective_occurrence_evicted_count == 17
+    assert ("run-0", "name-0", "dynamic-source") not in occurrences
+    assert (f"run-{limit + 16}", f"name-{limit + 16}", "dynamic-source") in occurrences
+
+
 def test_cost_planner_records_closed_batch_spans(tmp_path: Path) -> None:
     sink = JsonlAuditSink(tmp_path, flush_interval=0)
     sampler = _BatchSampler(
@@ -999,6 +1031,40 @@ def test_cost_planner_records_closed_batch_spans(tmp_path: Path) -> None:
     assert closed["reason"] == "source_exhausted"
     assert closed["planned_batches"] == 2
     assert closed["planned_samples"] == 3
+
+
+def test_cost_planner_audits_unbounded_iterable_cost_retention() -> None:
+    class Sink(audit_module.AuditSink):
+        def __init__(self) -> None:
+            self.records: list[dict[str, object]] = []
+
+        def emit(self, event: str, **fields: object) -> None:
+            self.records.append({"event": event, **fields})
+
+    sink = Sink()
+    sampler = _BatchSampler(
+        _PlanDataset([1, 2]),
+        costs=iter((1, 1)),
+        max_batch_memory=1,
+        sampler=None,
+        shuffle=False,
+        seed=0,
+        epoch=0,
+        audit_sink=sink,
+    )
+
+    assert list(sampler) == [[0], [1]]
+
+    opened = next(
+        record
+        for record in sink.records
+        if record["event"] == "planner_iterator_opened"
+    )
+    assert opened["cost_cache_kind"] == "one_pass_iterable"
+    assert opened["cost_cache_retention_bounded"] is True
+    assert opened["disk_retention_bounded"] is False
+    assert opened["memory_retention_bounded"] is True
+    assert opened["retained_cost_limit"] == 2
 
 
 def test_cost_planner_iteration_ids_are_unique_for_same_epoch(tmp_path: Path) -> None:

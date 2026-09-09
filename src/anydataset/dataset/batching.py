@@ -10,11 +10,14 @@ from __future__ import annotations
 
 import json
 import logging
-import operator
 import random
+import sqlite3
 import sys
+import tempfile
 import time
+import traceback
 import warnings
+import weakref
 from bisect import bisect_left
 from collections import OrderedDict, deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
@@ -22,10 +25,12 @@ from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from itertools import islice
 from math import isfinite
+from pathlib import Path
 from threading import Event, RLock
 from typing import (
     Any,
     Literal,
+    NoReturn,
     Optional,
     Protocol,
     SupportsIndex,
@@ -56,8 +61,6 @@ from .audit import (
     audit_flush,
     validate_dataloader_cost_producer_fork,
 )
-from .._runtime.logging import write_warning
-from .._runtime.sharding import validate_distributed_shard_override
 from .cost import (
     CostBucketError,
     CostContext,
@@ -68,9 +71,19 @@ from .cost import (
     CostReader,
     CostSpec,
     CostStageStats,
+    _CONSUMER_REPORT_RECENT_ENTRIES,
+    _MAX_CONSUMER_REPORT_NO_PROGRESS_CHUNKS,
+    _MAX_CONSUMER_REPORT_SCAN_ENTRIES,
+    _MAX_COST_BATCH_ENTRIES,
+    _MAX_COST_BUCKET_RESIDENT_ENTRIES,
+    _MAX_COST_VALUE_BYTES,
+    _bounded_cost_integer,
+    _materialize_cost_batch,
     _planner_group_identity,
     _write_cost_diagnostic,
 )
+from .._runtime.logging import process_max_rss_bytes, write_info, write_warning
+from .._runtime.sharding import validate_distributed_shard_override
 
 
 _LOGGER = logging.getLogger(__name__)
@@ -89,6 +102,424 @@ _LENGTH_BUCKET_CONFIG_VERSION = 1
 # iterable.  Callers that need unrestricted random access should provide a
 # ``Sequence`` (or a callable/indexed ``CostSource``) instead.
 _MAX_ITERABLE_COST_CATCH_UP = 4096
+# Keep every caller-controlled planner count below the same hard ceiling as
+# manifest batch entry points.  The bucket product check below is stricter for
+# combinations that would otherwise retain too many pools simultaneously.
+_MAX_COST_CONFIG_ENTRIES = _MAX_COST_BATCH_ENTRIES
+# Sequence slicing is an explicit materialization request.  Keep that public
+# convenience bounded too; callers needing a full cost stream can iterate it
+# in windows instead of creating one giant tuple.
+_MAX_COST_SLICE_ENTRIES = _MAX_COST_BATCH_ENTRIES
+# Keep pool diagnostics bounded independently from the pool's explicit
+# materialization.  ``indexes`` remains a tuple for small pools so existing
+# callers/tests retain their historical shape; larger pools expose only this
+# preview plus an explicit count.
+_MAX_BUCKET_INDEX_PREVIEW = 64
+# Telemetry keys are normally a tiny fixed vocabulary, but ``reason`` and
+# ``stage`` are supplied by integrations.  Keep a malformed/custom stream of
+# unique warning keys from becoming a long-lived dictionary retention leak.
+_MAX_LENGTH_BUCKET_TELEMETRY_KEYS = 256
+# Forward exact-consumption telemetry in bounded chunks.  The producer-side
+# implementation uses the same order of magnitude, while custom reader
+# implementations still cannot force this adapter to materialize an unbounded
+# caller-owned iterable.
+_CONSUMED_INDEX_REPORT_BATCH_SIZE = 1024
+# Keep the temporary SQLite transaction small enough that dirty pages are
+# flushed to the database file regularly.  SQLite's page cache is separately
+# capped when the spool is opened, so this is a durability/performance bound,
+# not a Python-side value buffer.
+_ITERABLE_COST_SPOOL_COMMIT_INTERVAL = 1024
+_ITERABLE_COST_SPOOL_CACHE_KIB = 1024
+
+
+def _bounded_cost_slice(index: slice, length: int) -> range:
+    """Resolve a cost slice while bounding the tuple it would materialize."""
+
+    selected = range(*index.indices(length))
+    try:
+        count = len(selected)
+    except OverflowError as error:
+        _write_iterable_cost_diagnostic(
+            write_warning,
+            "cost slice exceeds the bounded materialization limit",
+            event="cost_slice_materialization_limit_rejected",
+            fields={
+                "slice_entry_limit": _MAX_COST_SLICE_ENTRIES,
+                "observed_entry_count": None,
+                "retention_bounded": True,
+                "disk_retention_bounded": True,
+                "memory_retention_bounded": True,
+                "error_type": _bounded_type_name(error),
+                "process_max_rss_bytes": _iterable_cost_rss(),
+            },
+        )
+        raise ValueError(
+            "cost slice exceeds the bounded materialization limit of "
+            f"{_MAX_COST_SLICE_ENTRIES} entries."
+        ) from error
+    if count > _MAX_COST_SLICE_ENTRIES:
+        _write_iterable_cost_diagnostic(
+            write_warning,
+            "cost slice exceeds the bounded materialization limit",
+            event="cost_slice_materialization_limit_rejected",
+            fields={
+                "slice_entry_limit": _MAX_COST_SLICE_ENTRIES,
+                "observed_entry_count": count,
+                "retention_bounded": True,
+                "disk_retention_bounded": True,
+                "memory_retention_bounded": True,
+                "process_max_rss_bytes": _iterable_cost_rss(),
+            },
+        )
+        raise ValueError(
+            "cost slice requests "
+            f"{count} entries; the bounded materialization limit is "
+            f"{_MAX_COST_SLICE_ENTRIES}."
+        )
+    return selected
+
+
+_MAX_DIAGNOSTIC_TYPE_NAME = 128
+
+
+def _bounded_type_name(value: object) -> str:
+    """Return a bounded type name without invoking user formatting code."""
+
+    try:
+        name = type(value).__name__
+    except BaseException:
+        return "object"
+    if not isinstance(name, str) or not name:
+        return "object"
+    return name[:_MAX_DIAGNOSTIC_TYPE_NAME]
+
+
+def _encode_iterable_cost(value: object) -> bytes:
+    """Encode one cost after bounding its arbitrary-precision representation."""
+
+    resolved = _bounded_cost_integer(value, name="iterable cost")
+    # ``int.to_bytes`` needs one sign bit for positive values whose high bit is
+    # set (for example 128), while zero still needs a non-empty representation.
+    width = max(1, (abs(resolved).bit_length() + 8) // 8)
+    if width > _MAX_COST_VALUE_BYTES:
+        # The shared bit check normally catches this first.  Keep the width
+        # guard explicit because signed encodings can require an additional
+        # byte when a positive value's high bit is set.
+        _write_iterable_cost_diagnostic(
+            write_warning,
+            "iterable cost exceeds the bounded byte representation limit",
+            event="cost_iterable_value_limit_rejected",
+            fields={
+                "cost_value_byte_limit": _MAX_COST_VALUE_BYTES,
+                "observed_byte_count": width,
+                "observed_bit_length": int.bit_length(resolved),
+                "retention_bounded": True,
+                "memory_retention_bounded": True,
+                "disk_retention_bounded": True,
+                "process_max_rss_bytes": _iterable_cost_rss(),
+            },
+        )
+        raise ValueError(
+            "iterable cost exceeds the bounded byte representation limit of "
+            f"{_MAX_COST_VALUE_BYTES} bytes."
+        )
+    return resolved.to_bytes(width, byteorder="big", signed=True)
+
+
+def _decode_iterable_cost(value: object) -> int:
+    if not isinstance(value, (bytes, bytearray, memoryview)) or not value:
+        raise RuntimeError("iterable cost spool contains an invalid value.")
+    try:
+        byte_count = (
+            value.nbytes
+            if isinstance(value, memoryview)
+            else len(value)
+        )
+    except (TypeError, ValueError) as error:
+        raise RuntimeError("iterable cost spool contains an invalid value.") from error
+    if byte_count > _MAX_COST_VALUE_BYTES:
+        _write_iterable_cost_diagnostic(
+            write_warning,
+            "iterable cost spool value exceeds the bounded byte limit",
+            event="cost_iterable_value_limit_rejected",
+            fields={
+                "cost_value_byte_limit": _MAX_COST_VALUE_BYTES,
+                "observed_byte_count": byte_count,
+                "retention_bounded": True,
+                "memory_retention_bounded": True,
+                "disk_retention_bounded": True,
+                "process_max_rss_bytes": _iterable_cost_rss(),
+            },
+        )
+        raise ValueError(
+            "iterable cost spool value exceeds the bounded byte limit of "
+            f"{_MAX_COST_VALUE_BYTES} bytes."
+        )
+    try:
+        # Convert a memoryview only after the byte ceiling has been checked;
+        # this copy is therefore bounded by the same hard limit.
+        decoded = int.from_bytes(value, byteorder="big", signed=True)
+    except (TypeError, ValueError, OverflowError) as error:
+        raise RuntimeError("iterable cost spool contains an invalid value.") from error
+    return _bounded_cost_integer(decoded, name="iterable cost")
+
+
+def _close_iterable_cost_spool(
+    connection: sqlite3.Connection,
+    temporary: tempfile.TemporaryDirectory[str],
+    source_ref: object | None = None,
+    source_input_ref: object | None = None,
+) -> None:
+    """Best-effort finalizer for a loader-owned temporary cost spool."""
+
+    try:
+        _close_iterable_cost_source(
+            _resolve_finalizer_reference(source_ref),
+            _resolve_finalizer_reference(source_input_ref),
+        )
+    except BaseException:
+        pass
+    try:
+        connection.close()
+    except BaseException:
+        # Finalizers run during interpreter teardown too; cleanup must never
+        # turn an otherwise successful planner shutdown into an exception.
+        pass
+    try:
+        temporary.cleanup()
+    except BaseException:
+        pass
+
+
+def _close_iterable_cost_source(
+    source: object,
+    source_input: object | None = None,
+) -> BaseException | None:
+    """Close active and owning iterable objects, at most once each."""
+
+    seen: set[int] = set()
+    first_error: BaseException | None = None
+    for candidate in (source, source_input):
+        if candidate is None or id(candidate) in seen:
+            continue
+        seen.add(id(candidate))
+        close = getattr(candidate, "close", None)
+        if not callable(close):
+            continue
+        try:
+            close()
+        except BaseException as error:
+            if first_error is None:
+                first_error = error
+    return first_error
+
+
+def _weak_reference(value: object) -> weakref.ReferenceType[object] | None:
+    """Return a non-owning reference when an iterable supports weakrefs."""
+
+    try:
+        return weakref.ref(value)
+    except TypeError:
+        return None
+
+
+def _finalizer_reference(value: object | None) -> object | None:
+    """Keep weakly-referenceable sources non-owning in a finalizer.
+
+    A few caller-owned iterable implementations deliberately omit a
+    ``__weakref__`` slot while still exposing ``close``.  Passing ``None`` for
+    those objects would leak their close hook until process shutdown.  Keep a
+    strong reference only for that narrow case; the finalizer itself is owned
+    by ``_IterableCosts`` and therefore does not create a reference back to the
+    adapter.
+    """
+
+    if value is None:
+        return None
+    reference = _weak_reference(value)
+    if reference is not None:
+        return reference
+    # A strong finalizer argument is needed only when it can actually invoke
+    # the caller's close hook.  Avoid retaining arbitrary non-weakrefable
+    # containers (and possible cycles through them) for the lifetime of the
+    # adapter's finalizer.
+    try:
+        close = getattr(value, "close", None)
+    except BaseException:
+        return None
+    return value if callable(close) else None
+
+
+def _resolve_finalizer_reference(value: object | None) -> object | None:
+    """Resolve either a weak or the fallback strong finalizer reference."""
+
+    if isinstance(value, weakref.ReferenceType):
+        try:
+            return value()
+        except BaseException:
+            return None
+    return value
+
+
+def _write_iterable_cost_diagnostic(
+    writer: Callable[..., None],
+    message: str,
+    *,
+    event: str,
+    fields: Mapping[str, object],
+) -> None:
+    """Keep iterable-cost diagnostics out of the planner failure path."""
+
+    try:
+        _write_cost_diagnostic(writer, message, event=event, fields=fields)
+    except BaseException:
+        # ``_write_cost_diagnostic`` already guards ordinary logging errors;
+        # this outer guard also protects against a monkeypatched writer or a
+        # handler that raises a control-flow exception.
+        return
+
+
+def _iterable_cost_rss() -> int | None:
+    """Read peak RSS without allowing a diagnostic probe to fail planning."""
+
+    try:
+        return process_max_rss_bytes()
+    except BaseException:
+        return None
+
+
+def _iterable_cost_error_text(error: BaseException) -> str:
+    """Render a diagnostic exception without trusting a custom ``__str__``."""
+
+    limit = 1000
+
+    def error_type_name(value: object) -> str:
+        return _bounded_type_name(value)
+
+    def render(value: object) -> str:
+        value_type = type(value)
+        if value_type is str:
+            return cast(str, value)[:limit]
+        if value_type is type(None):
+            return "None"
+        if value_type is bool:
+            return "True" if cast(bool, value) else "False"
+        if value_type is int:
+            integer = cast(int, value)
+            # ``repr`` of a giant integer can itself allocate an unbounded
+            # string.  Keep normal exception arguments readable while making
+            # pathological values constant-size.
+            if integer.bit_length() > 4096:
+                return f"<int bits={integer.bit_length()}>"
+            return repr(integer)
+        if value_type is float:
+            return repr(cast(float, value))
+        return f"<{_bounded_type_name(value)}>"
+
+    try:
+        # Bypass an exception subclass' potentially hostile ``args`` property.
+        raw_args = cast(Any, BaseException.args).__get__(error, type(error))
+        if not isinstance(raw_args, tuple):
+            raw_args = tuple(islice(iter(raw_args), 8))
+        args = tuple(islice(iter(raw_args), 8))
+    except BaseException:
+        return f"<{error_type_name(error)}>"
+    if not args:
+        return ""
+    rendered = tuple(render(value) for value in args)
+    if len(rendered) == 1:
+        return rendered[0][:limit]
+    return ("(" + ", ".join(rendered) + ")")[:limit]
+
+
+def _sanitize_exception_for_raise(error: BaseException) -> None:
+    """Detach traceback/context payloads before exposing a terminal error.
+
+    The first failure is still raised as the caller's original exception type,
+    but its traceback frames and untrusted argument payloads must not become a
+    long-lived root after the one-pass adapter enters its sticky terminal
+    state.  All operations are best effort: unusual exception subclasses may
+    make their attributes read-only, in which case we still detach the
+    traceback links that CPython exposes.
+    """
+
+    try:
+        if error.__traceback__ is not None:
+            traceback.clear_frames(error.__traceback__)
+    except BaseException:
+        pass
+    try:
+        error.__traceback__ = None
+    except BaseException:
+        pass
+    try:
+        error.__context__ = None
+    except BaseException:
+        pass
+    try:
+        error.__cause__ = None
+    except BaseException:
+        pass
+
+    # Preserve ordinary primitive arguments (and the historical message for a
+    # single string) while replacing arbitrary objects with a bounded type
+    # marker.  This also handles exceptions that put the same payload in
+    # ``args`` and in a normal instance dictionary.
+    try:
+        raw_args = cast(Any, BaseException.args).__get__(error, type(error))
+        if not isinstance(raw_args, tuple):
+            raw_args = tuple(islice(iter(raw_args), 8))
+        bounded_args: list[object] = []
+        for value in islice(iter(raw_args), 8):
+            value_type = type(value)
+            if value_type is str:
+                bounded_args.append(cast(str, value)[:1000])
+            elif value_type is type(None) or value_type is bool:
+                bounded_args.append(value)
+            elif value_type is int:
+                integer = cast(int, value)
+                bounded_args.append(
+                    integer
+                    if integer.bit_length() <= 4096
+                    else f"<int bits={integer.bit_length()}>"
+                )
+            elif value_type is float:
+                bounded_args.append(value)
+            else:
+                bounded_args.append(f"<{_bounded_type_name(value)}>")
+        cast(Any, BaseException.args).__set__(error, tuple(bounded_args))
+    except BaseException:
+        pass
+
+    # Most user exception payloads live in ``__dict__``.  Clear it wholesale:
+    # exception subclasses are allowed to attach arbitrary callback outputs,
+    # tensors, or dataset rows, and retaining even one unvisited key would
+    # defeat the terminal-state memory bound.  Built-in errno/filename data is
+    # represented by dedicated slots and is unaffected by ``__dict__.clear``.
+    try:
+        attributes = object.__getattribute__(error, "__dict__")
+        if isinstance(attributes, dict):
+            attributes.clear()
+    except BaseException:
+        pass
+
+
+@dataclass(frozen=True)
+class _IterableCostFailure:
+    """A traceback-free snapshot of a terminal one-pass source failure."""
+
+    position: int
+    operation: str
+    error_type: str
+    message: str
+
+    def as_exception(self) -> RuntimeError:
+        detail = f": {self.message}" if self.message else ""
+        return RuntimeError(
+            "one-pass iterable costs entered a terminal failure state at "
+            f"position={self.position} during {self.operation} "
+            f"({self.error_type}{detail})."
+        )
 
 
 def _best_effort_audit_log(
@@ -111,7 +542,7 @@ def _best_effort_audit_log(
             "this diagnostic",
             action,
             event,
-            type(error).__name__,
+            _bounded_type_name(error),
         )
     except BaseException:
         pass
@@ -229,7 +660,7 @@ class CostBatching:
 
     def __post_init__(self) -> None:
         _cost_aggregation(self.cost_aggregation)
-        _positive_int("planning_window", self.planning_window)
+        _bounded_positive_int("planning_window", self.planning_window)
         _non_negative_float("max_padding_ratio", self.max_padding_ratio)
         if not isinstance(self.ordered, bool):
             raise TypeError("ordered must be a bool.")
@@ -265,10 +696,11 @@ class LengthBucketOrder:
     prefetch_pools: int = 1
 
     def __post_init__(self) -> None:
-        _positive_int("length_bucket.pool_size", self.pool_size)
+        _bounded_positive_int("length_bucket.pool_size", self.pool_size)
         if not isinstance(self.shuffle_ties, bool):
             raise TypeError("length_bucket.shuffle_ties must be a bool.")
-        _positive_int("length_bucket.prefetch_pools", self.prefetch_pools)
+        _bounded_positive_int("length_bucket.prefetch_pools", self.prefetch_pools)
+        _validate_bucket_buffer_config(self.pool_size, self.prefetch_pools)
 
     def fields(self) -> dict[str, object]:
         """Return JSON-compatible ordering configuration fields."""
@@ -317,8 +749,10 @@ class LengthBucketTelemetry:
         self._cancelled_demand_count = 0
         self._demand_wait_total_seconds = 0.0
         self._demand_wait_max_seconds = 0.0
-        self._stage_metrics: dict[str, CostStageStats] = {}
-        self._warning_epochs: dict[tuple[str, str], int] = {}
+        self._stage_metrics: OrderedDict[str, CostStageStats] = OrderedDict()
+        self._warning_epochs: OrderedDict[tuple[str, str], int] = OrderedDict()
+        self._warning_key_evicted_count = 0
+        self._warning_key_truncation_logged = False
 
     def status(self) -> LengthBucketStatus:
         """Return a detached counter snapshot without waiting for bucket work."""
@@ -365,12 +799,14 @@ class LengthBucketTelemetry:
     def _record_stage(self, stage: str, elapsed: float) -> None:
         measured = max(0.0, float(elapsed))
         with self._lock:
-            previous = self._stage_metrics.get(stage, CostStageStats())
+            previous = self._stage_metrics.pop(stage, CostStageStats())
             self._stage_metrics[stage] = CostStageStats(
                 count=previous.count + 1,
                 total_seconds=previous.total_seconds + measured,
                 last_seconds=measured,
             )
+            while len(self._stage_metrics) > _MAX_LENGTH_BUCKET_TELEMETRY_KEYS:
+                self._stage_metrics.popitem(last=False)
 
     def _claim_warning(self, *, epoch: int, reason: str, stage: str = "") -> bool:
         """Return whether this is the first matching warning in an epoch."""
@@ -379,7 +815,26 @@ class LengthBucketTelemetry:
         with self._lock:
             if self._warning_epochs.get(key) == epoch:
                 return False
+            self._warning_epochs.pop(key, None)
             self._warning_epochs[key] = epoch
+            while len(self._warning_epochs) > _MAX_LENGTH_BUCKET_TELEMETRY_KEYS:
+                self._warning_epochs.popitem(last=False)
+                self._warning_key_evicted_count += 1
+                if not self._warning_key_truncation_logged:
+                    self._warning_key_truncation_logged = True
+                    _write_iterable_cost_diagnostic(
+                        write_warning,
+                        "length bucket warning-key telemetry reached its bounded limit",
+                        event="cost_bucket_warning_key_retention_truncated",
+                        fields={
+                            "warning_key_limit": _MAX_LENGTH_BUCKET_TELEMETRY_KEYS,
+                            "warning_key_evicted_count": self._warning_key_evicted_count,
+                            "retention_bounded": True,
+                            "memory_retention_bounded": True,
+                            "disk_retention_bounded": True,
+                            "process_max_rss_bytes": _iterable_cost_rss(),
+                        },
+                    )
             return True
 
 
@@ -411,9 +866,20 @@ class _CallableCosts(Sequence[int]):
         """
 
         value = getattr(self.cost_fn, "prefetch_window", 0)
-        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-            raise TypeError("indexed cost source prefetch_window must be non-negative.")
-        return value
+        try:
+            return _bounded_non_negative_int(
+                "prefetch_window",
+                value,
+                maximum=_MAX_COST_CONFIG_ENTRIES,
+            )
+        except TypeError as error:
+            # Preserve the public property's historical error wording while
+            # still rejecting oversized values before a legacy caller can use
+            # them to allocate an unbounded request window.
+            raise TypeError(
+                "indexed cost source prefetch_window must be a bounded "
+                "non-negative integer."
+            ) from error
 
     @property
     def prefetch_supported(self) -> bool:
@@ -474,7 +940,13 @@ class _CallableCosts(Sequence[int]):
         per planner window (or bucket pool), never once per index.
         """
 
-        values = tuple(operator.index(index) for index in indexes)
+        values = tuple(
+            _bounded_cost_integer(index, name="cost index")
+            for index in _materialize_cost_batch(
+                indexes,
+                label="cost reader wait_for indexes",
+            )
+        )
         if not values:
             return {}
         wait_for = getattr(self.cost_fn, "wait_for", None)
@@ -508,10 +980,66 @@ class _CallableCosts(Sequence[int]):
             return None
         if not isinstance(result, Mapping):
             raise TypeError("cost reader wait_for must return a mapping or None.")
+        # Do not trust a third-party Mapping's ``items()`` view to be finite.
+        # Iterate its keys through the same bounded probe used for request
+        # batches, then perform point lookups.  This retains at most one
+        # planner-sized result and rejects an infinite/oversized mapping after
+        # the first extra key instead of growing ``published`` until OOM.
+        try:
+            result_keys = _materialize_cost_batch(
+                result,
+                label="cost reader wait_for result",
+            )
+        except ValueError as error:
+            _write_iterable_cost_diagnostic(
+                write_warning,
+                "cost reader returned an oversized mapping",
+                event="cost_reader_result_retention_truncated",
+                fields={
+                    "cost_cache_kind": "reader_result",
+                    "result_type": _bounded_type_name(result),
+                    "requested_entry_count": len(values),
+                    "observed_entry_count": _MAX_COST_BATCH_ENTRIES + 1,
+                    "result_entry_limit": _MAX_COST_BATCH_ENTRIES,
+                    "retention_bounded": True,
+                    "disk_retention_bounded": False,
+                    "memory_retention_bounded": True,
+                    "error_type": _bounded_type_name(error),
+                    "error": _iterable_cost_error_text(error),
+                    "process_max_rss_bytes": _iterable_cost_rss(),
+                },
+            )
+            raise
+        except BaseException as error:
+            _write_iterable_cost_diagnostic(
+                write_warning,
+                "cost reader result mapping iteration failed",
+                event="cost_reader_result_error",
+                fields={
+                    "cost_cache_kind": "reader_result",
+                    "result_type": _bounded_type_name(result),
+                    "requested_entry_count": len(values),
+                    "result_entry_limit": _MAX_COST_BATCH_ENTRIES,
+                    "retention_bounded": True,
+                    "disk_retention_bounded": False,
+                    "memory_retention_bounded": True,
+                    "error_type": _bounded_type_name(error),
+                    "error": _iterable_cost_error_text(error),
+                    "process_max_rss_bytes": _iterable_cost_rss(),
+                },
+            )
+            raise
         published: dict[int, int] = {}
-        for index, cost in result.items():
-            resolved_index = operator.index(index)
-            resolved_cost = operator.index(cost)
+        for raw_index in result_keys:
+            # Normalize the key before asking a custom mapping for its value;
+            # a hostile key must not reach a lookup/diagnostic path while it is
+            # still an arbitrarily wide integer.
+            resolved_index = _bounded_cost_integer(raw_index, name="cost index")
+            cost = result[raw_index]
+            # Bound the arbitrary-precision value before retaining it in the
+            # published mapping.  A reader result is caller-controlled and can
+            # otherwise bypass the normal ``_sample_cost`` path.
+            resolved_cost = _bounded_cost_integer(cost, name="sample cost")
             if resolved_cost <= 0:
                 raise ValueError(
                     f"sample cost must be a positive integer: index={resolved_index}."
@@ -535,7 +1063,7 @@ class _CallableCosts(Sequence[int]):
     def report_consumed(self, watermark: int) -> None:
         """Forward optional coordinator telemetry through this private adapter."""
 
-        resolved = operator.index(watermark)
+        resolved = _bounded_cost_integer(watermark, name="consumed watermark")
         if resolved < self._consumed_watermark:
             return
         report = getattr(self.cost_fn, "report_consumed", None)
@@ -548,16 +1076,130 @@ class _CallableCosts(Sequence[int]):
         """Report exact indexes handed to the DataLoader.
 
         Shuffled and bucketed plans are not contiguous prefixes. Older reader
-        implementations retain the historical high-water fallback.
+        implementations retain the historical high-water fallback. Forward
+        exact reports in bounded chunks so a large caller-owned iterable is
+        never materialized in this adapter.
         """
 
-        values = tuple(operator.index(index) for index in indexes)
-        if not values:
-            return
         report_indexes = getattr(self.cost_fn, "report_consumed_indexes", None)
-        if callable(report_indexes):
-            cast(Callable[[Iterable[int]], object], report_indexes)(values)
-            return
+        typed_report = (
+            cast(Callable[[Iterable[int]], object], report_indexes)
+            if callable(report_indexes)
+            else None
+        )
+        iterator: Iterator[object] | None = iter(indexes)
+        # Keep only a bounded recent window for no-progress detection. The
+        # adapter cannot know how a custom reader represents coverage, so a
+        # repeated stream is recognized conservatively from values seen in
+        # this window and from the hard total scan ceiling below.
+        recent: OrderedDict[int, None] = OrderedDict()
+        reported = 0
+        no_progress_chunks = 0
+        try:
+            while True:
+                active_iterator = iterator
+                if active_iterator is None:
+                    break
+                values_list: list[int] = []
+                exhausted = False
+                try:
+                    for _ in range(_CONSUMED_INDEX_REPORT_BATCH_SIZE):
+                        try:
+                            raw_index = next(active_iterator)
+                        except StopIteration:
+                            exhausted = True
+                            break
+                        values_list.append(
+                            _bounded_cost_integer(raw_index, name="consumed index")
+                        )
+                finally:
+                    raw_index = None
+                if not values_list:
+                    break
+                next_reported = reported + len(values_list)
+                if next_reported > _MAX_CONSUMER_REPORT_SCAN_ENTRIES:
+                    _write_iterable_cost_diagnostic(
+                        write_warning,
+                        "custom consumed-index reporting exceeded its bounded scan limit",
+                        event="cost_consumer_tracking_limit_rejected",
+                        fields={
+                            "reported_index_count": next_reported,
+                            "scan_entry_limit": _MAX_CONSUMER_REPORT_SCAN_ENTRIES,
+                            "report_batch_size": _CONSUMED_INDEX_REPORT_BATCH_SIZE,
+                            "retention_bounded": True,
+                            "memory_retention_bounded": True,
+                            "disk_retention_bounded": True,
+                            "reader_mode": "custom_adapter",
+                            "exact_api_available": typed_report is not None,
+                            "process_max_rss_bytes": _iterable_cost_rss(),
+                        },
+                    )
+                    raise ValueError(
+                        "consumed-index reporting exceeded the bounded scan limit "
+                        f"of {_MAX_CONSUMER_REPORT_SCAN_ENTRIES} entries."
+                    )
+                values = tuple(values_list)
+                if typed_report is not None:
+                    typed_report(values)
+
+                progress = 0
+                for index in values:
+                    if index not in recent:
+                        progress += 1
+                    recent[index] = None
+                    recent.move_to_end(index)
+                    while len(recent) > _CONSUMER_REPORT_RECENT_ENTRIES:
+                        recent.popitem(last=False)
+                reported = next_reported
+                if progress == 0:
+                    no_progress_chunks += 1
+                else:
+                    no_progress_chunks = 0
+                if no_progress_chunks >= _MAX_CONSUMER_REPORT_NO_PROGRESS_CHUNKS:
+                    _write_iterable_cost_diagnostic(
+                        write_warning,
+                        "custom consumed-index reporting made no coverage progress",
+                        event="cost_consumer_tracking_no_progress",
+                        fields={
+                            "reported_index_count": reported,
+                            "no_progress_chunks": no_progress_chunks,
+                            "no_progress_chunk_limit": (
+                                _MAX_CONSUMER_REPORT_NO_PROGRESS_CHUNKS
+                            ),
+                            "report_batch_size": _CONSUMED_INDEX_REPORT_BATCH_SIZE,
+                            "retention_bounded": True,
+                            "memory_retention_bounded": True,
+                            "disk_retention_bounded": True,
+                            "reader_mode": "custom_adapter",
+                            "exact_api_available": typed_report is not None,
+                            "process_max_rss_bytes": _iterable_cost_rss(),
+                        },
+                    )
+                    raise ValueError(
+                        "consumed-index reporting made no coverage progress "
+                        f"for {_MAX_CONSUMER_REPORT_NO_PROGRESS_CHUNKS} chunks; "
+                        "stop reporting duplicate indexes."
+                    )
+                if exhausted or len(values) < _CONSUMED_INDEX_REPORT_BATCH_SIZE:
+                    break
+        finally:
+            active_iterator = iterator
+            iterator = None
+            # ``indexes`` may be a suspended generator retaining a caller
+            # graph. Close it on normal completion and every rejection path.
+            if active_iterator is not None:
+                try:
+                    close = getattr(active_iterator, "close", None)
+                except BaseException:
+                    close = None
+                if callable(close):
+                    try:
+                        close()
+                    except BaseException:
+                        pass
+            active_iterator = None
+            recent.clear()
+            indexes = ()
         # Exact shuffled/bucketed indexes do not prove a contiguous prefix.
         # Do not synthesize legacy watermark telemetry from their maximum.
 
@@ -576,7 +1218,10 @@ class _CallableCosts(Sequence[int]):
             value = typed_get(index)
         else:
             value = typed_get(index, timeout=timeout)
-        return operator.index(value)
+        # Keep direct reader lookups bounded as well.  Preserve the historical
+        # sign semantics here; the planner's ``_sample_cost`` check remains the
+        # authority for rejecting zero/negative values.
+        return _bounded_cost_integer(value, name="sample cost")
 
     @property
     def readiness_supported(self) -> bool:
@@ -605,10 +1250,9 @@ class _CallableCosts(Sequence[int]):
     def __getitem__(self, index: int | slice) -> int | Sequence[int]:
         with self._lock:
             if isinstance(index, slice):
-                return tuple(
-                    self[offset] for offset in range(*index.indices(len(self)))
-                )
-            resolved = operator.index(index)
+                selected = _bounded_cost_slice(index, len(self))
+                return tuple(self[offset] for offset in selected)
+            resolved = _bounded_cost_integer(index, name="cost index")
             if resolved < 0:
                 resolved += len(self)
             if resolved < 0 or resolved >= len(self):
@@ -634,7 +1278,10 @@ class _CallableCosts(Sequence[int]):
                         else None
                     )
                     indexed = cast(_IndexedCostSource, self.cost_fn)
-                    cached = operator.index(indexed.cost_for(resolved, row))
+                    cached = _bounded_cost_integer(
+                        indexed.cost_for(resolved, row),
+                        name="sample cost",
+                    )
                 else:
                     row = self.dataset.cost_row(resolved)
                     # ``_is_indexed_cost_source`` is a structural runtime
@@ -644,7 +1291,10 @@ class _CallableCosts(Sequence[int]):
                     # ``_costs``; keep that contract explicit for static
                     # checkers as well.
                     typed_cost_fn = cast(Callable[[Any], int], self.cost_fn)
-                    cached = operator.index(typed_cost_fn(row))
+                    cached = _bounded_cost_integer(
+                        typed_cost_fn(row),
+                        name="sample cost",
+                    )
                 self._cache[resolved] = cached
                 if len(self._cache) > _MAX_CALLABLE_COST_CACHE:
                     self._cache.popitem(last=False)
@@ -670,23 +1320,100 @@ class _IterableCosts(Sequence[int]):
     Cost metadata is conventionally supplied in global dataset-index order,
     but accepting an arbitrary ``Iterable`` historically forced ``tuple()`` at
     loader construction.  That made building a loader block on every cost row.
-    This adapter retains only the prefix requested by the planner and reuses it
-    on subsequent epochs.  A bounded catch-up guard protects the foreground
-    path when a shuffled or sparse sampler asks for a far-away unseen index;
-    such workloads need a random-access ``Sequence`` or callable source.
+    This adapter consumes only the prefix requested by the planner and stores
+    it in a temporary SQLite file so subsequent epochs can reuse it without
+    retaining the complete prefix in Python memory.  A bounded catch-up guard
+    protects the foreground path when a shuffled or sparse sampler asks for a
+    far-away unseen index; such workloads still need a random-access
+    ``Sequence`` or callable source.
     """
 
     def __init__(self, source: Iterable[int], sample_count: int) -> None:
         # Do not even initialize a potentially expensive custom iterable at
-        # loader construction.  ``iter(source)`` is deferred until the first
-        # cost lookup (or final exact-length validation).
+        # loader construction.  ``iter(source)`` and the temporary spool are
+        # deferred until the first cost lookup (or final exact-length
+        # validation).
         self._source_input = source
         self._source: Iterator[int] | None = None
         self._sample_count = _non_negative_int("sample_count", sample_count)
-        self._values: list[int] = []
+        self._consumed_count = 0
         self._source_exhausted = False
         self._validated = False
+        self._closed = False
+        self._terminal_failure: _IterableCostFailure | None = None
         self._lock = RLock()
+        self._spool_directory: tempfile.TemporaryDirectory[str] | None = None
+        self._spool_connection: sqlite3.Connection | None = None
+        self._spool_cleanup: weakref.finalize | None = None
+        self._pending_spool_writes = 0
+        self._next_log_consumed = 1
+        _write_iterable_cost_diagnostic(
+            write_warning,
+            "one-pass iterable costs use a temporary disk-backed spool",
+            event="cost_iterable_cache_enabled",
+            fields={
+                "cost_cache_kind": "one_pass_iterable",
+                "cost_cache_backend": "sqlite_tempfile",
+                "retention_scope": "disk",
+                # Retention is bounded in process memory by SQLite's page
+                # cache; the durable temporary file grows with the dataset.
+                "retention_bounded": True,
+                "disk_retention_bounded": False,
+                "memory_retention_bounded": True,
+                "retained_cost_count": 0,
+                "memory_retained_cost_count": 0,
+                "spooled_cost_count": 0,
+                "dataset_cost_count": self._sample_count,
+                "retained_cost_upper_bound": "dataset_length",
+                "bounded_catch_up": _MAX_ITERABLE_COST_CATCH_UP,
+                "spool_cache_kib": _ITERABLE_COST_SPOOL_CACHE_KIB,
+                "memory_retention_limit_kib": _ITERABLE_COST_SPOOL_CACHE_KIB,
+                "process_max_rss_bytes": _iterable_cost_rss(),
+            },
+        )
+
+    def _log_retained_prefix(self, *, force: bool = False) -> None:
+        """Record retained iterable-cost state without logging every row."""
+
+        consumed = self._consumed_count
+        if not force and consumed < self._next_log_consumed:
+            return
+        while self._next_log_consumed <= consumed:
+            self._next_log_consumed = (
+                1024 if self._next_log_consumed < 1024 else self._next_log_consumed * 4
+            )
+        fields = {
+            "cost_cache_kind": "one_pass_iterable",
+            "cost_cache_backend": "sqlite_tempfile",
+            "retention_scope": "disk",
+            # Retention is bounded in process memory by SQLite's page cache;
+            # the durable temporary file grows with the dataset.
+            "retention_bounded": True,
+            "disk_retention_bounded": False,
+            "memory_retention_bounded": True,
+            "retained_cost_count": consumed,
+            "memory_retained_cost_count": 0,
+            "spooled_cost_count": consumed,
+            "memory_retention_limit_kib": _ITERABLE_COST_SPOOL_CACHE_KIB,
+            "dataset_cost_count": self._sample_count,
+            "retained_cost_upper_bound": "dataset_length",
+            "bounded_catch_up": _MAX_ITERABLE_COST_CATCH_UP,
+            "source_exhausted": self._source_exhausted,
+            "validated": self._validated,
+            "process_max_rss_bytes": _iterable_cost_rss(),
+        }
+        _write_iterable_cost_diagnostic(
+            write_info,
+            "one-pass iterable cost cache retained-prefix size",
+            event="cost_iterable_cache_growth",
+            fields=fields,
+        )
+        _safe_audit_event(
+            "cost_iterable_cache_growth",
+            execution_scope="foreground",
+            blocks_train_loop=True,
+            **fields,
+        )
 
     def __len__(self) -> int:
         return self._sample_count
@@ -696,7 +1423,7 @@ class _IterableCosts(Sequence[int]):
         """Return the number of source values consumed so far (diagnostics)."""
 
         with self._lock:
-            return len(self._values)
+            return self._consumed_count
 
     @overload
     def __getitem__(self, index: int) -> int: ...
@@ -706,17 +1433,20 @@ class _IterableCosts(Sequence[int]):
 
     def __getitem__(self, index: int | slice) -> int | Sequence[int]:
         with self._lock:
+            self._raise_terminal_failure()
+            if self._closed:
+                raise RuntimeError("iterable costs are closed.")
             if isinstance(index, slice):
-                return tuple(
-                    self[offset] for offset in range(*index.indices(len(self)))
-                )
-            resolved = operator.index(index)
+                selected = _bounded_cost_slice(index, len(self))
+                return tuple(self[offset] for offset in selected)
+            resolved = _bounded_cost_integer(index, name="cost index")
             if resolved < 0:
                 resolved += len(self)
             if resolved < 0 or resolved >= len(self):
                 raise IndexError("cost index out of range.")
             self._ensure(resolved)
-            return self._values[resolved]
+            self._log_retained_prefix()
+            return self._read(resolved)
 
     def validate_complete(self) -> None:
         """Validate that the iterable has exactly the dataset's cost count.
@@ -728,52 +1458,489 @@ class _IterableCosts(Sequence[int]):
         """
 
         with self._lock:
+            self._raise_terminal_failure()
+            if self._closed:
+                raise RuntimeError("iterable costs are closed.")
             if self._validated:
                 return
             if self._sample_count == 0:
                 # There is no requested index that can prove an empty source
                 # is finite.  Avoid touching a potentially blocking iterator
-                # merely to probe for an extra value.
+                # merely to probe for an extra value.  The source still must
+                # be detached: a caller-owned generator can retain its entire
+                # input graph even when no value was requested.
                 self._validated = True
+                source_error = self._release_source_after_validation()
+                if source_error is not None:
+                    _write_iterable_cost_diagnostic(
+                        write_warning,
+                        "validated iterable cost source could not be closed cleanly",
+                        event="cost_iterable_source_release_error",
+                        fields={
+                            "cost_cache_kind": "one_pass_iterable",
+                            "cost_cache_backend": "sqlite_tempfile",
+                            "retention_bounded": True,
+                            "disk_retention_bounded": False,
+                            "memory_retention_bounded": True,
+                            "retained_cost_count": self._consumed_count,
+                            "resources_released": True,
+                            "error_type": _bounded_type_name(source_error),
+                            "error": _iterable_cost_error_text(source_error),
+                            "process_max_rss_bytes": _iterable_cost_rss(),
+                        },
+                    )
+                    _sanitize_exception_for_raise(source_error)
+                self._log_retained_prefix(force=True)
                 return
-            if len(self._values) < self._sample_count:
+            if self._consumed_count < self._sample_count:
                 # A custom sampler may intentionally cover only a subset of
                 # the dataset.  Without observing ``StopIteration`` there is
                 # no evidence that the source is short, so leave validation
                 # deferred until a later epoch requests the missing prefix.
                 if self._source_exhausted:
-                    raise ValueError("costs and dataset must have equal length.")
+                    self._terminate_after_advance(
+                        ValueError("costs and dataset must have equal length."),
+                        position=self._consumed_count,
+                        operation="source_exhausted",
+                    )
                 return
             if not self._source_exhausted:
                 try:
                     next(self._iterator())
                 except StopIteration:
                     self._source_exhausted = True
+                except BaseException as error:
+                    self._terminate_after_advance(
+                        error,
+                        position=self._consumed_count,
+                        operation="source_iteration",
+                    )
                 else:
-                    raise ValueError("costs and dataset must have equal length.")
+                    self._terminate_after_advance(
+                        ValueError("costs and dataset must have equal length."),
+                        position=self._sample_count,
+                        operation="length_validation",
+                    )
             self._validated = True
+            try:
+                self._commit_spool()
+            except BaseException as error:
+                self._terminate_after_advance(
+                    error,
+                    position=self._consumed_count,
+                    operation="spool_commit",
+                )
+            source_error = self._release_source_after_validation()
+            if source_error is not None:
+                _write_iterable_cost_diagnostic(
+                    write_warning,
+                    "validated iterable cost source could not be closed cleanly",
+                    event="cost_iterable_source_release_error",
+                    fields={
+                        "cost_cache_kind": "one_pass_iterable",
+                        "cost_cache_backend": "sqlite_tempfile",
+                        "retention_bounded": True,
+                        "disk_retention_bounded": False,
+                        "memory_retention_bounded": True,
+                        "retained_cost_count": self._consumed_count,
+                        "resources_released": True,
+                        "error_type": _bounded_type_name(source_error),
+                        "error": _iterable_cost_error_text(source_error),
+                        "process_max_rss_bytes": _iterable_cost_rss(),
+                    },
+                )
+                _sanitize_exception_for_raise(source_error)
+            self._log_retained_prefix(force=True)
 
     def _ensure(self, index: int) -> None:
-        missing = index + 1 - len(self._values)
+        missing = index + 1 - self._consumed_count
         if missing <= 0:
             return
         if missing > _MAX_ITERABLE_COST_CATCH_UP:
+            _write_iterable_cost_diagnostic(
+                write_warning,
+                "plain iterable cost catch-up exceeded its bounded scan limit",
+                event="cost_iterable_catch_up_limit_rejected",
+                fields={
+                    "index": index,
+                    "uncached_count": missing,
+                    "catch_up_limit": _MAX_ITERABLE_COST_CATCH_UP,
+                    "retention_bounded": True,
+                    "disk_retention_bounded": False,
+                    "memory_retention_bounded": True,
+                    "retained_cost_count": self._consumed_count,
+                    "process_max_rss_bytes": _iterable_cost_rss(),
+                },
+            )
             raise RuntimeError(
                 "plain iterable costs cannot satisfy a far-away index lookup "
                 f"(index={index}, uncached={missing}); provide a Sequence, "
                 "callable, or indexed CostSource to avoid an implicit scan."
             )
-        while len(self._values) <= index:
+        while self._consumed_count <= index:
             if self._source_exhausted:
-                raise ValueError("costs and dataset must have equal length.")
+                self._terminate_after_advance(
+                    ValueError("costs and dataset must have equal length."),
+                    position=self._consumed_count,
+                    operation="source_exhausted",
+                )
             try:
                 value = next(self._iterator())
-            except StopIteration as error:
+            except StopIteration:
                 self._source_exhausted = True
-                raise ValueError("costs and dataset must have equal length.") from error
-            self._values.append(value)
+                self._terminate_after_advance(
+                    ValueError("costs and dataset must have equal length."),
+                    position=self._consumed_count,
+                    operation="source_exhausted",
+                )
+            except BaseException as error:
+                self._terminate_after_advance(
+                    error,
+                    position=self._consumed_count,
+                    operation="source_iteration",
+                )
+            position = self._consumed_count
+            try:
+                self._append(position, value)
+            except BaseException as error:
+                if self._terminal_failure is not None:
+                    raise
+                # ``operator.index`` may have rejected a caller-owned object.
+                # Drop that value before the terminal exception's traceback
+                # captures this currently executing frame.
+                value = None
+                self._terminate_after_advance(
+                    error,
+                    position=position,
+                    operation="spool_append",
+                )
+        self._log_retained_prefix()
+
+    def _open_spool(self) -> sqlite3.Connection:
+        if self._closed:
+            raise RuntimeError("iterable costs are closed.")
+        connection = self._spool_connection
+        if connection is not None:
+            return connection
+        temporary = tempfile.TemporaryDirectory(prefix="anydataset-costs-")
+        try:
+            connection = sqlite3.connect(
+                Path(temporary.name) / "costs.sqlite3",
+                check_same_thread=False,
+            )
+            # This database is a process-local cache and is never recovered
+            # after a crash.  Disable rollback journaling and cap SQLite's
+            # page cache so the retained prefix lives on disk, not in the
+            # Python heap or an ever-growing transaction journal.
+            connection.execute("PRAGMA journal_mode=OFF")
+            connection.execute("PRAGMA synchronous=OFF")
+            connection.execute("PRAGMA temp_store=FILE")
+            connection.execute(f"PRAGMA cache_size={-_ITERABLE_COST_SPOOL_CACHE_KIB}")
+            connection.execute("PRAGMA mmap_size=0")
+            connection.execute(
+                "CREATE TABLE costs (position INTEGER PRIMARY KEY, value BLOB NOT NULL)"
+            )
+            connection.commit()
+        except BaseException as error:
+            try:
+                if connection is not None:
+                    connection.close()
+            except BaseException:
+                pass
+            try:
+                temporary.cleanup()
+            except BaseException:
+                pass
+            _write_iterable_cost_diagnostic(
+                write_warning,
+                "one-pass iterable cost spool initialization failed",
+                event="cost_iterable_cache_error",
+                fields={
+                    "cost_cache_kind": "one_pass_iterable",
+                    "cost_cache_backend": "sqlite_tempfile",
+                    "retention_bounded": True,
+                    "disk_retention_bounded": False,
+                    "memory_retention_bounded": True,
+                    "retained_cost_count": self._consumed_count,
+                    "error_type": _bounded_type_name(error),
+                    "error": _iterable_cost_error_text(error),
+                    "process_max_rss_bytes": _iterable_cost_rss(),
+                },
+            )
+            raise
+        self._spool_directory = temporary
+        self._spool_connection = connection
+        self._spool_cleanup = weakref.finalize(
+            self,
+            _close_iterable_cost_spool,
+            connection,
+            temporary,
+            _finalizer_reference(self._source),
+            _finalizer_reference(self._source_input),
+        )
+        return connection
+
+    def _append(self, position: int, value: object) -> None:
+        connection = self._open_spool()
+        encoded = _encode_iterable_cost(value)
+        try:
+            connection.execute(
+                "INSERT INTO costs(position, value) VALUES (?, ?)",
+                (position, sqlite3.Binary(encoded)),
+            )
+        except BaseException as error:
+            self._log_spool_error(error, operation="append")
+            raise
+        self._consumed_count += 1
+        self._pending_spool_writes += 1
+        if self._pending_spool_writes >= _ITERABLE_COST_SPOOL_COMMIT_INTERVAL:
+            try:
+                self._commit_spool()
+            except BaseException as error:
+                # The encoded integer can be arbitrarily wide.  Neither it nor
+                # its original ``__index__`` object belongs in the traceback
+                # exposed to the first terminal caller.
+                value = None
+                encoded = b""
+                self._terminate_after_advance(
+                    error,
+                    position=position,
+                    operation="spool_commit",
+                )
+
+    def _commit_spool(self) -> None:
+        connection = self._spool_connection
+        if connection is None or self._pending_spool_writes == 0:
+            return
+        try:
+            connection.commit()
+        except BaseException as error:
+            self._log_spool_error(error, operation="commit")
+            raise
+        self._pending_spool_writes = 0
+
+    def _read(self, position: int) -> int:
+        connection = self._spool_connection
+        if connection is None:
+            error = RuntimeError("iterable cost spool is not initialized.")
+            self._log_spool_error(error, operation="read")
+            self._terminate_after_advance(
+                error,
+                position=position,
+                operation="spool_read",
+            )
+        try:
+            cursor = connection.execute(
+                "SELECT value FROM costs WHERE position = ?",
+                (position,),
+            )
+            try:
+                row = cursor.fetchone()
+            finally:
+                cursor.close()
+        except BaseException as error:
+            self._log_spool_error(error, operation="read")
+            self._terminate_after_advance(
+                error,
+                position=position,
+                operation="spool_read",
+            )
+        if row is None:
+            error = RuntimeError(f"iterable cost spool is missing position {position}.")
+            self._log_spool_error(error, operation="read_missing")
+            self._terminate_after_advance(
+                error,
+                position=position,
+                operation="spool_read_missing",
+            )
+        try:
+            return _decode_iterable_cost(row[0])
+        except BaseException as error:
+            self._log_spool_error(error, operation="decode")
+            row = None
+            self._terminate_after_advance(
+                error,
+                position=position,
+                operation="spool_decode",
+            )
+
+    def _log_spool_error(self, error: BaseException, *, operation: str) -> None:
+        _write_iterable_cost_diagnostic(
+            write_warning,
+            f"one-pass iterable cost spool {operation} failed",
+            event="cost_iterable_cache_error",
+            fields={
+                "cost_cache_kind": "one_pass_iterable",
+                "cost_cache_backend": "sqlite_tempfile",
+                "retention_bounded": True,
+                "disk_retention_bounded": False,
+                "memory_retention_bounded": True,
+                "retained_cost_count": self._consumed_count,
+                "error_type": _bounded_type_name(error),
+                "error": _iterable_cost_error_text(error),
+                "process_max_rss_bytes": _iterable_cost_rss(),
+            },
+        )
+
+    def close(self) -> None:
+        """Release the source iterator and temporary spool resources.
+
+        A sampler normally keeps this adapter alive across epochs, so callers
+        should invoke ``close`` only when the sampler itself is no longer
+        needed.  The method is idempotent and also serves applications that
+        need deterministic temporary-file cleanup instead of waiting for GC.
+        """
+
+        with self._lock:
+            if self._closed:
+                return
+            close_error = self._release_resources(commit=True)
+            if close_error is not None:
+                raise close_error
+
+    def _release_source_after_validation(self) -> BaseException | None:
+        """Close and detach the one-pass source after exact-length validation.
+
+        Once the source length is confirmed, all future reads come from the
+        SQLite spool. Keeping the generator (or a non-weak-referenceable
+        source captured by the finalizer) alive would retain its callback
+        frame and input graph for the lifetime of the sampler.
+        """
+
+        source = self._source if self._source is not None else self._source_input
+        source_input = self._source_input
+        cleanup = self._spool_cleanup
+        if cleanup is not None:
+            cleanup.detach()
+            self._spool_cleanup = None
+            connection = self._spool_connection
+            temporary = self._spool_directory
+            if connection is not None and temporary is not None:
+                self._spool_cleanup = weakref.finalize(
+                    self,
+                    _close_iterable_cost_spool,
+                    connection,
+                    temporary,
+                )
+        self._source = None
+        self._source_input = ()
+        try:
+            return _close_iterable_cost_source(source, source_input)
+        finally:
+            # Do not leave a caller-owned object reachable from this helper's
+            # frame while a close hook is unwinding.
+            source = None
+            source_input = None
+
+    def _release_resources(self, *, commit: bool) -> BaseException | None:
+        """Close source and spool, returning the first cleanup error."""
+
+        first_error: BaseException | None = None
+        cleanup = self._spool_cleanup
+        if cleanup is not None:
+            # Detach before manually closing resources so the finalizer cannot
+            # race with deterministic close or terminal-failure cleanup.
+            cleanup.detach()
+            self._spool_cleanup = None
+        source = self._source if self._source is not None else self._source_input
+        source_error = _close_iterable_cost_source(source, self._source_input)
+        if source_error is not None:
+            first_error = source_error
+        if commit:
+            try:
+                self._commit_spool()
+            except BaseException as error:
+                if first_error is None:
+                    first_error = error
+        connection = self._spool_connection
+        if connection is not None:
+            try:
+                connection.close()
+            except BaseException as error:
+                if first_error is None:
+                    first_error = error
+        temporary = self._spool_directory
+        if temporary is not None:
+            try:
+                temporary.cleanup()
+            except BaseException as error:
+                if first_error is None:
+                    first_error = error
+        self._spool_connection = None
+        self._spool_directory = None
+        self._source = None
+        # Do not retain a potentially large caller-owned iterable after either
+        # deterministic close or terminal failure.
+        self._source_input = ()
+        self._closed = True
+        return first_error
+
+    def _terminate_after_advance(
+        self,
+        error: BaseException,
+        *,
+        position: int,
+        operation: str,
+    ) -> NoReturn:
+        """Make an irrecoverable one-pass source or spool failure explicit."""
+
+        failure = _IterableCostFailure(
+            position=position,
+            operation=operation,
+            error_type=_bounded_type_name(error),
+            message=_iterable_cost_error_text(error),
+        )
+        # Clear source/callback frames before releasing the adapter.  Merely
+        # assigning ``__traceback__ = None`` would sever the link from the
+        # exception but leave any already-held traceback object with its frame
+        # locals intact.
+        _sanitize_exception_for_raise(error)
+        self._terminal_failure = failure
+        cleanup_error = self._release_resources(commit=False)
+        fields: dict[str, object] = {
+            "cost_cache_kind": "one_pass_iterable",
+            "cost_cache_backend": "sqlite_tempfile",
+            "retention_bounded": True,
+            "disk_retention_bounded": False,
+            "memory_retention_bounded": True,
+            "source_position": position,
+            "operation": operation,
+            "error_type": failure.error_type,
+            "error": failure.message,
+            "retained_cost_count": self._consumed_count,
+            "resources_released": True,
+            "terminal": True,
+            "process_max_rss_bytes": _iterable_cost_rss(),
+        }
+        if cleanup_error is not None:
+            fields.update(
+                cleanup_error_type=_bounded_type_name(cleanup_error),
+                cleanup_error=_iterable_cost_error_text(cleanup_error),
+            )
+            _sanitize_exception_for_raise(cleanup_error)
+        _write_iterable_cost_diagnostic(
+            write_warning,
+            "one-pass iterable costs entered a terminal failure state",
+            event="cost_iterable_source_terminal_failure",
+            fields=fields,
+        )
+        # Preserve the original failure for the first caller, matching normal
+        # spool/source error type and bounded message.  Its source traceback
+        # and arbitrary payloads have been detached above; subsequent access
+        # uses the bounded snapshot instead of retaining this object.
+        cleanup_error = None
+        fields.clear()
+        raise error from None
+
+    def _raise_terminal_failure(self) -> None:
+        failure = self._terminal_failure
+        if failure is not None:
+            raise failure.as_exception()
 
     def _iterator(self) -> Iterator[int]:
+        self._raise_terminal_failure()
+        if self._closed:
+            raise RuntimeError("iterable costs are closed.")
         source = self._source
         if source is None:
             source = iter(self._source_input)
@@ -1449,8 +2616,8 @@ class _BatchSampler(Sampler[list[int]]):
         self.shuffle = shuffle
         self.seed = _int("seed", seed)
         self.epoch = _non_negative_int("epoch", epoch)
-        self.planning_window = _positive_int("planning_window", planning_window)
-        self.distributed_plan_window = _positive_int(
+        self.planning_window = _bounded_positive_int("planning_window", planning_window)
+        self.distributed_plan_window = _bounded_positive_int(
             "distributed_plan_window", distributed_plan_window
         )
         self.distributed_plan_sync: _DistributedPlanSync = _distributed_plan_sync(
@@ -1460,12 +2627,12 @@ class _BatchSampler(Sampler[list[int]]):
         self.locality_window = (
             None
             if locality_window is None
-            else _positive_int("locality_window", locality_window)
+            else _bounded_positive_int("locality_window", locality_window)
         )
         self.max_batch_samples = (
             None
             if max_batch_samples is None
-            else _positive_int("max_batch_samples", max_batch_samples)
+            else _bounded_positive_int("max_batch_samples", max_batch_samples)
         )
         if length_bucket is not None and not isinstance(
             length_bucket, LengthBucketOrder
@@ -1586,6 +2753,7 @@ class _BatchSampler(Sampler[list[int]]):
             ),
             "shuffle": self.shuffle,
             "ordered": self.ordered,
+            **self._cost_retention_fields(),
         }
         _safe_audit_event(
             "planner_iterator_opened",
@@ -1787,8 +2955,8 @@ class _BatchSampler(Sampler[list[int]]):
                                 expected_count=expected_count,
                                 actual_count=planned_batches,
                                 status="error",
-                                error_type=type(shortfall).__name__,
-                                error=str(shortfall),
+                                error_type=_bounded_type_name(shortfall),
+                                error=_iterable_cost_error_text(shortfall),
                                 execution_scope="foreground",
                                 blocks_train_loop=True,
                                 **common,
@@ -1855,8 +3023,8 @@ class _BatchSampler(Sampler[list[int]]):
                         status="error",
                         latency_ms=(time.perf_counter_ns() - planner_started)
                         / 1_000_000.0,
-                        error_type=type(error).__name__,
-                        error=str(error)[:1000],
+                        error_type=_bounded_type_name(error),
+                        error=_iterable_cost_error_text(error),
                         execution_scope="foreground",
                         blocks_train_loop=True,
                         **common,
@@ -1870,8 +3038,8 @@ class _BatchSampler(Sampler[list[int]]):
                         planned_samples=planned_samples,
                         status="error",
                         reason="planning_error",
-                        error_type=type(error).__name__,
-                        error=str(error)[:1000],
+                        error_type=_bounded_type_name(error),
+                        error=_iterable_cost_error_text(error),
                         execution_scope="metadata",
                         blocks_train_loop=False,
                         **common,
@@ -1916,6 +3084,15 @@ class _BatchSampler(Sampler[list[int]]):
             if primary_error is None and close_errors:
                 raise close_errors[0]
 
+    def close(self) -> None:
+        """Release planner-owned cost resources after the loader is retired."""
+
+        costs = self.costs
+        close = getattr(costs, "close", None)
+        if not callable(close):
+            return
+        close()
+
     def _advance_costs(self, sample_count: int) -> None:
         if isinstance(self.costs, _CallableCosts):
             self.costs.advance(sample_count)
@@ -1925,6 +3102,45 @@ class _BatchSampler(Sampler[list[int]]):
                 "fixed costs cannot follow append-only dataset growth; "
                 "use callable costs or an appendable sequence."
             )
+
+    def _cost_retention_fields(self) -> dict[str, object]:
+        """Describe planner-owned cost retention for audit diagnostics."""
+
+        costs = self.costs
+        if costs is None:
+            return {
+                "cost_cache_kind": "unit_cost",
+                "cost_cache_retention_bounded": True,
+                "retained_cost_count": 0,
+                "retained_cost_limit": 0,
+            }
+        if isinstance(costs, _IterableCosts):
+            return {
+                "cost_cache_kind": "one_pass_iterable",
+                "cost_cache_backend": "sqlite_tempfile",
+                "retention_scope": "disk",
+                "cost_cache_retention_bounded": True,
+                "disk_retention_bounded": False,
+                "memory_retention_bounded": True,
+                "retained_cost_count": costs.consumed,
+                "retained_cost_limit": len(costs),
+                "memory_retained_cost_count": 0,
+                "memory_retention_limit_kib": _ITERABLE_COST_SPOOL_CACHE_KIB,
+            }
+        if isinstance(costs, _CallableCosts):
+            reader = costs.reader_supported
+            return {
+                "cost_cache_kind": "durable_reader" if reader else "callable_lru",
+                "cost_cache_retention_bounded": True,
+                "retained_cost_count": 0 if reader else len(costs._cache),
+                "retained_cost_limit": 0 if reader else _MAX_CALLABLE_COST_CACHE,
+            }
+        return {
+            "cost_cache_kind": "caller_sequence",
+            "cost_cache_retention_bounded": True,
+            "retained_cost_count": 0,
+            "retained_cost_limit": 0,
+        }
 
     def _declare_cost_epoch(self) -> None:
         costs = self.costs
@@ -2083,42 +3299,82 @@ def _records(
     *,
     planning_window: int,
 ) -> Iterator[_Record]:
+    # ``0`` is an internal sentinel used by the bucket join to request one
+    # already-materialized pool.  All external windows still have the shared
+    # hard ceiling, so a direct helper call cannot turn ``tuple(source)`` into
+    # an unbounded read.
+    planning_window = _bounded_non_negative_int("planning_window", planning_window)
     # A reader-backed source is consumer-only.  Coalesce the requested index
     # window into one bounded wait, then perform cheap point lookups from the
     # durable manifest.  In particular, do not call ``prefetch_indexes`` or
     # any other per-index demand API: production is an explicit whole-shard
     # CostProducer lifecycle owned by the orchestrator.
-    if isinstance(costs, _CallableCosts) and costs.reader_supported:
-        source = iter(indexes)
-        # ``planning_window=0`` is used by the length-bucket stage, whose
-        # caller has already materialized one bounded pool.  Treat that as a
-        # single batch request rather than degrading to one reader wait per
-        # index.
-        if planning_window <= 0:
-            group = tuple(source)
-            if group:
+    source = iter(indexes)
+    try:
+        if isinstance(costs, _CallableCosts) and costs.reader_supported:
+            # ``planning_window=0`` is used by the length-bucket stage, whose
+            # caller has already materialized one bounded pool.  Treat that as
+            # a single batch request rather than degrading to one reader wait
+            # per index.
+            if planning_window <= 0:
+                group = tuple(
+                    _bounded_cost_integer(index, name="cost index")
+                    for index in _materialize_cost_batch(
+                        source,
+                        label="cost reader wait_for indexes",
+                    )
+                )
+                if group:
+                    published = costs.wait_for(group)
+                    if published is None:
+                        yield from (_record(costs, index) for index in group)
+                    else:
+                        yield from (
+                            _Record(index=index, cost=published[index])
+                            for index in group
+                        )
+                return
+            window = planning_window
+            while True:
+                group = tuple(
+                    _bounded_cost_integer(index, name="cost index")
+                    for index in islice(source, window)
+                )
+                if not group:
+                    return
                 published = costs.wait_for(group)
                 if published is None:
                     yield from (_record(costs, index) for index in group)
                 else:
                     yield from (
-                        _Record(index=index, cost=published[index]) for index in group
+                        _Record(index=index, cost=published[index])
+                        for index in group
                     )
             return
-        window = planning_window
-        while True:
-            group = tuple(islice(source, window))
-            if not group:
-                return
-            published = costs.wait_for(group)
-            if published is None:
-                yield from (_record(costs, index) for index in group)
-            else:
-                yield from (
-                    _Record(index=index, cost=published[index]) for index in group
-                )
-        return
-    yield from (_record(costs, index) for index in indexes)
+        yield from (_record(costs, index) for index in source)
+    finally:
+        # ``indexes`` is often a caller-owned generator carrying dataset
+        # payloads.  Explicitly closing it when the planner is exhausted or
+        # cancelled releases that graph deterministically; close failures are
+        # diagnostic only and must not replace a planning exception.
+        source_error = _close_iterable_cost_source(source)
+        if source_error is not None:
+            _write_iterable_cost_diagnostic(
+                write_warning,
+                "cost index iterator could not be closed cleanly",
+                event="cost_index_iterator_release_error",
+                fields={
+                    "cost_cache_kind": "reader" if isinstance(costs, _CallableCosts) else "direct",
+                    "retention_bounded": True,
+                    "memory_retention_bounded": True,
+                    "disk_retention_bounded": True,
+                    "error_type": _bounded_type_name(source_error),
+                    "error": _iterable_cost_error_text(source_error),
+                    "process_max_rss_bytes": _iterable_cost_rss(),
+                },
+            )
+        source = iter(())
+        indexes = ()
 
 
 def _length_bucket_records(
@@ -2133,7 +3389,38 @@ def _length_bucket_records(
     consumer_id: str | None = None,
     telemetry: LengthBucketTelemetry | None = None,
 ) -> Iterator[_Record]:
+    # These metadata values are interpolated into pool identities and audit
+    # records.  Bound them at this private entry point too, since integrations
+    # can call it without constructing a ``_BatchSampler`` first.
+    seed = _bounded_cost_integer(seed, name="seed")
+    epoch = _bounded_cost_integer(epoch, name="epoch")
+    iteration = _bounded_cost_integer(iteration, name="iteration")
+    stream_number = _bounded_cost_integer(stream_number, name="stream_number")
+    _validate_bucket_buffer_config(order.pool_size, order.prefetch_pools)
     source = iter(indexes)
+    prefetched_pool_limit = order.prefetch_pools + 1
+    _write_cost_diagnostic(
+        write_info,
+        "length bucket initialized bounded pool buffering",
+        event="cost_bucket_buffer_config",
+        fields={
+            "epoch": epoch,
+            "iteration": iteration,
+            "stream_number": stream_number,
+            "pool_size": order.pool_size,
+            "prefetch_pools": order.prefetch_pools,
+            "prefetched_pool_limit": prefetched_pool_limit,
+            "config_entry_limit": _MAX_COST_CONFIG_ENTRIES,
+            "resident_pool_entry_limit": _MAX_COST_BUCKET_RESIDENT_ENTRIES,
+            # The active sort can briefly hold its input tuple, working record
+            # list, and result tuple while the remaining pools are queued.
+            "resident_pool_entry_reference_upper_bound": order.pool_size
+            * (prefetched_pool_limit + 2),
+            "retention_bounded": True,
+            "process_max_rss_bytes": _iterable_cost_rss(),
+            **_bucket_scope_fields(costs),
+        },
+    )
     executor = ThreadPoolExecutor(
         max_workers=1,
         thread_name_prefix="anydataset-length-bucket",
@@ -2141,20 +3428,31 @@ def _length_bucket_records(
     bucket_telemetry = LengthBucketTelemetry() if telemetry is None else telemetry
     pending: deque[tuple[int, str, Future[tuple[_Record, ...]]]] = deque()
     active: Future[tuple[_Record, ...]] | None = None
+    future: Future[tuple[_Record, ...]] | None = None
+    records: tuple[_Record, ...] = ()
     pool_number = 0
     bucket_consumer_id = uuid4().hex if consumer_id is None else consumer_id
     cancel_event = Event()
 
     def submit_next() -> bool:
         nonlocal pool_number
-        pool = tuple(islice(source, order.pool_size))
+        pool = tuple(
+            _bounded_cost_integer(index, name="cost index")
+            for index in islice(source, order.pool_size)
+        )
         if not pool:
             return False
-        if len(set(pool)) != len(pool):
-            raise ValueError(
+        try:
+            _validate_bucket_indexes(pool)
+        except ValueError as error:
+            message = (
                 "length bucket pool indexes must be unique: "
-                f"pool_number={pool_number}, indexes={pool!r}"
+                f"pool_number={pool_number}, "
+                f"indexes={_index_group_head(pool, _MAX_BUCKET_INDEX_PREVIEW)!r}, "
+                f"index_count={len(pool)}"
             )
+            pool = ()
+            _raise_bucket_validation_error(message, error)
         current_pool_number = pool_number
         pool_id = _bucket_pool_id(
             costs,
@@ -2260,15 +3558,55 @@ def _length_bucket_records(
         # that worker to observe cancellation before returning; otherwise a
         # failed pool can leave a live executor thread that continues polling
         # the producer after the planner has already raised.
-        executor.shutdown(wait=True, cancel_futures=True)
-        # Consume every sibling outcome explicitly. ``Future.result`` is
-        # idempotent for already-consumed futures and prevents an exception
-        # from a concurrently started pool from remaining unobserved.
-        for future in to_settle:
+        try:
+            executor.shutdown(wait=True, cancel_futures=True)
+        finally:
+            # Consume every sibling outcome explicitly. ``Future.result`` is
+            # idempotent for already-consumed futures and prevents an
+            # exception from a concurrently started pool from remaining
+            # unobserved.  Keep this in a nested ``finally`` so a rare
+            # executor shutdown failure cannot skip reference cleanup.
+            for settled_future in to_settle:
+                try:
+                    settled_future.result()
+                except BaseException:
+                    # The future owns the exception until it is released
+                    # below.  Do not mutate it here: when this is the active
+                    # demand failure it is the exact ``CostBucketError``
+                    # object promised to the caller.  The exception target is
+                    # cleared by Python at the end of this ``except`` block,
+                    # and the future is dropped below.
+                    pass
+                settled_future = None
+            to_settle.clear()
+            pending.clear()
+            active = None
+            future = None
+            records = ()
+            # Closing the input iterator gives caller-owned generators a
+            # deterministic chance to release their own payloads.  A source
+            # may not implement ``close`` or may reject close during teardown;
+            # either way, dropping the reference is the important bound.
             try:
-                future.result()
-            except BaseException:
-                pass
+                source_close = getattr(source, "close", None)
+                if callable(source_close):
+                    source_close()
+            except BaseException as source_error:
+                _sanitize_exception_for_raise(source_error)
+                source_error = None
+            source_close = None
+            source = iter(())
+            indexes = ()
+            # ``submit_next`` closes over source/pending/executor.  Clearing
+            # the function releases those cells when a traceback keeps this
+            # generator frame alive after an upstream failure.
+            del submit_next
+            settled_future = None
+            costs = None
+            executor = cast(ThreadPoolExecutor, None)
+            bucket_telemetry = cast(LengthBucketTelemetry, None)
+            cancel_event = cast(Event, None)
+            bucket_consumer_id = ""
 
 
 def _bucket_scope_fields(costs: _Costs) -> dict[str, object]:
@@ -2383,12 +3721,12 @@ def _report_bucket_stage_slow(
             "pool_id": pool_id,
             "epoch": epoch,
             "pool_number": pool_number,
-            "indexes": tuple(indexes),
             "stage": stage,
             "elapsed_seconds": elapsed,
             "warn_after_seconds": threshold,
             "execution_scope": "background",
             "blocks_train_loop": False,
+            **_bucket_index_fields(indexes),
             **_bucket_scope_fields(costs),
         },
     )
@@ -2473,6 +3811,34 @@ def _report_bucket_demand(
     )
 
 
+def _raise_bucket_error_clean(bucket_error: CostBucketError) -> NoReturn:
+    """Raise a bucket failure without reattaching worker-frame payloads."""
+
+    cause = bucket_error.cause
+    _sanitize_exception_for_raise(cause)
+    try:
+        # ``CostBucketError`` normally has no chain until it leaves this
+        # helper.  Set it explicitly so callers retain the historical cause
+        # identity while suppressing the ambient ``except`` context.
+        bucket_error.__cause__ = cause
+        bucket_error.__context__ = None
+        bucket_error.__suppress_context__ = True
+        bucket_error.__traceback__ = None
+    except BaseException:
+        pass
+    raise bucket_error
+
+
+def _raise_bucket_validation_error(
+    message: str,
+    cause: BaseException,
+) -> NoReturn:
+    """Raise bounded pool-validation failures from a payload-free frame."""
+
+    _sanitize_exception_for_raise(cause)
+    raise ValueError(message) from cause
+
+
 def _sort_length_bucket(
     costs: _Costs,
     indexes: Sequence[int],
@@ -2485,17 +3851,34 @@ def _sort_length_bucket(
     cancel_event: Event | None = None,
     telemetry: LengthBucketTelemetry | None = None,
 ) -> tuple[_Record, ...]:
+    seed = _bounded_cost_integer(seed, name="seed")
+    epoch = _bounded_cost_integer(epoch, name="epoch")
+    pool_number = _bounded_cost_integer(pool_number, name="pool number")
+    indexes = tuple(
+        _bounded_cost_integer(index, name="cost index")
+        for index in _materialize_cost_batch(
+            indexes,
+            label="length bucket pool indexes",
+        )
+    )
     if cancel_event is not None and not isinstance(cancel_event, Event):
         raise TypeError("cancel_event must be a threading.Event or None.")
-    if len(set(indexes)) != len(indexes):
-        raise ValueError(
+    try:
+        _validate_bucket_indexes(indexes)
+    except ValueError as error:
+        message = (
             "length bucket pool indexes must be unique: "
-            f"pool_id={pool_id!r}, indexes={tuple(indexes)!r}"
+            f"pool_id={pool_id!r}, "
+            f"indexes={_index_group_head(indexes, _MAX_BUCKET_INDEX_PREVIEW)!r}, "
+            f"index_count={len(indexes)}"
         )
+        indexes = cast(Sequence[int], ())
+        _raise_bucket_validation_error(message, error)
     # A bucket is a keyed join over one complete pool.  Reader-backed costs
     # therefore wait once for the whole pool, rather than issuing one wait per
     # index (and, critically, never starting a producer from this executor).
     join_started = time.monotonic()
+    join_failure: CostBucketError | None = None
     try:
         if isinstance(costs, _CallableCosts) and costs.reader_supported:
             published = costs.wait_for(indexes, cancel_event=cancel_event)
@@ -2517,7 +3900,7 @@ def _sort_length_bucket(
         if telemetry is not None:
             telemetry._record_stage("join", time.monotonic() - join_started)
         scope_fields = _bucket_scope_fields(costs)
-        bucket_error = CostBucketError(
+        join_failure = CostBucketError(
             pool_id=pool_id,
             epoch=epoch,
             indexes=indexes,
@@ -2539,14 +3922,24 @@ def _sort_length_bucket(
                 "epoch": epoch,
                 "seed": seed,
                 "pool_number": pool_number,
-                "indexes": tuple(indexes),
                 "stage": "join",
-                "error_type": type(error).__name__,
-                "error": str(error)[:1000],
+                "error_type": _bounded_type_name(error),
+                "error": _iterable_cost_error_text(error),
+                **_bucket_index_fields(indexes),
                 **scope_fields,
             },
         )
-        raise bucket_error from error
+        published = None
+        records = []
+        indexes = cast(Sequence[int], ())
+        costs = None
+        telemetry = None
+        scope_fields = {}
+    if join_failure is not None:
+        # Raise after leaving the ``except`` block.  Raising a fresh wrapper
+        # while an exception is still active implicitly stores that exception
+        # in ``__context__`` even when ``__suppress_context__`` is true.
+        _raise_bucket_error_clean(join_failure)
     join_elapsed = time.monotonic() - join_started
     if telemetry is not None:
         telemetry._record_stage("join", join_elapsed)
@@ -2561,6 +3954,8 @@ def _sort_length_bucket(
         elapsed=join_elapsed,
     )
     sort_started = time.monotonic()
+    result: tuple[_Record, ...] = ()
+    sort_failure: CostBucketError | None = None
     try:
         if shuffle_ties:
             random.Random(f"{seed}:{epoch}:{pool_number}:{indexes[0]}").shuffle(records)
@@ -2575,7 +3970,7 @@ def _sort_length_bucket(
         if telemetry is not None:
             telemetry._record_stage("sort", time.monotonic() - sort_started)
         scope_fields = _bucket_scope_fields(costs)
-        bucket_error = CostBucketError(
+        sort_failure = CostBucketError(
             pool_id=pool_id,
             epoch=epoch,
             indexes=indexes,
@@ -2595,14 +3990,20 @@ def _sort_length_bucket(
                 "epoch": epoch,
                 "seed": seed,
                 "pool_number": pool_number,
-                "indexes": tuple(indexes),
                 "stage": "sort",
-                "error_type": type(error).__name__,
-                "error": str(error)[:1000],
+                "error_type": _bounded_type_name(error),
+                "error": _iterable_cost_error_text(error),
+                **_bucket_index_fields(indexes),
                 **scope_fields,
             },
         )
-        raise bucket_error from error
+        records = []
+        indexes = cast(Sequence[int], ())
+        costs = None
+        telemetry = None
+        scope_fields = {}
+    if sort_failure is not None:
+        _raise_bucket_error_clean(sort_failure)
     sort_elapsed = time.monotonic() - sort_started
     if telemetry is not None:
         telemetry._record_stage("sort", sort_elapsed)
@@ -2717,6 +4118,11 @@ class _DataLoader(AuditedDataLoader):
 
         return self._batch_sampler.length_bucket_status()
 
+    def close(self) -> None:
+        """Release planner-owned resources without touching DataLoader workers."""
+
+        self._batch_sampler.close()
+
 
 def _plans(
     records: Iterable[_Record],
@@ -2729,6 +4135,16 @@ def _plans(
     ordered: bool = False,
     drop_oversized: bool = False,
 ) -> Iterator[_Plan]:
+    # This helper is private but directly callable by integrations.  Validate
+    # the budget here as well as in ``_BatchSampler`` so subtraction/division
+    # below cannot carry an unbounded caller-supplied integer.
+    max_batch_memory = _positive_int("max_batch_memory", max_batch_memory)
+    planning_window = _bounded_positive_int("planning_window", planning_window)
+    if max_batch_samples is not None:
+        max_batch_samples = _bounded_positive_int(
+            "max_batch_samples",
+            max_batch_samples,
+        )
     if not isinstance(ordered, bool):
         raise TypeError("ordered must be a bool.")
     if not isinstance(drop_oversized, bool):
@@ -2738,60 +4154,97 @@ def _plans(
     next_arrival = 0
     source_exhausted = False
     window = 1 if max_batch_samples == 1 else planning_window
-    while True:
-        while len(pending) < window and not source_exhausted:
-            try:
-                record = next(source)
-            except StopIteration:
-                source_exhausted = True
-                break
-            pending.append(_PendingRecord(arrival=next_arrival, record=record))
-            next_arrival += 1
-        if not pending:
-            return
-        oldest = min(pending, key=lambda item: item.arrival)
-        if oldest.record.cost > max_batch_memory:
-            if drop_oversized:
-                warnings.warn(
-                    "Dropped oversized sample: "
-                    f"index={oldest.record.index} memory={oldest.record.cost} "
-                    f"budget={max_batch_memory}.",
-                    RuntimeWarning,
-                    stacklevel=3,
+    try:
+        while True:
+            while len(pending) < window and not source_exhausted:
+                try:
+                    record = next(source)
+                except StopIteration:
+                    source_exhausted = True
+                    break
+                # ``_plans`` is also exercised as a private standalone helper in
+                # downstream code/tests, so do not assume every caller came
+                # through ``_sample_cost``.  Normalize before the first budget
+                # comparison or prefix-sum operation; this also prevents an
+                # oversized integer from being interpolated into an error string.
+                record = _Record(
+                    index=_bounded_cost_integer(record.index, name="cost index"),
+                    cost=_bounded_cost_integer(record.cost, name="sample cost"),
                 )
-                pending = [item for item in pending if item.arrival != oldest.arrival]
-                continue
-            raise ValueError(
-                "A sample exceeds max_batch_memory: "
-                f"index={oldest.record.index} memory={oldest.record.cost} "
-                f"budget={max_batch_memory}."
+                pending.append(_PendingRecord(arrival=next_arrival, record=record))
+                next_arrival += 1
+            if not pending:
+                return
+            oldest = min(pending, key=lambda item: item.arrival)
+            if oldest.record.cost > max_batch_memory:
+                if drop_oversized:
+                    warnings.warn(
+                        "Dropped oversized sample: "
+                        f"index={oldest.record.index} memory={oldest.record.cost} "
+                        f"budget={max_batch_memory}.",
+                        RuntimeWarning,
+                        stacklevel=3,
+                    )
+                    pending = [
+                        item for item in pending if item.arrival != oldest.arrival
+                    ]
+                    continue
+                raise ValueError(
+                    "A sample exceeds max_batch_memory: "
+                    f"index={oldest.record.index} memory={oldest.record.cost} "
+                    f"budget={max_batch_memory}."
+                )
+            if ordered:
+                # Contiguous arrival-order prefix: maximize effective cost under
+                # budget. Materializers use this for dense prefix progress.
+                candidate = _select_ordered_prefix(
+                    pending,
+                    max_batch_memory=max_batch_memory,
+                    cost_aggregation=cost_aggregation,
+                    max_batch_samples=max_batch_samples,
+                    max_padding_ratio=max_padding_ratio,
+                )
+            else:
+                # Free packing over the whole window; early samples may wait.
+                candidate = _select_candidate(
+                    pending,
+                    max_batch_memory=max_batch_memory,
+                    cost_aggregation=cost_aggregation,
+                    max_batch_samples=max_batch_samples,
+                    max_padding_ratio=max_padding_ratio,
+                )
+            selected_arrivals = {item.arrival for item in candidate.records}
+            pending = [item for item in pending if item.arrival not in selected_arrivals]
+            selected = tuple(
+                item.record
+                for item in sorted(candidate.records, key=lambda item: item.arrival)
             )
-        if ordered:
-            # Contiguous arrival-order prefix: maximize effective cost under
-            # budget. Materializers use this for dense prefix progress.
-            candidate = _select_ordered_prefix(
-                pending,
-                max_batch_memory=max_batch_memory,
-                cost_aggregation=cost_aggregation,
-                max_batch_samples=max_batch_samples,
-                max_padding_ratio=max_padding_ratio,
+            yield _Plan(records=selected, cost=candidate.cost)
+    finally:
+        # ``_plans`` is also used directly by integrations.  Close a caller
+        # generator when the plan stream is cancelled/closed before exhaustion;
+        # otherwise its suspended frame can retain the dataset/cost graph until
+        # cyclic GC.  Cleanup is diagnostic-only and never replaces a planning
+        # exception.
+        close_error = _close_iterable_cost_source(source)
+        if close_error is not None:
+            _write_iterable_cost_diagnostic(
+                write_warning,
+                "cost plan source iterator could not be closed cleanly",
+                event="cost_plan_iterator_release_error",
+                fields={
+                    "retention_bounded": True,
+                    "memory_retention_bounded": True,
+                    "disk_retention_bounded": True,
+                    "error_type": _bounded_type_name(close_error),
+                    "error": _iterable_cost_error_text(close_error),
+                    "process_max_rss_bytes": _iterable_cost_rss(),
+                },
             )
-        else:
-            # Free packing over the whole window; early samples may wait.
-            candidate = _select_candidate(
-                pending,
-                max_batch_memory=max_batch_memory,
-                cost_aggregation=cost_aggregation,
-                max_batch_samples=max_batch_samples,
-                max_padding_ratio=max_padding_ratio,
-            )
-        selected_arrivals = {item.arrival for item in candidate.records}
-        pending = [item for item in pending if item.arrival not in selected_arrivals]
-        selected = tuple(
-            item.record
-            for item in sorted(candidate.records, key=lambda item: item.arrival)
-        )
-        yield _Plan(records=selected, cost=candidate.cost)
+        close_error = None
+        pending.clear()
+        source = iter(())
+        records = ()
 
 
 def _select_ordered_prefix(
@@ -3051,6 +4504,7 @@ def _locality_index_groups(
     if locality_window is None:
         yield indexes
         return
+    locality_window = _bounded_positive_int("locality_window", locality_window)
     batch: list[int] = []
     for index in indexes:
         batch.append(index)
@@ -3062,10 +4516,18 @@ def _locality_index_groups(
 
 
 def _padded_plan_cost(plan: _Plan) -> int:
-    return len(plan.records) * max(record.cost for record in plan.records)
+    count = _bounded_cost_integer(len(plan.records), name="batch count")
+    max_cost = max(
+        _bounded_cost_integer(record.cost, name="sample cost")
+        for record in plan.records
+    )
+    return count * max_cost
 
 
 def _padding_ratio(cost: int, max_cost: int, count: int) -> float:
+    cost = _bounded_cost_integer(cost, name="batch cost")
+    max_cost = _bounded_cost_integer(max_cost, name="sample cost")
+    count = _bounded_cost_integer(count, name="batch count", require_non_negative=True)
     padded = max_cost * count
     return 0.0 if padded == 0 else (padded - cost) / padded
 
@@ -3088,9 +4550,11 @@ def _cost_aggregation(value: object) -> CostAggregation:
 
 
 def _int(name: str, value: int) -> int:
-    if isinstance(value, bool):
-        raise TypeError(f"{name} must be an integer.")
-    return operator.index(value)
+    # All planner integers eventually participate in identity strings,
+    # arithmetic, or bounded container sizes.  Use the shared cost guard so a
+    # caller-supplied seed/epoch/budget cannot carry an unbounded bigint into
+    # one of those paths.
+    return _bounded_cost_integer(value, name=name)
 
 
 def _non_negative_int(name: str, value: int) -> int:
@@ -3114,6 +4578,97 @@ def _positive_int(name: str, value: int) -> int:
     if resolved <= 0:
         raise ValueError(f"{name} must be positive.")
     return resolved
+
+
+def _bounded_positive_int(
+    name: str,
+    value: int,
+    *,
+    maximum: int = _MAX_COST_CONFIG_ENTRIES,
+) -> int:
+    """Validate a positive planner count against the shared hard ceiling."""
+
+    resolved = _positive_int(name, value)
+    if resolved > maximum:
+        _write_iterable_cost_diagnostic(
+            write_warning,
+            f"{name} exceeds the bounded configuration limit",
+            event="cost_config_limit_rejected",
+            fields={
+                "field": name,
+                "config_limit": maximum,
+                "observed_value": resolved,
+                "retention_bounded": True,
+                "disk_retention_bounded": True,
+                "memory_retention_bounded": True,
+                "process_max_rss_bytes": _iterable_cost_rss(),
+            },
+        )
+        raise ValueError(
+            f"{name} must not exceed {maximum} to keep cost buffers bounded."
+        )
+    return resolved
+
+
+def _bounded_non_negative_int(
+    name: str,
+    value: int,
+    *,
+    maximum: int = _MAX_COST_CONFIG_ENTRIES,
+) -> int:
+    """Validate an optional planner count, including its upper bound."""
+
+    resolved = _non_negative_int(name, value)
+    if resolved > maximum:
+        _write_iterable_cost_diagnostic(
+            write_warning,
+            f"{name} exceeds the bounded configuration limit",
+            event="cost_config_limit_rejected",
+            fields={
+                "field": name,
+                "config_limit": maximum,
+                "observed_value": resolved,
+                "retention_bounded": True,
+                "disk_retention_bounded": True,
+                "memory_retention_bounded": True,
+                "process_max_rss_bytes": _iterable_cost_rss(),
+            },
+        )
+        raise ValueError(
+            f"{name} must not exceed {maximum} to keep cost buffers bounded."
+        )
+    return resolved
+
+
+def _validate_bucket_buffer_config(pool_size: int, prefetch_pools: int) -> None:
+    """Reject bucket settings whose combined resident references are too large."""
+
+    # The active pool, completed result, and one queued future per prefetch
+    # slot can coexist briefly while the foreground iterator advances.
+    resident = pool_size * (prefetch_pools + 3)
+    if resident > _MAX_COST_BUCKET_RESIDENT_ENTRIES:
+        _write_iterable_cost_diagnostic(
+            write_warning,
+            "length bucket configuration exceeds its bounded resident-entry limit",
+            event="cost_bucket_buffer_config_limit_rejected",
+            fields={
+                "pool_size": pool_size,
+                "prefetch_pools": prefetch_pools,
+                "resident_pool_entry_reference_count": resident,
+                "resident_pool_entry_reference_limit": (
+                    _MAX_COST_BUCKET_RESIDENT_ENTRIES
+                ),
+                "retention_bounded": True,
+                "disk_retention_bounded": True,
+                "memory_retention_bounded": True,
+                "process_max_rss_bytes": _iterable_cost_rss(),
+            },
+        )
+        raise ValueError(
+            "length bucket pool_size and prefetch_pools would retain "
+            f"{resident} index references; the bounded limit is "
+            f"{_MAX_COST_BUCKET_RESIDENT_ENTRIES}."
+        )
 
 
 def _distributed_plan_sync(value: object) -> _DistributedPlanSync:
@@ -3171,22 +4726,96 @@ def _costs(
         return costs
     # A one-pass iterable used to be eagerly converted to ``tuple`` here,
     # blocking loader construction on every cost row.  Keep it as a lazy,
-    # cached sequence; values are consumed only when the planner requests the
-    # corresponding prefix index.
+    # disk-backed sequence; values are consumed only when the planner requests
+    # the corresponding prefix index.
     return _IterableCosts(costs, sample_count)
 
 
 def _index_group_head(indexes: Sequence[int], limit: int = 8) -> tuple[int, ...]:
-    return tuple(indexes[:limit])
+    return tuple(islice(iter(indexes), limit))
+
+
+def _bucket_index_fields(indexes: Sequence[int]) -> dict[str, object]:
+    """Return bounded index diagnostics for one explicit bucket pool."""
+
+    count = len(indexes)
+    preview = tuple(islice(iter(indexes), _MAX_BUCKET_INDEX_PREVIEW))
+    return {
+        # Preserve the historical key for small pools; large pools receive a
+        # bounded tuple rather than copying the complete pool into telemetry.
+        "indexes": preview,
+        "index_count": count,
+        "indexes_truncated": count > len(preview),
+    }
+
+
+def _validate_bucket_indexes(indexes: Sequence[int]) -> None:
+    """Reject duplicate pool indexes without an unbounded Python set.
+
+    Small pools keep the cheap historical check.  Larger pools spill the
+    uniqueness key set into a temporary SQLite file; the planner already owns
+    the explicit pool materialization, but this guard must not create a second
+    resident copy proportional to that pool.
+    """
+
+    try:
+        count = len(indexes)
+    except (TypeError, OverflowError) as error:
+        raise ValueError("length bucket pool indexes must have a bounded length.") from error
+    if count > _MAX_COST_BATCH_ENTRIES:
+        raise ValueError(
+            "length bucket pool indexes exceed the bounded materialization limit "
+            f"of {_MAX_COST_BATCH_ENTRIES} entries."
+        )
+    if count <= _MAX_BUCKET_INDEX_PREVIEW:
+        if len(set(indexes)) != count:
+            raise ValueError(
+                f"length bucket pool indexes must be unique: indexes={tuple(indexes)!r}"
+            )
+        return
+    temporary = tempfile.TemporaryDirectory(prefix="anydataset-bucket-indexes-")
+    connection: sqlite3.Connection | None = None
+    try:
+        connection = sqlite3.connect(
+            Path(temporary.name) / "indexes.sqlite3",
+            check_same_thread=False,
+        )
+        connection.execute("PRAGMA journal_mode=OFF")
+        connection.execute("PRAGMA synchronous=OFF")
+        connection.execute("PRAGMA temp_store=FILE")
+        connection.execute(f"PRAGMA cache_size={-_ITERABLE_COST_SPOOL_CACHE_KIB}")
+        connection.execute("CREATE TABLE seen (value TEXT PRIMARY KEY) WITHOUT ROWID")
+        try:
+            connection.executemany(
+                "INSERT INTO seen(value) VALUES (?)",
+                (
+                    (str(_bounded_cost_integer(index, name="bucket index")),)
+                    for index in indexes
+                ),
+            )
+            connection.commit()
+        except sqlite3.IntegrityError as error:
+            raise ValueError(
+                "length bucket pool indexes must be unique: "
+                f"index_count={count}, indexes_truncated=True"
+            ) from error
+    finally:
+        if connection is not None:
+            connection.close()
+        temporary.cleanup()
 
 
 def _record(costs: _Costs, index: int) -> _Record:
-    resolved = operator.index(index)
+    resolved = _bounded_cost_integer(index, name="cost index")
     return _Record(index=resolved, cost=_sample_cost(costs, resolved))
 
 
 def _sample_cost(costs: _Costs, index: int) -> int:
-    cost = 1 if costs is None else operator.index(costs[index])
+    cost = (
+        1
+        if costs is None
+        else _bounded_cost_integer(costs[index], name="sample cost")
+    )
     if cost <= 0:
         raise ValueError(f"sample cost must be a positive integer: index={index}.")
     return cost

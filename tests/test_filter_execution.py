@@ -15,6 +15,7 @@ import pytest
 import torch
 
 import anydataset.filter.runtime.collect as filter_runtime
+import anydataset.filter.cache.storage as storage_module
 from anydataset._runtime.resume import CompactIndexes
 from anydataset.dataset import MapStyleABC
 from anydataset.filter import DecisionRecord, DecisionView, FilterDecision, FilterRule
@@ -703,6 +704,38 @@ def test_partition_storage_keeps_lazy_sorted_selection(tmp_path: Path) -> None:
     assert tuple(merged_index((partitions["even"], partitions["odd"]))) == tuple(
         range(6)
     )
+
+
+def test_index_shard_limit_is_checked_before_array_materialization(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = tmp_path / "oversized-index.parquet"
+    storage_module.write_index_rows(path, (0, 1, 2))
+    events: list[tuple[str, dict[str, object]]] = []
+
+    def capture(_source, _message, *, event, fields):
+        events.append((event, dict(fields)))
+
+    monkeypatch.setattr(storage_module, "_MAX_INDEX_SHARD_VALUES", 2)
+    monkeypatch.setattr(storage_module, "write_warning", capture)
+
+    class UnexpectedArray:
+        def __new__(cls, *_args, **_kwargs):
+            raise AssertionError("oversized shard was materialized")
+
+    monkeypatch.setattr(storage_module, "array", UnexpectedArray)
+    with pytest.raises(ValueError, match="bounded row limit"):
+        storage_module.read_index_rows(path)
+
+    assert len(events) == 1
+    event, fields = events[0]
+    assert event == "filter_index_shard_retention_limit"
+    assert fields["index_shard_row_limit"] == 2
+    assert fields["observed_row_count"] == 3
+    assert fields["retention_bounded"] is True
+    assert fields["memory_retention_bounded"] is True
+    assert fields["disk_retention_bounded"] is False
 
 
 def test_metrics_storage_round_trips_validated_rows(tmp_path: Path) -> None:

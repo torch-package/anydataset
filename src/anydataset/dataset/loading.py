@@ -19,7 +19,12 @@ from .batching import (
     LengthBucketOrder,
     LengthBucketTelemetry,
 )
-from .cost import CostReader, CostSource, CostSpec
+from .cost import (
+    CostReader,
+    CostSource,
+    CostSpec,
+    _MAX_COST_CONFIG_ENTRIES,
+)
 from ._guards import require_prepared
 
 if TYPE_CHECKING:
@@ -75,6 +80,23 @@ class LoadingPlan:
     drop_distributed_tail: bool = True
     plan_observer: PlanObserver | None = None
     loader_kwargs: Mapping[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        # ``LoadingPlan`` is public and can be instantiated directly, bypassing
+        # ``batching()``. Validate every count here as well as at the concrete
+        # sampler boundary so a huge configuration cannot reach materialization.
+        _bounded_positive_int(
+            "planning_window",
+            self.cost_batching.planning_window,
+        )
+        _bounded_positive_int(
+            "distributed_plan_window",
+            self.distributed_plan_window,
+        )
+        if self.locality_window is not None:
+            _bounded_positive_int("locality_window", self.locality_window)
+        if self.max_batch_samples is not None:
+            _bounded_positive_int("max_batch_samples", self.max_batch_samples)
 
     @classmethod
     def create(
@@ -203,7 +225,7 @@ class LoadingPlan:
             planning_window=(
                 self.cost_batching.planning_window
                 if planning_window is None
-                else _positive_int("planning_window", planning_window)
+                else _bounded_positive_int("planning_window", planning_window)
             ),
             max_padding_ratio=(
                 self.cost_batching.max_padding_ratio
@@ -228,19 +250,21 @@ class LoadingPlan:
             locality_window=(
                 self.locality_window
                 if locality_window is None
-                else _positive_int("locality_window", locality_window)
+                else _bounded_positive_int("locality_window", locality_window)
             ),
             max_batch_samples=(
                 self.max_batch_samples
                 if max_batch_samples is None
-                else _positive_int("max_batch_samples", max_batch_samples)
+                else _bounded_positive_int("max_batch_samples", max_batch_samples)
             ),
             length_bucket=selected_length_bucket,
             length_bucket_telemetry=selected_bucket_telemetry,
             distributed_plan_window=(
                 self.distributed_plan_window
                 if distributed_plan_window is None
-                else _positive_int("distributed_plan_window", distributed_plan_window)
+                else _bounded_positive_int(
+                    "distributed_plan_window", distributed_plan_window
+                )
             ),
             distributed_plan_sync=(
                 self.distributed_plan_sync
@@ -486,6 +510,18 @@ def _positive_int(name: str, value: int) -> int:
     if value <= 0:
         raise ValueError(f"{name} must be positive.")
     return value
+
+
+def _bounded_positive_int(name: str, value: int) -> int:
+    """Validate a loading-plan count before it reaches planner materialization."""
+
+    resolved = _positive_int(name, value)
+    if resolved > _MAX_COST_CONFIG_ENTRIES:
+        raise ValueError(
+            f"{name} must not exceed {_MAX_COST_CONFIG_ENTRIES} "
+            "to keep cost buffers bounded."
+        )
+    return resolved
 
 
 def _non_negative_float(name: str, value: float) -> float:

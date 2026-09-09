@@ -4,17 +4,24 @@ import os
 import stat
 import tempfile
 import unittest
+from collections.abc import Sequence
 from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
 from anydataset import Source, Spec, anydataset_cost_home, anydataset_home
 from anydataset._runtime.logging import (
+    _MAX_JSON_ITEMS,
+    _MAX_JSON_STRING_CHARS,
+    _MAX_JSON_STRING_LENGTH,
+    _json_value,
     run_logs_dir,
     worker_logger,
     write_event,
+    write_report,
     write_warning,
 )
+import anydataset._runtime.logging as runtime_logging
 from anydataset._io.locking import FileLock, FileLockError
 from anydataset.cache import CacheManager
 from anydataset.permissions import WritePermissions
@@ -222,6 +229,43 @@ class CacheManagerTest(unittest.TestCase):
         self.assertEqual(entry["fields"]["path"], "cache")
         self.assertEqual(entry["fields"]["items"], [1, 2])
 
+    def test_json_value_bounds_untrusted_containers_and_handles_cycles(self):
+        values: list[object] = []
+        values.append(values)
+        converted = _json_value(
+            {
+                "cycle": values,
+                "items": list(range(_MAX_JSON_ITEMS + 100)),
+                "text": "x" * (_MAX_JSON_STRING_CHARS * 2),
+            }
+        )
+
+        self.assertEqual(converted["cycle"], ["<cycle>"])
+        self.assertLessEqual(len(converted["items"]), _MAX_JSON_ITEMS + 1)
+        self.assertIn("<truncated>", converted["items"])
+        self.assertLessEqual(len(converted["text"]), _MAX_JSON_STRING_LENGTH)
+        self.assertLessEqual(len(converted["text"]), _MAX_JSON_STRING_CHARS)
+
+    def test_json_value_does_not_call_opaque_repr(self):
+        class ExplosiveRepr:
+            def __repr__(self):
+                raise AssertionError("repr must not be called")
+
+        self.assertEqual(_json_value(ExplosiveRepr()), "<ExplosiveRepr>")
+
+    def test_json_value_bounds_one_pass_sequence(self):
+        class EndlessSequence(Sequence[int]):
+            def __getitem__(self, _index):
+                return 1
+
+            def __len__(self):
+                return 2**63 - 1
+
+        converted = _json_value(EndlessSequence())
+
+        self.assertLessEqual(len(converted), _MAX_JSON_ITEMS + 1)
+        self.assertEqual(converted[-1], "<truncated>")
+
     def test_write_warning_writes_source_log_in_run_dir(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             home = Path(tmpdir)
@@ -231,6 +275,57 @@ class CacheManagerTest(unittest.TestCase):
             logs = list((home / "logs").glob("*/source.log"))
             self.assertEqual(len(logs), 1)
             self.assertIn("WARNING careful", logs[0].read_text(encoding="utf-8"))
+
+    def test_runtime_logs_rotate_with_bounded_retention(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            home = Path(tmpdir)
+            with mock.patch.dict(os.environ, {"ANYDATASET_HOME": str(home)}), mock.patch.object(
+                runtime_logging, "_MAX_LOG_FILE_BYTES", 128
+            ), mock.patch.object(runtime_logging, "_MAX_LOG_FILE_GENERATIONS", 2):
+                for index in range(12):
+                    write_event("source", "cost_wait", {"index": index, "text": "x" * 40})
+                    write_warning("source", "warning-" + ("x" * 40))
+
+            run_dir = next((home / "logs").iterdir())
+            event_files = tuple(run_dir.glob("events.jsonl*"))
+            source_files = tuple(run_dir.glob("source.log*"))
+            self.assertLessEqual(len(event_files), 3)
+            self.assertLessEqual(len(source_files), 3)
+            self.assertTrue(all(path.stat().st_size <= 128 + 1024 for path in event_files))
+            self.assertTrue(all(path.stat().st_size <= 128 + 1024 for path in source_files))
+
+    def test_reports_prune_count_after_write(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            home = Path(tmpdir)
+            with mock.patch.dict(os.environ, {"ANYDATASET_HOME": str(home)}), mock.patch.object(
+                runtime_logging, "_MAX_REPORT_FILES", 2
+            ), mock.patch.object(runtime_logging, "_MAX_REPORT_BYTES", 1024 * 1024):
+                paths = [write_report("materializer", "summary", {"index": index}) for index in range(5)]
+
+            reports = tuple((paths[-1].parent).glob("*.json"))
+            self.assertLessEqual(len(reports), 2)
+            self.assertTrue(paths[-1].exists())
+
+    def test_reports_prune_preexisting_backlog(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            home = Path(tmpdir)
+            with mock.patch.dict(os.environ, {"ANYDATASET_HOME": str(home)}), mock.patch.object(
+                runtime_logging, "_MAX_REPORT_FILES", 2
+            ), mock.patch.object(runtime_logging, "_MAX_REPORT_BYTES", 1024 * 1024):
+                run_dir = runtime_logging.run_logs_dir()
+                reports_dir = run_dir / "reports"
+                reports_dir.mkdir()
+                old_reports = []
+                for index in range(12):
+                    path = reports_dir / f"old-{index:02d}.json"
+                    path.write_text("{}\n", encoding="utf-8")
+                    old_reports.append(path)
+                newest = write_report("materializer", "summary", {"index": 99})
+
+            reports = tuple(reports_dir.glob("*.json"))
+            self.assertLessEqual(len(reports), 2)
+            self.assertTrue(newest.exists())
+            self.assertLessEqual(sum(path.exists() for path in old_reports), 1)
 
     def test_worker_logger_writes_rank_zero_to_file_and_stdout(self):
         with tempfile.TemporaryDirectory() as tmpdir:

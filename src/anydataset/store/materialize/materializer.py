@@ -328,7 +328,15 @@ class ViewMaterializer:
                 Sequence,
             ):
                 raise TypeError("costs must be a sequence, callable, or None.")
-            self.costs = tuple(self.costs)
+            # Keep the caller's indexed sequence lazy.  Materializers resolve
+            # the source length at write time and the cost-aware loader then
+            # validates the sequence length before reading any values.  An
+            # eager tuple snapshot here would expand compact inputs such as
+            # ``range`` (or invoke a custom Sequence iterator) before that
+            # bounded validation, doubling resident memory or hanging on a
+            # hostile sequence.  The public contract already requires a
+            # Sequence, so indexed reads remain deterministic at the planner
+            # boundary without retaining a second full copy.
         self.max_batch_memory = optional_positive_int(
             "max_batch_memory",
             self.max_batch_memory,
