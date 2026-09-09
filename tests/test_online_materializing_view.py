@@ -27,6 +27,7 @@ from anydataset.store import (
     DatasetWriter,
     MaterializationStatus,
     pack_materialization_segments,
+    pack_materializer_fragments,
 )
 from anydataset.permissions import WritePermissions
 from anydataset.store.materialize import materializer as materializer_module
@@ -837,6 +838,51 @@ def test_each_durable_fragment_publishes_its_dense_prefix(tmp_path: Path) -> Non
         assert not (fragments / "odd").exists()
     finally:
         live.close()
+        publisher.close()
+
+
+def test_fixed_prefix_is_retained_while_variable_delta_is_gc(
+    tmp_path: Path,
+) -> None:
+    provenance = {"input_id": "source-v1"}
+    source = tmp_path / "source-fragments"
+    _write_materialized_fragment(source, "source", tuple(range(5)), provenance=provenance)
+    packed = pack_materializer_fragments(
+        source,
+        tmp_path / "packed-fragments",
+        layout="fixed",
+        fragment_samples=2,
+    )
+    layout = json.loads((packed / "layout.json").read_text(encoding="utf-8"))
+    fixed_paths = tuple(packed / name for name in layout["fixed_fragments"])
+
+    publisher = SegmentPublisher(
+        tmp_path / "output",
+        packed,
+        dataset_id="train",
+        split="train",
+        provenance=provenance,
+        schema=_SCHEMA,
+        max_shard_samples=10,
+        max_shard_bytes=None,
+        completed=(),
+    )
+    try:
+        publisher.record(tuple(range(5)))
+        publisher.publish()
+        assert all(path.is_dir() for path in fixed_paths)
+
+        _write_materialized_fragment(
+            packed,
+            "delta",
+            (5, 6),
+            provenance=provenance,
+        )
+        publisher.record((5, 6))
+        publisher.publish()
+        assert not (packed / "delta").exists()
+        assert all(path.is_dir() for path in fixed_paths)
+    finally:
         publisher.close()
 
 

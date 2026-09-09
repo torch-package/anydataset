@@ -62,7 +62,11 @@ from ..manifest.io import sample_manifest_row_count
 from ..manifest.schema import normalize_provenance
 from ..._runtime.resume import CompactIndexes, index_batch_id
 from ..._runtime.logging import write_warning
-from ..part._fragments import fragment_paths, read_fragment_indexes
+from ..part._fragments import (
+    fragment_paths,
+    read_fragment_indexes,
+    read_fragment_layout,
+)
 from ..part.commit import commit_store_fragments
 from ..payload.integrity import IntegrityLevel
 from ..paths import dataset_ready_path
@@ -75,6 +79,10 @@ PRODUCER_LOCK_FILENAME = ".producer.lock"
 PACKED_PREFIX_VALIDATION_FILENAME = ".packed-prefix-validation-required"
 _MAX_OPEN_SEGMENT_STORES = 8
 _SEGMENT_COUNT_WARNING_THRESHOLD = 1000
+# ``_fragment_ranges`` stores a negative count for name-derived batch bounds.
+# Keep a distinct marker for ranges obtained from fixed layout metadata so GC
+# can avoid expanding a fixed fragment's virtual index range.
+_FIXED_FRAGMENT_COUNT_MARKER = -2
 # Catalogs are append-only and replaced atomically.  Keep only a small number
 # of parsed snapshots so a live reader can refresh by ``stat`` without
 # repeatedly decoding every segment entry, while avoiding unbounded retention
@@ -951,10 +959,13 @@ class SegmentPublisher:
             self._completed_new = set(completed)
             self._dense_stop = 0
         self._advance_dense_stop()
-        # The catalog is the authoritative durable prefix.  Staging fragments
-        # may have been garbage-collected by a previous publisher (or may be
-        # missing after a crash between catalog publication and GC), so a
-        # resumed publisher must not require those old fragments to exist.
+        # The catalog is the authoritative durable prefix. Variable staging
+        # fragments may have been garbage-collected by a previous publisher
+        # (or may be missing after a crash between catalog publication and GC),
+        # so a resumed publisher must not require those old fragments to exist.
+        # Fixed-layout prefix fragments are deliberately retained and are
+        # validated at the explicit resume/commit boundary before they can
+        # contribute new coverage.
         self._dense_stop = max(self._dense_stop, self.catalog.sample_count)
         self._advance_dense_stop()
         # Fragment directories are immutable once published.  Keep their
@@ -1275,6 +1286,10 @@ class SegmentPublisher:
             candidates = tuple(
                 (path, maximum)
                 for path, (_minimum, maximum, _count) in self._fragment_ranges.items()
+                # A fixed layout is deliberately retained as the reusable
+                # physical prefix for a later same-K pack.  Only variable
+                # delta fragments are eligible for staging GC.
+                if _count != _FIXED_FRAGMENT_COUNT_MARKER
                 if maximum < committed_stop
             )
         for path, _maximum in candidates:
@@ -1329,7 +1344,16 @@ class SegmentPublisher:
         if not self.fragments_dir.is_dir():
             return {}
         inventory: dict[Path, tuple[int, int, int]] = {}
+        fixed_ranges = _fixed_fragment_ranges(self.fragments_dir)
         for path in fragment_paths(self.fragments_dir):
+            fixed_range = fixed_ranges.get(path.name)
+            if fixed_range is not None:
+                inventory[path] = (
+                    fixed_range[0],
+                    fixed_range[1],
+                    _FIXED_FRAGMENT_COUNT_MARKER,
+                )
+                continue
             # Materializer fragments use a deterministic id whose first two
             # fields are the exact batch bounds.  Avoid parsing a potentially
             # 10k-entry sample_indexes list just to build the overlap catalog.
@@ -1471,6 +1495,44 @@ def _materializer_fragment_bounds(path: Path) -> tuple[int, int] | None:
     if minimum > maximum:
         return None
     return minimum, maximum
+
+
+def _fixed_fragment_ranges(root: Path) -> dict[str, tuple[int, int, int]]:
+    """Return fixed fragment ranges from layout metadata without expansion.
+
+    ``fragment.json`` for a fixed fragment intentionally omits its full index
+    list.  The layout already describes each contiguous range, so inventory
+    and GC can derive ``[start, stop)`` directly and retain only O(fragment)
+    metadata.
+    """
+
+    layout = read_fragment_layout(root)
+    if layout is None:
+        return {}
+    raw_size = layout.get("fragment_samples")
+    raw_total = layout.get("sample_count")
+    raw_names = layout.get("fixed_fragments")
+    if (
+        type(raw_size) is not int
+        or raw_size <= 0
+        or type(raw_total) is not int
+        or raw_total < 0
+        or not isinstance(raw_names, list)
+    ):
+        # ``read_fragment_layout`` performs this validation.  Keep an explicit
+        # guard here so this helper remains robust if its caller is changed to
+        # pass a pre-parsed mapping in the future.
+        raise ValueError("Invalid fixed fragment layout metadata.")
+    ranges: dict[str, tuple[int, int, int]] = {}
+    for ordinal, name in enumerate(raw_names):
+        if not isinstance(name, str):
+            raise ValueError("Fixed fragment layout names must be strings.")
+        start = ordinal * raw_size
+        stop = min(raw_total, start + raw_size)
+        if stop <= start:
+            raise ValueError("Fixed fragment layout contains an empty range.")
+        ranges[name] = (start, stop - 1, stop - start)
+    return ranges
 
 
 def producer_lock_path(root: str | Path) -> Path:

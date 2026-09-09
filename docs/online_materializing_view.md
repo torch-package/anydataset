@@ -53,15 +53,22 @@ The repository provides an explicit pack operation:
 ```bash
 python scripts/pack_materialization.py segments OLD_ROOT NEW_ROOT --group-size 8
 python scripts/pack_materialization.py fragments OLD_FRAGMENTS NEW_FRAGMENTS --group-size 8
+# Fixed fragment layout (the source is validated as a dense prefix):
+python scripts/pack_materialization.py fragments OLD_FRAGMENTS NEW_FRAGMENTS \
+  --layout fixed --fragment-samples 4096
 # One-shot task with explicit source cleanup:
 python scripts/pack_materialization.py segments OLD_ROOT NEW_ROOT --group-size 8 --cleanup-source
 ```
 
 `--group-size K` merges at most K consecutive entries and writes a new immutable
-root. Segment packing takes the existing producer lock for its entire source
-snapshot, so it works for both sealed and growing catalogs; the new catalog
-inherits the source `sealed` state. Fragment packing preserves the resume
-metadata and sparse sample indexes, but requires a quiescent staging directory
+root in the legacy variable layout. Fragment packing also accepts
+`--layout fixed --fragment-samples K`: it validates a dense prefix, records
+`layout.json`, and keeps complete fixed fragments immutable when a later pack
+adds a variable delta. A different fixed size triggers a full repartition and
+emits a `RuntimeWarning` performance signal. Segment packing takes the existing
+producer lock for its entire source snapshot, so it works for both sealed and
+growing catalogs; the new catalog inherits the source `sealed` state. Fragment
+packing preserves the resume metadata and requires a quiescent staging directory
 because a fragments path alone cannot identify the producer lock that owns it.
 Neither command modifies source catalog entries, segments, fragments, or
 payloads by default; locking a legacy/manual catalog may create its missing
@@ -285,11 +292,15 @@ publication becomes visible to growing readers immediately. Catalog writes are
 atomic, so consumers see either the previous catalog or the next complete
 catalog entry, never a partial entry.
 Once the catalog advances, fragments whose complete index range lies below its
-watermark are garbage-collected from staging. The catalog watermark remains the
-authoritative resume prefix, so a crash during cleanup is safe: the next
-producer retries cleanup and does not recompute or require already published
-samples. A fragment crossing the watermark is retained until its suffix is
-published.
+watermark are garbage-collected from staging. In a fixed-layout staging root,
+the physical fixed-prefix fragments are retained as the reusable input for a
+later same-size fragment pack; variable delta fragments are still reclaimed
+after publication because the catalog segment is their canonical copy. The
+catalog watermark remains the authoritative resume prefix, so a crash during
+cleanup is safe: the next producer retries cleanup and does not recompute or
+require already published samples. A fragment crossing the watermark is
+retained until its suffix is published. To repack already published deltas,
+pack the canonical segment catalog rather than the reclaimed staging delta.
 
 Before `produce()` returns, it drains the watermark observed at the end of the
 run and joins the publisher. The returned status therefore describes durable

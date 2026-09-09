@@ -4,7 +4,7 @@ import os
 import sys
 import time
 import warnings
-from array import array
+from bisect import bisect_left
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from itertools import islice
@@ -199,17 +199,26 @@ def _include_catalog_prefix(
             "Materialization catalog sample count exceeds the current source "
             "sample count."
         )
+    if completed.expected != expected:
+        raise ValueError(
+            "Completed indexes expected sample count does not match the current "
+            "source sample count."
+        )
     if committed == 0 or len(completed) == expected:
         return completed
-    if (
-        len(completed) >= committed
-        and completed[0] == 0
-        and completed[committed - 1] == committed - 1
-    ):
+    # A compact resume snapshot may represent its leading coverage as a
+    # virtual prefix.  The catalog is authoritative for every index below
+    # ``committed``; retain that fact as another virtual prefix instead of
+    # allocating ``range(committed)``.  Only the explicit suffix can affect
+    # coverage beyond the catalog watermark.
+    if completed.prefix_stop >= committed:
         return completed
-    indexes = array("q", range(committed))
-    indexes.extend(index for index in completed if index >= committed)
-    return CompactIndexes(expected, indexes)
+    suffix_start = bisect_left(completed._indexes, committed)
+    return CompactIndexes.with_prefix(
+        expected,
+        committed,
+        completed._indexes[suffix_start:],
+    )
 
 
 def _parallel_fragment_samples(fragment_samples: int, worker_count: int) -> int:

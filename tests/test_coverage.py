@@ -9,6 +9,7 @@ from anydataset.dataset.coverage import (
     CoverageCoordinator,
 )
 from anydataset._runtime.resume import CompactIndexes
+from anydataset._runtime.resume import ComplementIndexes, missing_indexes
 
 
 class CoverageCoordinatorTest(unittest.TestCase):
@@ -35,6 +36,23 @@ class CoverageCoordinatorTest(unittest.TestCase):
         self.assertTrue(coordinator.complete)
         self.assertEqual(coordinator._completed._values, {1})
         self.assertIs(coordinator._completed._compact, packed)
+
+    def test_compact_fixed_prefix_does_not_expand_prefix(self):
+        packed = CompactIndexes.with_prefix(10, 6, (8,))
+
+        self.assertEqual(len(packed), 7)
+        self.assertEqual(packed.prefix_stop, 6)
+        self.assertEqual(packed[:3], (0, 1, 2))
+        self.assertEqual(packed[-2:], (5, 8))
+        self.assertEqual(tuple(missing_indexes(packed, 10)), (6, 7, 9))
+        self.assertEqual(tuple(ComplementIndexes(10, packed)), (6, 7, 9))
+        self.assertEqual(ComplementIndexes(10, packed)[-1], 9)
+
+    def test_complement_validates_compact_suffix(self):
+        with self.assertRaisesRegex(ValueError, "strictly increasing"):
+            ComplementIndexes(3, CompactIndexes(3, array("q", (2, 1))))
+        with self.assertRaisesRegex(ValueError, "outside expected range"):
+            ComplementIndexes(3, CompactIndexes(3, array("q", (3,))))
 
     def test_compact_completion_validates_universe_shape_without_expanding(self):
         with self.assertRaisesRegex(ValueError, "expected sample count"):

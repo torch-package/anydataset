@@ -64,6 +64,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=8,
         help="maximum consecutive source entries merged into one output (default: 8)",
     )
+    pack.add_argument(
+        "--layout",
+        choices=("auto", "variable", "fixed"),
+        default="auto",
+        help="fragment layout mode (default: auto)",
+    )
+    pack.add_argument(
+        "--fragment-samples",
+        type=_positive_int,
+        default=None,
+        help="fixed fragment sample count; required for --layout fixed",
+    )
     pack.add_argument("--max-shard-samples", type=_positive_int, default=None)
     pack.add_argument("--max-shard-bytes", type=_positive_int, default=None)
     _add_permissions(pack)
@@ -100,6 +112,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 args.source,
                 args.output,
                 group_size=args.group_size,
+                layout=args.layout,
+                fragment_samples=args.fragment_samples,
                 max_shard_samples=args.max_shard_samples,
                 max_shard_bytes=args.max_shard_bytes,
                 permissions=permissions,
@@ -107,6 +121,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 cleanup_source=args.cleanup_source,
             )
         else:
+            if args.layout != "auto" or args.fragment_samples is not None:
+                parser.error(
+                    "--layout and --fragment-samples apply only to fragment packing"
+                )
             output = pack_materialization_segments(
                 args.source,
                 args.output,

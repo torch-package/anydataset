@@ -48,6 +48,7 @@ from anydataset.store.materialize.materializer import (
     SampleMaterializer,
     ViewMaterializer,
     _WorkerDatasetFactory,
+    _include_catalog_prefix,
     _missing_sample_batches,
     _parallel_fragment_samples,
     _wait_for_materialization_prefix,
@@ -57,10 +58,34 @@ from anydataset.store.paths import view_dir
 from anydataset.store.reader import read_store_dataset
 from anydataset._runtime.parallel import iter_shard
 from anydataset._runtime.performance import PipelineWorkerStats
-from anydataset._runtime.resume import missing_indexes, resume_dir
+from anydataset._runtime.resume import CompactIndexes, missing_indexes, resume_dir
 
 
 class ViewMaterializerTest(unittest.TestCase):
+    def test_catalog_prefix_merge_keeps_fixed_prefix_virtual(self):
+        expected = 10_000_000
+        committed = 8_000_000
+        completed = CompactIndexes.with_prefix(
+            expected,
+            prefix_stop=5_000_000,
+            suffix=(5_000_002, 9_000_000),
+        )
+
+        merged = _include_catalog_prefix(
+            completed,
+            committed=committed,
+            expected=expected,
+        )
+
+        self.assertEqual(merged.expected, expected)
+        self.assertEqual(merged.prefix_stop, committed)
+        self.assertEqual(len(merged), committed + 1)
+        # The only explicit entry is the completed sample beyond the catalog
+        # watermark; the committed prefix must not be expanded into an array.
+        self.assertEqual(merged._indexes.tolist(), [9_000_000])
+        self.assertEqual(merged[committed - 1], committed - 1)
+        self.assertEqual(merged[committed], 9_000_000)
+
     def test_materializer_rejects_oversized_drop_mode(self):
         with self.assertRaisesRegex(ValueError, "drop_oversized=False"):
             ViewMaterializer(

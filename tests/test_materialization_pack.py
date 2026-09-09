@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import stat
 from pathlib import Path
 
@@ -27,7 +28,10 @@ from anydataset.store.materialize.segments import (
     write_catalog,
     producer_lock_path,
 )
-from anydataset.store.part.commit import compact_completed_fragment_indexes
+from anydataset.store.part.commit import (
+    commit_store_fragments,
+    compact_completed_fragment_indexes,
+)
 from anydataset.store.part.writer import DatasetFragmentWriter, write_sample_records
 from anydataset.store.reader import read_store_dataset
 from anydataset.permissions import WritePermissions
@@ -549,6 +553,263 @@ def test_pack_materializer_fragments_default_mode_follows_umask(tmp_path: Path):
     finally:
         os.umask(previous_umask)
     assert stat.S_IMODE((packed / "resume.json").stat().st_mode) == 0o600
+
+
+def test_pack_materializer_fragments_fixed_layout_and_incremental_tail(
+    tmp_path: Path,
+):
+    source = tmp_path / "fragments"
+    fragment_id = index_batch_id(tuple(range(5)))
+    DatasetFragmentWriter(
+        source / fragment_id,
+        dataset_id="pack-test",
+        split="train",
+        fragment_id=fragment_id,
+        provenance={},
+    ).write(
+        [(index, f"sample-{index}", _sample(f"value-{index}")) for index in range(5)]
+    )
+
+    packed = pack_materializer_fragments(
+        source,
+        tmp_path / "packed",
+        layout="fixed",
+        fragment_samples=2,
+    )
+    layout = read_json(packed / "layout.json")
+    assert layout["sample_count"] == 5
+    assert layout["tail_count"] == 1
+    assert layout["tail_fragment"] == "fixed-000000000004-000000000005"
+    assert layout["fixed_fragments"] == [
+        "fixed-000000000000-000000000002",
+        "fixed-000000000002-000000000004",
+        "fixed-000000000004-000000000005",
+    ]
+    first_inode = (
+        packed / layout["fixed_fragments"][0] / "fragment.json"
+    ).stat().st_ino
+
+    delta = packed / "delta"
+    DatasetFragmentWriter(
+        delta,
+        dataset_id="pack-test",
+        split="train",
+        fragment_id="delta",
+        provenance={},
+    ).write(
+        [(index, f"sample-{index}", _sample(f"value-{index}")) for index in range(5, 8)]
+    )
+    repacked = pack_materializer_fragments(
+        packed,
+        tmp_path / "repacked",
+        layout="fixed",
+        fragment_samples=2,
+    )
+    repacked_layout = read_json(repacked / "layout.json")
+    assert repacked_layout["sample_count"] == 8
+    assert repacked_layout["fixed_fragments"] == [
+        "fixed-000000000000-000000000002",
+        "fixed-000000000002-000000000004",
+        "fixed-000000000004-000000000006",
+        "fixed-000000000006-000000000008",
+    ]
+    assert (
+        repacked / repacked_layout["fixed_fragments"][0] / "fragment.json"
+    ).stat().st_ino == first_inode
+    completed = compact_completed_fragment_indexes(
+        repacked,
+        dataset_id="pack-test",
+        split="train",
+        expected=8,
+    )
+    assert tuple(completed) == tuple(range(8))
+
+    committed = tmp_path / "committed"
+    commit_store_fragments(
+        committed,
+        repacked,
+        dataset_id="pack-test",
+        split="train",
+        expected_sample_count=8,
+        provenance={},
+    )
+    with read_store_dataset(committed) as dataset:
+        assert dataset.sample_ids(range(8)) == tuple(
+            f"sample-{index}" for index in range(8)
+        )
+
+
+def test_pack_materializer_fragments_fixed_repartition_warns(tmp_path: Path):
+    source = tmp_path / "fragments"
+    fragment_id = index_batch_id(tuple(range(5)))
+    DatasetFragmentWriter(
+        source / fragment_id,
+        dataset_id="pack-test",
+        split="train",
+        fragment_id=fragment_id,
+        provenance={},
+    ).write(
+        [(index, f"sample-{index}", _sample(f"value-{index}")) for index in range(5)]
+    )
+    packed = pack_materializer_fragments(
+        source,
+        tmp_path / "packed",
+        layout="fixed",
+        fragment_samples=2,
+    )
+    with pytest.warns(RuntimeWarning, match="Repartitioning packed materialization"):
+        repartitioned = pack_materializer_fragments(
+            packed,
+            tmp_path / "repartitioned",
+            layout="fixed",
+            fragment_samples=3,
+        )
+    layout = read_json(repartitioned / "layout.json")
+    assert layout["fragment_samples"] == 3
+    assert layout["fixed_fragments"] == [
+        "fixed-000000000000-000000000003",
+        "fixed-000000000003-000000000005",
+    ]
+
+
+def test_fixed_repack_explicit_permissions_copies_prefix_files(
+    tmp_path: Path,
+):
+    source = tmp_path / "fragments"
+    fragment_id = index_batch_id(tuple(range(2)))
+    DatasetFragmentWriter(
+        source / fragment_id,
+        dataset_id="pack-test",
+        split="train",
+        fragment_id=fragment_id,
+        provenance={},
+    ).write(
+        [(index, f"sample-{index}", _sample(f"value-{index}")) for index in range(2)]
+    )
+    packed = pack_materializer_fragments(
+        source,
+        tmp_path / "packed",
+        layout="fixed",
+        fragment_samples=2,
+    )
+    source_file = packed / "fixed-000000000000-000000000002" / "fragment.json"
+
+    permissions = WritePermissions(file=0o600, directory=0o700)
+    repacked = pack_materializer_fragments(
+        packed,
+        tmp_path / "repacked",
+        layout="fixed",
+        fragment_samples=2,
+        permissions=permissions,
+    )
+    target_file = repacked / "fixed-000000000000-000000000002" / "fragment.json"
+    assert target_file.stat().st_ino != source_file.stat().st_ino
+    assert stat.S_IMODE(target_file.stat().st_mode) == permissions.file
+
+
+def test_fixed_layout_resume_rejects_delta_overlap(tmp_path: Path):
+    source = tmp_path / "fragments"
+    fragment_id = index_batch_id(tuple(range(3)))
+    DatasetFragmentWriter(
+        source / fragment_id,
+        dataset_id="pack-test",
+        split="train",
+        fragment_id=fragment_id,
+        provenance={},
+    ).write(
+        [(index, f"sample-{index}", _sample(f"value-{index}")) for index in range(3)]
+    )
+    packed = pack_materializer_fragments(
+        source,
+        tmp_path / "packed",
+        layout="fixed",
+        fragment_samples=2,
+    )
+    DatasetFragmentWriter(
+        packed / "overlap",
+        dataset_id="pack-test",
+        split="train",
+        fragment_id="overlap",
+        provenance={},
+    ).write([(1, "sample-1", _sample("value-1"))])
+    with pytest.raises(ValueError, match="overlaps the fixed prefix"):
+        compact_completed_fragment_indexes(
+            packed,
+            dataset_id="pack-test",
+            split="train",
+            expected=3,
+        )
+
+
+def test_fixed_layout_rejects_unlisted_fixed_delta(tmp_path: Path):
+    source = tmp_path / "fragments"
+    fragment_id = index_batch_id(tuple(range(2)))
+    DatasetFragmentWriter(
+        source / fragment_id,
+        dataset_id="pack-test",
+        split="train",
+        fragment_id=fragment_id,
+        provenance={},
+    ).write(
+        [(index, f"sample-{index}", _sample(f"value-{index}")) for index in range(2)]
+    )
+    packed = pack_materializer_fragments(
+        source,
+        tmp_path / "packed",
+        layout="fixed",
+        fragment_samples=2,
+    )
+
+    # A fixed fragment with an arbitrary directory name must not be mistaken
+    # for a variable delta when it carries the fixed coordinate marker.
+    delta = packed / "custom-fixed-tail"
+    DatasetFragmentWriter(
+        delta,
+        dataset_id="pack-test",
+        split="train",
+        fragment_id="custom-fixed-tail",
+        provenance={},
+    ).write([(2, "sample-2", _sample("value-2"))])
+    metadata = dict(read_json(delta / "fragment.json"))
+    metadata["sample_start"] = 2
+    write_json(delta / "fragment.json", metadata)
+
+    with pytest.raises(ValueError, match="not listed by layout"):
+        pack_materializer_fragments(
+            packed,
+            tmp_path / "repacked",
+            layout="fixed",
+            fragment_samples=2,
+        )
+
+
+def test_fixed_layout_rejects_missing_fragment_directory(tmp_path: Path):
+    source = tmp_path / "fragments"
+    fragment_id = index_batch_id(tuple(range(2)))
+    DatasetFragmentWriter(
+        source / fragment_id,
+        dataset_id="pack-test",
+        split="train",
+        fragment_id=fragment_id,
+        provenance={},
+    ).write(
+        [(index, f"sample-{index}", _sample(f"value-{index}")) for index in range(2)]
+    )
+    packed = pack_materializer_fragments(
+        source,
+        tmp_path / "packed",
+        layout="fixed",
+        fragment_samples=2,
+    )
+    shutil.rmtree(packed / "fixed-000000000000-000000000002")
+
+    with pytest.raises(ValueError, match="listed by layout is missing"):
+        compact_completed_fragment_indexes(
+            packed,
+            dataset_id="pack-test",
+            split="train",
+            expected=2,
+        )
 
 
 def test_resume_length_validation_rejects_inconsistent_packed_fragment(

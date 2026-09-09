@@ -11,7 +11,7 @@ from dataclasses import dataclass, replace
 from heapq import heappop, heappush
 from itertools import chain
 from pathlib import Path
-from tempfile import mkdtemp
+from tempfile import TemporaryDirectory, mkdtemp
 from typing import TypeVar, cast
 
 from ..._io.atomic import cleanup_dir, replace_dir
@@ -29,17 +29,24 @@ from ..._runtime.resume import (
 )
 from ..._runtime.sharding import validate_shard
 from ..._validation import optional_positive_int, positive_int
-from ...types.item import Modality, Role, View
+from ...types.item import Modality, Role, Sample, View
 from .._refs import validate_entry_ref, view_path
 from ..config import DEFAULT_MAX_SHARD_SAMPLES
 from ..payload.integrity import IntegrityLevel, validate_store_payloads
 from .._discovery import read_store_manifest, read_store_views
+from ..reader import read_store_dataset
 from ..payload.groups import write_payload_groups
-from ._fragments import fragment_paths, read_fragment_indexes
+from ._fragments import (
+    fragment_metadata,
+    fragment_paths,
+    read_fragment_indexes,
+    read_fragment_layout,
+)
 from .writer import (
     DatasetPartWriter,
     fragment_json_path,
     part_json_path as _part_json_path,
+    write_sample_records,
 )
 from .sample_write import UniqueSampleIds
 from ..jsonio import read_json, write_json
@@ -352,6 +359,23 @@ def commit_store_fragments(
         kind="Fragment",
     )
     commit_provenance = _commit_provenance(input_provenance, provenance)
+    fixed_layout = read_fragment_layout(fragments_root)
+    if fixed_layout is not None:
+        return replace_dir(
+            output_dir,
+            lambda tmp: _commit_fixed_layout_fragments_to_tmp(
+                tmp,
+                fragment_infos,
+                dataset_id=dataset_id,
+                split=split,
+                expected_sample_count=expected_sample_count,
+                sample_start=sample_start,
+                max_shard_samples=max_shard_samples,
+                max_shard_bytes=max_shard_bytes,
+                provenance=commit_provenance,
+                progress=progress,
+            ),
+        )
     views = _store_views(fragments)
     with _bounded_store_roots(
         output_dir,
@@ -489,6 +513,48 @@ def compact_completed_fragment_indexes(
     root = Path(fragments_dir)
     if not root.is_dir():
         return CompactIndexes(expected, array("q"))
+    layout = read_fragment_layout(root)
+    if layout is not None:
+        if layout.get("mode") != "fixed":
+            raise ValueError("Unsupported fragment layout mode.")
+        packed = layout.get("sample_count")
+        if type(packed) is not int:
+            raise ValueError("Fixed fragment layout sample_count must be an integer.")
+        if packed > expected:
+            raise ValueError(
+                "Fixed fragment layout sample_count exceeds the expected sample count."
+            )
+        _validate_fixed_fragment_sources(
+            root,
+            layout,
+            dataset_id=dataset_id,
+            split=split,
+            validate_lengths=validate_lengths,
+        )
+        delta_paths = fragment_paths(root, include_fixed=False)
+        if not delta_paths:
+            return CompactIndexes.with_prefix(expected, packed)
+        delta_entries = (
+            (
+                path.name,
+                _read_length_checked_fragment(
+                    path,
+                    dataset_id=dataset_id,
+                    split=split,
+                )[0]
+                if validate_lengths
+                else read_fragment_indexes(path, dataset_id=dataset_id, split=split),
+            )
+            for path in delta_paths
+        )
+        delta = compact_completed_index_entries(delta_entries, expected=expected)
+        overlap = next((index for index in delta if index < packed), None)
+        if overlap is not None:
+            raise ValueError(
+                "Variable fragment index overlaps the fixed prefix: "
+                f"{overlap}."
+            )
+        return CompactIndexes.with_prefix(expected, packed, delta)
     paths = fragment_paths(root)
     if validate_manifests:
 
@@ -533,6 +599,99 @@ def compact_completed_fragment_indexes(
             for path in paths
         )
     return compact_completed_index_entries(entries, expected=expected)
+
+
+def _validate_fixed_fragment_sources(
+    root: Path,
+    layout: Mapping[str, object],
+    *,
+    dataset_id: str,
+    split: str | None,
+    validate_lengths: bool = False,
+) -> None:
+    """Require physical evidence for every fixed prefix range.
+
+    ``layout.json`` lets resume avoid expanding a large dense prefix, but it
+    cannot by itself prove that the corresponding payload still exists. Fixed
+    fragments are retained for incremental packing, so a missing range is a
+    corrupt staging root rather than an implicitly completed sample range.
+    """
+
+    raw_size = layout.get("fragment_samples")
+    raw_total = layout.get("sample_count")
+    raw_names = layout.get("fixed_fragments")
+    if (
+        type(raw_size) is not int
+        or raw_size <= 0
+        or type(raw_total) is not int
+        or raw_total < 0
+        or not isinstance(raw_names, list)
+    ):
+        raise ValueError("Invalid fixed fragment layout metadata.")
+    for ordinal, name in enumerate(raw_names):
+        if not isinstance(name, str) or not name:
+            raise ValueError("Fixed fragment layout names must be strings.")
+        path = root / name
+        if not path.is_dir():
+            raise ValueError(f"Fixed fragment listed by layout is missing: {path}")
+        metadata_path = fragment_json_path(path)
+        if not metadata_path.is_file():
+            raise ValueError(
+                f"Fixed fragment listed by layout is missing metadata: {path}"
+            )
+        metadata = fragment_metadata(path)
+        if "sample_indexes" in metadata:
+            raise ValueError(
+                "Fixed fragment metadata must use sample_start/sample_count "
+                f"instead of sample_indexes: {path}"
+            )
+        expected_start = ordinal * raw_size
+        expected_count = min(raw_size, raw_total - expected_start)
+        if metadata.get("dataset_id") != dataset_id:
+            raise ValueError(
+                f"Fixed fragment {path} dataset_id does not match {dataset_id!r}."
+            )
+        if metadata.get("split") != split:
+            raise ValueError(f"Fixed fragment {path} split does not match {split!r}.")
+        if metadata.get("fragment_id") != name:
+            raise ValueError(f"Fixed fragment metadata id does not match its name: {path}")
+        if (
+            type(metadata.get("sample_start")) is not int
+            or metadata.get("sample_start") != expected_start
+        ):
+            raise ValueError(
+                f"Fixed fragment metadata start does not match layout: {path}"
+            )
+        if (
+            type(metadata.get("sample_count")) is not int
+            or metadata.get("sample_count") != expected_count
+        ):
+            raise ValueError(
+                f"Fixed fragment metadata count does not match layout: {path}"
+            )
+        # The layout is only an index-coverage summary; it is not sufficient
+        # evidence that the canonical fragment store is still readable.  A
+        # cheap manifest check prevents resume from treating a directory with
+        # forged range metadata as permanently completed.  Full row-count
+        # validation remains opt-in below, matching the asynchronous resume
+        # contract.
+        manifest = read_store_manifest(path, legacy_policy="reject")
+        if manifest.dataset_id != dataset_id:
+            raise ValueError(
+                f"Fixed fragment store manifest dataset_id does not match "
+                f"metadata: {path}"
+            )
+        if manifest.split != split:
+            raise ValueError(
+                f"Fixed fragment store manifest split does not match metadata: "
+                f"{path}"
+            )
+        if manifest.sample_count != expected_count:
+            raise ValueError(
+                f"Fixed fragment store sample count does not match layout: {path}"
+            )
+        if validate_lengths:
+            _validate_manifest_sample_count(path, expected_count, kind="Fixed fragment")
 
 
 def validate_fragment_manifests(
@@ -719,6 +878,138 @@ def _commit_roots_to_tmp(
     )
     touch(dataset_ready_path(root))
     return root
+
+
+def _commit_fixed_layout_fragments_to_tmp(
+    root: Path,
+    fragment_infos: Sequence[_FragmentInfo],
+    *,
+    dataset_id: str,
+    split: str | None,
+    expected_sample_count: int | None,
+    sample_start: int,
+    max_shard_samples: int | None,
+    max_shard_bytes: int | None,
+    provenance: Mapping[str, str],
+    progress: CommitProgress | None,
+) -> Path:
+    """Commit fixed-layout fragments by translating global ranges to local rows.
+
+    A fixed fragment's canonical store is dense in its own root (its manifest
+    indexes start at zero), while ``fragment.json`` carries the global
+    ``sample_start``.  The normal root merger intentionally does not infer that
+    coordinate transform, so fixed layouts use this explicit streaming path.
+    It touches only the selected fragments and never expands the packed prefix
+    into an in-memory index table.
+    """
+
+    fixed_infos = tuple(
+        info for info in fragment_infos if "sample_start" in fragment_metadata(info.path)
+    )
+    if not fixed_infos:
+        return _commit_roots_to_tmp(
+            root,
+            tuple(info.path for info in fragment_infos),
+            dataset_id=dataset_id,
+            split=split,
+            provenance=provenance,
+            expected_sample_count=expected_sample_count,
+            sample_start=sample_start,
+            views=None,
+            dense=True,
+            repack_max_shard_samples=(
+                max_shard_samples or DEFAULT_MAX_SHARD_SAMPLES
+            ),
+            repack_max_shard_bytes=max_shard_bytes,
+            progress=progress,
+            copy_payloads=True,
+        )
+
+    # Convert only fixed stores to global-index temporary roots. Variable
+    # staging fragments already carry global indexes and can be merged directly.
+    with TemporaryDirectory(
+        prefix=f".{root.name}-normalize-",
+        dir=str(root.parent),
+    ) as temporary:
+        normalized: list[Path] = []
+        fixed_paths = frozenset(info.path for info in fixed_infos)
+        for ordinal, info in enumerate(fragment_infos):
+            if info.path not in fixed_paths:
+                normalized.append(info.path)
+                continue
+            metadata = fragment_metadata(info.path)
+            offset_value = metadata.get("sample_start")
+            if type(offset_value) is not int or offset_value < 0:
+                raise ValueError(
+                    f"Fixed fragment {info.path} sample_start must be non-negative."
+                )
+            offset = offset_value
+            indexes = read_fragment_indexes(
+                info.path,
+                dataset_id=dataset_id,
+                split=split,
+            )
+            target = Path(temporary) / f"fixed-{ordinal:08d}"
+            with read_store_dataset(info.path, legacy_policy="reject") as dataset:
+                if len(dataset) != len(indexes):
+                    raise ValueError(
+                        f"Fragment {info.path} sample count does not match metadata."
+                    )
+
+                def records() -> Iterator[tuple[int, str, Sample]]:
+                    for local, global_index in enumerate(indexes):
+                        actual_index = dataset.cost_row(local).sample_index
+                        expected_local = global_index - offset
+                        if actual_index != expected_local:
+                            raise ValueError(
+                                f"Fragment {info.path} manifest index does not "
+                                f"match metadata at row {local}: expected "
+                                f"{expected_local}, got {actual_index}."
+                            )
+                        yield (
+                            global_index,
+                            dataset.sample_id(local),
+                            dataset[local],
+                        )
+
+                count, _views = write_sample_records(
+                    target,
+                    records(),
+                    dataset_id=dataset_id,
+                    split=split,
+                    views=None,
+                    max_shard_samples=(
+                        max_shard_samples or DEFAULT_MAX_SHARD_SAMPLES
+                    ),
+                    max_shard_bytes=max_shard_bytes,
+                    provenance=provenance,
+                )
+                del count, _views
+                # The temporary root is passed through the normal store
+                # discovery/merge helpers, which require the same readiness
+                # marker as a published root.  Its manifest remains global
+                # (non-dense) by design; the final commit writes the dense
+                # payload-group sidecar.
+                touch(dataset_ready_path(target))
+            normalized.append(target)
+
+        return _commit_roots_to_tmp(
+            root,
+            tuple(normalized),
+            dataset_id=dataset_id,
+            split=split,
+            provenance=provenance,
+            expected_sample_count=expected_sample_count,
+            sample_start=sample_start,
+            views=None,
+            dense=True,
+            repack_max_shard_samples=(
+                max_shard_samples or DEFAULT_MAX_SHARD_SAMPLES
+            ),
+            repack_max_shard_bytes=max_shard_bytes,
+            progress=progress,
+            copy_payloads=True,
+        )
 
 
 def _write_committed_view_manifests(
@@ -1517,6 +1808,26 @@ def _read_fragment_info(
     split: str | None,
     validate_manifest: bool = False,
 ) -> _FragmentInfo:
+    # Fixed fragments carry a dense global range in ``fragment.json`` instead
+    # of an expanded ``sample_indexes`` list.  Keep the inventory summary
+    # compact on the normal commit path; the exact row-by-row index check is
+    # still available through ``validate_manifest=True`` and the fixed commit
+    # writer performs its own local-to-global check while reading samples.
+    metadata = fragment_metadata(path)
+    if "sample_indexes" in metadata and "sample_start" in metadata:
+        raise ValueError(
+            "Fixed fragment metadata cannot contain both sample_indexes and "
+            f"sample_start: {path}"
+        )
+    if "sample_indexes" not in metadata and "sample_start" in metadata:
+        return _read_fixed_fragment_info(
+            path,
+            metadata,
+            dataset_id=dataset_id,
+            split=split,
+            validate_manifest=validate_manifest,
+        )
+
     indexes, manifest = _read_length_checked_fragment(
         path,
         dataset_id=dataset_id,
@@ -1538,16 +1849,71 @@ def _read_fragment_info(
     )
 
 
+def _read_fixed_fragment_info(
+    path: Path,
+    metadata: Mapping[str, object],
+    *,
+    dataset_id: str,
+    split: str | None,
+    validate_manifest: bool,
+) -> _FragmentInfo:
+    if metadata.get("dataset_id") != dataset_id:
+        raise ValueError(f"Fragment {path} dataset_id does not match metadata.")
+    if metadata.get("split") != split:
+        raise ValueError(f"Fragment {path} split does not match metadata.")
+    if metadata.get("fragment_id") != path.name:
+        raise ValueError(f"Fragment {path} id does not match its directory name.")
+    start = metadata.get("sample_start")
+    count = metadata.get("sample_count")
+    if type(start) is not int or start < 0:
+        raise ValueError(
+            f"Fragment {path} sample_start must be a non-negative integer."
+        )
+    if type(count) is not int or count <= 0:
+        raise ValueError(f"Fragment {path} sample_count must be positive.")
+
+    manifest = read_store_manifest(path, legacy_policy="reject")
+    if manifest.dataset_id != dataset_id:
+        raise ValueError(
+            f"Fragment {path} store manifest dataset_id does not match metadata."
+        )
+    if manifest.split != split:
+        raise ValueError(
+            f"Fragment {path} store manifest split does not match metadata."
+        )
+    if manifest.sample_count != count:
+        raise ValueError(f"Fragment {path} sample count does not match its metadata.")
+    _validate_manifest_sample_count(path, count, kind="Fragment")
+
+    indexes: tuple[int, ...] | None = None
+    if validate_manifest:
+        indexes = tuple(range(start, start + count))
+        _validate_fragment_sample_manifest(path, indexes)
+    return _FragmentInfo(
+        path=path,
+        dataset_id=manifest.dataset_id,
+        split=manifest.split,
+        sample_count=count,
+        minimum=start,
+        maximum=start + count - 1,
+        provenance=manifest.provenance,
+        index_digest=_fragment_index_digest_range(start, count),
+        indexes=indexes,
+    )
+
+
 def _read_length_checked_fragment(
     path: Path,
     *,
     dataset_id: str,
     split: str | None,
 ) -> tuple[tuple[int, ...], DatasetManifest]:
-    indexes = read_fragment_indexes(
-        path,
-        dataset_id=dataset_id,
-        split=split,
+    indexes = tuple(
+        read_fragment_indexes(
+            path,
+            dataset_id=dataset_id,
+            split=split,
+        )
     )
     manifest = read_store_manifest(path, legacy_policy="reject")
     if manifest.dataset_id != dataset_id:
@@ -1784,6 +2150,17 @@ def _fragment_validation_record(info: _FragmentInfo) -> dict[str, object]:
 def _fragment_index_digest(indexes: Sequence[int]) -> str:
     encoded = ",".join(str(index) for index in indexes).encode("ascii")
     return sha256(encoded).hexdigest()
+
+
+def _fragment_index_digest_range(start: int, count: int) -> str:
+    """Hash a dense range without allocating its complete index tuple."""
+
+    digest = sha256()
+    for offset in range(count):
+        if offset:
+            digest.update(b",")
+        digest.update(str(start + offset).encode("ascii"))
+    return digest.hexdigest()
 
 
 def _fragment_validation_record_id(record: Mapping[str, object]) -> str:

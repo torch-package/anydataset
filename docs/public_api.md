@@ -55,12 +55,19 @@ Use these paths for application code:
 - `pack_materialization_segments()` and `pack_materializer_fragments()` create a
   new packed root from materialization segments or private resume fragments.
   Segment packing holds the source producer lock and preserves the catalog's
-  `sealed` state. Fragment packing requires quiescent staging; both operations
-  leave source data immutable and return an independent snapshot/fork by
-  default. Pass `cleanup_source=True` for a one-shot task that removes the
-  quiescent source only after atomic publication; cleanup failures are raised
-  with both roots retained for retry. The CLI exposes the same contract through
-  `--cleanup-source`.
+  `sealed` state. Fragment packing defaults to the legacy variable layout;
+  `layout="fixed"` plus `fragment_samples=K` validates a dense prefix and
+  records fixed ranges in `layout.json`. Repacking a fixed root with the same
+  K rewrites only its tail and variable delta; changing K performs a full
+  repartition and emits a `RuntimeWarning`. Fragment packing requires quiescent
+  staging; both operations leave source data immutable and return an independent
+  snapshot/fork by default. Pass `cleanup_source=True` for a one-shot task that
+  removes the quiescent source only after atomic publication; cleanup failures
+  are raised with both roots retained for retry. The CLI exposes the same
+  contract through `--layout`, `--fragment-samples`, and `--cleanup-source`.
+  Fixed-prefix fragments remain physically retained by the online publisher
+  for same-K reuse; published variable deltas live in the canonical segment
+  catalog and may be reclaimed from staging.
 - `anydataset.runtime`: process/device runtime configuration, the
   `resolve_devices(...)` boundary for freezing `"auto"` to concrete visible
   device names before process or location-specific routing, and

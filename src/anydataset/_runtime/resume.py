@@ -18,6 +18,7 @@ from array import array
 from bisect import bisect_right
 from collections.abc import Collection, Iterable, Sequence
 from dataclasses import dataclass
+from itertools import chain
 from pathlib import Path
 from typing import Any, Iterator, TypeVar, overload
 
@@ -152,17 +153,78 @@ def validate_completed_indexes(indexes: Iterable[int], expected: int) -> frozens
 
 
 class CompactIndexes(Sequence[int]):
-    """Sorted immutable indexes backed by a packed signed 64-bit array."""
+    """Sorted immutable indexes with an optional virtual dense prefix.
+
+    The normal representation stores every index in a packed signed 64-bit
+    array.  Fixed materialization layouts can additionally describe a dense
+    ``[0, prefix_stop)`` prefix without expanding that prefix in memory; the
+    array then contains only the suffix that still needs explicit coverage.
+    """
 
     def __init__(self, expected: int, indexes: array) -> None:
         _validate_expected(expected)
         if indexes.typecode != "q":
             raise TypeError("compact indexes must use signed 64-bit storage.")
         self.expected = expected
+        self._prefix_stop = 0
         # The public object is immutable even when the caller retains and later
         # mutates the array used to construct it.
         self._indexes = array("q", indexes)
         self._digest = hashlib.sha256(memoryview(self._indexes)).hexdigest()
+
+    @classmethod
+    def with_prefix(
+        cls,
+        expected: int,
+        prefix_stop: int,
+        suffix: Iterable[int] = (),
+    ) -> "CompactIndexes":
+        """Build coverage with a virtual dense prefix and explicit suffix."""
+
+        _validate_expected(expected)
+        if isinstance(prefix_stop, bool) or not isinstance(prefix_stop, int):
+            raise TypeError("prefix_stop must be an integer.")
+        if prefix_stop < 0 or prefix_stop > expected:
+            raise ValueError("prefix_stop must be within the expected universe.")
+        packed = array("q")
+        previous = prefix_stop - 1
+        for value in suffix:
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise ValueError("Completed fragment indexes must be integers.")
+            if value < prefix_stop or value >= expected:
+                raise ValueError(
+                    "Compact suffix indexes must follow the dense prefix and "
+                    "remain within the expected universe."
+                )
+            if value <= previous:
+                raise ValueError("Compact indexes must be strictly increasing.")
+            packed.append(value)
+            previous = value
+        return cls._from_prefix_array(expected, prefix_stop, packed)
+
+    @classmethod
+    def _from_prefix_array(
+        cls, expected: int, prefix_stop: int, packed: array
+    ) -> "CompactIndexes":
+        """Adopt an internally-owned suffix array without another copy."""
+
+        result = cls.__new__(cls)
+        result.expected = expected
+        result._prefix_stop = prefix_stop
+        result._indexes = packed
+        digest = hashlib.sha256()
+        digest.update(f"prefix:{expected}:{prefix_stop}".encode("ascii"))
+        for value in packed:
+            digest.update(str(value).encode("ascii"))
+            digest.update(b"\0")
+        result._digest = digest.hexdigest()
+        return result
+
+    @property
+    def prefix_stop(self) -> int:
+        """Return the virtual dense prefix length, if any."""
+
+        return self._prefix_stop
 
     @property
     def digest(self) -> str:
@@ -171,10 +233,10 @@ class CompactIndexes(Sequence[int]):
         return self._digest
 
     def __len__(self) -> int:
-        return len(self._indexes)
+        return self._prefix_stop + len(self._indexes)
 
     def __iter__(self) -> Iterator[int]:
-        return iter(self._indexes)
+        return chain(range(self._prefix_stop), iter(self._indexes))
 
     @overload
     def __getitem__(self, index: int) -> int: ...
@@ -184,11 +246,23 @@ class CompactIndexes(Sequence[int]):
 
     def __getitem__(self, index: int | slice) -> int | tuple[int, ...]:
         if isinstance(index, slice):
-            return tuple(self._indexes[index])
-        return int(self._indexes[index])
+            positions = range(len(self))[index]
+            return tuple(self[position] for position in positions)
+        position = index
+        if position < 0:
+            position += len(self)
+        if position < 0 or position >= len(self):
+            raise IndexError("compact index out of range.")
+        if position < self._prefix_stop:
+            return position
+        return int(self._indexes[position - self._prefix_stop])
 
     def __contains__(self, index: object) -> bool:
         if isinstance(index, bool) or not isinstance(index, int):
+            return False
+        if 0 <= index < self._prefix_stop:
+            return True
+        if index < self._prefix_stop:
             return False
         position = bisect_right(self._indexes, index)
         return position > 0 and self._indexes[position - 1] == index
@@ -224,6 +298,27 @@ class ComplementIndexes(Sequence[int]):
 
     def __post_init__(self) -> None:
         _validate_expected(self.expected)
+        if isinstance(self.completed, CompactIndexes):
+            if self.completed.expected != self.expected:
+                raise ValueError(
+                    "Completed indexes expected sample count does not match."
+                )
+            prefix_stop = self.completed.prefix_stop
+            if (
+                isinstance(prefix_stop, bool)
+                or not isinstance(prefix_stop, int)
+                or prefix_stop < 0
+                or prefix_stop > self.expected
+            ):
+                raise ValueError("completed index prefix is outside expected range.")
+            previous = prefix_stop - 1
+            for index in self.completed._indexes:
+                if index < prefix_stop or index >= self.expected:
+                    raise ValueError("completed index is outside expected range.")
+                if index <= previous:
+                    raise ValueError("completed indexes must be strictly increasing.")
+                previous = index
+            return
         previous: int | None = None
         for index in self.completed:
             if isinstance(index, bool) or not isinstance(index, int):
@@ -238,6 +333,16 @@ class ComplementIndexes(Sequence[int]):
         return self.expected - len(self.completed)
 
     def __iter__(self) -> Iterator[int]:
+        if isinstance(self.completed, CompactIndexes):
+            prefix_stop = self.completed.prefix_stop
+            completed = iter(self.completed._indexes)
+            current = next(completed, None)
+            for index in range(prefix_stop, self.expected):
+                if index == current:
+                    current = next(completed, None)
+                    continue
+                yield index
+            return
         completed = iter(self.completed)
         current = next(completed, None)
         for index in range(self.expected):
@@ -260,6 +365,26 @@ class ComplementIndexes(Sequence[int]):
             index += len(self)
         if index < 0 or index >= len(self):
             raise IndexError("missing index out of range.")
+
+        if isinstance(self.completed, CompactIndexes):
+            prefix_stop = self.completed.prefix_stop
+            explicit = self.completed._indexes
+            local = index
+            low = prefix_stop
+            high = self.expected
+            while low < high:
+                candidate = (low + high) // 2
+                missing_through_candidate = (
+                    candidate
+                    - prefix_stop
+                    + 1
+                    - bisect_right(explicit, candidate)
+                )
+                if missing_through_candidate > local:
+                    high = candidate
+                else:
+                    low = candidate + 1
+            return low
 
         low = index
         high = index + len(self.completed)
