@@ -22,7 +22,7 @@ from bisect import bisect_left
 from collections import OrderedDict, deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from itertools import islice
 from math import isfinite
 from pathlib import Path
@@ -52,6 +52,20 @@ from ._ddp import (
     synchronized_plans,
 )
 from ._map_style import _BatchDataset
+from ._batching_config import (
+    CostAggregation,
+    CostBatching,
+    LengthBucketOrder,
+    LengthBucketStatus,
+    LengthBucketTelemetry,
+    _MAX_COST_CONFIG_ENTRIES,
+    _MAX_LENGTH_BUCKET_TELEMETRY_KEYS,
+    _bounded_positive_int as _config_bounded_positive_int,
+    _cost_aggregation as _config_cost_aggregation,
+    _install_compatibility_hooks,
+    _non_negative_float as _config_non_negative_float,
+    _validate_bucket_buffer_config as _config_validate_bucket_buffer_config,
+)
 from .audit import (
     AuditSink,
     AuditedDataLoader,
@@ -70,7 +84,6 @@ from .cost import (
     CostProducerCancelled,
     CostReader,
     CostSpec,
-    CostStageStats,
     _CONSUMER_REPORT_RECENT_ENTRIES,
     _MAX_CONSUMER_REPORT_NO_PROGRESS_CHUNKS,
     _MAX_CONSUMER_REPORT_SCAN_ENTRIES,
@@ -86,13 +99,23 @@ from .._runtime.logging import process_max_rss_bytes, write_info, write_warning
 from .._runtime.sharding import validate_distributed_shard_override
 
 
+# Keep the historical qualified name for public configuration/telemetry
+# objects even though their implementation now lives in a focused module.
+for _batching_public_type in (
+    CostBatching,
+    LengthBucketOrder,
+    LengthBucketStatus,
+    LengthBucketTelemetry,
+):
+    _batching_public_type.__module__ = __name__
+
+
 _LOGGER = logging.getLogger(__name__)
 
 
 _CostFn = Callable[[Any], int] | CostSpec
 _Costs = Optional[Sequence[int]]
 _DistributedPlanSync = Literal["epoch", "window"]
-CostAggregation = Literal["sum", "padded_max"]
 _MAX_CALLABLE_COST_CACHE = 4096
 _LENGTH_BUCKET_CONFIG_VERSION = 1
 # A plain iterable only exposes values in arrival order.  Looking up a later
@@ -105,7 +128,8 @@ _MAX_ITERABLE_COST_CATCH_UP = 4096
 # Keep every caller-controlled planner count below the same hard ceiling as
 # manifest batch entry points.  The bucket product check below is stricter for
 # combinations that would otherwise retain too many pools simultaneously.
-_MAX_COST_CONFIG_ENTRIES = _MAX_COST_BATCH_ENTRIES
+# ``_MAX_COST_CONFIG_ENTRIES`` is owned by the config module. Keep the import
+# above as the historical batching attribute for callers that inspect it.
 # Sequence slicing is an explicit materialization request.  Keep that public
 # convenience bounded too; callers needing a full cost stream can iterate it
 # in windows instead of creating one giant tuple.
@@ -118,7 +142,6 @@ _MAX_BUCKET_INDEX_PREVIEW = 64
 # Telemetry keys are normally a tiny fixed vocabulary, but ``reason`` and
 # ``stage`` are supplied by integrations.  Keep a malformed/custom stream of
 # unique warning keys from becoming a long-lived dictionary retention leak.
-_MAX_LENGTH_BUCKET_TELEMETRY_KEYS = 256
 # Forward exact-consumption telemetry in bounded chunks.  The producer-side
 # implementation uses the same order of magnitude, while custom reader
 # implementations still cannot force this adapter to materialize an unbounded
@@ -130,6 +153,43 @@ _CONSUMED_INDEX_REPORT_BATCH_SIZE = 1024
 # not a Python-side value buffer.
 _ITERABLE_COST_SPOOL_COMMIT_INTERVAL = 1024
 _ITERABLE_COST_SPOOL_CACHE_KIB = 1024
+
+
+# Keep the historical batching helper names as dynamic wrappers. The config
+# value objects register these wrappers below, so monkeypatches against the
+# old module continue to affect validation and diagnostics.
+def _cost_aggregation(value: object) -> CostAggregation:
+    return _config_cost_aggregation(value)
+
+
+def _bounded_positive_int(
+    name: str,
+    value: int,
+    *,
+    maximum: int = _MAX_COST_CONFIG_ENTRIES,
+) -> int:
+    return _config_bounded_positive_int(name, value, maximum=maximum)
+
+
+def _non_negative_float(name: str, value: float) -> float:
+    return _config_non_negative_float(name, value)
+
+
+def _validate_bucket_buffer_config(pool_size: int, prefetch_pools: int) -> None:
+    _config_validate_bucket_buffer_config(pool_size, prefetch_pools)
+
+
+def _install_batching_config_hooks() -> None:
+    _install_compatibility_hooks(
+        diagnostic=lambda message, *, event, fields: _write_iterable_cost_diagnostic(
+            write_warning,
+            message,
+            event=event,
+            fields=fields,
+        ),
+        rss_reader=_iterable_cost_rss,
+        limit_reader=lambda: _MAX_LENGTH_BUCKET_TELEMETRY_KEYS,
+    )
 
 
 def _bounded_cost_slice(index: slice, length: int) -> range:
@@ -388,6 +448,9 @@ def _iterable_cost_rss() -> int | None:
         return None
 
 
+_install_batching_config_hooks()
+
+
 def _iterable_cost_error_text(error: BaseException) -> str:
     """Render a diagnostic exception without trusting a custom ``__str__``."""
 
@@ -636,206 +699,6 @@ def _is_reader_cost_source(value: object) -> bool:
     """
 
     return not isinstance(value, Mapping) and callable(getattr(value, "get", None))
-
-
-@dataclass(frozen=True)
-class CostBatching:
-    """Dataset-independent options for cost-aware batch planning.
-
-    ``drop_oversized`` is intentionally opt-in: strict mode surfaces a cost
-    or budget mismatch, while drop mode warns and emits a sparse sample
-    sequence for callers that explicitly accept missing samples.
-    """
-
-    cost_aggregation: CostAggregation = "sum"
-    planning_window: int = 256
-    max_padding_ratio: float = 0.2
-    # False: pack freely from the planning window (starvation is fine).
-    # True: pack a contiguous arrival-order prefix (materializer prefix progress).
-    # Both maximize effective sample cost within the hard budget.
-    ordered: bool = False
-    # By default an oversized sample is a configuration/data error.  Callers
-    # that can tolerate sparse output may explicitly opt into warning+drop.
-    drop_oversized: bool = False
-
-    def __post_init__(self) -> None:
-        _cost_aggregation(self.cost_aggregation)
-        _bounded_positive_int("planning_window", self.planning_window)
-        _non_negative_float("max_padding_ratio", self.max_padding_ratio)
-        if not isinstance(self.ordered, bool):
-            raise TypeError("ordered must be a bool.")
-        if not isinstance(self.drop_oversized, bool):
-            raise TypeError("drop_oversized must be a bool.")
-
-    def fields(self) -> dict[str, object]:
-        """Return JSON-compatible planner configuration fields."""
-
-        return {
-            "cost_aggregation": self.cost_aggregation,
-            "planning_window": self.planning_window,
-            "max_padding_ratio": self.max_padding_ratio,
-            "ordered": self.ordered,
-            "drop_oversized": self.drop_oversized,
-        }
-
-
-@dataclass(frozen=True)
-class LengthBucketOrder:
-    """Bounded sortish ordering for variable-length samples.
-
-    Each rank-local index stream is split into ``pool_size`` samples, sorted by
-    their published indexed cost in descending order, and then handed to the
-    normal budget planner.  This is deliberately bounded: it never scans the
-    complete dataset just to order the first batch.  A CostReader wait covers
-    each whole pool, so bucketing never invokes ``cost_row``/``cost_fn`` or
-    opens a second producer lane.
-    """
-
-    pool_size: int = 2048
-    shuffle_ties: bool = True
-    prefetch_pools: int = 1
-
-    def __post_init__(self) -> None:
-        _bounded_positive_int("length_bucket.pool_size", self.pool_size)
-        if not isinstance(self.shuffle_ties, bool):
-            raise TypeError("length_bucket.shuffle_ties must be a bool.")
-        _bounded_positive_int("length_bucket.prefetch_pools", self.prefetch_pools)
-        _validate_bucket_buffer_config(self.pool_size, self.prefetch_pools)
-
-    def fields(self) -> dict[str, object]:
-        """Return JSON-compatible ordering configuration fields."""
-
-        return {
-            "pool_size": self.pool_size,
-            "shuffle_ties": self.shuffle_ties,
-            "prefetch_pools": self.prefetch_pools,
-        }
-
-
-@dataclass(frozen=True)
-class LengthBucketStatus:
-    """Monotonic rank-local counters for one bucket planning consumer.
-
-    A reader wait can run in the bucket executor while prefetched records are
-    still available to the DataLoader. ``blocked_at_demand_count`` instead
-    counts the narrower event where the foreground planner asks for a pool
-    whose future was not ready at that instant and then completed successfully.
-    It is a logical prefetch miss; the corresponding ``demand_wait_*`` counters
-    measure the actual synchronous wait. Failed and cancelled demands are
-    classified separately, so these four outcome counters partition
-    ``demand_count``. This status is kept separate from
-    :class:`CostReaderStatus` and is never shared implicitly by sibling loaders.
-    """
-
-    demand_count: int = 0
-    ready_at_demand_count: int = 0
-    blocked_at_demand_count: int = 0
-    failed_demand_count: int = 0
-    cancelled_demand_count: int = 0
-    demand_wait_total_seconds: float = 0.0
-    demand_wait_max_seconds: float = 0.0
-    stage_metrics: Mapping[str, CostStageStats] = field(default_factory=dict)
-
-
-class LengthBucketTelemetry:
-    """Thread-safe telemetry explicitly owned by one bucket consumer."""
-
-    def __init__(self) -> None:
-        self._lock = RLock()
-        self._demand_count = 0
-        self._ready_at_demand_count = 0
-        self._blocked_at_demand_count = 0
-        self._failed_demand_count = 0
-        self._cancelled_demand_count = 0
-        self._demand_wait_total_seconds = 0.0
-        self._demand_wait_max_seconds = 0.0
-        self._stage_metrics: OrderedDict[str, CostStageStats] = OrderedDict()
-        self._warning_epochs: OrderedDict[tuple[str, str], int] = OrderedDict()
-        self._warning_key_evicted_count = 0
-        self._warning_key_truncation_logged = False
-
-    def status(self) -> LengthBucketStatus:
-        """Return a detached counter snapshot without waiting for bucket work."""
-
-        with self._lock:
-            return LengthBucketStatus(
-                demand_count=self._demand_count,
-                ready_at_demand_count=self._ready_at_demand_count,
-                blocked_at_demand_count=self._blocked_at_demand_count,
-                failed_demand_count=self._failed_demand_count,
-                cancelled_demand_count=self._cancelled_demand_count,
-                demand_wait_total_seconds=self._demand_wait_total_seconds,
-                demand_wait_max_seconds=self._demand_wait_max_seconds,
-                stage_metrics=dict(self._stage_metrics),
-            )
-
-    def _record_demand(
-        self,
-        *,
-        ready_at_demand: bool,
-        elapsed: float,
-        failed: bool,
-        cancelled: bool,
-    ) -> None:
-        if failed and cancelled:
-            raise ValueError("bucket demand cannot be both failed and cancelled.")
-        waited = max(0.0, float(elapsed))
-        with self._lock:
-            self._demand_count += 1
-            if cancelled:
-                self._cancelled_demand_count += 1
-            elif failed:
-                self._failed_demand_count += 1
-            elif ready_at_demand:
-                self._ready_at_demand_count += 1
-            else:
-                self._blocked_at_demand_count += 1
-                self._demand_wait_total_seconds += waited
-                self._demand_wait_max_seconds = max(
-                    self._demand_wait_max_seconds,
-                    waited,
-                )
-
-    def _record_stage(self, stage: str, elapsed: float) -> None:
-        measured = max(0.0, float(elapsed))
-        with self._lock:
-            previous = self._stage_metrics.pop(stage, CostStageStats())
-            self._stage_metrics[stage] = CostStageStats(
-                count=previous.count + 1,
-                total_seconds=previous.total_seconds + measured,
-                last_seconds=measured,
-            )
-            while len(self._stage_metrics) > _MAX_LENGTH_BUCKET_TELEMETRY_KEYS:
-                self._stage_metrics.popitem(last=False)
-
-    def _claim_warning(self, *, epoch: int, reason: str, stage: str = "") -> bool:
-        """Return whether this is the first matching warning in an epoch."""
-
-        key = (reason, stage)
-        with self._lock:
-            if self._warning_epochs.get(key) == epoch:
-                return False
-            self._warning_epochs.pop(key, None)
-            self._warning_epochs[key] = epoch
-            while len(self._warning_epochs) > _MAX_LENGTH_BUCKET_TELEMETRY_KEYS:
-                self._warning_epochs.popitem(last=False)
-                self._warning_key_evicted_count += 1
-                if not self._warning_key_truncation_logged:
-                    self._warning_key_truncation_logged = True
-                    _write_iterable_cost_diagnostic(
-                        write_warning,
-                        "length bucket warning-key telemetry reached its bounded limit",
-                        event="cost_bucket_warning_key_retention_truncated",
-                        fields={
-                            "warning_key_limit": _MAX_LENGTH_BUCKET_TELEMETRY_KEYS,
-                            "warning_key_evicted_count": self._warning_key_evicted_count,
-                            "retention_bounded": True,
-                            "memory_retention_bounded": True,
-                            "disk_retention_bounded": True,
-                            "process_max_rss_bytes": _iterable_cost_rss(),
-                        },
-                    )
-            return True
 
 
 class _CallableCosts(Sequence[int]):
@@ -4541,14 +4404,6 @@ def _single_candidate(record: _PendingRecord) -> _Candidate:
     )
 
 
-def _cost_aggregation(value: object) -> CostAggregation:
-    if not isinstance(value, str):
-        raise TypeError("cost_aggregation must be a string.")
-    if value == "sum" or value == "padded_max":
-        return value
-    raise ValueError("cost_aggregation must be 'sum' or 'padded_max'.")
-
-
 def _int(name: str, value: int) -> int:
     # All planner integers eventually participate in identity strings,
     # arithmetic, or bounded container sizes.  Use the shared cost guard so a
@@ -4564,49 +4419,10 @@ def _non_negative_int(name: str, value: int) -> int:
     return resolved
 
 
-def _non_negative_float(name: str, value: float) -> float:
-    if isinstance(value, bool):
-        raise TypeError(f"{name} must be a number.")
-    resolved = float(value)
-    if not isfinite(resolved) or resolved < 0:
-        raise ValueError(f"{name} must be a finite non-negative number.")
-    return resolved
-
-
 def _positive_int(name: str, value: int) -> int:
     resolved = _int(name, value)
     if resolved <= 0:
         raise ValueError(f"{name} must be positive.")
-    return resolved
-
-
-def _bounded_positive_int(
-    name: str,
-    value: int,
-    *,
-    maximum: int = _MAX_COST_CONFIG_ENTRIES,
-) -> int:
-    """Validate a positive planner count against the shared hard ceiling."""
-
-    resolved = _positive_int(name, value)
-    if resolved > maximum:
-        _write_iterable_cost_diagnostic(
-            write_warning,
-            f"{name} exceeds the bounded configuration limit",
-            event="cost_config_limit_rejected",
-            fields={
-                "field": name,
-                "config_limit": maximum,
-                "observed_value": resolved,
-                "retention_bounded": True,
-                "disk_retention_bounded": True,
-                "memory_retention_bounded": True,
-                "process_max_rss_bytes": _iterable_cost_rss(),
-            },
-        )
-        raise ValueError(
-            f"{name} must not exceed {maximum} to keep cost buffers bounded."
-        )
     return resolved
 
 
@@ -4638,37 +4454,6 @@ def _bounded_non_negative_int(
             f"{name} must not exceed {maximum} to keep cost buffers bounded."
         )
     return resolved
-
-
-def _validate_bucket_buffer_config(pool_size: int, prefetch_pools: int) -> None:
-    """Reject bucket settings whose combined resident references are too large."""
-
-    # The active pool, completed result, and one queued future per prefetch
-    # slot can coexist briefly while the foreground iterator advances.
-    resident = pool_size * (prefetch_pools + 3)
-    if resident > _MAX_COST_BUCKET_RESIDENT_ENTRIES:
-        _write_iterable_cost_diagnostic(
-            write_warning,
-            "length bucket configuration exceeds its bounded resident-entry limit",
-            event="cost_bucket_buffer_config_limit_rejected",
-            fields={
-                "pool_size": pool_size,
-                "prefetch_pools": prefetch_pools,
-                "resident_pool_entry_reference_count": resident,
-                "resident_pool_entry_reference_limit": (
-                    _MAX_COST_BUCKET_RESIDENT_ENTRIES
-                ),
-                "retention_bounded": True,
-                "disk_retention_bounded": True,
-                "memory_retention_bounded": True,
-                "process_max_rss_bytes": _iterable_cost_rss(),
-            },
-        )
-        raise ValueError(
-            "length bucket pool_size and prefetch_pools would retain "
-            f"{resident} index references; the bounded limit is "
-            f"{_MAX_COST_BUCKET_RESIDENT_ENTRIES}."
-        )
 
 
 def _distributed_plan_sync(value: object) -> _DistributedPlanSync:
