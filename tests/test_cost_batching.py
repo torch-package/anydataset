@@ -13,6 +13,7 @@ from dataclasses import asdict
 from pathlib import Path
 from threading import Event, Lock
 from time import sleep
+from typing import Any
 from unittest import mock
 
 import pytest
@@ -791,6 +792,163 @@ def test_manifest_producer_executes_cost_rows_serially_in_rank_order(
 
     assert dataset.execution_order == [4, 5, 6, 7]
     assert dataset.max_active == 1
+
+
+def test_manifest_producer_parallelizes_callbacks_but_serializes_publication(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    active = 0
+    max_active = 0
+    callback_threads: set[str] = set()
+    publish_calls: list[tuple[str, tuple[str, ...]]] = []
+    lock = Lock()
+
+    def cost_row(index: int) -> dict[str, int]:
+        nonlocal active, max_active
+        with lock:
+            active += 1
+            max_active = max(max_active, active)
+            callback_threads.add(threading.current_thread().name)
+        try:
+            # Ensure all admitted workers overlap instead of relying on
+            # scheduler timing to demonstrate that the opt-in path is real.
+            sleep(0.01)
+            return {"cost": index + 1}
+        finally:
+            with lock:
+                active -= 1
+
+    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
+    original_publish = manifest._publish_local_many
+
+    def record_publish(
+        costs: Any,
+        *,
+        blocking: bool = True,
+    ) -> dict[str, int]:
+        publish_calls.append(
+            (
+                threading.current_thread().name,
+                tuple(sample_id for sample_id, _cost in costs),
+            )
+        )
+        return original_publish(costs, blocking=blocking)
+
+    monkeypatch.setattr(manifest, "_publish_local_many", record_publish)
+    producer = CostProducer(
+        manifest,
+        lambda row: row["cost"],
+        lambda index: f"sample-{index}",
+        cost_row,
+        scope=LocalShardScope(range(12), rank_id=0, world_size=1),
+        publish_batch_size=4,
+        compute_workers=4,
+        wait_timeout=1.0,
+        poll_interval=0.001,
+    ).start()
+
+    try:
+        status = producer.wait(timeout=3.0)
+        assert status.phase is CostProducerPhase.COMPLETED
+        assert status.published_count == 12
+        assert status.queue_depth == 0
+        assert max_active > 1
+        assert callback_threads
+        assert all(name.startswith("anydataset-cost-compute") for name in callback_threads)
+        assert publish_calls
+        assert {name for name, _costs in publish_calls} == {
+            "anydataset-cost-producer"
+        }
+        assert [sample_id for _name, costs in publish_calls for sample_id in costs] == [
+            f"sample-{index}" for index in range(12)
+        ]
+    finally:
+        producer.close(drain=False)
+        manifest.close()
+
+
+def test_parallel_producer_persists_callback_failures_on_producer_thread(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
+    original_record = manifest._record_failure_if_unpublished
+    failure_writer_threads: list[str] = []
+
+    def record_failure(*args: Any, **kwargs: Any) -> Any:
+        failure_writer_threads.append(threading.current_thread().name)
+        return original_record(*args, **kwargs)
+
+    monkeypatch.setattr(manifest, "_record_failure_if_unpublished", record_failure)
+
+    def cost_fn(row: int) -> int:
+        if row == 2:
+            raise ValueError("bad cost")
+        return row + 1
+
+    producer = CostProducer(
+        manifest,
+        cost_fn,
+        lambda index: f"sample-{index}",
+        lambda index: index,
+        scope=LocalShardScope(range(6), rank_id=0, world_size=1),
+        compute_workers=3,
+        allow_degraded=True,
+        publish_batch_size=3,
+        wait_timeout=1.0,
+        poll_interval=0.001,
+    ).start()
+    try:
+        status = producer.wait(timeout=3.0)
+        assert status.phase is CostProducerPhase.COMPLETED
+        assert status.failed_count == 1
+        assert failure_writer_threads == ["anydataset-cost-producer"]
+        assert manifest._lookup_local("sample-2", blocking=True) is None
+    finally:
+        producer.close(drain=False)
+        manifest.close()
+
+
+def test_parallel_producer_cancellation_discards_inflight_results(
+    tmp_path: Path,
+) -> None:
+    callback_started = Event()
+    release_callback = Event()
+
+    def cost_row(index: int) -> int:
+        if index == 0:
+            callback_started.set()
+            assert release_callback.wait(timeout=2.0)
+        return index + 1
+
+    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
+    producer = CostProducer(
+        manifest,
+        lambda row: row,
+        lambda index: f"sample-{index}",
+        cost_row,
+        scope=LocalShardScope(range(8), rank_id=0, world_size=1),
+        publish_batch_size=4,
+        compute_workers=3,
+        poll_interval=0.001,
+    ).start()
+
+    try:
+        assert callback_started.wait(timeout=1.0)
+        producer.cancel()
+        release_callback.set()
+        with pytest.raises(CostProducerCancelled):
+            producer.wait(timeout=3.0)
+        status = producer.status()
+        assert status.phase is CostProducerPhase.CANCELLED
+        assert status.queue_depth == 0
+        assert status.processed_count == 0
+        assert manifest._lookup_local("sample-0", blocking=True) is None
+    finally:
+        release_callback.set()
+        producer.close(drain=False)
+        manifest.close()
 
 
 def test_manifest_shuffle_does_not_depend_on_warmup_logging(

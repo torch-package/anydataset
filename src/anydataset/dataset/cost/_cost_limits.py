@@ -33,6 +33,11 @@ _MAX_COST_BATCH_ENTRIES = 4096
 # same entry ceiling.  Keep this alias next to the batch helper so sibling
 # modules cannot silently drift to a larger value.
 _MAX_COST_CONFIG_ENTRIES = _MAX_COST_BATCH_ENTRIES
+# Thread pools are process-local resources rather than data buffers. Keep an
+# explicit ceiling so a caller cannot turn a producer configuration typo into
+# thousands of native threads (and the associated stack memory) while the
+# publication buffer remains bounded independently.
+_MAX_COST_COMPUTE_WORKERS = 64
 # Coverage helpers accept streams rather than an already-sized batch. Their
 # default must still be finite when called by a maintenance/test adapter that
 # cannot provide a trusted expected count. Producer/readiness paths pass an

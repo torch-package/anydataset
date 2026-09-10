@@ -78,7 +78,9 @@ rank when they declare the same immutable scope and cost identity.
 rank r
   rank process: CostProducer + background thread
     canonical local-shard cursor
-      -> cost_row -> cost_fn -> bounded publication buffer
+      -> lookup (producer thread)
+      -> bounded callback pool: cost_row -> cost_fn
+      -> FIFO result hand-off -> publication buffer (producer thread)
                                   |
                          batched JSONL + SQLite commit
                                   |
@@ -118,6 +120,26 @@ when lower visibility latency matters more than write throughput. The buffer
 does not add payload-decoding concurrency and is not a semantic limit on how
 far production may advance. Its current depth is observable and no index is
 dropped on saturation.
+
+Callback calculation can be opted into with `compute_workers > 1`. The
+producer then uses a bounded FIFO window (at most `compute_workers` admitted
+callback futures) for `cost_row` and `cost_fn`; the default `compute_workers=1`
+keeps the historical synchronous behavior. Lookup, durable failure recording,
+manifest publication, session-marker writes, and all cursor/coverage counters
+remain on the producer thread. Results are consumed and published in scope
+order even when callbacks finish out of order. The publication buffer is a
+separate bounded window controlled by `publish_batch_size`, so the callback
+window cannot turn into an unbounded executor queue. The worker count is
+capped by the runtime configuration limit. Callbacks used with multiple
+workers must be thread-safe and reentrant.
+
+On cancellation, queued futures are cancelled and a running user callback is
+allowed to return because Python threads cannot be safely interrupted. A
+callback result that loses the cancellation boundary is discarded rather than
+written to the manifest or failure ledger. `cancel()` therefore requests a
+prompt transition but may return while callback work is still active;
+`close(drain=False)` joins the executor before returning, which is the resource
+boundary at which the caller may safely close the manifest.
 
 Already published rows are skipped after identity verification. A restart
 resumes from the persisted cursor/claim table; it does not invalidate rows

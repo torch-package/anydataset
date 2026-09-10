@@ -19,6 +19,7 @@ import weakref
 from bisect import bisect_left
 from collections import OrderedDict, deque
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from itertools import islice
@@ -49,6 +50,7 @@ from ._cost_limits import (
     _MAX_CONSUMER_REPORT_SCAN_ENTRIES,
     _MAX_COST_ARTIFACT_FILES,
     _MAX_COST_BATCH_ENTRIES,
+    _MAX_COST_COMPUTE_WORKERS,
     _MAX_COST_CONFIG_ENTRIES,
     _MAX_FAILURE_MESSAGE_LENGTH,
     _MAX_METADATA_TOTAL_BYTES,
@@ -2167,6 +2169,32 @@ class CostReader:
                 self._first_immediate_hit_request = first_request
 
 
+@dataclass(frozen=True)
+class _CostComputeResult:
+    """Result of the callback-only portion of one producer item.
+
+    The executor is deliberately not allowed to touch the manifest or any
+    producer coverage counters.  The producer thread consumes this small
+    value in cursor order and owns lookup, failure persistence, publication,
+    and progress accounting.
+    """
+
+    cost: int | None = None
+    stage: str | None = None
+    error: BaseException | None = None
+    cancelled: bool = False
+
+
+@dataclass(frozen=True)
+class _CostComputeWork:
+    """One bounded, ordered hand-off from the producer to a compute worker."""
+
+    index: int
+    sample_id: str
+    lookup: tuple[int | None, CostFailure | None]
+    future: Future[_CostComputeResult] | None
+
+
 class CostProducer:
     """Explicit continuous producer for one rank-local whole-shard scope."""
 
@@ -2193,6 +2221,7 @@ class CostProducer:
         row_fn: Callable[[int], Any] | None = None,
         max_retries: int | None = None,
         failure_detail_limit: int = _DEFAULT_FAILURE_DETAIL_LIMIT,
+        compute_workers: int = 1,
     ) -> None:
         if not isinstance(manifest, CostManifest):
             raise TypeError("manifest must be a CostManifest.")
@@ -2274,6 +2303,11 @@ class CostProducer:
             failure_detail_limit,
             "failure_detail_limit",
         )
+        compute_workers = _bounded_positive_int(
+            compute_workers,
+            "compute_workers",
+            maximum=_MAX_COST_COMPUTE_WORKERS,
+        )
         if type(allow_degraded) is not bool:
             raise TypeError("allow_degraded must be a boolean.")
         self.manifest = manifest
@@ -2291,6 +2325,11 @@ class CostProducer:
         self.claim_timeout = claim_timeout
         self.poll_interval = poll_interval
         self.failure_detail_limit = failure_detail_limit
+        # ``1`` retains the historical synchronous path.  Values above one
+        # create a bounded callback-only executor in the producer thread;
+        # lookup, failure persistence, publication, and coverage counters
+        # remain serialized by that thread.
+        self.compute_workers = compute_workers
         self.warn_after = warn_after
         # Strict coverage is the default: a durable per-index failure must
         # make the producer terminally FAILED so orchestration cannot mistake
@@ -2658,6 +2697,12 @@ class CostProducer:
                     else _bounded_error_type_name(selected_scope.indexes)
                 ),
                 "publication_buffer_limit": self.publish_batch_size,
+                "compute_workers": self.compute_workers,
+                "compute_mode": (
+                    "thread_pool"
+                    if self._parallel_compute_enabled()
+                    else "serial"
+                ),
                 "config_entry_limit": _MAX_COST_CONFIG_ENTRIES,
                 "failure_detail_retention_bounded": True,
                 "failure_detail_limit": self.failure_detail_limit,
@@ -3271,8 +3316,20 @@ class CostProducer:
         if scope is None:
             self._fail_terminal(RuntimeError("producer scope was lost"))
             return
-        pending: list[tuple[int, str, int]] = []
         batched_lookup = self._supports_batched_local_lookup()
+        if self._parallel_compute_enabled():
+            # Keep the long-standing synchronous implementation byte-for-byte
+            # in the default path.  The parallel path owns its executor and
+            # completion boundary, while unexpected errors still propagate to
+            # the same fail-closed terminal transition as the serial path.
+            try:
+                self._run_parallel_impl(scope, batched_lookup)
+            except CostProducerCancelled:
+                self._set_cancelled()
+            except BaseException as error:
+                self._fail_terminal(error)
+            return
+        pending: list[tuple[int, str, int]] = []
         prefetched: deque[tuple[int, str, tuple[int | None, CostFailure | None]]] = (
             deque()
         )
@@ -3437,6 +3494,323 @@ class CostProducer:
                 self._pending_publication_count = 0
             self._fail_terminal(error)
 
+    def _compute_callbacks(self, index: int) -> _CostComputeResult:
+        """Run only user callbacks for one index in a compute worker.
+
+        No manifest method, failure ledger, publication, or coverage counter
+        is touched here.  Callback failures are returned to the producer
+        thread so it can apply the same cancellation boundary and durable
+        failure policy as the synchronous path.
+        """
+
+        try:
+            row = self._run_stage(
+                "cost_row",
+                lambda: self.cost_row(index),  # type: ignore[misc]
+            )
+            if self._cancel_event.is_set():
+                raise CostProducerCancelled("cost producer cancelled")
+        except CostProducerCancelled:
+            return _CostComputeResult(cancelled=True)
+        except BaseException as error:
+            return _CostComputeResult(stage="cost_row", error=error)
+        try:
+            cost = _positive_int(
+                self._run_stage("cost_fn", lambda: self.cost_fn(row)),
+                "cost",
+            )
+            if self._cancel_event.is_set():
+                raise CostProducerCancelled("cost producer cancelled")
+        except CostProducerCancelled:
+            return _CostComputeResult(cancelled=True)
+        except BaseException as error:
+            return _CostComputeResult(stage="cost_fn", error=error)
+        return _CostComputeResult(cost=cost)
+
+    def _consume_compute_result(
+        self,
+        index: int,
+        sample_id: str,
+        result: _CostComputeResult,
+    ) -> str | int:
+        """Apply one callback result on the producer thread."""
+
+        if result.cancelled or self._cancel_event.is_set():
+            raise CostProducerCancelled("cost producer cancelled")
+        if result.error is not None:
+            stage = result.stage
+            if stage is None:
+                raise RuntimeError("cost compute result is missing its failure stage")
+            failure = self._record_failure_with_cancellation_boundary(
+                index,
+                sample_id,
+                stage,
+                result.error,
+            )
+            if failure is None:
+                return "published"
+            self._remember_error(index, failure)
+            return "failed"
+        cost = result.cost
+        if cost is None:
+            raise RuntimeError("cost compute result is missing a cost")
+        return cost
+
+    def _run_parallel_impl(
+        self,
+        scope: LocalShardScope,
+        batched_lookup: bool,
+    ) -> None:
+        """Run callback computation with a bounded, ordered executor window.
+
+        At most ``compute_workers`` work items are retained between lookup and
+        producer-thread consumption.  Futures are consumed FIFO, so a faster
+        later callback can never publish ahead of an earlier index.  The
+        executor is shut down with pending futures cancelled on every exit;
+        running user callbacks are allowed to return, since Python threads
+        cannot be safely interrupted.
+        """
+
+        executor = ThreadPoolExecutor(
+            max_workers=self.compute_workers,
+            thread_name_prefix="anydataset-cost-compute",
+        )
+        pending: list[tuple[int, str, int]] = []
+        work_queue: deque[_CostComputeWork] = deque()
+        prefetched: deque[
+            tuple[int, str, tuple[int | None, CostFailure | None]]
+        ] = deque()
+        scope_sample_ids: list[str] = []
+        try:
+            while (
+                self._position + len(pending) + len(work_queue) < len(scope)
+                or work_queue
+            ):
+                if self._cancel_event.is_set():
+                    raise CostProducerCancelled("cost producer cancelled")
+
+                # Fill only the fixed executor window.  The ThreadPoolExecutor
+                # work queue is unbounded internally, so this producer-side
+                # admission limit is what keeps callback arguments/results
+                # bounded in memory.
+                while (
+                    len(work_queue) < self.compute_workers
+                    and self._position + len(pending) + len(work_queue)
+                    < len(scope)
+                ):
+                    if self._cancel_event.is_set():
+                        raise CostProducerCancelled("cost producer cancelled")
+                    if batched_lookup and not prefetched:
+                        candidates: list[tuple[int, str]] = []
+                        candidate_limit = min(
+                            self.compute_workers - len(work_queue),
+                            self.publish_batch_size,
+                            _INDEX_BATCH_ROWS,
+                        )
+                        while (
+                            self._position
+                            + len(pending)
+                            + len(work_queue)
+                            + len(candidates)
+                            < len(scope)
+                            and len(candidates) < candidate_limit
+                        ):
+                            candidate_index = scope.indexes[
+                                self._position
+                                + len(pending)
+                                + len(work_queue)
+                                + len(candidates)
+                            ]
+                            with self._condition:
+                                self._current_index = candidate_index
+                                self._current_stage = "sample_id"
+                                self._notify_change_locked()
+                            with self._stage("sample_id"):
+                                candidate_sample_id = _nonempty_string(
+                                    self.sample_id(candidate_index),
+                                    "sample_id",
+                                )
+                            if self._cancel_event.is_set():
+                                raise CostProducerCancelled(
+                                    "cost producer cancelled"
+                                )
+                            if candidate_sample_id in scope_sample_ids:
+                                raise CostScopeError(
+                                    "local shard scope maps more than one index to the "
+                                    f"same sample_id within one batch: sample_id={candidate_sample_id!r}, "
+                                    f"index={candidate_index}."
+                                )
+                            candidates.append((candidate_index, candidate_sample_id))
+                            scope_sample_ids.append(candidate_sample_id)
+                        if len(scope_sample_ids) >= self.publish_batch_size:
+                            self.manifest._record_producer_scope_sample_ids(
+                                scope_sample_ids
+                            )
+                            scope_sample_ids.clear()
+                        with self._condition:
+                            self._current_index = candidates[0][0]
+                            self._current_stage = "lookup"
+                            self._notify_change_locked()
+                        terminal_states = self._run_manifest_stage(
+                            "lookup",
+                            lambda: self.manifest._lookup_local_result_many(
+                                tuple(
+                                    sample_id
+                                    for _index, sample_id in candidates
+                                ),
+                                blocking=False,
+                            ),
+                        )
+                        prefetched.extend(
+                            (index, sample_id, terminal_states[sample_id])
+                            for index, sample_id in candidates
+                        )
+
+                    if prefetched:
+                        index, sample_id, lookup_result = prefetched.popleft()
+                    else:
+                        index = scope.indexes[
+                            self._position + len(pending) + len(work_queue)
+                        ]
+                        with self._condition:
+                            self._current_index = index
+                            self._current_stage = "sample_id"
+                            self._notify_change_locked()
+                        with self._stage("sample_id"):
+                            sample_id = _nonempty_string(
+                                self.sample_id(index),
+                                "sample_id",
+                            )
+                        if self._cancel_event.is_set():
+                            raise CostProducerCancelled("cost producer cancelled")
+                        if sample_id in scope_sample_ids:
+                            raise CostScopeError(
+                                "local shard scope maps more than one index to the "
+                                f"same sample_id within one batch: sample_id={sample_id!r}, "
+                                f"index={index}."
+                            )
+                        scope_sample_ids.append(sample_id)
+                        if len(scope_sample_ids) >= self.publish_batch_size:
+                            self.manifest._record_producer_scope_sample_ids(
+                                scope_sample_ids
+                            )
+                            scope_sample_ids.clear()
+                        with self._condition:
+                            self._current_index = index
+                            self._current_stage = "lookup"
+                            self._notify_change_locked()
+                        lookup_result = self._run_manifest_stage(
+                            "lookup",
+                            lambda: _call_manifest_method(
+                                self.manifest._lookup_local_result,
+                                sample_id,
+                                blocking=False,
+                            ),
+                        )
+
+                    cached, failure = lookup_result
+                    if cached is None and failure is None:
+                        future = executor.submit(self._compute_callbacks, index)
+                    else:
+                        future = None
+                    work_queue.append(
+                        _CostComputeWork(
+                            index=index,
+                            sample_id=sample_id,
+                            lookup=lookup_result,
+                            future=future,
+                        )
+                    )
+
+                work = work_queue.popleft()
+                with self._condition:
+                    self._current_index = work.index
+                    self._current_stage = "lookup"
+                    self._notify_change_locked()
+                if work.future is None:
+                    cached, failure = work.lookup
+                    if cached is not None:
+                        result: str | int = "published"
+                    elif failure is not None:
+                        self._remember_error(work.index, failure)
+                        result = "failed"
+                    else:
+                        raise RuntimeError(
+                            "parallel cost work item has no lookup result or future"
+                        )
+                else:
+                    result = self._consume_compute_result(
+                        work.index,
+                        work.sample_id,
+                        work.future.result(),
+                    )
+                if (
+                    result != "published"
+                    and result != "failed"
+                    and (isinstance(result, bool) or not isinstance(result, int))
+                ):
+                    raise RuntimeError(
+                        "cost producer index preparation returned an invalid result: "
+                        f"index={work.index}, result={result!r}."
+                    )
+                if pending and result in {"published", "failed"}:
+                    self._publish_prepared_batch(pending)
+                    pending.clear()
+                with self._condition:
+                    if result == "published":
+                        self._published_count += 1
+                        if self._first_published_at is None:
+                            self._first_published_at = time.monotonic()
+                    elif result == "failed":
+                        self._failed_count += 1
+                    elif isinstance(result, int) and not isinstance(result, bool):
+                        pending.append((work.index, work.sample_id, result))
+                        self._pending_publication_count = len(pending)
+                    else:
+                        raise AssertionError("validated cost preparation result lost")
+                    if result in {"published", "failed"}:
+                        self._processed_count += 1
+                        self._position += 1
+                    self._current_index = None
+                    self._current_stage = None
+                    self._notify_change_locked()
+                if pending and (
+                    len(pending) >= self.publish_batch_size
+                    or self._position + len(pending) >= len(scope)
+                ):
+                    self._publish_prepared_batch(pending)
+                    pending.clear()
+
+            if scope_sample_ids:
+                self.manifest._record_producer_scope_sample_ids(scope_sample_ids)
+                scope_sample_ids.clear()
+            self._validate_completion()
+            with self._condition:
+                terminal_phase = (
+                    CostProducerPhase.CANCELLED
+                    if self._cancel_event.is_set()
+                    else CostProducerPhase.COMPLETED
+                )
+                terminal_phase = self._finish_terminal_locked(terminal_phase)
+            if terminal_phase is CostProducerPhase.COMPLETED:
+                self._emit_completion_diagnostic()
+        except CostProducerCancelled:
+            # Keep the status contract identical to the synchronous lane:
+            # callback work may have completed out of order, but no computed
+            # value is considered durable after cancellation wins.
+            with self._condition:
+                self._pending_publication_count = 0
+            raise
+        except BaseException:
+            with self._condition:
+                self._pending_publication_count = 0
+            raise
+        finally:
+            # Cancel work that was admitted but not started.  A running user
+            # callback is allowed to finish; its result is discarded if the
+            # producer has been cancelled or failed.
+            executor.shutdown(wait=True, cancel_futures=True)
+
     def _validate_completion(self) -> None:
         """Enforce the whole-local-shard coverage invariant before COMPLETED."""
 
@@ -3507,6 +3881,23 @@ class CostProducer:
                 )
         finally:
             self.manifest._clear_producer_scope_tracking()
+
+    def _parallel_compute_enabled(self) -> bool:
+        """Return whether this producer can use the callback-only fast path.
+
+        A few integrations historically monkeypatch the private
+        ``_produce_index`` hook.  Keep those integrations on the established
+        serial path rather than silently bypassing their custom preparation
+        logic when they happen to pass ``compute_workers > 1``.
+        """
+
+        producer_method = self._produce_index
+        return (
+            self.compute_workers > 1
+            and getattr(producer_method, "__self__", None) is self
+            and getattr(producer_method, "__func__", None)
+            is CostProducer._produce_index
+        )
 
     def _supports_batched_local_lookup(self) -> bool:
         """Return whether the manifest has the built-in batch lookup contract."""
@@ -3923,7 +4314,13 @@ class CostProducer:
                 "published_count": published_count,
                 "failed_count": failed_count,
                 "total_count": 0 if scope is None else len(scope),
+                "compute_workers": self.compute_workers,
                 "publish_batch_size": self.publish_batch_size,
+                "compute_mode": (
+                    "thread_pool"
+                    if self._parallel_compute_enabled()
+                    else "serial"
+                ),
                 "retained_failure_detail_count": retained_failure_detail_count,
                 "failure_detail_retention_bounded": True,
                 "failure_detail_limit": self.failure_detail_limit,
@@ -4482,6 +4879,7 @@ class CostProducer:
                 "consumer_rate_rows_per_second": consumer_rate,
                 "queue_depth": self._pending_publication_count,
                 "publish_batch_size": self.publish_batch_size,
+                "compute_workers": self.compute_workers,
                 "stage_metrics": stage_metrics,
                 "last_error": (
                     None

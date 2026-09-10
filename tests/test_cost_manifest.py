@@ -3982,6 +3982,28 @@ def test_producer_rejects_invalid_publish_batch_size(
         manifest.close()
 
 
+@pytest.mark.parametrize(
+    "compute_workers",
+    [0, -1, True, 1.5, cost_module._MAX_COST_COMPUTE_WORKERS + 1],
+)
+def test_producer_rejects_invalid_compute_workers(
+    tmp_path: Path,
+    compute_workers: Any,
+) -> None:
+    manifest = CostManifest(tmp_path / str(compute_workers), CostContext("v1"))
+    try:
+        with pytest.raises((TypeError, ValueError), match="compute_workers"):
+            CostProducer(
+                manifest,
+                lambda _row: 1,
+                lambda index: f"sample-{index}",
+                lambda index: index,
+                compute_workers=compute_workers,
+            )
+    finally:
+        manifest.close()
+
+
 def test_producer_reader_is_singleton_under_concurrency(tmp_path: Path) -> None:
     manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
     producer = CostProducer(

@@ -112,6 +112,19 @@ shard and its durable rows can be reused across epochs and runs when the cost
 identity is unchanged. The producer batches rank-local publication by default
 (`publish_batch_size=256`); lower values reduce first-result visibility latency
 at the cost of more JSONL flushes and SQLite transactions.
+For callback-heavy costs, pass `compute_workers > 1` to run `cost_row` and
+`cost_fn` concurrently in a bounded FIFO window. Only those user callbacks
+run in the pool: lookup, durable failure records, publication, session
+markers, and producer counters remain on the producer thread. Results are
+consumed and committed in local-shard order, even when later callbacks finish
+first. At most `compute_workers` callback futures are admitted at once, while
+the separate publication buffer remains bounded by `publish_batch_size`. The
+default is `compute_workers=1`, preserving the historical synchronous
+callback path; values above the bounded worker limit are rejected. Callbacks
+used with multiple workers must be thread-safe and reentrant. `cancel()` may
+return while an already-running callback finishes; `close(drain=False)` joins
+that work before the caller closes the manifest, and callback results that
+lose the cancellation race are discarded rather than persisted.
 `CostReaderStatus` exposes non-lossy wait counters plus a bounded tuple of
 `CostReaderWaitEvent` diagnostics; event eviction is counted separately, so
 the event tuple must not be used as the acceptance counter.
