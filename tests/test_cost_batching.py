@@ -3818,6 +3818,35 @@ def test_length_bucket_is_always_asynchronous_and_deterministic() -> None:
     )
 
 
+def test_length_bucket_then_ordered_packing_reuses_one_cost_stream() -> None:
+    """Length ordering feeds the ordered planner without a second cost source."""
+
+    costs = [4, 1, 3, 2]
+    batches = list(
+        _dataset(list(range(len(costs))))
+        .loading("cost_aware")
+        .costs(costs, max_batch_memory=5)
+        .batching(
+            planning_window=3,
+            max_batch_samples=2,
+            ordered=True,
+            length_bucket=LengthBucketOrder(
+                pool_size=4,
+                shuffle_ties=False,
+                prefetch_pools=1,
+            ),
+        )
+        .build()
+        .batch_sampler
+    )
+
+    # The bucket emits the one pool as [0, 2, 3, 1] (descending cost). The
+    # ordered planner then consumes that arrival order as contiguous prefixes:
+    # [0], [2, 3], [1]. No second length/cost stream is materialized.
+    assert batches == [[0], [2, 3], [1]]
+    assert sorted(index for batch in batches for index in batch) == list(range(4))
+
+
 def test_length_bucket_preserves_dataset_index_group_boundaries() -> None:
     loader = (
         _GroupedDataset()
