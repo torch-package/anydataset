@@ -36,6 +36,8 @@ from .cost import (
     CostStageStats,
     LocalShardScope,
     ManifestCostSource,
+    SubprocessCostProducer,
+    run_cost_producer,
 )
 from .collate import FieldGroup, FieldRef, SchemaBatch, collate_fn
 from .audit import (
@@ -156,6 +158,8 @@ __all__ = [
     "LocalShardScope",
     "MapStyleABC",
     "ManifestCostSource",
+    "SubprocessCostProducer",
+    "run_cost_producer",
     "MissingSampleIdsError",
     "SampleIdLookupUnavailableError",
     "NamespacedConcatDataset",

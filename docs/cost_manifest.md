@@ -31,12 +31,11 @@ Cost state has three distinct lifetimes:
   `ANYDATASET_COST_HOME` when set and otherwise resolves to
   `<ANYDATASET_HOME>/cache/costs`.
 - Producer session state (cursor, in-flight work, and publication buffers) is
-  process-local intermediate state. Legacy claim state is likewise transient
-  compatibility state; the explicit whole-shard producer owns its lane with a
-  lease and does not claim each row. Session state is not written into the
-  manifest and may be reconstructed after a restart. Published cost rows
-  remain available because they live in the manifest; they are not tied to an
-  epoch or loader lifetime.
+  process-local intermediate state. The explicit whole-shard producer owns its
+  lane with an exclusive lease and does not claim individual rows. Session
+  state is not written into the manifest and may be reconstructed after a
+  restart. Published cost rows remain available because they live in the
+  manifest; they are not tied to an epoch or loader lifetime.
 - Producer waits, stage timings, timeouts, and cancellation/failure decisions
   are written to the persistent run logs under
   `<ANYDATASET_HOME>/logs/<timestamp>-<pid>/`, independently of both the
@@ -46,9 +45,11 @@ Every DDP rank sharing a manifest must receive the same cost-root override. A
 rank-local NVMe override is an intentional isolated manifest and recomputes
 missing rows independently.
 
-The JSONL shards and `claims.jsonl` are append-only recovery logs.
-`costs.index.sqlite3` is a persistent random-access index over those logs. It
-stores costs, active claims, and durable byte cursors with file fingerprints.
+The JSONL shards are append-only recovery logs. `costs.index.sqlite3` is a
+persistent random-access index over those logs. It stores costs and durable
+byte cursors with file fingerprints. A directory containing the removed
+producer-side `claims.jsonl` format is rejected; migrate its published costs
+into a fresh manifest before opening it.
 The manifest metadata, index, logs, and coordination locks use their requested
 creation modes and remain subject to the process `umask`; atomic replacement
 does not change this policy.
@@ -73,43 +74,50 @@ if the initializer exits. The whole wait remains bounded by the configured
 `lock_wait_timeout`; ready manifests do not queue every rank through the setup
 lock.
 Each shard append or refresh uses the lock for that shard
-(`.costs.rank-N.lock`), while the shared claim log uses `.claims.lock`; this
-lets different ranks write and refresh different shards concurrently. A reader
-may refresh more than its own shard, but it takes the corresponding shard lock
-for each one. Stable indexed lookups do not acquire a process lock when their
-cursors are current. SQLite transactions remain short and use its own bounded
-busy timeout. Cost calculation always runs outside all manifest locks. The
-manifest object itself is not a process-shared handle and is intentionally not
-picklable. The same applies to `CostProducer` and `CostReader`: their SQLite
-connections, locks, conditions, and live lease/session state belong to the
-process that created them. For a process-backed producer, construct the
-manifest and producer inside that process (or pass only a lightweight
-descriptor such as path, context/identity, rank, and scope indexes), then
-construct a fresh read-only `CostReader` in each consumer process. A
-`DataLoader` worker must never receive a live producer or manifest handle via
-`spawn`/`fork`; use the reader protocol from the owning rank's coordinator and
-open any worker-local read handles explicitly after process startup.
+(`.costs.rank-N.lock`), which lets different ranks write and refresh different
+shards concurrently. File-lock polling defaults to 10ms and can be overridden
+with `lock_poll_interval=` or `ANYDATASET_COST_LOCK_POLL_SECONDS`; the generic
+`FileLock` default remains independent. A reader may refresh more than its own
+shard, but it takes the corresponding shard lock for each one. Stable indexed
+lookups do not acquire a process lock when their cursors are current. SQLite
+transactions remain short and use its own bounded busy timeout. Cost
+calculation always runs outside all manifest locks. The manifest object itself
+is not a process-shared handle and is intentionally not picklable. The same
+applies to `CostProducer` and `CostReader`: their SQLite connections, locks,
+conditions, and live lease/session state belong to the process that created
+them. For a process-backed producer, construct the manifest and producer
+inside that process (or pass only a lightweight descriptor such as path,
+context/identity, rank, and scope indexes), then construct a fresh read-only
+`CostReader` in each consumer process. A `DataLoader` worker must never receive
+a live producer or manifest handle via `spawn`/`fork`; use the reader protocol
+from the owning rank's coordinator and open any worker-local read handles
+explicitly after process startup.
 
-The explicit whole-shard `CostProducer` does not use `claims.jsonl` or a
-per-sample token. It owns the rank lane with an exclusive producer lease,
-walks its scope, and publishes computed costs in rank-local batches. Claims are
-retained for the legacy `ManifestCostSource.compute_if_missing()`,
-`try_compute_if_missing()`, and explicit prefetch worker APIs. Those
-producer-side compatibility entrances claim one sample, run `cost_fn` outside
-the claim lock, and publish with the random claim token. They may wait briefly
-for another legacy owner, but bounded contention or an expired `wait_timeout`
-is explicit rather than an indefinite spin. None of these entrances is called
-by the planner or a `DataLoader` worker.
+Two shipped entry points make that process placement explicit:
+`SubprocessCostProducer` (or `ManifestCostSource.spawn_producer(...)`, which
+reuses the facade's manifest descriptor, declared scope, identity, and
+`sample_id`) spawns a dedicated producer child with the `spawn` multiprocessing
+context and returns a parent-side handle with `wait`/`poll`/`stop` plus a
+best-effort read of the durable session marker. Because the training process
+then owns no producer thread, a `fork` multiprocessing context stays valid for
+DataLoader workers. Callbacks must be picklable module-level functions or
+objects; from a REPL or notebook, use
+`python -m anydataset.dataset.cost.produce` instead — it resolves callbacks by
+dotted import path (`module:attribute`), builds the rank-local scope from
+`--sample-count` or `--scope-indexes`, and exits `0` only when the whole shard
+reached `COMPLETED`. `run_cost_producer(...)` is the shared in-process body
+used by both entry points and suits precompute scripts. The child is a
+daemon: it dies with the parent, the OS releases the rank-local lease, and
+already-durable rows remain reusable.
 
-Within one process, legacy claim and publication transitions for the same
-manifest path are serialized through a short-lived durable-write gate. This
-gate does not cover `cost_fn`: independent legacy samples may still calculate
-concurrently. If the legacy FIFO worker has several ready entries, it appends
-their cost rows and release events in one short shard/claims transaction. On
-bounded file/SQLite contention it retries those computed values rather than
-running the expensive callback again. The explicit whole-shard producer uses
-its own publication boundary instead. Manifest locks and SQLite transactions
-remain the cross-process durability protocol for both lanes.
+The explicit whole-shard `CostProducer` owns the rank lane with an exclusive
+producer lease, walks its scope, and publishes computed costs in rank-local
+batches. There is no producer-side `ManifestCostSource` callback, claim token,
+per-index prefetch API, or foreground computation fallback. A
+`ManifestCostSource` is a read-only facade over `CostReader`; attach an
+explicitly owned producer when the orchestrator needs the convenience facade,
+or construct a reader directly. This keeps producer lifetime independent from
+any loader.
 
 `cost_for(index, row)` never claims a miss, invokes `cost_row`, invokes
 `cost_fn`, or starts a producer. It polls the persistent point index without
@@ -162,21 +170,16 @@ bounded only by the dataset length, not by the planning window;
 and the temporary spool is removed when the adapter closes or is collected.
 `cost_iterable_cache_error` reports spool allocation, read, or write failures
 before the original exception is re-raised.
-Failure details use a different policy: `CostProducerStatus.errors` and the legacy
-`ManifestCostSource` producer map retain only a bounded recent preview (128
-entries by default, configurable with `failure_detail_limit`). The complete
-failure record remains authoritative in SQLite and is looked up by sample ID
-when a preview entry has been evicted. The legacy preview stores only bounded
-exception type/message snapshots, never original exception or traceback frame
-objects. `failed_count`,
-`retained_error_count`, and `errors_truncated` distinguish total failures from
-the in-memory preview. `cost_iterable_cache_*`,
-`cost_producer_failure_retention_growth`,
-`cost_producer_failure_retention_truncated`,
-`cost_source_failure_retention_growth`, and
-`cost_source_failure_retention_truncated` events report these counts and peak
-RSS at geometric milestones. They are diagnostics about memory policy, not a
-claim that the durable manifest is incomplete.
+Failure details use a bounded policy: `CostProducerStatus.errors` retains only
+a recent preview (128 entries by default, configurable with
+`failure_detail_limit`). The complete failure record remains authoritative in
+SQLite and is looked up by sample ID when a preview entry has been evicted.
+`failed_count`, `retained_error_count`, and `errors_truncated` distinguish
+total failures from the in-memory preview. `cost_iterable_cache_*`,
+`cost_producer_failure_retention_growth`, and
+`cost_producer_failure_retention_truncated` report these counts and peak RSS at
+geometric milestones. They are diagnostics about memory policy, not a claim
+that the durable manifest is incomplete.
 
 `cancel()` is a prompt cancellation request: it wakes readers immediately but
 cannot forcibly interrupt an arbitrary `cost_row` or `cost_fn` callback. The
@@ -194,23 +197,19 @@ failure, or producer close is rejected. Closing the producer closes every
 attached reader, not only its canonical convenience reader, and wakes blocked
 waiters before returning from the lifecycle transition.
 
-A crashed or overdue legacy claim owner can be replaced after `claim_timeout`
-seconds, and a late owner cannot publish over the replacement because its token
-is no longer current. `poll_interval` controls consumer point-lookup polling.
-The explicit producer instead owns the rank lane with its exclusive producer
-lease and publishes computed batches without per-row claims. Legacy claim and
-release transitions use `.claims.lock`; their publication takes the rank-local
-shard and claims locks for the short ownership/append transition, then releases
-the claim. Neither lane holds those locks while computing a cost. Readers only
-poll the indexed durable publication and never submit work to either protocol.
+A live producer owns the rank lane with an exclusive producer lease, and a
+second producer for that rank fails fast. `poll_interval` controls consumer
+point-lookup polling. Readers only poll indexed durable publications and never
+submit work to a producer. An old `claims.jsonl` manifest is not replayed or
+silently upgraded; the constructor rejects it and an explicit migration must
+publish the desired rows into a new manifest.
 
 The split-lock layout is a single protocol for one manifest. Do not run a
-writer using the legacy `.costs.lock` protocol concurrently with a writer using
-`.manifest.lock`/`.claims.lock`/`.costs.rank-N.lock`: the protocols do not
-mutually exclude one another and can leave JSONL and SQLite state inconsistent.
-An old manifest may be read or migrated while no writer is active; complete the
-migration before mixing versions, and give all DDP ranks and producers the same
-protocol and manifest root.
+writer using an old `.costs.lock` protocol concurrently with a writer using
+`.manifest.lock`/`.costs.rank-N.lock`: the protocols do not mutually exclude
+one another and can leave JSONL and SQLite state inconsistent. Complete an old
+manifest migration while no writer is active, then give all DDP ranks and
+producers the same protocol and manifest root.
 
 When `rank` is omitted, the shard number is resolved once at construction: an
 initialized `torch.distributed` process group is preferred, then `RANK`, and
@@ -276,8 +275,8 @@ last durable cost/failure row
     -> release rank-local producer lease
 ```
 
-If terminal snapshot publication fails, the producer must not claim a clean
-terminal handshake. It reports the publication error locally and leaves the
+If terminal snapshot publication fails, the producer must not advertise a
+clean terminal handshake. It reports the publication error locally and leaves the
 lease held until the worker exits; a detached reader will then classify the
 remaining `RUNNING` snapshot as stale after the operating system releases the
 lease.
@@ -341,7 +340,7 @@ The planner waits for complete pools in batches and consumes the returned
 `index -> cost` mapping directly; it does not request individual indexes for
 production. When a plan is handed to the DataLoader, it reports that exact
 index set, so shuffled and bucketed batches do not inflate coverage to
-`max(index) + 1`. Readers that only implement the legacy API receive an
+`max(index) + 1`. Readers that only report a contiguous prefix receive an
 exclusive raw-index watermark fallback. A future
 cross-process bucket runtime can turn the same pool waits into explicit
 request/response messages without changing the cost manifest. DDP step counts,
@@ -368,7 +367,12 @@ Producer cancellation remains `CostProducerCancelled` rather than being
 converted into a generic bucket derivation error. A timeout includes the rank,
 identity, index or pool, producer state,
 published frontier, last-progress stage, and last error; it never changes
-shuffle semantics or drops work.
+shuffle semantics or drops work. For a detached reader the timeout additionally
+carries an advisory probe of the rank-local producer lease and the durable
+session phase, so the message distinguishes a slow live producer from a
+deployment where no producer was ever started. The default `wait_timeout` is
+60 seconds; pass it explicitly when a cold shard is known to need longer for
+its first shuffled pool.
 
 Emit a structured warning when distinct reported consumption is ahead of the
 published coverage for the configured interval, when bounded reader waits

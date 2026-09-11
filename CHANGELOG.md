@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- Require an explicitly owned whole-shard `CostProducer` for every cost read.
+  Remove the legacy producer-side claim/demand protocol and its entrances
+  (`compute_if_missing`, `try_compute_if_missing`, per-index prefetch, and the
+  callback bind); `ManifestCostSource` is a read-only facade whose misses wait
+  within a bounded timeout or fail explicitly instead of entering ordered
+  warmup.
+- Add process-backed producer entrances that keep a `fork` DataLoader context
+  valid in the training process: `SubprocessCostProducer`,
+  `ManifestCostSource.spawn_producer(...)`, `run_cost_producer(...)`, and the
+  `python -m anydataset.dataset.cost.produce` CLI, all reusing the existing
+  rank-local lease and session-marker protocol.
+- Tighten the default consumer `wait_timeout` from 300s to 60s and include an
+  advisory producer-lease/session probe in detached-reader timeout errors so a
+  missing producer is distinguishable from a slow one.
 - Share decoded store sample/view manifest row groups through a process-global
   fork-safe `ManifestRowGroupCache` (16 groups by default) while keeping the
   per-dataset `max_cached_groups` bound; abandoned read streams release their
@@ -17,24 +31,18 @@
   dedicated volume, bound manifest/SQLite and consumer cost waits, and make
   `ManifestCostSource.cost_for()` consume only durable point-index rows instead
   of running `cost_fn` as a foreground fallback.
-- Bind `ManifestCostSource` loaders to an automatic bounded in-memory producer.
-  A requested shuffled epoch warns and uses non-shuffled ordered warmup while
-  manifest coverage is incomplete, then restores the requested ordering at a
-  later epoch boundary. Producer queues remain ephemeral, cost manifests remain
-  reusable across runs, and wait/warmup timing is written to persistent run
-  logs.
-- Split cost-manifest coordination into a metadata lock, one claim-log lock,
-  and one append/refresh lock per rank shard. The legacy `.costs.lock` writer
-  protocol must not be mixed concurrently with the split-lock protocol. Remove
-  the obsolete `busy_policy` option and `CostFallbackStats` public counters.
+- Split cost-manifest coordination into a metadata lock and one
+  append/refresh lock per rank shard. The legacy `.costs.lock` writer protocol
+  must not be mixed concurrently with the split-lock protocol. Remove the
+  obsolete `busy_policy` option and `CostFallbackStats` public counters.
 - Synchronize windowed DDP planning errors before re-raising so a rank-local
   cost failure cannot strand healthy ranks in a collective.
 - Make the `locality_aware` loading preset keep callable costs lazy and use
   windowed DDP plan synchronization by default, so first-batch planning stays
   bounded. Dense callable-cost materialization remains an explicit opt-in.
-- Persist `CostManifest` cost and active-claim indexes in a shared SQLite
-  sidecar, so stable reopen and live cross-task reuse do not replay historical
-  JSONL rows. Existing manifests are imported once and then advance by suffix.
+- Persist `CostManifest` cost indexes in a shared SQLite sidecar, so stable
+  reopen and live cross-task reuse do not replay historical JSONL rows.
+  Existing manifests are imported once and then advance by suffix.
 - Add explicit `CostBatching.drop_oversized` policy: strict mode remains the
   default, while opt-in mode warns and drops samples whose cost exceeds the
   batch budget. Materializers reject drop mode to preserve complete coverage.

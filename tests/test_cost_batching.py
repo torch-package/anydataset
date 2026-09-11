@@ -454,66 +454,6 @@ def test_cost_does_not_parse_sample() -> None:
     assert batches == [[40, 30], [10, 20]]
 
 
-def test_legacy_records_adapter_does_not_submit_per_index_prefetch() -> None:
-    class Source:
-        prefetch_window = 2
-
-        cost_row_required = True
-
-        def __init__(self) -> None:
-            self.prefetched: list[int] = []
-
-        def cost_for(self, index: int, row: dict[str, int]) -> int:
-            del index
-            return row["cost"]
-
-        def prefetch_indexes(self, indexes) -> int:
-            values = list(indexes)
-            self.prefetched.extend(values)
-            return len(values)
-
-    source = Source()
-    costs = _CallableCosts(_CostRowDataset([1, 2, 3, 4, 5]), source)
-
-    records = list(_records(costs, [4, 1, 3, 0, 2], planning_window=2))
-
-    assert [record.index for record in records] == [4, 1, 3, 0, 2]
-    assert source.prefetched == []
-
-
-def test_legacy_records_adapter_does_not_replace_busy_prefetch_candidates() -> None:
-    class Source:
-        prefetch_window = 2
-
-        cost_row_required = True
-
-        def __init__(self) -> None:
-            self.prefetched: list[int] = []
-
-        def cost_for(self, index: int, row: dict[str, int]) -> int:
-            del index
-            return row["cost"]
-
-        def prefetch_indexes(self, indexes) -> int:
-            accepted = 0
-            for index in indexes:
-                self.prefetched.append(index)
-                if index not in {3, 5}:
-                    accepted += 1
-                if accepted == self.prefetch_window:
-                    break
-            return accepted
-
-    source = Source()
-    costs = _CallableCosts(_CostRowDataset([1, 2, 3, 4, 5, 6, 7]), source)
-    indexes = [4, 1, 3, 0, 2, 5, 6]
-
-    records = list(_records(costs, indexes, planning_window=2))
-
-    assert [record.index for record in records] == indexes
-    assert source.prefetched == []
-
-
 def test_records_closes_caller_owned_index_iterator_on_early_close() -> None:
     class Indexes:
         def __init__(self) -> None:
@@ -592,45 +532,6 @@ def test_explicit_producer_advances_the_complete_scope_without_loader_requests(
     assert status.phase is CostProducerPhase.COMPLETED
     assert dataset.cost_rows == list(range(100))
     assert manifest.lookup("sample-0") == 1
-
-
-def test_explicit_producer_ignores_legacy_active_claim(
-    tmp_path: Path,
-) -> None:
-    path = tmp_path / "costs"
-    consumer = CostManifest(path, CostContext("v1"), rank=0)
-    owner = CostManifest(path, CostContext("v1"), rank=0)
-    claim = owner._try_claim("sample-0", lease_seconds=5.0, local=True)
-    assert claim is not None
-
-    attempted = Event()
-
-    def cost_row(_index: int) -> int:
-        attempted.set()
-        return 41
-
-    producer = CostProducer(
-        consumer,
-        lambda row: int(row) + 1,
-        lambda index: f"sample-{index}",
-        cost_row,
-        scope=LocalShardScope((0,), rank_id=0, world_size=1),
-        wait_timeout=1.0,
-        poll_interval=0.001,
-    ).start()
-    costs = _CallableCosts(_CostRowDataset([41]), producer.reader())
-
-    try:
-        with ThreadPoolExecutor(max_workers=1) as executor:
-            result = executor.submit(costs.__getitem__, 0)
-            assert attempted.wait(timeout=0.5)
-            assert result.result(timeout=1.0) == 42
-    finally:
-        owner._release_claim(claim)
-        producer.close(drain=False)
-        owner.close()
-
-    assert consumer.lookup("sample-0") == 42
 
 
 def test_manifest_shuffle_uses_explicit_producer_from_first_epoch(
@@ -856,11 +757,11 @@ def test_manifest_producer_parallelizes_callbacks_but_serializes_publication(
         assert status.queue_depth == 0
         assert max_active > 1
         assert callback_threads
-        assert all(name.startswith("anydataset-cost-compute") for name in callback_threads)
+        assert all(
+            name.startswith("anydataset-cost-compute") for name in callback_threads
+        )
         assert publish_calls
-        assert {name for name, _costs in publish_calls} == {
-            "anydataset-cost-producer"
-        }
+        assert {name for name, _costs in publish_calls} == {"anydataset-cost-producer"}
         assert [sample_id for _name, costs in publish_calls for sample_id in costs] == [
             f"sample-{index}" for index in range(12)
         ]
@@ -1981,7 +1882,6 @@ def test_reader_costs_wait_in_batches_without_binding_or_prefetching() -> None:
         def __init__(self) -> None:
             self.waits: list[tuple[int, ...]] = []
             self.gets: list[int] = []
-            self.prefetch_calls = 0
             self.watermarks: list[int] = []
 
         def wait_for(self, indexes, *, timeout=None) -> None:
@@ -1992,11 +1892,6 @@ def test_reader_costs_wait_in_batches_without_binding_or_prefetching() -> None:
             del timeout
             self.gets.append(index)
             return index + 1
-
-        def prefetch_indexes(self, indexes) -> int:
-            del indexes
-            self.prefetch_calls += 1
-            raise AssertionError("planner must not submit per-index prefetch")
 
         def report_consumed(self, watermark: int) -> None:
             self.watermarks.append(watermark)
@@ -2013,7 +1908,6 @@ def test_reader_costs_wait_in_batches_without_binding_or_prefetching() -> None:
     assert list(loader.batch_sampler) == [[0], [1], [2], [3]]
     assert reader.waits == [(0,), (1,), (2,), (3,)]
     assert reader.gets == [0, 1, 2, 3]
-    assert reader.prefetch_calls == 0
     # An exact-index report is intentionally not downgraded to a synthetic
     # max-index watermark when the reader only exposes the legacy API.
     assert reader.watermarks == []

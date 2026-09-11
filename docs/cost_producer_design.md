@@ -69,7 +69,9 @@ thread, opens the manifest in that process, and writes only that rank's
 manifest shard. A deployment may instead create the handle inside a dedicated
 producer process for the rank; in that topology the manifest must also be
 opened in that process, and only path/context/rank configuration should cross
-the process boundary. The planner (or a rank-local coordinator) owns a
+the process boundary. `SubprocessCostProducer` and the
+`python -m anydataset.dataset.cost.produce` CLI are the shipped forms of that
+placement. The planner (or a rank-local coordinator) owns a
 read-only `CostReader`. Creating or destroying a DataLoader does not implicitly
 start or stop the producer. A producer can serve multiple loaders on the same
 rank when they declare the same immutable scope and cost identity.
@@ -107,10 +109,10 @@ not silently become one.
 
 ### Continuous whole-shard lane
 
-At `start`, the producer validates the scope and manifest identity, resumes
-any valid claim/publish state, and advances a single canonical cursor through
-every index in the local shard. It keeps computing while the control queue is
-empty and exits only after all indexes are durably published or durably marked
+At `start`, the producer validates the scope and manifest identity, reuses
+already published rows, and advances a single canonical cursor through every
+index in the local shard. It keeps computing while the control queue is empty
+and exits only after all indexes are durably published or durably marked
 failed. Production has no lookahead quota, priority lane, non-sequential jump,
 or read-triggered computation in the target protocol.
 
@@ -150,8 +152,8 @@ prompt transition but may return while callback work is still active;
 boundary at which the caller may safely close the manifest.
 
 Already published rows are skipped after identity verification. A restart
-resumes from the persisted cursor/claim table; it does not invalidate rows
-that were published before the restart.
+rescans the declared scope and resumes from durable coverage; it does not
+invalidate rows that were published before the restart.
 
 ### Consumer overlap
 
@@ -399,7 +401,7 @@ all ranks must stop at the same orchestrated quiescent boundary.
 
 The planner/coordinator sends cost progress and bucket pool requests from the
 main process. DataLoader worker lifecycle is independent of producer
-lifecycle; worker restart must not cause cost recomputation or claim-table
+lifecycle; worker restart must not cause cost recomputation or manifest
 mutation.
 
 The shipped producer is thread-backed, so a rank must not fork DataLoader
@@ -409,6 +411,26 @@ any `CostProducer` worker is live. Concurrent training must use
 `multiprocessing_context="spawn"` or `"forkserver"` (or `num_workers=0`), and
 every rank must make the same choice. A dedicated producer-process deployment
 keeps the same rule inside the process that owns its manifest handle.
+
+Two process-backed entry points remove that constraint from the training
+process without changing the manifest protocol. `SubprocessCostProducer`
+spawns a dedicated producer child (always with the `spawn` multiprocessing
+context) from a lightweight descriptor — manifest path, context/identity,
+rank, scope, and picklable callbacks — and the child constructs its own
+manifest and producer handles; the parent keeps only the child-process handle
+(`wait`/`poll`/`stop`, plus a best-effort read of the durable session marker)
+and no producer thread, so an effective `fork` loader context stays valid in
+the training process. `ManifestCostSource.spawn_producer(...)` is the facade
+convenience that reuses the source's manifest descriptor, declared scope,
+identity, and `sample_id`. Callbacks must be importable module-level functions
+or picklable objects because they cross the spawn boundary; from a REPL or
+notebook use the CLI instead. The equivalent standalone process is
+`python -m anydataset.dataset.cost.produce`, which resolves callbacks by
+dotted import path (`module:attribute`), builds the scope from
+`--sample-count`/`--scope-indexes`, runs the whole shard to its terminal
+state, and exits `0` only on `COMPLETED`. The child is a daemon: the OS
+releases the rank-local lease if the parent dies, and `stop()` terminates it
+abruptly, leaving already-durable rows and a replayable JSONL tail.
 
 ## Observability and slow-producer diagnostics
 
@@ -423,7 +445,7 @@ work, and `index` for per-index failures. The implemented runtime records:
 - published and consumer rates for the current rank-local producer lifecycle;
 - reader wait count, cumulative wait time, timeout diagnostics, and bucket-pool
   wait time; a bucket executor can wait speculatively while earlier pools are
-  still ready, so reader waits are publication/prefetch diagnostics rather
+  still ready, so reader waits are publication-latency diagnostics rather
   than bucket foreground-stall counters;
 - loader-local length-bucket demand, ready-at-demand, blocked-at-demand,
   failed-demand, cancelled-demand, and synchronous demand-wait counters. The
@@ -494,8 +516,8 @@ An in-memory `CostProducerStatus` wakes readers in the same process, but it
 cannot carry a terminal reason to a detached reader in another process. The
 rank-local manifest therefore keeps one atomic session snapshot at
 `producer-session.rank-N.json`. It is deliberately separate from the durable
-cost rows, claim log, and SQLite index: it describes one producer lifecycle,
-not one sample.
+cost rows and SQLite index: it describes one producer lifecycle, not one
+sample.
 
 The snapshot contains a schema version, a fresh opaque `session_id`, phase,
 rank/world size, scope digest, complete `CostIdentity`, timestamps, final
@@ -572,8 +594,7 @@ DataLoader behavior:
 5. **Remaining integration:** wire producer startup, lifetime, and explicit
    local-shard declarations into the training orchestrator, and make
    DataLoader/worker setup consume the reader without owning producer state.
-6. **Remaining validation:** replace legacy tests that assert automatic
-   producer creation, per-index prefetch, foreground cost callbacks, or
-   shuffle fallback with tests for explicit producer/reader startup,
-   rank-local scope, lag warnings, timeout/error propagation, and DDP step
-   contracts.
+6. **Completed validation:** tests cover explicit producer/reader startup,
+   rank-local scope, lag warnings, timeout/error propagation, removal of
+   producer-side claim/prefetch entrances, and the shared manifest/store I/O
+   failure modes.

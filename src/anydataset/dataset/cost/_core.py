@@ -40,7 +40,6 @@ from ..._validation import positive_float
 from ._cost_limits import (
     _CONSUMER_REPORT_BATCH_SIZE,
     _CONSUMER_REPORT_RECENT_ENTRIES,
-    _DEFAULT_CLAIM_TIMEOUT,
     _DEFAULT_FAILURE_DETAIL_LIMIT,
     _DEFAULT_PUBLISH_BATCH_SIZE,
     _DEFAULT_WAIT_TIMEOUT,
@@ -100,6 +99,7 @@ from .types import (
     LocalShardScope,
     _RANK_LOCAL_IDENTITY_FIELDS,
 )
+
 
 # Manifest owns the durable storage implementation and imports this module's
 # shared producer/reader helpers. The package initializer injects the concrete
@@ -172,53 +172,6 @@ def _cost_failure_from_row(
     )
 
 
-def _legacy_failure_from_row(
-    row: Sequence[object],
-    *,
-    label: str,
-) -> _LegacyFailureDetail:
-    """Build a bounded retryable failure snapshot from SQLite."""
-
-    return _LegacyFailureDetail(
-        sample_id=_nonempty_string(row[0], f"{label} sample_id"),
-        index=None if row[1] is None else _non_negative_int(row[1], f"{label} index"),
-        error_type=_nonempty_string(row[2], f"{label} error_type"),
-        message=_bounded_stored_text(
-            row[3],
-            f"{label} message",
-            maximum=_MAX_FAILURE_MESSAGE_LENGTH,
-        ),
-        created_at=float(cast(float | int | str, row[4])),
-    )
-
-
-# Cost calculation is intentionally allowed to run concurrently, but claim
-# and publication are short SQLite/file-backed write transactions.  A single
-# process-local gate per manifest prevents a ThreadPool warm from stampeding
-# those transactions (separate processes still coordinate through the file
-# locks below).
-class _DurableWriteGate:
-    """Weakly-retained process-local write gate for one manifest path.
-
-    Manifest handles are often created for short-lived dataset revisions. A
-    strong global ``path -> Lock`` map would retain one lock forever for every
-    path ever touched, which is a small but genuinely unbounded leak in long
-    worker processes. The wrapper is weak-referenceable so idle gates vanish
-    once the last in-flight operation releases its local reference.
-    """
-
-    __slots__ = ("lock", "__weakref__")
-
-    def __init__(self) -> None:
-        self.lock = threading.Lock()
-
-
-_DURABLE_WRITE_LOCKS: weakref.WeakValueDictionary[str, _DurableWriteGate] = (
-    weakref.WeakValueDictionary()
-)
-_DURABLE_WRITE_LOCKS_GUARD = threading.Lock()
-
-
 @dataclass(frozen=True)
 class _CostGroupIdentity:
     """Rank-invariant identity committed once for one shared DDP root."""
@@ -255,10 +208,6 @@ class _CostManifestBusy(TimeoutError, RuntimeError):
     """
 
 
-class _CostProducerLeaseBusy(RuntimeError):
-    """A rank-local exclusive producer owns the legacy writer boundary."""
-
-
 @dataclass
 class _ShardState:
     """Read cursor for one append-only JSONL shard."""
@@ -266,50 +215,6 @@ class _ShardState:
     fingerprint: StatFingerprint
     offset: int
     line_number: int
-
-
-@dataclass(frozen=True)
-class _CostClaim:
-    """An ownership token for one in-flight cost calculation."""
-
-    sample_id: str
-    token: str
-    expires_at: float
-    # ``None`` retains the legacy manifest-wide claim namespace.  Explicit
-    # rank-local producers attach their shard name so claims for identical
-    # sample IDs on different ranks do not suppress one another.
-    shard: str | None = None
-
-
-@dataclass(frozen=True)
-class _LegacyFailureDetail:
-    """Durable, retryable failure detail for the legacy demand worker."""
-
-    sample_id: str
-    error_type: str
-    message: str
-    index: int | None
-    created_at: float
-
-
-@dataclass(frozen=True)
-class _LegacyFailureCause:
-    """Small exception snapshot that cannot retain callback traceback frames."""
-
-    error_type: str
-    message: str
-
-    @classmethod
-    def from_error(cls, error: BaseException) -> _LegacyFailureCause:
-        if not isinstance(error, BaseException):
-            raise TypeError("legacy failure cause must be an exception.")
-        return cls(
-            error_type=_bounded_error_type_name(error),
-            message=_bounded_error_message(error),
-        )
-
-    def as_exception(self) -> RuntimeError:
-        return RuntimeError(f"{self.error_type}: {self.message}")
 
 
 @dataclass(frozen=True)
@@ -321,15 +226,6 @@ class _CoverageGap:
 
     def __bool__(self) -> bool:
         return self.count > 0
-
-
-@dataclass
-class _ClaimState:
-    """Read cursor for the append-only claim event log."""
-
-    fingerprint: StatFingerprint
-    offset: int
-    line_number: int
 
 
 class CostReader:
@@ -1042,6 +938,26 @@ class CostReader:
                         wait_timeout=wait_timeout,
                         producer=producer,
                     )
+                # A detached reader has no in-process producer status to
+                # report. Probe the durable liveness authority (the rank-local
+                # producer lease) once so the timeout distinguishes a slow
+                # live producer from a misconfigured deployment where no
+                # producer was ever started. The probe is advisory only.
+                detached_lease_active: bool | None = None
+                detached_session_phase: str | None = None
+                if producer is None:
+                    try:
+                        detached_lease_active = (
+                            self.manifest._producer_lease_active()
+                        )
+                    except BaseException:
+                        detached_lease_active = None
+                    try:
+                        session = self.manifest._read_producer_session()
+                        if session is not None:
+                            detached_session_phase = str(session[0].get("phase"))
+                    except BaseException:
+                        detached_session_phase = None
                 _write_cost_diagnostic(
                     write_warning,
                     "timed out waiting for a producer-published cost",
@@ -1069,6 +985,8 @@ class CostReader:
                             if producer_status is None
                             else producer_status.phase.value
                         ),
+                        "producer_lease_active": detached_lease_active,
+                        "producer_session_phase": detached_session_phase,
                         "published_frontier": (
                             None
                             if producer_status is None
@@ -1117,10 +1035,25 @@ class CostReader:
                         ),
                     },
                 )
+                if producer is None:
+                    if detached_lease_active:
+                        timeout_hint = (
+                            "; a live producer owns this rank manifest but has "
+                            "not published this row"
+                        )
+                    else:
+                        timeout_hint = (
+                            "; no live producer owns this rank manifest; start "
+                            "a CostProducer, SubprocessCostProducer, or the "
+                            "'python -m anydataset.dataset.cost.produce' CLI "
+                            "before reading"
+                        )
+                else:
+                    timeout_hint = ""
                 raise TimeoutError(
                     "timed out waiting for a producer-published cost: "
                     f"index={resolved}, sample_id={sample_id!r}, "
-                    f"wait_seconds={elapsed:.3f}."
+                    f"wait_seconds={elapsed:.3f}{timeout_hint}."
                 )
             waited = True
             self._wait_once(
@@ -1220,9 +1153,7 @@ class CostReader:
             raise CostProducerCancelled("cost reader wait was cancelled")
         self._validate_open()
         with self._lock:
-            stable_batch = self._binding_matches_locked(
-                producer, binding_scope_digest
-            )
+            stable_batch = self._binding_matches_locked(producer, binding_scope_digest)
             complete_batch = len(cached) == len(sample_ids) and all(
                 sample_id in cached for sample_id in sample_ids
             )
@@ -1389,9 +1320,7 @@ class CostReader:
                             "memory_retention_bounded": True,
                             "disk_retention_bounded": True,
                             "reader_mode": "detached",
-                            "scope_digest": (
-                                None if scope is None else scope.digest
-                            ),
+                            "scope_digest": (None if scope is None else scope.digest),
                             "process_max_rss_bytes": _safe_process_max_rss_bytes(),
                         },
                     )
@@ -1453,9 +1382,7 @@ class CostReader:
                             "memory_retention_bounded": True,
                             "disk_retention_bounded": True,
                             "reader_mode": "detached",
-                            "scope_digest": (
-                                None if scope is None else scope.digest
-                            ),
+                            "scope_digest": (None if scope is None else scope.digest),
                             "process_max_rss_bytes": _safe_process_max_rss_bytes(),
                         },
                     )
@@ -2214,7 +2141,6 @@ class CostProducer:
         publish_batch_size: int = _DEFAULT_PUBLISH_BATCH_SIZE,
         retry_delay: float = 0.05,
         wait_timeout: float = _DEFAULT_WAIT_TIMEOUT,
-        claim_timeout: float | None = None,
         poll_interval: float = _PRODUCER_QUEUE_POLL_SECONDS,
         warn_after: float = 1.0,
         allow_degraded: bool = False,
@@ -2294,9 +2220,6 @@ class CostProducer:
         )
         retry_delay = _finite_non_negative_float(retry_delay, "retry_delay")
         wait_timeout = positive_float("wait_timeout", wait_timeout)
-        if claim_timeout is None:
-            claim_timeout = _DEFAULT_CLAIM_TIMEOUT
-        claim_timeout = positive_float("claim_timeout", claim_timeout)
         poll_interval = positive_float("poll_interval", poll_interval)
         warn_after = _finite_non_negative_float(warn_after, "warn_after")
         failure_detail_limit = _bounded_positive_int(
@@ -2322,7 +2245,6 @@ class CostProducer:
         self.publish_batch_size = publish_batch_size
         self.retry_delay = retry_delay
         self.wait_timeout = wait_timeout
-        self.claim_timeout = claim_timeout
         self.poll_interval = poll_interval
         self.failure_detail_limit = failure_detail_limit
         # ``1`` retains the historical synchronous path.  Values above one
@@ -2344,7 +2266,7 @@ class CostProducer:
         # wins this gate is observed before the manifest call starts; a
         # publication that wins it is allowed to finish before cancellation is
         # recorded.  This closes the check-then-publish race without using the
-        # legacy process-wide durable-write gate.
+        # A producer-local durable publication gate.
         self._publication_gate = threading.Lock()
         self._cancel_event = threading.Event()
         # One live producer is allowed for a manifest/rank.  The lease is
@@ -2567,7 +2489,7 @@ class CostProducer:
             try:
                 # FileLease.acquire() is nonblocking when no wait timeout is
                 # supplied.  A second live producer therefore fails at the
-                # ownership boundary instead of silently competing for claims.
+                # ownership boundary instead of silently competing for a shard.
                 producer_lease.acquire()
             except FileLockError as error:
                 raise RuntimeError(
@@ -2699,9 +2621,7 @@ class CostProducer:
                 "publication_buffer_limit": self.publish_batch_size,
                 "compute_workers": self.compute_workers,
                 "compute_mode": (
-                    "thread_pool"
-                    if self._parallel_compute_enabled()
-                    else "serial"
+                    "thread_pool" if self._parallel_compute_enabled() else "serial"
                 ),
                 "config_entry_limit": _MAX_COST_CONFIG_ENTRIES,
                 "failure_detail_retention_bounded": True,
@@ -2931,7 +2851,7 @@ class CostProducer:
             # User callbacks are not forcibly interruptible.  Do not block
             # cancellation for the full producer wait timeout; readers see
             # ``cancel_requested`` immediately and fail fast while the worker
-            # finishes its current callback and releases its claim.
+            # finishes its current callback and releases its producer lease.
             join_timeout = min(0.1, self.wait_timeout)
             thread.join(timeout=join_timeout)
             if thread.is_alive():
@@ -3592,9 +3512,9 @@ class CostProducer:
         )
         pending: list[tuple[int, str, int]] = []
         work_queue: deque[_CostComputeWork] = deque()
-        prefetched: deque[
-            tuple[int, str, tuple[int | None, CostFailure | None]]
-        ] = deque()
+        prefetched: deque[tuple[int, str, tuple[int | None, CostFailure | None]]] = (
+            deque()
+        )
         scope_sample_ids: list[str] = []
         scope_sample_id_set: set[str] = set()
         try:
@@ -3609,11 +3529,9 @@ class CostProducer:
                 # work queue is unbounded internally, so this producer-side
                 # admission limit is what keeps callback arguments/results
                 # bounded in memory.
-                while (
-                    len(work_queue) < self.compute_workers
-                    and self._position + len(pending) + len(work_queue)
-                    < len(scope)
-                ):
+                while len(work_queue) < self.compute_workers and self._position + len(
+                    pending
+                ) + len(work_queue) < len(scope):
                     if self._cancel_event.is_set():
                         raise CostProducerCancelled("cost producer cancelled")
                     if batched_lookup and not prefetched:
@@ -3650,9 +3568,7 @@ class CostProducer:
                                     "sample_id",
                                 )
                             if self._cancel_event.is_set():
-                                raise CostProducerCancelled(
-                                    "cost producer cancelled"
-                                )
+                                raise CostProducerCancelled("cost producer cancelled")
                             if candidate_sample_id in scope_sample_id_set:
                                 raise CostScopeError(
                                     "local shard scope maps more than one index to the "
@@ -3675,10 +3591,7 @@ class CostProducer:
                         terminal_states = self._run_manifest_stage(
                             "lookup",
                             lambda: self.manifest._lookup_local_result_many(
-                                tuple(
-                                    sample_id
-                                    for _index, sample_id in candidates
-                                ),
+                                tuple(sample_id for _index, sample_id in candidates),
                                 blocking=False,
                             ),
                         )
@@ -4365,9 +4278,7 @@ class CostProducer:
                 "compute_workers": self.compute_workers,
                 "publish_batch_size": self.publish_batch_size,
                 "compute_mode": (
-                    "thread_pool"
-                    if self._parallel_compute_enabled()
-                    else "serial"
+                    "thread_pool" if self._parallel_compute_enabled() else "serial"
                 ),
                 "retained_failure_detail_count": retained_failure_detail_count,
                 "failure_detail_retention_bounded": True,
@@ -4632,9 +4543,7 @@ class CostProducer:
                                 if self._consumed_bits is not None
                                 else "bounded_prestart_set"
                             ),
-                            "scope_digest": (
-                                None if scope is None else scope.digest
-                            ),
+                            "scope_digest": (None if scope is None else scope.digest),
                             "process_max_rss_bytes": _safe_process_max_rss_bytes(),
                         },
                     )
@@ -4892,8 +4801,7 @@ class CostProducer:
                 "dominant_stage": dominant_stage,
                 "last_progress_stage": (
                     dominant_stage
-                    if self._current_stage
-                    in {None, "lookup", "claim", "cost_callbacks"}
+                    if self._current_stage in {None, "lookup", "cost_callbacks"}
                     else self._current_stage
                 ),
                 "rank": rank_id,
@@ -4958,10 +4866,10 @@ class CostProducer:
         """Return the active or historically slowest producer stage."""
 
         if self._current_stage is not None:
-            # Lookup/claim polling is scheduler work from the consumer's
-            # point of view.  Keep the more detailed ``current_stage`` in the
-            # event, but use the stable stage vocabulary for attribution.
-            if self._current_stage in {"lookup", "claim"}:
+            # Lookup polling is scheduler work from the consumer's point of
+            # view. Keep the detailed ``current_stage`` in the event, but use
+            # the stable stage vocabulary for attribution.
+            if self._current_stage == "lookup":
                 return "schedule"
             if self._current_stage == "cost_callbacks":
                 callback_metrics = (
@@ -5070,38 +4978,6 @@ class CostProducer:
                 fields=truncation_fields,
             )
 
-@contextmanager
-def _durable_write_gate(
-    manifest: Any,
-    *,
-    blocking: bool,
-    deadline: float | None = None,
-) -> Iterator[None]:
-    """Serialize short durable writes for one manifest in this process."""
-
-    if type(blocking) is not bool:
-        raise TypeError("blocking must be a boolean.")
-    key = str(manifest.path.expanduser().resolve())
-    with _DURABLE_WRITE_LOCKS_GUARD:
-        gate = _DURABLE_WRITE_LOCKS.get(key)
-        if gate is None:
-            gate = _DurableWriteGate()
-            _DURABLE_WRITE_LOCKS[key] = gate
-    if not blocking:
-        acquired = gate.lock.acquire(blocking=False)
-    elif deadline is None:
-        gate.lock.acquire()
-        acquired = True
-    else:
-        remaining = deadline - time.monotonic()
-        acquired = remaining > 0.0 and gate.lock.acquire(timeout=remaining)
-    if not acquired:
-        raise _CostManifestBusy("cost manifest durable write gate is busy")
-    try:
-        yield
-    finally:
-        gate.lock.release()
-
 
 def _manifest_call(operation: Callable[[], Any]) -> Any:
     """Convert bounded lock contention into a source-local busy signal."""
@@ -5122,44 +4998,19 @@ def _call_manifest_method(
     blocking: bool,
     **kwargs: Any,
 ) -> Any:
-    """Call a manifest operation with compatibility for older test doubles."""
+    """Call a manifest operation with compatibility for simple test doubles."""
 
     try:
         return method(*args, blocking=blocking, **kwargs)
     except TypeError as error:
-        # ``_try_claim`` and friends are private hooks, but callers/tests may
-        # provide a pre-split implementation without the optional keyword.
-        # Retry only for that precise signature mismatch; never hide a real
-        # TypeError raised by the operation body.
+        # Some test doubles omit the optional nonblocking keyword. Retry only
+        # for that precise signature mismatch; never hide a real TypeError
+        # raised by the operation body.
         if "unexpected keyword argument 'blocking'" not in _bounded_error_message(
             error
         ):
             raise
         return method(*args, **kwargs)
-
-
-def _release_claim_best_effort(
-    manifest: Any,
-    claim: _CostClaim,
-    *,
-    blocking: bool = True,
-) -> None:
-    """Release a claim without masking the operation that owns cleanup."""
-
-    try:
-        with _durable_write_gate(manifest, blocking=blocking):
-            _call_manifest_method(
-                manifest._release_claim,
-                claim,
-                blocking=blocking,
-            )
-    except BaseException:
-        # This helper is called from an exception handler around the cost
-        # function or publication.  Releasing a claim may need to replay a
-        # stale suffix, and that replay can fail independently (for example,
-        # on a malformed row or a closed SQLite handle).  Never let cleanup
-        # replace the exception that explains the failed computation.
-        return
 
 
 def _file_state(path: Path) -> StatFingerprint | None:
@@ -5283,7 +5134,7 @@ def _repair_incomplete_tail(path: Path) -> None:
 
 
 def _requires_shard_reload(
-    previous: _ShardState | _ClaimState,
+    previous: _ShardState,
     fingerprint: StatFingerprint,
     *,
     path: Path,
@@ -5346,7 +5197,7 @@ def _same_file_version(
 
 
 def _cursor_matches(
-    previous: _ShardState | _ClaimState | None,
+    previous: _ShardState | None,
     fingerprint: StatFingerprint | None,
 ) -> bool:
     """Return whether a durable cursor reaches the current file boundary."""
@@ -5883,7 +5734,12 @@ def _rank_from_artifact_name(
     if not name.startswith(prefix) or not name.endswith(suffix):
         raise CostManifestMismatch(f"invalid {label} filename: {name!r}")
     raw_rank = name[len(prefix) : len(name) - len(suffix)]
-    if not raw_rank or len(raw_rank) > 32 or not raw_rank.isascii() or not raw_rank.isdigit():
+    if (
+        not raw_rank
+        or len(raw_rank) > 32
+        or not raw_rank.isascii()
+        or not raw_rank.isdigit()
+    ):
         raise CostManifestMismatch(f"invalid {label} filename: {name!r}")
     try:
         return _bounded_cost_integer(
@@ -6103,6 +5959,7 @@ def _decode_failure_metadata(value: object) -> dict[str, str]:
         return _normalize_string_metadata(decoded)
     except (TypeError, ValueError):
         return {}
+
 
 __all__ = [
     "CostBucketError",

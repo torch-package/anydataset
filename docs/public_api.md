@@ -106,10 +106,9 @@ manifest must use the same override. The target contract has one explicit
 `CostProducer` per rank-local whole-shard scope. The training/workflow
 orchestrator starts and owns that producer independently of `DataLoader`
 creation; the planner uses only the read-only `ManifestCostSource` facade. The
-class also retains separately named legacy producer-side methods, but the
-planner never calls them. The producer continues through the complete local
-shard and its durable rows can be reused across epochs and runs when the cost
-identity is unchanged. The producer batches rank-local publication by default
+producer continues through the complete local shard and its durable rows can
+be reused across epochs and runs when the cost identity is unchanged. The
+producer batches rank-local publication by default
 (`publish_batch_size=256`); lower values reduce first-result visibility latency
 at the cost of more JSONL flushes and SQLite transactions.
 For callback-heavy costs, pass `compute_workers > 1` to run `cost_row` and
@@ -141,12 +140,19 @@ outcomes whose sum equals the demand count. The built loader also exposes
 `length_bucket_status()`; it returns `None` when length bucketing is disabled.
 `LoadingPlan.effective_config()` reports this ownership as `loader_local` or
 `injected` (and `None` when bucketing is disabled).
-Reader waits remain useful publication/prefetch diagnostics, but they do not
-prove that a prefetched bucket blocked the caller.
+Reader waits remain useful publication-latency diagnostics; bucket read-ahead
+does not prove that a bucket blocked the caller.
 
 An active thread-backed `CostProducer` is incompatible with forking DataLoader
 workers. The loader rejects that combination; use a `spawn`/`forkserver`
-multiprocessing context or `num_workers=0` on every rank.
+multiprocessing context or `num_workers=0` on every rank, or move the producer
+out of the training process entirely: `SubprocessCostProducer` (also reachable
+as `ManifestCostSource.spawn_producer(...)`) runs the whole-shard producer in a
+dedicated `spawn` child and leaves the training process thread-free, so a
+`fork` context stays valid. The equivalent standalone process is
+`python -m anydataset.dataset.cost.produce`, which resolves callbacks by dotted
+import path and exits `0` only on `COMPLETED`; `run_cost_producer(...)` is the
+shared in-process body for precompute scripts.
 
 An unresolved durable per-index failure makes the producer terminally
 `FAILED` by default; this prevents a successful marker from hiding missing
@@ -160,7 +166,7 @@ planner or worker process. Producer session state is a bounded durable
 rank-local startup/terminal snapshot; cost rows remain the reusable data plane.
 Planner control messages are limited to scope/epoch declarations, batched
 bucket-pool requests, exact consumed-index reports, and `cancel`/`close`; a
-legacy reader or external coordinator may also report a proven contiguous
+an external coordinator may also report a proven contiguous
 consumption prefix. Exact and prefix reports form a monotonic set union. There is no
 implicit producer startup or per-index
 request-on-read path. An incomplete manifest preserves the requested shuffle

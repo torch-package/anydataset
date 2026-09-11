@@ -290,11 +290,7 @@ def _decode_iterable_cost(value: object) -> int:
     if not isinstance(value, (bytes, bytearray, memoryview)) or not value:
         raise RuntimeError("iterable cost spool contains an invalid value.")
     try:
-        byte_count = (
-            value.nbytes
-            if isinstance(value, memoryview)
-            else len(value)
-        )
+        byte_count = value.nbytes if isinstance(value, memoryview) else len(value)
     except (TypeError, ValueError) as error:
         raise RuntimeError("iterable cost spool contains an invalid value.") from error
     if byte_count > _MAX_COST_VALUE_BYTES:
@@ -675,7 +671,7 @@ _CostSource = _IndexedCostSource | CostReader
 
 
 def _is_indexed_cost_source(value: object) -> bool:
-    """Recognize both the legacy ``cost_for`` and strict reader surfaces."""
+    """Recognize indexed ``cost_for`` and strict reader surfaces."""
 
     # ``Mapping.get`` is a container lookup, not the indexed cost protocol.
     # Keep mappings on the normal iterable/sequence path instead of trying to
@@ -692,10 +688,9 @@ def _is_indexed_cost_source(value: object) -> bool:
 def _is_reader_cost_source(value: object) -> bool:
     """Return whether ``value`` exposes the strict read-only ``get`` API.
 
-    ``cost_for(index, row)`` is an older producer-capable protocol.  It is
-    intentionally kept separate from a reader so a source that only exposes
-    ``cost_for`` cannot accidentally be treated as a consumer-only surface.
-    In particular, reader paths must never synthesize a row from the dataset.
+    ``cost_for(index, row)`` remains a separate indexed-cost protocol, so a
+    source that only exposes it cannot accidentally be treated as a
+    consumer-only surface. Reader paths must never synthesize a dataset row.
     """
 
     return not isinstance(value, Mapping) and callable(getattr(value, "get", None))
@@ -717,61 +712,6 @@ class _CallableCosts(Sequence[int]):
 
     def __len__(self) -> int:
         return self._sample_count
-
-    @property
-    def prefetch_window(self) -> int:
-        """Return a legacy lookahead hint (never used for production).
-
-        This property remains readable for third-party ``CostSource``
-        implementations, but the planner no longer submits per-index
-        prefetch requests.  Whole-shard production is an explicit lifecycle
-        owned by :class:`CostProducer`.
-        """
-
-        value = getattr(self.cost_fn, "prefetch_window", 0)
-        try:
-            return _bounded_non_negative_int(
-                "prefetch_window",
-                value,
-                maximum=_MAX_COST_CONFIG_ENTRIES,
-            )
-        except TypeError as error:
-            # Preserve the public property's historical error wording while
-            # still rejecting oversized values before a legacy caller can use
-            # them to allocate an unbounded request window.
-            raise TypeError(
-                "indexed cost source prefetch_window must be a bounded "
-                "non-negative integer."
-            ) from error
-
-    @property
-    def prefetch_supported(self) -> bool:
-        """Return whether a legacy source exposes a prefetch method.
-
-        The value is retained for source compatibility and diagnostics only;
-        no planner path calls :meth:`prefetch_indexes` anymore.
-        """
-
-        prefetch = getattr(self.cost_fn, "prefetch_indexes", None)
-        if not callable(prefetch):
-            return False
-        # Some indexed sources expose the method unconditionally but only
-        # enable it when constructed with a producer callback.  Preserve the
-        # historical default for custom sources that do not expose this flag.
-        return bool(getattr(self.cost_fn, "prefetch_enabled", True))
-
-    def prefetch_indexes(self, indexes: Iterable[int]) -> int:
-        """Compatibility shim for old callers.
-
-        New planners must not use a demand lane.  Calling this method directly
-        is therefore rejected instead of silently starting producer work.
-        """
-
-        del indexes
-        raise RuntimeError(
-            "per-index cost prefetch is not supported; start an explicit "
-            "CostProducer for the rank-local shard"
-        )
 
     @property
     def reader_supported(self) -> bool:
@@ -1131,8 +1071,8 @@ class _CallableCosts(Sequence[int]):
             cached = self._cache.get(resolved)
             if cached is None:
                 if _is_indexed_cost_source(self.cost_fn):
-                    # Keep the legacy indexed ``cost_for`` protocol explicit:
-                    # it is not a reader and may request the dataset's
+                    # Keep the indexed ``cost_for`` protocol explicit: it is
+                    # not a reader and may request the dataset's
                     # declared lightweight cost row.  Crucially this branch
                     # is never reached for a source exposing ``get``.
                     row = (
@@ -3169,8 +3109,8 @@ def _records(
     planning_window = _bounded_non_negative_int("planning_window", planning_window)
     # A reader-backed source is consumer-only.  Coalesce the requested index
     # window into one bounded wait, then perform cheap point lookups from the
-    # durable manifest.  In particular, do not call ``prefetch_indexes`` or
-    # any other per-index demand API: production is an explicit whole-shard
+    # durable manifest. In particular, do not call any per-index demand API:
+    # production is an explicit whole-shard
     # CostProducer lifecycle owned by the orchestrator.
     source = iter(indexes)
     try:
@@ -3210,8 +3150,7 @@ def _records(
                     yield from (_record(costs, index) for index in group)
                 else:
                     yield from (
-                        _Record(index=index, cost=published[index])
-                        for index in group
+                        _Record(index=index, cost=published[index]) for index in group
                     )
             return
         yield from (_record(costs, index) for index in source)
@@ -3227,7 +3166,9 @@ def _records(
                 "cost index iterator could not be closed cleanly",
                 event="cost_index_iterator_release_error",
                 fields={
-                    "cost_cache_kind": "reader" if isinstance(costs, _CallableCosts) else "direct",
+                    "cost_cache_kind": "reader"
+                    if isinstance(costs, _CallableCosts)
+                    else "direct",
                     "retention_bounded": True,
                     "memory_retention_bounded": True,
                     "disk_retention_bounded": True,
@@ -4066,7 +4007,9 @@ def _plans(
                     max_padding_ratio=max_padding_ratio,
                 )
             selected_arrivals = {item.arrival for item in candidate.records}
-            pending = [item for item in pending if item.arrival not in selected_arrivals]
+            pending = [
+                item for item in pending if item.arrival not in selected_arrivals
+            ]
             selected = tuple(
                 item.record
                 for item in sorted(candidate.records, key=lambda item: item.arrival)
@@ -4529,7 +4472,9 @@ def _validate_bucket_indexes(indexes: Sequence[int]) -> None:
     try:
         count = len(indexes)
     except (TypeError, OverflowError) as error:
-        raise ValueError("length bucket pool indexes must have a bounded length.") from error
+        raise ValueError(
+            "length bucket pool indexes must have a bounded length."
+        ) from error
     if count > _MAX_COST_BATCH_ENTRIES:
         raise ValueError(
             "length bucket pool indexes exceed the bounded materialization limit "
@@ -4551,9 +4496,7 @@ def _record(costs: _Costs, index: int) -> _Record:
 
 def _sample_cost(costs: _Costs, index: int) -> int:
     cost = (
-        1
-        if costs is None
-        else _bounded_cost_integer(costs[index], name="sample cost")
+        1 if costs is None else _bounded_cost_integer(costs[index], name="sample cost")
     )
     if cost <= 0:
         raise ValueError(f"sample cost must be a positive integer: index={index}.")

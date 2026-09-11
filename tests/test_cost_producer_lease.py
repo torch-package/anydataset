@@ -92,29 +92,6 @@ def test_local_shard_scope_reuses_compact_membership_across_readers(
         manifest.close()
 
 
-def test_manifest_claim_renewal_keeps_the_original_token(tmp_path: Path) -> None:
-    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
-    claim = manifest._try_claim("sample", lease_seconds=0.2, local=True)
-    assert claim is not None
-
-    time.sleep(0.02)
-    renewed = manifest._renew_claim(claim, lease_seconds=0.4)
-    assert renewed is not None
-    assert renewed.token == claim.token
-    assert renewed.expires_at > claim.expires_at
-
-    time.sleep(0.05)
-    assert manifest._has_active_claim("sample", local=True)
-    manifest.close()
-
-    reopened = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
-    try:
-        assert reopened._has_active_claim("sample", local=True)
-        reopened._release_claim(renewed)
-    finally:
-        reopened.close()
-
-
 def test_cost_producer_holds_rank_lease_during_slow_callback(tmp_path: Path) -> None:
     manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
     started = threading.Event()
@@ -133,7 +110,6 @@ def test_cost_producer_holds_rank_lease_during_slow_callback(tmp_path: Path) -> 
         lambda index: f"sample-{index}",
         cost_row,
         scope=LocalShardScope((0,), rank_id=0, world_size=1),
-        claim_timeout=0.05,
         wait_timeout=1.0,
         poll_interval=0.005,
     ).start()
@@ -147,7 +123,6 @@ def test_cost_producer_holds_rank_lease_during_slow_callback(tmp_path: Path) -> 
         assert status.published_count == 1
         assert rows == [0]
         assert manifest.lookup("sample-0") == 7
-        assert not manifest._has_active_claim("sample-0", local=True)
     finally:
         release.set()
         producer.close(drain=False)
@@ -884,7 +859,7 @@ def test_cost_producer_failure_preview_is_bounded_and_durable_rows_remain(
         manifest.close()
 
 
-def test_explicit_producer_does_not_use_claim_or_manifest_wide_paths(
+def test_explicit_producer_does_not_use_manifest_wide_refresh(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -892,17 +867,9 @@ def test_explicit_producer_does_not_use_claim_or_manifest_wide_paths(
     scope = LocalShardScope((0, 1), rank_id=0, world_size=1)
 
     def forbidden(*_args: object, **_kwargs: object) -> object:
-        raise AssertionError("explicit producer touched a legacy manifest path")
+        raise AssertionError("explicit producer touched manifest-wide refresh")
 
-    for name in (
-        "_try_claim",
-        "_try_claim_many",
-        "_renew_claim",
-        "_publish_claim",
-        "_refresh_unlocked",
-    ):
-        monkeypatch.setattr(manifest, name, forbidden)
-    monkeypatch.setattr(cost_module, "_durable_write_gate", forbidden)
+    monkeypatch.setattr(manifest, "_refresh_unlocked", forbidden)
     producer = CostProducer(
         manifest,
         lambda row: int(row),
@@ -915,28 +882,6 @@ def test_explicit_producer_does_not_use_claim_or_manifest_wide_paths(
         assert producer.wait(timeout=2.0).phase is CostProducerPhase.COMPLETED
         assert manifest._lookup_local("sample-0", blocking=True) == 3
         assert manifest._lookup_local("sample-1", blocking=True) == 4
-    finally:
-        producer.close(drain=False)
-        manifest.close()
-
-
-def test_explicit_producer_completes_while_claims_lock_is_held(
-    tmp_path: Path,
-) -> None:
-    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
-    producer = CostProducer(
-        manifest,
-        lambda row: int(row),
-        lambda index: f"sample-{index}",
-        lambda index: index + 1,
-        scope=LocalShardScope((0,), rank_id=0, world_size=1),
-        poll_interval=0.001,
-    )
-    try:
-        with manifest._claims_lock(blocking=True):
-            producer.start()
-            assert producer.wait(timeout=2.0).phase is CostProducerPhase.COMPLETED
-        assert manifest.lookup("sample-0") == 1
     finally:
         producer.close(drain=False)
         manifest.close()
@@ -1037,25 +982,20 @@ def test_rank_local_lookup_ignores_foreign_dirty_suffix(tmp_path: Path) -> None:
         rank_one.close()
 
 
-def test_legacy_source_waits_for_explicit_producer_without_recomputing(
+def test_read_only_source_waits_for_explicit_producer(
     tmp_path: Path,
 ) -> None:
     path = tmp_path / "costs"
     producer_manifest = CostManifest(path, CostContext("v1"), rank=0)
-    legacy_manifest = CostManifest(path, CostContext("v1"), rank=0)
+    reader_manifest = CostManifest(path, CostContext("v1"), rank=0)
     scope = LocalShardScope((0,), rank_id=0, world_size=1)
     callback_started = threading.Event()
     release_callback = threading.Event()
-    legacy_calls: list[int] = []
 
     def explicit_row(_index: int) -> object:
         callback_started.set()
         assert release_callback.wait(timeout=2.0)
         return object()
-
-    def legacy_cost(_row: object) -> int:
-        legacy_calls.append(1)
-        return 99
 
     producer = CostProducer(
         producer_manifest,
@@ -1066,8 +1006,7 @@ def test_legacy_source_waits_for_explicit_producer_without_recomputing(
         poll_interval=0.001,
     ).start()
     source = ManifestCostSource(
-        legacy_manifest,
-        legacy_cost,
+        reader_manifest,
         lambda index: f"sample-{index}",
         scope=scope,
         wait_timeout=1.0,
@@ -1075,24 +1014,22 @@ def test_legacy_source_waits_for_explicit_producer_without_recomputing(
     )
     result: list[int] = []
 
-    def read_legacy() -> None:
-        result.append(source.compute_if_missing(0, object()))
+    def read_cost() -> None:
+        result.append(source.get(0))
 
-    waiter = threading.Thread(target=read_legacy)
+    waiter = threading.Thread(target=read_cost)
     try:
         assert callback_started.wait(timeout=1.0)
         waiter.start()
         time.sleep(0.05)
-        assert legacy_calls == []
         release_callback.set()
         waiter.join(timeout=2.0)
         assert not waiter.is_alive()
         assert result == [7]
-        assert legacy_calls == []
     finally:
         release_callback.set()
         waiter.join(timeout=1.0)
         source.close()
         producer.close(drain=False)
-        legacy_manifest.close()
+        reader_manifest.close()
         producer_manifest.close()

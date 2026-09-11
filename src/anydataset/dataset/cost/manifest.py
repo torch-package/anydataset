@@ -3,12 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
-import sys
 import threading
 import time
-import uuid
-from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from itertools import islice
@@ -19,12 +17,12 @@ from typing import Any, NoReturn, cast
 from ..._io.files import StatFingerprint, atomic_write_text
 from ..._io.locking import FileLease, FileLock, FileLockError
 from ..._io.permissions import make_directory
-from ..._runtime.logging import write_info, write_warning
+from ..._runtime.logging import write_info
 from ..._validation import positive_float
 from ._cost_limits import (
     _active_cost_diagnostic_writer,
+    _DEFAULT_LOCK_POLL_INTERVAL,
     _INDEX_BATCH_ROWS,
-    _MAX_ACTIVE_CLAIM_CACHE_ENTRIES,
     _MAX_BUCKET_INDEX_PREVIEW,
     _MAX_COST_ARTIFACT_FILES,
     _MAX_COST_CONFIG_ENTRIES,
@@ -48,7 +46,6 @@ from ._cost_limits import (
     _coverage_scan_limit_diagnostic,
     _encode_bounded_control_json,
     _encode_bounded_jsonl_row,
-    _finite_positive_float,
     _load_bounded_json,
     _materialize_cost_batch,
     _non_negative_int,
@@ -68,12 +65,9 @@ from .types import (
     _PRODUCER_SESSION_PHASES,
 )
 from ._core import (
-    _ClaimState,
-    _CostClaim,
     _CostGroupIdentity,
     _CostManifestBusy,
     _CoverageGap,
-    _LegacyFailureDetail,
     _ShardState,
     _bounded_artifact_paths,
     _bounded_sqlite_text_set,
@@ -86,7 +80,6 @@ from ._core import (
     _group_context,
     _group_identity,
     _identity_with_group,
-    _legacy_failure_from_row,
     _merge_legacy_group_identities,
     _parse_group_identity,
     _rank,
@@ -108,16 +101,23 @@ def _write_cost_diagnostic(
     _active_cost_diagnostic_writer()(writer, message, event=event, fields=fields)
 
 
-def _active_claim_cache_limit() -> int:
-    module = sys.modules.get("anydataset.dataset.cost")
-    value = (
-        getattr(module, "_MAX_ACTIVE_CLAIM_CACHE_ENTRIES", None)
-        if module is not None
-        else None
-    )
-    if type(value) is int and value > 0:
-        return value
-    return _MAX_ACTIVE_CLAIM_CACHE_ENTRIES
+_SQLITE_SIGNED_MAX = (1 << 63) - 1
+_UINT64_MODULUS = 1 << 64
+
+
+def _encode_sqlite_uint64(value: int) -> int:
+    """Store an unsigned stat field in SQLite's signed INTEGER domain."""
+
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError("stat fingerprint fields must be integers.")
+    if value < 0 or value >= _UINT64_MODULUS:
+        raise ValueError("stat fingerprint fields must fit uint64.")
+    return value if value <= _SQLITE_SIGNED_MAX else value - _UINT64_MODULUS
+
+
+def _decode_sqlite_uint64(value: object) -> int:
+    decoded = int(cast(int | str | bytes, value))
+    return decoded if decoded >= 0 else decoded + _UINT64_MODULUS
 
 
 class CostManifest:
@@ -126,12 +126,10 @@ class CostManifest:
     A persistent SQLite sidecar indexes sample IDs to costs and shard state, so
     reopening a stable manifest does not rebuild an in-memory index from every
     historical JSONL row. The JSONL shards remain the recovery source of truth.
-    One writer should own each rank shard. Initialization uses a manifest lock;
-    claims use one shared claim lock; and each rank shard has its own append
-    lock. Stable lookups use the SQLite index without taking any of these locks;
-    changed logs are imported while holding only the corresponding shard lock.
-    Different ranks append to independent cost shards, while the claim log is
-    shared so the same sample can be de-duplicated during an active lease.
+    One explicit producer owns each rank shard. Initialization uses a manifest
+    lock and each rank shard has its own append lock. Stable lookups use the
+    SQLite index without taking either lock; changed logs are imported while
+    holding only the corresponding shard lock.
 
     ``allow_scan`` is a migration-only escape hatch. Opening a directory that
     contains legacy JSONL logs but no SQLite sidecar otherwise fails fast,
@@ -149,6 +147,7 @@ class CostManifest:
         rank: int | None = None,
         allow_scan: bool = False,
         lock_wait_timeout: float = 1.0,
+        lock_poll_interval: float | None = None,
     ) -> None:
         supplied_identity = context if isinstance(context, CostIdentity) else None
         if isinstance(context, CostIdentity):
@@ -168,6 +167,21 @@ class CostManifest:
         if not isinstance(allow_scan, bool):
             raise TypeError("allow_scan must be a boolean.")
         self.lock_wait_timeout = positive_float("lock_wait_timeout", lock_wait_timeout)
+        if lock_poll_interval is None:
+            configured_poll = os.environ.get("ANYDATASET_COST_LOCK_POLL_SECONDS")
+            if configured_poll is None:
+                lock_poll_interval = _DEFAULT_LOCK_POLL_INTERVAL
+            else:
+                try:
+                    lock_poll_interval = float(configured_poll)
+                except ValueError as error:
+                    raise ValueError(
+                        "ANYDATASET_COST_LOCK_POLL_SECONDS must be a positive number."
+                    ) from error
+        self.lock_poll_interval = positive_float(
+            "lock_poll_interval",
+            lock_poll_interval,
+        )
         self._allow_scan = allow_scan
         make_directory(self.path, parents=True, exist_ok=True)
         self._metadata_path = self.path / "metadata.json"
@@ -180,9 +194,7 @@ class CostManifest:
         self._identity_lock_path = self.path / f".identity.rank-{self.rank}.lock"
         self._index_path = self.path / "costs.index.sqlite3"
         self._shard_path = self.path / f"costs.rank-{self.rank}.jsonl"
-        self._claims_path = self.path / "claims.jsonl"
         self._manifest_lock_path = self.path / ".manifest.lock"
-        self._claims_lock_path = self.path / ".claims.lock"
         self._shard_lock_path = self.path / f".costs.rank-{self.rank}.lock"
         # A producer holds this lease for the lifetime of its live worker.
         # The append lock above is intentionally short-lived and cannot stop
@@ -200,13 +212,19 @@ class CostManifest:
         # intentionally explicit maintenance operation.  Without this guard,
         # opening a legacy manifest on a hot foreground path would parse every
         # historical JSONL row before the first lookup can return.
+        legacy_claims_path = self.path / "claims.jsonl"
+        if legacy_claims_path.exists():
+            raise ValueError(
+                "legacy cost claim manifests are no longer supported; migrate "
+                "published costs into a fresh manifest and remove claims.jsonl."
+            )
         if not self._index_path.exists() and not allow_scan:
             legacy_logs = _bounded_artifact_paths(
                 self.path,
                 "costs.rank-*.jsonl",
                 label="legacy cost shard listing",
             )
-            if legacy_logs or (self.path / "claims.jsonl").exists():
+            if legacy_logs:
                 raise ValueError(
                     "cost manifest index is missing; opening this legacy "
                     "manifest requires an explicit full-log import. "
@@ -239,14 +257,6 @@ class CostManifest:
         # those paths quarantined so a nonblocking planner never publishes a
         # second row against an incompletely indexed manifest.
         self._unindexed_shards: set[Path] = set()
-        # These maps are a bounded recent-query cache.  SQLite's
-        # ``active_claims``/``local_active_claims`` tables remain authoritative
-        # so eviction never changes ownership semantics.
-        self._claims: OrderedDict[str, _CostClaim] = OrderedDict()
-        self._local_claims: OrderedDict[tuple[str, str], _CostClaim] = OrderedDict()
-        self._claim_cache_evicted_count = 0
-        self._claim_cache_truncation_logged = False
-        self._claims_state: _ClaimState | None = None
         self._covered_prefix_tracking_logged = False
         self._prepare_schema()
         # A context-only opener remains read-only, but once a group header
@@ -261,25 +271,15 @@ class CostManifest:
             local_state = self._load_shard_state(self._shard_path)
             if local_state is not None:
                 self._shard_state[self._shard_path] = local_state
-            # Loading every active claim is unnecessary for a foreground
-            # opener.  Keep only the durable log cursor; claim probes below
-            # fetch the requested sample by primary key.  An explicit
-            # ``allow_scan`` migration still loads/replays the full claim log.
-            self._load_claim_state(load_active=self._allow_scan)
             # A normal foreground construction must not replay append-only
             # logs.  A rank can be opening a newly selected loader while a
             # producer has accumulated a large suffix, and doing that replay
             # here would put the first planner window back behind an
             # unbounded scan.  The SQLite sidecar is the bounded point-lookup
-            # source; a nonblocking refresh only reloads the indexed
-            # active-claim snapshot when it changed.  Full log import is kept
-            # behind the explicit migration-only ``allow_scan`` switch.  A
-            # shard/claim log that is visible before its cursor transaction
-            # commits is intentionally accepted here; its writer will finish
-            # the cursor update, and a foreground miss may safely recompute.
+            # source. Full log import is kept behind the explicit
+            # migration-only ``allow_scan`` switch.
             if self._allow_scan:
                 self._refresh_unlocked(blocking=True)
-                self._refresh_claims_unlocked(blocking=True)
         if supplied_identity is not None:
             # Root metadata is rank-invariant; validate the complete
             # rank-local declaration in its own file after the shared schema
@@ -426,7 +426,6 @@ class CostManifest:
                     SELECT shard FROM cost_rows
                     UNION SELECT shard FROM failure_rows
                     UNION SELECT shard FROM local_failure_rows
-                    UNION SELECT shard FROM legacy_failure_rows
                     """
                 ),
                 label="indexed cost shard listing",
@@ -821,12 +820,6 @@ class CostManifest:
         finally:
             lease.close()
 
-    @property
-    def claims_lock_path(self) -> Path:
-        """Return the lock protecting the shared claim event log."""
-
-        return self._claims_lock_path
-
     def close(self) -> None:
         """Close the local persistent index connection."""
 
@@ -1133,10 +1126,8 @@ class CostManifest:
             try:
                 # A successful publication is the authoritative terminal
                 # result for this rank-local identity.  A producer that
-                # timed out waiting on a competing claim may have left a
-                # transient failure row behind; never let that stale row
-                # override (or make the answer depend on the order of) a
-                # durable cost lookup.
+                # A prior failed producer attempt may have left a failure row
+                # behind; never let that stale row override a durable cost.
                 published = self._index.execute(
                     """
                     SELECT 1 FROM cost_rows
@@ -1166,137 +1157,6 @@ class CostManifest:
                 row,
                 label="stored local failure",
             )
-
-    def _record_legacy_failure(
-        self,
-        sample_id: str,
-        *,
-        error: BaseException | str,
-        index: int | None = None,
-        blocking: bool = True,
-        local: bool = False,
-    ) -> None:
-        """Persist one retryable legacy-worker failure without its traceback.
-
-        The legacy demand path historically kept callback exceptions only in a
-        process-local dictionary.  This small SQLite ledger stores just the
-        bounded text needed to diagnose an evicted preview entry.  It is kept
-        separate from ``failure_rows``/``local_failure_rows`` so a background
-        prefetch error does not become a sticky terminal failure for explicit
-        ``compute_if_missing`` callers.
-        """
-
-        sample_id = _nonempty_string(sample_id, "sample_id")
-        if type(blocking) is not bool:
-            raise TypeError("blocking must be a boolean.")
-        if type(local) is not bool:
-            raise TypeError("local must be a boolean.")
-        if index is not None:
-            index = _non_negative_int(index, "legacy failure index")
-        if isinstance(error, BaseException):
-            error_type = _bounded_error_type_name(error)
-            message = _bounded_error_message(error)
-        else:
-            error_type = "CostProducerError"
-            message = _nonempty_string(error, "legacy failure message")
-        # Keep durable diagnostics bounded too.  Exception ``__str__`` can
-        # otherwise retain arbitrarily large user payloads in the sidecar.
-        message = message[:_MAX_FAILURE_MESSAGE_LENGTH]
-        created_at = time.time()
-        with self._local_lock(blocking=blocking):
-            # A callback can fail just as a competing legacy writer publishes
-            # the same sample. Never leave a retryable marker behind a
-            # durable cost; readers treat the cost as the authoritative state.
-            published = self._lookup_index(
-                sample_id,
-                shard=self._shard_path if local else None,
-            )
-            if published is not None:
-                self._index.execute(
-                    "DELETE FROM legacy_failure_rows WHERE shard = ? AND sample_id = ?",
-                    (self._shard_path.name, sample_id),
-                )
-                self._index.commit()
-                return
-            self._index.execute(
-                """
-                INSERT INTO legacy_failure_rows(
-                    shard, sample_id, local_index, error_type, message, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?)
-                ON CONFLICT(shard, sample_id) DO UPDATE SET
-                    local_index = excluded.local_index,
-                    error_type = excluded.error_type,
-                    message = excluded.message,
-                    created_at = excluded.created_at
-                """,
-                (
-                    self._shard_path.name,
-                    sample_id,
-                    index,
-                    error_type,
-                    message,
-                    created_at,
-                ),
-            )
-            self._index.commit()
-
-    def _lookup_legacy_failure(
-        self,
-        sample_id: str,
-        *,
-        blocking: bool = True,
-    ) -> _LegacyFailureDetail | None:
-        """Look up a retryable legacy-worker failure by sample ID."""
-
-        sample_id = _nonempty_string(sample_id, "sample_id")
-        if type(blocking) is not bool:
-            raise TypeError("blocking must be a boolean.")
-        with self._local_lock(blocking=blocking):
-            try:
-                row = self._index.execute(
-                    """
-                    SELECT sample_id, local_index, error_type, message, created_at
-                    FROM legacy_failure_rows
-                    WHERE shard = ? AND sample_id = ?
-                    """,
-                    (self._shard_path.name, sample_id),
-                ).fetchone()
-            except sqlite3.OperationalError as error:
-                # Handles opened against a sidecar by an older process may
-                # briefly predate this additive table. Treat that as a miss;
-                # the next schema opener will create it.
-                if "no such table" in _bounded_error_message(error).lower():
-                    return None
-                raise
-        if row is None:
-            return None
-        return _legacy_failure_from_row(
-            row,
-            label="stored legacy failure",
-        )
-
-    def _clear_legacy_failure(
-        self,
-        sample_id: str,
-        *,
-        blocking: bool = True,
-    ) -> None:
-        """Remove a retryable legacy-worker marker after retry/publication."""
-
-        sample_id = _nonempty_string(sample_id, "sample_id")
-        if type(blocking) is not bool:
-            raise TypeError("blocking must be a boolean.")
-        with self._local_lock(blocking=blocking):
-            try:
-                self._index.execute(
-                    "DELETE FROM legacy_failure_rows WHERE shard = ? AND sample_id = ?",
-                    (self._shard_path.name, sample_id),
-                )
-            except sqlite3.OperationalError as error:
-                if "no such table" in _bounded_error_message(error).lower():
-                    return
-                raise
-            self._index.commit()
 
     def _record_failure_if_unpublished(
         self,
@@ -1338,8 +1198,8 @@ class CostManifest:
             separators=(",", ":"),
         )
         shard_name = self._shard_path.name
-        # Publication takes local -> shard -> claims.  Keep the same prefix
-        # here so a callback failure cannot race a successful append.
+        # Publication takes local -> shard. Keep the same prefix here so a
+        # callback failure cannot race a successful append.
         with self._local_lock(blocking=True):
             with self._shard_lock(blocking=True):
                 # Reconcile a suffix that may have been appended by another
@@ -1361,10 +1221,6 @@ class CostManifest:
                     # publication path for the normal winner-first order.
                     self._index.execute(
                         "DELETE FROM local_failure_rows WHERE shard = ? AND sample_id = ?",
-                        (shard_name, sample_id),
-                    )
-                    self._index.execute(
-                        "DELETE FROM legacy_failure_rows WHERE shard = ? AND sample_id = ?",
                         (shard_name, sample_id),
                     )
                     self._index.commit()
@@ -1510,21 +1366,9 @@ class CostManifest:
                     "DELETE FROM local_failure_rows WHERE shard = ? AND sample_id = ?",
                     (self._shard_path.name, sample_id),
                 )
-                self._index.execute(
-                    "DELETE FROM legacy_failure_rows WHERE shard = ? AND sample_id = ?",
-                    (self._shard_path.name, sample_id),
-                )
             else:
                 self._index.execute(
                     "DELETE FROM failure_rows WHERE sample_id = ?", (sample_id,)
-                )
-                # The legacy marker is retryable coordination state and may
-                # have been written by any rank that observed the same global
-                # sample. Clearing a global sticky failure should unblock all
-                # such retry previews, not leave one hidden marker behind.
-                self._index.execute(
-                    "DELETE FROM legacy_failure_rows WHERE sample_id = ?",
-                    (sample_id,),
                 )
             self._index.commit()
 
@@ -1540,16 +1384,9 @@ class CostManifest:
             # a conflicting duplicate. This blocking refresh is never used by
             # the foreground planner path.
             self._refresh_unlocked(blocking=True)
-            with self._shard_lock(blocking=True):
-                self._refresh_owned_shard_for_append(blocking=True)
-                # The shared claim lock makes the check-and-append transition
-                # atomic across ranks too; otherwise two ranks can append
-                # conflicting rows before SQLite reports the conflict.
-                with self._claims_lock(blocking=True):
-                    self._refresh_claims_for_append(
-                        blocking=True,
-                        sample_id=sample_id,
-                    )
+            with self._manifest_lock(blocking=True):
+                with self._shard_lock(blocking=True):
+                    self._refresh_owned_shard_for_append(blocking=True)
                     existing = self._lookup_index(sample_id)
                     if existing is not None:
                         if existing != cost:
@@ -1559,11 +1396,6 @@ class CostManifest:
                             )
                     else:
                         self._append_cost_unlocked(sample_id, cost)
-                    # The active-claim cache is bounded; query the indexed
-                    # primary key so an evicted claim is still released.
-                    current = self._load_active_claim(sample_id)
-                    if current is not None:
-                        self._release_claim_unlocked(current)
 
     def _publish_local(
         self,
@@ -1589,10 +1421,10 @@ class CostManifest:
         """CAS-publish a rank-local batch in one shard/SQLite transaction.
 
         The explicit ``CostProducer`` holds ``producer_lease_path`` for its
-        complete lifetime, so it does not need a per-sample claim.  The short
-        shard lock remains the cross-process CAS boundary with legacy writers:
-        equal rows are reused, conflicting rows reject the complete batch, and
-        only this rank's unindexed suffix is recovered before the append.
+        complete lifetime, so it does not need per-sample ownership state. The
+        short shard lock is the cross-process CAS boundary for that rank: equal
+        rows are reused, conflicting rows reject the complete batch, and only
+        this rank's unindexed suffix is recovered before the append.
 
         The JSONL append precedes the SQLite transaction. If SQLite fails, the
         complete appended suffix remains the recovery source of truth and is
@@ -1651,622 +1483,8 @@ class CostManifest:
                         "WHERE shard = ? AND sample_id = ?",
                         cleanup_failures,
                     )
-                    self._index.executemany(
-                        "DELETE FROM legacy_failure_rows "
-                        "WHERE shard = ? AND sample_id = ?",
-                        cleanup_failures,
-                    )
                     self._index.commit()
                 return published
-
-    def _try_claim(
-        self,
-        sample_id: str,
-        *,
-        lease_seconds: float,
-        blocking: bool = True,
-        local: bool = False,
-    ) -> _CostClaim | None:
-        """Claim a missing sample, or return ``None`` when it is busy.
-
-        The process lock covers only the state transition. The caller must do
-        the expensive calculation after this method returns.
-        """
-
-        sample_id = _nonempty_string(sample_id, "sample_id")
-        lease_seconds = positive_float("lease_seconds", lease_seconds)
-        if type(blocking) is not bool:
-            raise TypeError("blocking must be a boolean.")
-        if type(local) is not bool:
-            raise TypeError("local must be a boolean.")
-        shard_name = self._claim_shard_name() if local else None
-        with self._local_lock(blocking=blocking):
-            dirty_shards = self._refresh_unlocked(blocking=blocking)
-            with self._claims_lock(blocking=blocking):
-                self._refresh_claims_for_append(
-                    blocking=blocking,
-                    sample_id=sample_id,
-                    local=local,
-                )
-                if self._lookup_index(sample_id, shard=shard_name) is not None:
-                    return None
-                if not blocking and dirty_shards:
-                    # A complete row may be visible in another rank's JSONL
-                    # shard before its SQLite cursor transaction commits. Do
-                    # not append a new claim while that suffix is unindexed;
-                    # the caller computes directly outside the manifest.
-                    raise _CostManifestBusy("cost manifest has an unindexed shard")
-                now = time.time()
-                current = self._load_active_claim(sample_id, local=local)
-                if current is not None and current.expires_at > now:
-                    return None
-                claim = _CostClaim(
-                    sample_id=sample_id,
-                    token=uuid.uuid4().hex,
-                    expires_at=now + lease_seconds,
-                    shard=shard_name,
-                )
-                event: dict[str, object] = {
-                    "op": "claim",
-                    "sample_id": claim.sample_id,
-                    "token": claim.token,
-                    "expires_at": claim.expires_at,
-                }
-                if shard_name is not None:
-                    event["shard"] = shard_name
-                self._append_claim_event_unlocked(event)
-                return claim
-
-    def _renew_claim(
-        self,
-        claim: _CostClaim,
-        *,
-        lease_seconds: float,
-        blocking: bool = True,
-    ) -> _CostClaim | None:
-        """Extend an owned claim without changing its ownership token.
-
-        A producer may spend longer than its reader wait deadline inside a
-        user callback.  Renewal is accepted only while the original token is
-        still active, so a late heartbeat can never revive a claim that was
-        already taken over by another producer.
-        """
-
-        if not isinstance(claim, _CostClaim):
-            raise TypeError("claim must be a CostManifest claim.")
-        lease_seconds = positive_float("lease_seconds", lease_seconds)
-        if type(blocking) is not bool:
-            raise TypeError("blocking must be a boolean.")
-        local = claim.shard is not None
-        if local and claim.shard != self._shard_path.name:
-            raise CostScopeError(
-                "cost claim shard does not match manifest shard: "
-                f"claim_shard={claim.shard!r}, manifest_shard={self._shard_path.name!r}."
-            )
-        shard_name = claim.shard if local else None
-        with self._local_lock(blocking=blocking):
-            with self._claims_lock(blocking=blocking):
-                self._refresh_claims_for_append(
-                    blocking=blocking,
-                    sample_id=claim.sample_id,
-                    local=local,
-                    shard=shard_name,
-                )
-                current = self._load_active_claim(
-                    claim.sample_id,
-                    local=local,
-                    shard=shard_name,
-                )
-                now = time.time()
-                if (
-                    current is None
-                    or current.token != claim.token
-                    or current.expires_at <= now
-                ):
-                    return None
-                renewed = _CostClaim(
-                    sample_id=claim.sample_id,
-                    token=claim.token,
-                    expires_at=now + lease_seconds,
-                    shard=shard_name,
-                )
-                event: dict[str, object] = {
-                    "op": "renew",
-                    "sample_id": renewed.sample_id,
-                    "token": renewed.token,
-                    "expires_at": renewed.expires_at,
-                }
-                if shard_name is not None:
-                    event["shard"] = shard_name
-                self._append_claim_event_unlocked(event)
-                return renewed
-
-    def _try_claim_many(
-        self,
-        sample_ids: Iterable[str],
-        *,
-        lease_seconds: float,
-        blocking: bool = True,
-        local: bool = False,
-    ) -> dict[str, _CostClaim]:
-        """Claim several missing samples with one claims-log transaction."""
-
-        normalized = tuple(
-            _nonempty_string(sample_id, "sample_id")
-            for sample_id in _materialize_cost_batch(
-                sample_ids,
-                label="cost claim batch",
-            )
-        )
-        if len(set(normalized)) != len(normalized):
-            raise ValueError("cost claim batch requires unique sample IDs.")
-        lease_seconds = positive_float("lease_seconds", lease_seconds)
-        if type(blocking) is not bool:
-            raise TypeError("blocking must be a boolean.")
-        if type(local) is not bool:
-            raise TypeError("local must be a boolean.")
-        if not normalized:
-            return {}
-        shard_name = self._claim_shard_name() if local else None
-        with self._local_lock(blocking=blocking):
-            dirty_shards = self._refresh_unlocked(blocking=blocking)
-            with self._claims_lock(blocking=blocking):
-                self._refresh_claims_for_append(blocking=blocking, local=local)
-                if not blocking and dirty_shards:
-                    raise _CostManifestBusy("cost manifest has an unindexed shard")
-                now = time.time()
-                claims: dict[str, _CostClaim] = {}
-                events: list[dict[str, object]] = []
-                for sample_id in normalized:
-                    if self._lookup_index(sample_id, shard=shard_name) is not None:
-                        continue
-                    current = self._load_active_claim(sample_id, local=local)
-                    if current is not None and current.expires_at > now:
-                        continue
-                    claim = _CostClaim(
-                        sample_id=sample_id,
-                        token=uuid.uuid4().hex,
-                        expires_at=now + lease_seconds,
-                        shard=shard_name,
-                    )
-                    claims[sample_id] = claim
-                    event: dict[str, object] = {
-                        "op": "claim",
-                        "sample_id": claim.sample_id,
-                        "token": claim.token,
-                        "expires_at": claim.expires_at,
-                    }
-                    if shard_name is not None:
-                        event["shard"] = shard_name
-                    events.append(event)
-                if events:
-                    self._append_claim_events_unlocked(events)
-                return claims
-
-    def _has_active_claim(
-        self,
-        sample_id: str,
-        *,
-        blocking: bool = True,
-        local: bool = False,
-    ) -> bool:
-        """Return whether another owner currently holds a sample claim."""
-
-        sample_id = _nonempty_string(sample_id, "sample_id")
-        if type(blocking) is not bool:
-            raise TypeError("blocking must be a boolean.")
-        if type(local) is not bool:
-            raise TypeError("local must be a boolean.")
-        with self._local_lock(blocking=blocking):
-            with self._claims_lock(blocking=blocking):
-                if blocking:
-                    self._refresh_claims_unlocked(
-                        assume_locked=True,
-                        blocking=True,
-                    )
-                # Always use a primary-key lookup for the requested sample.
-                # In particular, a nonblocking planner probe must not load
-                # the entire active-claim table when a warm queue is large.
-                claim = self._load_active_claim(sample_id, local=local)
-                return claim is not None and claim.expires_at > time.time()
-
-    def _publish_claim(
-        self,
-        claim: _CostClaim,
-        cost: int,
-        *,
-        blocking: bool = True,
-    ) -> int | None:
-        """Publish a claimed cost if the ownership token is still current.
-
-        ``None`` means the lease was lost before publication; the caller must
-        wait for or acquire the current owner rather than returning its stale
-        result. An already persisted equal value is safe to return even when a
-        late owner has lost its lease.
-        """
-
-        if not isinstance(claim, _CostClaim):
-            raise TypeError("claim must be a CostManifest claim.")
-        cost = _positive_int(cost, "cost")
-        if type(blocking) is not bool:
-            raise TypeError("blocking must be a boolean.")
-        local = claim.shard is not None
-        if local and claim.shard != self._shard_path.name:
-            raise CostScopeError(
-                "cost claim shard does not match manifest shard: "
-                f"claim_shard={claim.shard!r}, manifest_shard={self._shard_path.name!r}."
-            )
-        shard_name = claim.shard if local else None
-        with self._local_lock(blocking=blocking):
-            # A blocking publication is also a consistency boundary: import
-            # any other-rank suffix before deciding whether this sample is
-            # already present. The nonblocking planner path only checks file
-            # cursors and falls back outside the manifest when one is dirty.
-            dirty_shards = self._refresh_unlocked(blocking=blocking)
-            if not blocking and dirty_shards:
-                raise _CostManifestBusy("cost manifest has an unindexed shard")
-            # Lock order is shard -> claims everywhere publication needs both.
-            # Holding both across the ownership check and append closes the
-            # lease-takeover window: a stale owner can never append after a
-            # replacement claim has become visible.
-            with self._shard_lock(blocking=blocking):
-                self._refresh_owned_shard_for_append(blocking=blocking)
-                with self._claims_lock(blocking=blocking):
-                    self._refresh_claims_for_append(
-                        blocking=blocking,
-                        sample_id=claim.sample_id,
-                        local=local,
-                        shard=shard_name,
-                    )
-                    existing = self._lookup_index(claim.sample_id, shard=shard_name)
-                    current = self._load_active_claim(
-                        claim.sample_id,
-                        local=local,
-                        shard=shard_name,
-                    )
-                    owns_claim = (
-                        current is not None
-                        and current.token == claim.token
-                        and current.expires_at > time.time()
-                    )
-                    if not owns_claim:
-                        if existing is None:
-                            return None
-                        if existing != cost:
-                            raise ValueError(
-                                "manifest cost conflict for sample_id="
-                                f"{claim.sample_id!r}: existing={existing}, new={cost}."
-                            )
-                        # A previous waiter may have recorded a transient
-                        # failure before this publication became visible. The
-                        # durable cost is authoritative in either namespace.
-                        self._index.execute(
-                            "DELETE FROM local_failure_rows "
-                            "WHERE shard = ? AND sample_id = ?",
-                            (self._shard_path.name, claim.sample_id),
-                        )
-                        self._index.execute(
-                            "DELETE FROM legacy_failure_rows "
-                            "WHERE shard = ? AND sample_id = ?",
-                            (self._shard_path.name, claim.sample_id),
-                        )
-                        self._index.commit()
-                        return existing
-                    if existing is not None:
-                        if existing != cost:
-                            raise ValueError(
-                                "manifest cost conflict for sample_id="
-                                f"{claim.sample_id!r}: existing={existing}, new={cost}."
-                            )
-                    else:
-                        self._append_cost_unlocked(claim.sample_id, cost)
-                    self._release_claim_unlocked(claim)
-                    if existing is not None:
-                        # ``existing`` bypasses ``_index_row`` above, so make
-                        # the terminal cost/failure states mutually exclusive
-                        # after the claim release transaction commits.
-                        self._index.execute(
-                            "DELETE FROM local_failure_rows "
-                            "WHERE shard = ? AND sample_id = ?",
-                            (self._shard_path.name, claim.sample_id),
-                        )
-                        self._index.execute(
-                            "DELETE FROM legacy_failure_rows "
-                            "WHERE shard = ? AND sample_id = ?",
-                            (self._shard_path.name, claim.sample_id),
-                        )
-                        self._index.commit()
-                    return cost
-
-    def _publish_claims(
-        self,
-        claim_costs: Iterable[tuple[_CostClaim, int]],
-        *,
-        blocking: bool = True,
-    ) -> dict[str, int | None]:
-        """Publish several claimed costs in one shard/claims transaction.
-
-        The append-only cost and claim logs are written before the SQLite
-        transaction. If the transaction fails, the logs remain the recovery
-        source of truth and the existing refresh path replays them later.
-        """
-
-        entries = _materialize_cost_batch(
-            claim_costs,
-            label="claimed cost publish batch",
-        )
-        if type(blocking) is not bool:
-            raise TypeError("blocking must be a boolean.")
-        if not entries:
-            return {}
-        seen: set[str] = set()
-        normalized: list[tuple[_CostClaim, int]] = []
-        for claim, cost in entries:
-            if not isinstance(claim, _CostClaim):
-                raise TypeError("claim batch entries must contain CostManifest claims.")
-            if claim.shard is not None and claim.shard != self._shard_path.name:
-                raise CostScopeError(
-                    "cost claim shard does not match manifest shard: "
-                    f"claim_shard={claim.shard!r}, manifest_shard={self._shard_path.name!r}."
-                )
-            if claim.sample_id in seen:
-                raise ValueError("cost publish batch requires unique sample IDs.")
-            seen.add(claim.sample_id)
-            normalized.append((claim, _positive_int(cost, "cost")))
-
-        with self._local_lock(blocking=blocking):
-            dirty_shards = self._refresh_unlocked(blocking=blocking)
-            if not blocking and dirty_shards:
-                raise _CostManifestBusy("cost manifest has an unindexed shard")
-            with self._shard_lock(blocking=blocking):
-                self._refresh_owned_shard_for_append(blocking=blocking)
-                with self._claims_lock(blocking=blocking):
-                    self._refresh_claims_for_append(blocking=blocking)
-                    now = time.time()
-                    results: dict[str, int | None] = {}
-                    to_append: list[tuple[_CostClaim, int]] = []
-                    release_events: list[dict[str, object]] = []
-                    cleanup_failures: set[tuple[str, str]] = set()
-                    for claim, cost in normalized:
-                        local = claim.shard is not None
-                        shard_name = claim.shard if local else None
-                        existing = self._lookup_index(
-                            claim.sample_id,
-                            shard=shard_name,
-                        )
-                        current = self._load_active_claim(
-                            claim.sample_id,
-                            local=local,
-                            shard=shard_name,
-                        )
-                        owns_claim = (
-                            current is not None
-                            and current.token == claim.token
-                            and current.expires_at > now
-                        )
-                        if not owns_claim:
-                            if existing is None:
-                                results[claim.sample_id] = None
-                                continue
-                            if existing != cost:
-                                raise ValueError(
-                                    "manifest cost conflict for sample_id="
-                                    f"{claim.sample_id!r}: existing={existing}, new={cost}."
-                                )
-                            # Existing rows do not pass through ``_index_row``;
-                            # clear both failure ledgers explicitly.  Global
-                            # legacy claims belong to this handle's shard.
-                            cleanup_failures.add(
-                                (self._shard_path.name, claim.sample_id)
-                            )
-                            results[claim.sample_id] = existing
-                            continue
-                        if existing is not None and existing != cost:
-                            raise ValueError(
-                                "manifest cost conflict for sample_id="
-                                f"{claim.sample_id!r}: existing={existing}, new={cost}."
-                            )
-                        if existing is None:
-                            to_append.append((claim, cost))
-                        event: dict[str, object] = {
-                            "op": "release",
-                            "sample_id": claim.sample_id,
-                            "token": claim.token,
-                        }
-                        if shard_name is not None:
-                            event["shard"] = shard_name
-                        release_events.append(event)
-                        if existing is not None:
-                            cleanup_failures.add(
-                                (self._shard_path.name, claim.sample_id)
-                            )
-                        results[claim.sample_id] = cost
-
-                    if not to_append and not release_events and not cleanup_failures:
-                        return results
-
-                    if not to_append and not release_events:
-                        # Existing durable rows do not pass through
-                        # ``_index_row``.  Persist cleanup even when this batch
-                        # has no append/release event to commit.
-                        for shard_name, sample_id in cleanup_failures:
-                            self._index.execute(
-                                "DELETE FROM local_failure_rows "
-                                "WHERE shard = ? AND sample_id = ?",
-                                (shard_name, sample_id),
-                            )
-                            self._index.execute(
-                                "DELETE FROM legacy_failure_rows "
-                                "WHERE shard = ? AND sample_id = ?",
-                                (shard_name, sample_id),
-                            )
-                        self._index.commit()
-                        return results
-
-                    _repair_incomplete_tail(self._shard_path)
-                    shard_previous = self._shard_state.get(self._shard_path)
-                    shard_before = _file_state(self._shard_path)
-                    shard_cursor_current = _cursor_matches(shard_previous, shard_before)
-                    if to_append:
-                        with self._shard_path.open("ab") as handle:
-                            for claim, cost in to_append:
-                                handle.write(
-                                    _encode_bounded_jsonl_row(
-                                        {"sample_id": claim.sample_id, "cost": cost},
-                                        path=self._shard_path,
-                                        label="cost manifest row",
-                                    )
-                                )
-                            handle.flush()
-                    shard_fingerprint = _file_state(self._shard_path)
-
-                    _repair_incomplete_tail(self._claims_path)
-                    claims_previous = self._claims_state
-                    claims_before = _file_state(self._claims_path)
-                    claims_cursor_current = _cursor_matches(
-                        claims_previous, claims_before
-                    )
-                    if release_events:
-                        with self._claims_path.open("ab") as handle:
-                            for event in release_events:
-                                handle.write(
-                                    _encode_bounded_jsonl_row(
-                                        event,
-                                        path=self._claims_path,
-                                        label="cost claim event",
-                                    )
-                                )
-                            handle.flush()
-                    claims_fingerprint = _file_state(self._claims_path)
-
-                    affected = {
-                        (claim.shard, claim.sample_id) for claim, _ in normalized
-                    }
-                    try:
-                        self._index.execute("BEGIN")
-                        for shard_name, sample_id in cleanup_failures:
-                            self._index.execute(
-                                "DELETE FROM local_failure_rows "
-                                "WHERE shard = ? AND sample_id = ?",
-                                (shard_name, sample_id),
-                            )
-                            self._index.execute(
-                                "DELETE FROM legacy_failure_rows "
-                                "WHERE shard = ? AND sample_id = ?",
-                                (shard_name, sample_id),
-                            )
-                        if to_append and shard_fingerprint is not None:
-                            for claim, cost in to_append:
-                                self._index_row(claim.sample_id, self._shard_path, cost)
-                            if shard_cursor_current:
-                                self._save_shard_state(
-                                    self._shard_path,
-                                    _ShardState(
-                                        fingerprint=shard_fingerprint,
-                                        offset=shard_fingerprint[2],
-                                        line_number=(
-                                            0
-                                            if shard_previous is None
-                                            else shard_previous.line_number
-                                        )
-                                        + len(to_append),
-                                    ),
-                                )
-                        if release_events and claims_fingerprint is not None:
-                            for offset, event in enumerate(release_events, start=1):
-                                self._apply_claim_event(
-                                    event,
-                                    line_number=(
-                                        (
-                                            0
-                                            if claims_previous is None
-                                            else claims_previous.line_number
-                                        )
-                                        + offset
-                                    ),
-                                )
-                            if claims_cursor_current:
-                                self._save_claim_state(
-                                    _ClaimState(
-                                        fingerprint=claims_fingerprint,
-                                        offset=claims_fingerprint[2],
-                                        line_number=(
-                                            0
-                                            if claims_previous is None
-                                            else claims_previous.line_number
-                                        )
-                                        + len(release_events),
-                                    )
-                                )
-                        self._index.commit()
-                    except BaseException:
-                        try:
-                            self._index.rollback()
-                        except BaseException:
-                            pass
-                        for shard_name, sample_id in affected:
-                            try:
-                                self._load_active_claim(
-                                    sample_id,
-                                    local=shard_name is not None,
-                                    shard=shard_name,
-                                )
-                            except BaseException:
-                                pass
-                        raise
-                    if (
-                        to_append
-                        and shard_fingerprint is not None
-                        and shard_cursor_current
-                    ):
-                        self._shard_state[self._shard_path] = _ShardState(
-                            fingerprint=shard_fingerprint,
-                            offset=shard_fingerprint[2],
-                            line_number=(
-                                0
-                                if shard_previous is None
-                                else shard_previous.line_number
-                            )
-                            + len(to_append),
-                        )
-                    if (
-                        release_events
-                        and claims_fingerprint is not None
-                        and claims_cursor_current
-                    ):
-                        self._claims_state = _ClaimState(
-                            fingerprint=claims_fingerprint,
-                            offset=claims_fingerprint[2],
-                            line_number=(
-                                0
-                                if claims_previous is None
-                                else claims_previous.line_number
-                            )
-                            + len(release_events),
-                        )
-                    self._revision += 1
-                    return results
-
-    def _release_claim(self, claim: _CostClaim, *, blocking: bool = True) -> None:
-        """Release an owned claim after a failed calculation."""
-
-        if not isinstance(claim, _CostClaim):
-            raise TypeError("claim must be a CostManifest claim.")
-        if type(blocking) is not bool:
-            raise TypeError("blocking must be a boolean.")
-        local = claim.shard is not None
-        if local and claim.shard != self._shard_path.name:
-            # A rank-local claim can only be released by its owning shard.
-            return
-        with self._local_lock(blocking=blocking):
-            with self._claims_lock(blocking=blocking):
-                self._refresh_claims_for_append(
-                    blocking=blocking,
-                    sample_id=claim.sample_id,
-                    local=local,
-                    shard=claim.shard,
-                )
-                self._release_claim_unlocked(claim)
 
     def refresh(self) -> None:
         """Merge rows appended by other ranks or a background producer."""
@@ -2750,9 +1968,9 @@ class CostManifest:
                     "SELECT name FROM sqlite_master "
                     "WHERE type = 'table' AND name = 'failure_rows'"
                 ).fetchone()
-                legacy_failures = self._index.execute(
+                local_failures = self._index.execute(
                     "SELECT name FROM sqlite_master "
-                    "WHERE type = 'table' AND name = 'legacy_failure_rows'"
+                    "WHERE type = 'table' AND name = 'local_failure_rows'"
                 ).fetchone()
             except sqlite3.OperationalError as error:
                 detail = _bounded_error_message(error).lower()
@@ -2766,7 +1984,7 @@ class CostManifest:
             current is None
             or stats is None
             or failures is None
-            or legacy_failures is None
+            or local_failures is None
         ):
             return False
         if current[0] != str(self.index_schema_version):
@@ -2896,7 +2114,11 @@ class CostManifest:
         # different lock files and remain independent.  Reconcile only this
         # rank first: a context-only opener may have skipped an unindexed
         # suffix, but another rank's suffix cannot affect this identity.
-        with FileLock(self._identity_lock_path, wait_timeout=self.lock_wait_timeout):
+        with FileLock(
+            self._identity_lock_path,
+            wait_timeout=self.lock_wait_timeout,
+            poll_interval=self.lock_poll_interval,
+        ):
             self._reconcile_owned_shard(blocking=True)
             existing = self._read_identity_file()
             if existing is not None:
@@ -2935,11 +2157,6 @@ class CostManifest:
                 if legacy_rows is None:
                     legacy_rows = self._index.execute(
                         "SELECT 1 FROM local_failure_rows WHERE shard = ? LIMIT 1",
-                        (self._shard_path.name,),
-                    ).fetchone()
-                if legacy_rows is None:
-                    legacy_rows = self._index.execute(
-                        "SELECT 1 FROM legacy_failure_rows WHERE shard = ? LIMIT 1",
                         (self._shard_path.name,),
                     ).fetchone()
                 if legacy_rows is not None:
@@ -3142,11 +2359,6 @@ class CostManifest:
                 offset INTEGER NOT NULL,
                 line_number INTEGER NOT NULL
             ) WITHOUT ROWID;
-            CREATE TABLE IF NOT EXISTS active_claims (
-                sample_id TEXT PRIMARY KEY,
-                token TEXT NOT NULL,
-                expires_at REAL NOT NULL
-            ) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS failure_rows (
                 sample_id TEXT PRIMARY KEY,
                 shard TEXT NOT NULL,
@@ -3160,8 +2372,7 @@ class CostManifest:
             ) WITHOUT ROWID;
             CREATE INDEX IF NOT EXISTS failure_rows_by_shard
                 ON failure_rows (shard);
-            -- Rank-local failure/claim namespaces are additive so existing
-            -- manifest-wide maintenance APIs and legacy rows remain readable.
+            -- Rank-local failures are keyed by the producer-owned shard.
             CREATE TABLE IF NOT EXISTS local_failure_rows (
                 shard TEXT NOT NULL,
                 sample_id TEXT NOT NULL,
@@ -3176,41 +2387,6 @@ class CostManifest:
             ) WITHOUT ROWID;
             CREATE INDEX IF NOT EXISTS local_failure_rows_by_sample
                 ON local_failure_rows (sample_id);
-            -- Process-local legacy demand failures are durable coordination
-            -- markers, not sticky user-visible failures.  They let a bounded
-            -- in-memory preview recover an evicted exception without causing
-            -- duplicate work; explicit ``compute_if_missing`` clears them
-            -- before retrying, preserving the legacy retry contract.
-            CREATE TABLE IF NOT EXISTS legacy_failure_rows (
-                shard TEXT NOT NULL,
-                sample_id TEXT NOT NULL,
-                local_index INTEGER,
-                error_type TEXT NOT NULL,
-                message TEXT NOT NULL,
-                created_at REAL NOT NULL,
-                PRIMARY KEY (shard, sample_id)
-            ) WITHOUT ROWID;
-            CREATE INDEX IF NOT EXISTS legacy_failure_rows_by_sample
-                ON legacy_failure_rows (sample_id);
-            CREATE TABLE IF NOT EXISTS local_active_claims (
-                shard TEXT NOT NULL,
-                sample_id TEXT NOT NULL,
-                token TEXT NOT NULL,
-                expires_at REAL NOT NULL,
-                PRIMARY KEY (shard, sample_id)
-            ) WITHOUT ROWID;
-            CREATE INDEX IF NOT EXISTS local_active_claims_by_sample
-                ON local_active_claims (sample_id);
-            CREATE TABLE IF NOT EXISTS claim_log_state (
-                singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
-                device INTEGER NOT NULL,
-                inode INTEGER NOT NULL,
-                size INTEGER NOT NULL,
-                mtime_ns INTEGER NOT NULL,
-                ctime_ns INTEGER NOT NULL,
-                offset INTEGER NOT NULL,
-                line_number INTEGER NOT NULL
-            ) WITHOUT ROWID;
             """
         )
         current = self._index.execute(
@@ -3274,8 +2450,8 @@ class CostManifest:
                     raise ValueError("stored cost shard must be a basename.")
                 loaded[self.path / shard_name] = _ShardState(
                     fingerprint=(
-                        int(device),
-                        int(inode),
+                        _decode_sqlite_uint64(device),
+                        _decode_sqlite_uint64(inode),
                         int(size),
                         int(mtime_ns),
                         int(ctime_ns),
@@ -3323,8 +2499,8 @@ class CostManifest:
             if row is None
             else _ShardState(
                 fingerprint=(
-                    int(row[0]),
-                    int(row[1]),
+                    _decode_sqlite_uint64(row[0]),
+                    _decode_sqlite_uint64(row[1]),
                     int(row[2]),
                     int(row[3]),
                     int(row[4]),
@@ -3333,294 +2509,6 @@ class CostManifest:
                 line_number=int(row[6]),
             )
         )
-
-    def _load_claim_state(self, *, load_active: bool = True) -> None:
-        if type(load_active) is not bool:
-            raise TypeError("load_active must be a boolean.")
-        row = self._index.execute(
-            """
-            SELECT device, inode, size, mtime_ns, ctime_ns, offset, line_number
-            FROM claim_log_state
-            WHERE singleton = 1
-            """
-        ).fetchone()
-        self._claims_state = (
-            None
-            if row is None
-            else _ClaimState(
-                fingerprint=(
-                    int(row[0]),
-                    int(row[1]),
-                    int(row[2]),
-                    int(row[3]),
-                    int(row[4]),
-                ),
-                offset=int(row[5]),
-                line_number=int(row[6]),
-            )
-        )
-        if load_active:
-            self._load_active_claims()
-
-    def _load_claim_cursor(self) -> _ClaimState | None:
-        """Load only the durable claim-log cursor.
-
-        Append paths may have a stale in-memory cursor after a different
-        process appended a claim event.  Reloading the cursor is deliberately
-        separate from ``_load_claim_state``: the latter also selects every
-        active claim, which is unnecessary while preparing one append.
-        """
-
-        row = self._index.execute(
-            """
-            SELECT device, inode, size, mtime_ns, ctime_ns, offset, line_number
-            FROM claim_log_state
-            WHERE singleton = 1
-            """
-        ).fetchone()
-        return (
-            None
-            if row is None
-            else _ClaimState(
-                fingerprint=(
-                    int(row[0]),
-                    int(row[1]),
-                    int(row[2]),
-                    int(row[3]),
-                    int(row[4]),
-                ),
-                offset=int(row[5]),
-                line_number=int(row[6]),
-            )
-        )
-
-    def _load_active_claims(self) -> None:
-        """Refresh only the indexed active-claim snapshot."""
-
-        # This method is used only by the explicit full-log/migration opener.
-        # Still build the maps through the same bounded cache helper: a stale
-        # manifest may contain a very large active-claim table and a migration
-        # must not turn that table into a second unbounded Python allocation.
-        self._claims = OrderedDict[str, _CostClaim]()
-        self._local_claims = OrderedDict[tuple[str, str], _CostClaim]()
-        now = time.time()
-        rows = self._index.execute(
-            "SELECT sample_id, token, expires_at FROM active_claims"
-        )
-        for sample_id, token, expires_at in rows:
-            claim = _CostClaim(
-                # SQLite rows are normally plain TEXT. Validate and bound
-                # them before retaining a claim object so a corrupt sidecar
-                # cannot force an oversized ``str(value)`` allocation during
-                # the explicit migration/full-log load path.
-                sample_id=_bounded_cost_string(sample_id, "stored claim sample_id"),
-                token=_bounded_cost_string(token, "stored claim token"),
-                expires_at=float(expires_at),
-            )
-            if claim.expires_at > now:
-                self._cache_active_claim(claim)
-
-        local_rows = self._index.execute(
-            "SELECT shard, sample_id, token, expires_at FROM local_active_claims"
-        )
-        for shard, sample_id, token, expires_at in local_rows:
-            claim = _CostClaim(
-                sample_id=_bounded_cost_string(
-                    sample_id,
-                    "stored local claim sample_id",
-                ),
-                token=_bounded_cost_string(token, "stored local claim token"),
-                expires_at=float(expires_at),
-                shard=_bounded_cost_string(shard, "stored claim shard"),
-            )
-            if claim.expires_at > now:
-                self._cache_active_claim(claim)
-
-    def _cache_active_claim(self, claim: _CostClaim) -> None:
-        """Cache one claim while keeping the process-local map bounded."""
-
-        if not isinstance(claim, _CostClaim):
-            raise TypeError("claim must be a CostManifest claim.")
-        cache_limit = _active_claim_cache_limit()
-        if claim.shard is None:
-            cache: OrderedDict[Any, _CostClaim] = cast(
-                OrderedDict[Any, _CostClaim], self._claims
-            )
-            key: object = claim.sample_id
-        else:
-            cache = cast(
-                OrderedDict[Any, _CostClaim],
-                self._local_claims,
-            )
-            key = (claim.shard, claim.sample_id)
-        cache.pop(key, None)
-        cache[key] = claim
-        while len(cache) > cache_limit:
-            cache.popitem(last=False)
-            self._claim_cache_evicted_count += 1
-            if not self._claim_cache_truncation_logged:
-                self._claim_cache_truncation_logged = True
-                _write_cost_diagnostic(
-                    write_warning,
-                    "cost manifest active-claim cache reached its bounded limit",
-                    event="cost_claim_cache_retention_truncated",
-                    fields={
-                        "manifest_path": self.path,
-                        "rank": self.rank,
-                        "claim_namespace": (
-                            "global" if claim.shard is None else "rank_local"
-                        ),
-                        "active_claim_cache_limit": cache_limit,
-                        "active_claim_cache_total_limit": (
-                            2 * cache_limit
-                        ),
-                        "active_claim_cache_evicted_count": (
-                            self._claim_cache_evicted_count
-                        ),
-                        "retention_bounded": True,
-                        "retention_upper_bound": 2 * cache_limit,
-                        "process_max_rss_bytes": _safe_process_max_rss_bytes(),
-                    },
-                )
-
-    def _purge_expired_active_claim(
-        self,
-        *,
-        sample_id: str,
-        token: str,
-        expires_at: float,
-        local: bool,
-        shard_name: str | None,
-    ) -> None:
-        """Best-effortly remove one expired indexed claim.
-
-        Expiry is a logical availability boundary, so deleting this derived
-        SQLite row cannot change ownership semantics.  The append-only claim
-        log remains the recovery source of truth; a later replay simply
-        re-evaluates the timestamp and the next point lookup filters it again.
-        Do not commit a caller-owned transaction (claim-log replay may be in
-        the middle of one), but commit standalone probe cleanup promptly.
-        """
-
-        had_transaction = self._index.in_transaction
-        try:
-            if local:
-                if shard_name is None:
-                    return
-                self._index.execute(
-                    """
-                    DELETE FROM local_active_claims
-                    WHERE shard = ? AND sample_id = ? AND token = ?
-                      AND expires_at <= ?
-                    """,
-                    (shard_name, sample_id, token, expires_at),
-                )
-            else:
-                self._index.execute(
-                    """
-                    DELETE FROM active_claims
-                    WHERE sample_id = ? AND token = ? AND expires_at <= ?
-                    """,
-                    (sample_id, token, expires_at),
-                )
-            if not had_transaction:
-                self._index.commit()
-        except BaseException as error:
-            if not had_transaction:
-                try:
-                    self._index.rollback()
-                except BaseException:
-                    pass
-            _write_cost_diagnostic(
-                write_warning,
-                "could not purge expired cost claim cache row",
-                event="cost_claim_cache_cleanup_error",
-                fields={
-                    "manifest_path": self.path,
-                    "rank": self.rank,
-                    "sample_id": sample_id,
-                    "local": local,
-                    "error_type": _bounded_error_type_name(error),
-                    "error": _bounded_error_message(error, limit=500),
-                    "retention_bounded": True,
-                },
-            )
-
-    def _load_active_claim(
-        self,
-        sample_id: str,
-        *,
-        local: bool = False,
-        shard: str | None = None,
-    ) -> _CostClaim | None:
-        """Load one active claim by primary key without scanning the table."""
-
-        if type(local) is not bool:
-            raise TypeError("local must be a boolean.")
-        if local:
-            shard_name = self._claim_shard_name(shard)
-            row = self._index.execute(
-                """
-                SELECT token, expires_at
-                FROM local_active_claims
-                WHERE shard = ? AND sample_id = ?
-                """,
-                (shard_name, sample_id),
-            ).fetchone()
-            key = (shard_name, sample_id)
-            if row is None:
-                self._local_claims.pop(key, None)
-                return None
-            claim = _CostClaim(
-                sample_id=sample_id,
-                token=_nonempty_string(row[0], "stored claim token"),
-                expires_at=float(row[1]),
-                shard=shard_name,
-            )
-            if claim.expires_at <= time.time():
-                self._local_claims.pop(key, None)
-                self._purge_expired_active_claim(
-                    sample_id=sample_id,
-                    token=claim.token,
-                    expires_at=claim.expires_at,
-                    local=True,
-                    shard_name=shard_name,
-                )
-                return None
-            self._cache_active_claim(claim)
-            return claim
-
-        row = self._index.execute(
-            "SELECT token, expires_at FROM active_claims WHERE sample_id = ?",
-            (sample_id,),
-        ).fetchone()
-        if row is None:
-            self._claims.pop(sample_id, None)
-            return None
-        claim = _CostClaim(
-            sample_id=sample_id,
-            token=_nonempty_string(row[0], "stored claim token"),
-            expires_at=float(row[1]),
-        )
-        if claim.expires_at <= time.time():
-            self._claims.pop(sample_id, None)
-            self._purge_expired_active_claim(
-                sample_id=sample_id,
-                token=claim.token,
-                expires_at=claim.expires_at,
-                local=False,
-                shard_name=None,
-            )
-            return None
-        self._cache_active_claim(claim)
-        return claim
-
-    def _claim_shard_name(self, shard: str | None = None) -> str:
-        """Return a validated shard key for the local claim namespace."""
-
-        if shard is None:
-            return self._shard_path.name
-        return _nonempty_string(shard, "claim shard")
 
     def _lookup_index(
         self,
@@ -3684,16 +2572,10 @@ class CostManifest:
             """,
             (sample_id, shard_name, cost),
         )
-        # A durable cost is authoritative over a transient/sticky local
-        # failure (for example a claim-wait timeout recorded before a peer
-        # finished publishing). Keep the two terminal states disjoint so a
-        # later reopen/replay cannot resurrect the stale failure.
+        # A durable cost is authoritative over a sticky local failure. Keep
+        # the two terminal states disjoint across reopen and suffix replay.
         self._index.execute(
             "DELETE FROM local_failure_rows WHERE shard = ? AND sample_id = ?",
-            (shard_name, sample_id),
-        )
-        self._index.execute(
-            "DELETE FROM legacy_failure_rows WHERE shard = ? AND sample_id = ?",
             (shard_name, sample_id),
         )
         if existing is None:
@@ -3733,8 +2615,8 @@ class CostManifest:
             """,
             (
                 shard.name,
-                device,
-                inode,
+                _encode_sqlite_uint64(device),
+                _encode_sqlite_uint64(inode),
                 size,
                 mtime_ns,
                 ctime_ns,
@@ -3761,10 +2643,6 @@ class CostManifest:
         removed = 0 if row is None else int(row[0])
         self._index.execute("DELETE FROM cost_rows WHERE shard = ?", (shard.name,))
         self._index.execute("DELETE FROM shard_state WHERE shard = ?", (shard.name,))
-        self._index.execute(
-            "DELETE FROM legacy_failure_rows WHERE shard = ?",
-            (shard.name,),
-        )
         if removed:
             self._index.execute(
                 """
@@ -3774,42 +2652,6 @@ class CostManifest:
                 """,
                 (removed,),
             )
-
-    def _save_claim_state(self, state: _ClaimState) -> None:
-        device, inode, size, mtime_ns, ctime_ns = state.fingerprint
-        self._index.execute(
-            """
-            INSERT INTO claim_log_state(
-                singleton, device, inode, size, mtime_ns, ctime_ns, offset,
-                line_number
-            ) VALUES (1, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(singleton) DO UPDATE SET
-                device = excluded.device,
-                inode = excluded.inode,
-                size = excluded.size,
-                mtime_ns = excluded.mtime_ns,
-                ctime_ns = excluded.ctime_ns,
-                offset = excluded.offset,
-                line_number = excluded.line_number
-            """,
-            (
-                device,
-                inode,
-                size,
-                mtime_ns,
-                ctime_ns,
-                state.offset,
-                state.line_number,
-            ),
-        )
-
-    def _clear_claim_index(self) -> None:
-        self._index.execute("DELETE FROM active_claims")
-        self._index.execute("DELETE FROM local_active_claims")
-        self._index.execute("DELETE FROM claim_log_state")
-        self._claims.clear()
-        self._local_claims.clear()
-        self._claims_state = None
 
     @contextmanager
     def _local_lock(self, *, blocking: bool = True) -> Iterator[None]:
@@ -3865,26 +2707,11 @@ class CostManifest:
             if blocking
             else _NONBLOCKING_LOCK_TIMEOUT
         )
-        with FileLock(self._manifest_lock_path, wait_timeout=timeout):
-            yield
-
-    @contextmanager
-    def _claims_lock(
-        self,
-        *,
-        wait_timeout: float | None = None,
-        blocking: bool = True,
-    ) -> Iterator[None]:
-        if type(blocking) is not bool:
-            raise TypeError("blocking must be a boolean.")
-        timeout = (
-            wait_timeout
-            if wait_timeout is not None
-            else self.lock_wait_timeout
-            if blocking
-            else _NONBLOCKING_LOCK_TIMEOUT
-        )
-        with FileLock(self._claims_lock_path, wait_timeout=timeout):
+        with FileLock(
+            self._manifest_lock_path,
+            wait_timeout=timeout,
+            poll_interval=self.lock_poll_interval,
+        ):
             yield
 
     @contextmanager
@@ -3905,7 +2732,11 @@ class CostManifest:
             else _NONBLOCKING_LOCK_TIMEOUT
         )
         path = self._shard_lock_path if shard is None else self._shard_lock_for(shard)
-        with FileLock(path, wait_timeout=timeout):
+        with FileLock(
+            path,
+            wait_timeout=timeout,
+            poll_interval=self.lock_poll_interval,
+        ):
             yield
 
     def _shard_lock_for(self, shard: Path) -> Path:
@@ -3968,68 +2799,6 @@ class CostManifest:
             offset=0 if previous is None else previous.offset,
             line_number=0 if previous is None else previous.line_number,
         )
-
-    def _refresh_claims_for_append(
-        self,
-        *,
-        blocking: bool,
-        sample_id: str | None = None,
-        local: bool = False,
-        shard: str | None = None,
-    ) -> None:
-        """Make the shared claim cursor exact before appending one event.
-
-        The caller holds ``.claims.lock``.  The durable SQLite state is loaded
-        first so a stale instance cannot advance the cursor over another
-        process's event.  Remaining JSONL work is replayed only by an explicit
-        blocking path; best-effort producers report contention instead.
-        """
-
-        if sample_id is not None:
-            sample_id = _nonempty_string(sample_id, "sample_id")
-        if type(local) is not bool:
-            raise TypeError("local must be a boolean.")
-        if local:
-            shard = self._claim_shard_name(shard)
-        elif shard is not None:
-            raise TypeError("shard is only valid for local claim refreshes.")
-        self._claims_state = self._load_claim_cursor()
-        fingerprint = _file_state(self._claims_path)
-        previous = self._claims_state
-        if fingerprint is None:
-            if previous is not None:
-                if not blocking:
-                    raise _CostManifestBusy("cost claim log changed before append")
-                self._clear_claim_index()
-                self._index.commit()
-            if sample_id is not None:
-                self._load_active_claim(sample_id, local=local, shard=shard)
-            return
-        if (
-            previous is not None
-            and previous.offset == fingerprint[2]
-            and _same_file_version(previous.fingerprint, fingerprint)
-        ):
-            if sample_id is not None:
-                self._load_active_claim(sample_id, local=local, shard=shard)
-            return
-        if not blocking:
-            raise _CostManifestBusy("cost claim log has an unindexed suffix")
-        if previous is not None and _requires_shard_reload(
-            previous,
-            fingerprint,
-            path=self._claims_path,
-        ):
-            self._clear_claim_index()
-            self._index.commit()
-            previous = None
-        self._read_claims(
-            fingerprint=fingerprint,
-            offset=0 if previous is None else previous.offset,
-            line_number=0 if previous is None else previous.line_number,
-        )
-        if sample_id is not None:
-            self._load_active_claim(sample_id, local=local, shard=shard)
 
     def _append_cost_unlocked(self, sample_id: str, cost: int) -> None:
         self._append_costs_unlocked(((sample_id, cost),))
@@ -4110,11 +2879,6 @@ class CostManifest:
                         "WHERE shard = ? AND sample_id = ?",
                         normalized_cleanup,
                     )
-                    self._index.executemany(
-                        "DELETE FROM legacy_failure_rows "
-                        "WHERE shard = ? AND sample_id = ?",
-                        normalized_cleanup,
-                    )
                 if cursor_current:
                     self._save_shard_state(self._shard_path, state)
                 self._index.commit()
@@ -4147,11 +2911,6 @@ class CostManifest:
             "DELETE FROM local_failure_rows WHERE shard = ? AND sample_id = ?",
             ((shard_name, sample_id) for sample_id, _cost in costs),
         )
-        self._index.executemany(
-            "DELETE FROM legacy_failure_rows WHERE shard = ? AND sample_id = ?",
-            ((shard_name, sample_id) for sample_id, _cost in costs),
-        )
-
         # The inserts above acquire SQLite's write lock before the global
         # distinct-count probe.  Concurrent ranks therefore cannot both count
         # the same newly introduced sample ID.
@@ -4175,162 +2934,6 @@ class CostManifest:
                 """,
                 (introduced,),
             )
-
-    def _append_claim_event_unlocked(self, event: Mapping[str, object]) -> None:
-        self._append_claim_events_unlocked((event,))
-
-    def _append_claim_events_unlocked(
-        self,
-        events: Iterable[Mapping[str, object]],
-    ) -> None:
-        """Append claim events and advance the claim cursor in one commit."""
-
-        normalized = _materialize_cost_batch(
-            events,
-            label="cost claim event batch",
-        )
-        if not normalized:
-            return
-        # Validate the scalar fields before opening the append file.  Claim
-        # events are generated internally, but this boundary is also used by
-        # migration/test adapters and must not serialize an unbounded caller
-        # supplied sample ID or token.
-        validated_events: list[dict[str, object]] = []
-        for event in normalized:
-            if not isinstance(event, Mapping):
-                raise TypeError("cost claim events must be mappings.")
-            validated = cast(
-                dict[str, object],
-                _bounded_mapping_copy(
-                    cast(Mapping[object, object], event),
-                    label="cost claim event",
-                ),
-            )
-            for field_name in ("op", "sample_id", "token", "shard"):
-                if field_name in validated and validated[field_name] is not None:
-                    validated[field_name] = _nonempty_string(
-                        validated[field_name],
-                        f"claim {field_name}",
-                    )
-            validated_events.append(validated)
-        normalized = validated_events
-        _repair_incomplete_tail(self._claims_path)
-        # As with cost shards, do not let a stale claim cursor jump over an
-        # event appended by another process.  The active-claim row can still
-        # be updated immediately; the append-only log will be replayed from
-        # the old cursor by a later maintenance refresh.
-        previous = self._load_claim_cursor()
-        self._claims_state = previous
-        before = _file_state(self._claims_path)
-        cursor_current = _cursor_matches(previous, before)
-        with self._claims_path.open("ab") as handle:
-            # Serialize and release one event at a time.  The entry count is
-            # bounded above, but individual sample metadata can still be large;
-            # retaining a parallel tuple of every JSON payload needlessly
-            # doubles the batch's peak memory.
-            for event in normalized:
-                handle.write(
-                    _encode_bounded_jsonl_row(
-                        event,
-                        path=self._claims_path,
-                        label="cost claim event",
-                    )
-                )
-            handle.flush()
-        fingerprint = _file_state(self._claims_path)
-        if fingerprint is None:
-            return
-        previous = self._claims_state
-        state = _ClaimState(
-            fingerprint=fingerprint,
-            offset=fingerprint[2],
-            line_number=(0 if previous is None else previous.line_number)
-            + len(normalized),
-        )
-        try:
-            self._index.execute("BEGIN")
-            for offset, event in enumerate(normalized, start=1):
-                self._apply_claim_event(
-                    event,
-                    line_number=(
-                        (0 if previous is None else previous.line_number) + offset
-                    ),
-                )
-            if cursor_current:
-                self._save_claim_state(state)
-            self._index.commit()
-        except BaseException:
-            try:
-                self._index.rollback()
-            except BaseException:
-                pass
-            # Restore only the affected sample.  This path is also used by
-            # nonblocking foreground calls, so reloading every active claim
-            # after a SQLite contention would recreate the cold-start scan we
-            # are avoiding. Cleanup must not replace the original error.
-            try:
-                self._claims_state = self._load_claim_cursor()
-            except BaseException:
-                pass
-            affected: set[tuple[str | None, str]] = set()
-            for event in normalized:
-                sample_id = event.get("sample_id")
-                if not isinstance(sample_id, str) or not sample_id:
-                    continue
-                raw_shard = event.get("shard")
-                shard_name = (
-                    None
-                    if raw_shard is None
-                    else self._claim_shard_name(
-                        raw_shard if isinstance(raw_shard, str) else None
-                    )
-                )
-                if raw_shard is not None and not isinstance(raw_shard, str):
-                    continue
-                affected.add((shard_name, sample_id))
-            for shard_name, sample_id in affected:
-                try:
-                    self._load_active_claim(
-                        sample_id,
-                        local=shard_name is not None,
-                        shard=shard_name,
-                    )
-                except BaseException:
-                    pass
-            raise
-        if cursor_current:
-            self._claims_state = state
-
-    def _release_claim_unlocked(self, claim: _CostClaim) -> None:
-        local = claim.shard is not None
-        if local:
-            # ``local`` is derived from the nullable shard field; narrowing it
-            # explicitly keeps the tuple-keyed namespace type-safe and avoids
-            # allowing a malformed claim to address the global map.
-            shard_name = claim.shard
-            if shard_name is None:  # pragma: no cover - guarded by ``local``
-                return
-            current = self._local_claims.get((shard_name, claim.sample_id))
-            if current is None:
-                current = self._load_active_claim(
-                    claim.sample_id,
-                    local=True,
-                    shard=shard_name,
-                )
-        else:
-            current = self._claims.get(claim.sample_id)
-            if current is None:
-                current = self._load_active_claim(claim.sample_id)
-        if current is None or current.token != claim.token:
-            return
-        event: dict[str, object] = {
-            "op": "release",
-            "sample_id": claim.sample_id,
-            "token": claim.token,
-        }
-        if claim.shard is not None:
-            event["shard"] = claim.shard
-        self._append_claim_event_unlocked(event)
 
     def _refresh_unlocked(
         self,
@@ -4407,6 +3010,7 @@ class CostManifest:
                     if _file_state(shard) is None:
                         self._delete_shard_index(shard)
                         self._shard_state.pop(shard, None)
+                        self._index.commit()
                     else:
                         fingerprint = _file_state(shard)
                         if fingerprint is not None:
@@ -4474,299 +3078,6 @@ class CostManifest:
         )
         self._revision += 1
         return bool(self._unindexed_shards)
-
-    def _refresh_claims_unlocked(
-        self,
-        *,
-        assume_locked: bool = False,
-        blocking: bool = True,
-    ) -> None:
-        if type(assume_locked) is not bool:
-            raise TypeError("assume_locked must be a boolean.")
-        if type(blocking) is not bool:
-            raise TypeError("blocking must be a boolean.")
-        fingerprint = _file_state(self._claims_path)
-        previous = self._claims_state
-        changed = (
-            previous is not None or bool(self._claims) or bool(self._local_claims)
-            if fingerprint is None
-            else previous is None
-            or previous.offset != fingerprint[2]
-            or not _same_file_version(previous.fingerprint, fingerprint)
-        )
-        if not changed:
-            return
-        if not blocking:
-            # New writers update ``active_claims`` in the same short SQLite
-            # transaction as the claim-log append.  Do not replay or select
-            # the whole claim table on a planner thread; callers that need a
-            # claim use ``_load_active_claim(sample_id)`` under the claim
-            # lock.  Refreshing the durable cursor here is a single-row
-            # operation and is useful to a later append path.
-            self._claims_state = self._load_claim_cursor()
-            return
-        if not assume_locked:
-            with self._claims_lock(blocking=True):
-                self._refresh_claims_unlocked(
-                    assume_locked=True,
-                    blocking=True,
-                )
-            return
-
-        # Reuse a cursor and active-claim set advanced by another process.
-        self._load_claim_state()
-        fingerprint = _file_state(self._claims_path)
-        previous = self._claims_state
-        if fingerprint is None:
-            if previous is not None or self._claims or self._local_claims:
-                self._clear_claim_index()
-                self._index.commit()
-            return
-        if previous is not None:
-            if previous.offset == fingerprint[2] and _same_file_version(
-                previous.fingerprint, fingerprint
-            ):
-                return
-            if _requires_shard_reload(
-                previous,
-                fingerprint,
-                path=self._claims_path,
-            ):
-                self._clear_claim_index()
-                self._index.commit()
-                previous = None
-        self._read_claims(
-            fingerprint=fingerprint,
-            offset=0 if previous is None else previous.offset,
-            line_number=0 if previous is None else previous.line_number,
-        )
-
-    def _read_claims(
-        self,
-        *,
-        fingerprint: StatFingerprint,
-        offset: int,
-        line_number: int,
-    ) -> None:
-        try:
-            with self._claims_path.open("rb") as handle:
-                handle.seek(offset)
-                consumed = offset
-                pending = 0
-                pending_claim_keys: set[tuple[str | None, str]] = set()
-                transaction_open = False
-
-                def commit_chunk() -> None:
-                    nonlocal fingerprint, pending, transaction_open
-                    current_fingerprint = _file_state(self._claims_path)
-                    if (
-                        current_fingerprint is not None
-                        and current_fingerprint[2] == consumed
-                    ):
-                        fingerprint = current_fingerprint
-                    state = _ClaimState(
-                        fingerprint=fingerprint,
-                        offset=consumed,
-                        line_number=line_number,
-                    )
-                    self._save_claim_state(state)
-                    self._index.commit()
-                    self._claims_state = state
-                    pending = 0
-                    pending_claim_keys.clear()
-                    transaction_open = False
-
-                try:
-                    while True:
-                        raw_line = _bounded_jsonl_line(
-                            handle,
-                            self._claims_path,
-                            line_number=line_number + 1,
-                        )
-                        if not raw_line:
-                            break
-                        if not raw_line.endswith(b"\n"):
-                            break
-                        consumed = handle.tell()
-                        line_number += 1
-                        raw_line = raw_line[:-1]
-                        if not raw_line:
-                            continue
-                        line = raw_line.decode("utf-8")
-                        try:
-                            event = json.loads(line, parse_int=_bounded_json_int)
-                        except json.JSONDecodeError as error:
-                            raise ValueError(
-                                "invalid cost claim row: "
-                                f"{self._claims_path}:{line_number}"
-                            ) from error
-                        if not transaction_open:
-                            self._index.execute("BEGIN")
-                            transaction_open = True
-                        if isinstance(event, Mapping):
-                            sample_id = event.get("sample_id")
-                            if isinstance(sample_id, str) and sample_id:
-                                sample_id = _nonempty_string(
-                                    sample_id,
-                                    "sample_id",
-                                )
-                                raw_shard = event.get("shard")
-                                shard_name = (
-                                    None
-                                    if raw_shard is None
-                                    else self._claim_shard_name(raw_shard)
-                                )
-                                pending_claim_keys.add((shard_name, sample_id))
-                        self._apply_claim_event(event, line_number=line_number)
-                        pending += 1
-                        if pending >= _INDEX_BATCH_ROWS:
-                            commit_chunk()
-                    if not transaction_open:
-                        self._index.execute("BEGIN")
-                        transaction_open = True
-                    commit_chunk()
-                except BaseException:
-                    if transaction_open or self._index.in_transaction:
-                        try:
-                            self._index.rollback()
-                        except BaseException:
-                            pass
-                    # ``_apply_claim_event`` updates the in-memory claim map
-                    # before SQLite writes. Restore only samples touched by
-                    # the rolled-back chunk; reloading the whole active-claim
-                    # table here would turn an error path into another large
-                    # foreground scan and could mask the original exception.
-                    for shard_name, sample_id in tuple(pending_claim_keys):
-                        try:
-                            self._load_active_claim(
-                                sample_id,
-                                local=shard_name is not None,
-                                shard=shard_name,
-                            )
-                        except BaseException:
-                            pass
-                    raise
-        except FileNotFoundError:
-            return
-
-    def _apply_claim_event(self, event: object, *, line_number: int) -> None:
-        if not isinstance(event, Mapping):
-            raise TypeError(
-                f"cost claim row must be an object: {self._claims_path}:{line_number}"
-            )
-        operation = event.get("op")
-        sample_id = _nonempty_string(event.get("sample_id"), "sample_id")
-        token = _nonempty_string(event.get("token"), "claim token")
-        raw_shard = event.get("shard")
-        if raw_shard is None:
-            shard_name: str | None = None
-        else:
-            shard_name = self._claim_shard_name(raw_shard)
-        if operation == "claim":
-            expires_at = _finite_positive_float(
-                event.get("expires_at"), "claim expires_at"
-            )
-            claim = _CostClaim(sample_id, token, expires_at, shard_name)
-            if shard_name is None:
-                self._cache_active_claim(claim)
-                self._index.execute(
-                    """
-                    INSERT INTO active_claims(sample_id, token, expires_at)
-                    VALUES (?, ?, ?)
-                    ON CONFLICT(sample_id) DO UPDATE SET
-                        token = excluded.token,
-                        expires_at = excluded.expires_at
-                    """,
-                    (claim.sample_id, claim.token, claim.expires_at),
-                )
-            else:
-                self._cache_active_claim(claim)
-                self._index.execute(
-                    """
-                    INSERT INTO local_active_claims(shard, sample_id, token, expires_at)
-                    VALUES (?, ?, ?, ?)
-                    ON CONFLICT(shard, sample_id) DO UPDATE SET
-                        token = excluded.token,
-                        expires_at = excluded.expires_at
-                    """,
-                    (shard_name, claim.sample_id, claim.token, claim.expires_at),
-                )
-            return
-        if operation == "renew":
-            expires_at = _finite_positive_float(
-                event.get("expires_at"), "claim expires_at"
-            )
-            if shard_name is None:
-                current = self._claims.get(sample_id)
-                if current is None:
-                    # The in-process cache is intentionally bounded.  Recover
-                    # an evicted claim from the indexed primary key before
-                    # deciding whether this renewal is owned by the token.
-                    current = self._load_active_claim(sample_id)
-                if current is not None and current.token == token:
-                    renewed = _CostClaim(sample_id, token, expires_at)
-                    self._cache_active_claim(renewed)
-                    self._index.execute(
-                        """
-                        UPDATE active_claims
-                        SET expires_at = ?
-                        WHERE sample_id = ? AND token = ?
-                        """,
-                        (expires_at, sample_id, token),
-                    )
-            else:
-                current = self._local_claims.get((shard_name, sample_id))
-                if current is None:
-                    current = self._load_active_claim(
-                        sample_id,
-                        local=True,
-                        shard=shard_name,
-                    )
-                if current is not None and current.token == token:
-                    renewed = _CostClaim(sample_id, token, expires_at, shard_name)
-                    self._cache_active_claim(renewed)
-                    self._index.execute(
-                        """
-                        UPDATE local_active_claims
-                        SET expires_at = ?
-                        WHERE shard = ? AND sample_id = ? AND token = ?
-                        """,
-                        (expires_at, shard_name, sample_id, token),
-                    )
-            return
-        if operation == "release":
-            if shard_name is None:
-                current = self._claims.get(sample_id)
-                if current is None:
-                    current = self._load_active_claim(sample_id)
-            else:
-                current = self._local_claims.get((shard_name, sample_id))
-                if current is None:
-                    current = self._load_active_claim(
-                        sample_id,
-                        local=True,
-                        shard=shard_name,
-                    )
-            if current is not None and current.token == token:
-                if shard_name is None:
-                    self._claims.pop(sample_id, None)
-                    self._index.execute(
-                        "DELETE FROM active_claims WHERE sample_id = ? AND token = ?",
-                        (sample_id, token),
-                    )
-                else:
-                    self._local_claims.pop((shard_name, sample_id), None)
-                    self._index.execute(
-                        """
-                        DELETE FROM local_active_claims
-                        WHERE shard = ? AND sample_id = ? AND token = ?
-                        """,
-                        (shard_name, sample_id, token),
-                    )
-            return
-        raise ValueError(
-            f"invalid cost claim operation at {self._claims_path}:{line_number}"
-        )
 
     def _read_shard(
         self,

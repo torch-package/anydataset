@@ -1,0 +1,279 @@
+"""Run one rank-local cost producer process to completion.
+
+This is the training-process-free producer entry point. Use it before or
+alongside training so the training process only ever holds read-only
+``CostReader`` handles and a ``fork`` multiprocessing context stays valid:
+
+.. code-block:: shell
+
+    python -m anydataset.dataset.cost.produce \
+        --manifest "$ANYDATASET_HOME/cache/costs/my-signature" \
+        --signature my-tokenizer-cost-v1 \
+        --rank 0 --world-size 1 --sample-count 100000 \
+        --cost-fn my_training.costs:token_length \
+        --cost-row my_training.costs:load_row \
+        --sample-id my_training.costs:sample_id
+
+Callbacks are resolved by dotted import path (``module:attribute`` or
+``module.attribute``) inside this process and never cross a pickle boundary.
+The exit code is ``0`` when the producer reached ``COMPLETED`` and nonzero
+otherwise; the durable session marker keeps the typed terminal reason.
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib
+import sys
+from collections.abc import Callable, Sequence
+from typing import Any
+
+from .producer_process import run_cost_producer
+from .types import (
+    CostContext,
+    CostIdentity,
+    CostProducerCancelled,
+    CostProducerError,
+    CostScopeError,
+    LocalShardScope,
+)
+
+
+def _import_target(spec: str, *, option: str) -> Callable[..., Any]:
+    """Import one callable by ``module:attribute`` or ``module.attribute``."""
+
+    if not isinstance(spec, str) or not spec.strip():
+        raise ValueError(f"{option} requires a dotted import path.")
+    spec = spec.strip()
+    if ":" in spec:
+        module_name, _, attribute_path = spec.partition(":")
+        if not module_name or not attribute_path:
+            raise ValueError(
+                f"{option} expects 'module:attribute', got {spec!r}."
+            )
+    else:
+        module_name, _, attribute_path = spec.rpartition(".")
+        if not module_name or not attribute_path:
+            raise ValueError(
+                f"{option} expects 'package.module.attribute', got {spec!r}."
+            )
+    try:
+        module = importlib.import_module(module_name)
+    except ImportError as error:
+        raise ValueError(
+            f"{option} module {module_name!r} could not be imported: {error}"
+        ) from error
+    resolved: Any = module
+    for attribute in attribute_path.split("."):
+        try:
+            resolved = getattr(resolved, attribute)
+        except AttributeError as error:
+            raise ValueError(
+                f"{option} path {spec!r} does not resolve to a callable."
+            ) from error
+    if not callable(resolved):
+        raise ValueError(f"{option} path {spec!r} does not resolve to a callable.")
+    return resolved
+
+
+def _build_scope(
+    args: argparse.Namespace,
+    *,
+    rank: int,
+    world_size: int,
+) -> LocalShardScope:
+    if args.sample_count is not None and args.scope_indexes is not None:
+        raise ValueError(
+            "pass only one of --sample-count and --scope-indexes."
+        )
+    if args.sample_count is None and args.scope_indexes is None:
+        raise ValueError(
+            "one of --sample-count (canonical contiguous ownership) or "
+            "--scope-indexes (explicit complete local shard) is required."
+        )
+    if args.sample_count is not None:
+        return LocalShardScope.contiguous(
+            args.sample_count,
+            rank_id=rank,
+            world_size=world_size,
+            dataset_revision=args.dataset_revision,
+        )
+    raw = args.scope_indexes.strip()
+    if not raw:
+        raise ValueError("--scope-indexes requires a comma-separated index list.")
+    try:
+        indexes = [int(piece) for piece in raw.split(",") if piece.strip()]
+    except ValueError as error:
+        raise ValueError(
+            f"--scope-indexes must contain integers only, got {raw!r}."
+        ) from error
+    if not indexes:
+        raise ValueError("--scope-indexes requires at least one index.")
+    return LocalShardScope(
+        indexes,
+        dataset_revision=args.dataset_revision,
+        rank_id=rank,
+        world_size=world_size,
+    )
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="python -m anydataset.dataset.cost.produce",
+        description=(
+            "Compute and durably publish every cost row for one rank-local "
+            "whole-shard scope in this process."
+        ),
+    )
+    parser.add_argument("--manifest", required=True, help="cost manifest directory")
+    parser.add_argument(
+        "--signature",
+        required=True,
+        help="CostContext signature naming the cost universe",
+    )
+    parser.add_argument(
+        "--universe-id",
+        default=None,
+        help="optional CostContext universe_id separating dataset revisions",
+    )
+    parser.add_argument(
+        "--rank",
+        type=int,
+        default=None,
+        help="rank shard to own (default: torch.distributed RANK, else 0)",
+    )
+    parser.add_argument(
+        "--world-size",
+        type=int,
+        default=None,
+        help="world size for scope ownership (default: torch.distributed, else 1)",
+    )
+    scope_group = parser.add_mutually_exclusive_group()
+    scope_group.add_argument(
+        "--sample-count",
+        type=int,
+        default=None,
+        help="build the canonical contiguous rank-local scope for N samples",
+    )
+    scope_group.add_argument(
+        "--scope-indexes",
+        default=None,
+        help="explicit complete local shard as a comma-separated index list",
+    )
+    parser.add_argument(
+        "--dataset-revision",
+        default="default",
+        help="dataset revision recorded in the scope and cost identity",
+    )
+    parser.add_argument(
+        "--cost-row-version",
+        default=None,
+        help="optional durable cost_row version recorded in the identity",
+    )
+    parser.add_argument(
+        "--cost-fn-version",
+        default=None,
+        help="optional durable cost_fn version recorded in the identity",
+    )
+    parser.add_argument(
+        "--cost-fn",
+        required=True,
+        help="dotted import path of the cost callback (module:attribute)",
+    )
+    parser.add_argument(
+        "--cost-row",
+        required=True,
+        help="dotted import path of the producer-side row loader",
+    )
+    parser.add_argument(
+        "--sample-id",
+        required=True,
+        help="dotted import path of the stable sample identity callable",
+    )
+    parser.add_argument(
+        "--compute-workers",
+        type=int,
+        default=1,
+        help="bounded callback thread pool size inside this producer process",
+    )
+    parser.add_argument(
+        "--publish-batch-size",
+        type=int,
+        default=256,
+        help="durable publication batch size (default 256)",
+    )
+    parser.add_argument(
+        "--poll-interval",
+        type=float,
+        default=0.1,
+        help="producer poll interval in seconds (default 0.1)",
+    )
+    parser.add_argument(
+        "--allow-degraded",
+        action="store_true",
+        help="accept a sparse shard when per-index failures occur",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+    from ._core import _rank, _world_size
+
+    rank = _rank() if args.rank is None else args.rank
+    world_size = _world_size() if args.world_size is None else args.world_size
+    try:
+        scope = _build_scope(args, rank=rank, world_size=world_size)
+        cost_fn = _import_target(args.cost_fn, option="--cost-fn")
+        cost_row = _import_target(args.cost_row, option="--cost-row")
+        sample_id = _import_target(args.sample_id, option="--sample-id")
+        context = CostContext(
+            signature=args.signature,
+            universe_id=args.universe_id,
+        )
+        identity: CostIdentity | None = None
+        if args.cost_row_version is not None or args.cost_fn_version is not None:
+            identity = CostIdentity(
+                signature=context.signature,
+                universe_id=context.universe_id,
+                rank_id=rank,
+                world_size=world_size,
+                dataset_revision=scope.dataset_revision,
+                scope_digest=scope.digest,
+                cost_row_version=args.cost_row_version,
+                cost_fn_version=args.cost_fn_version,
+            )
+        status = run_cost_producer(
+            args.manifest,
+            context,
+            rank,
+            cost_fn,
+            sample_id,
+            cost_row,
+            scope=scope,
+            identity=identity,
+            compute_workers=args.compute_workers,
+            publish_batch_size=args.publish_batch_size,
+            poll_interval=args.poll_interval,
+            allow_degraded=args.allow_degraded,
+        )
+    except (CostProducerError, CostProducerCancelled) as error:
+        print(f"cost producer did not complete: {error}", file=sys.stderr)
+        return 1
+    except (TypeError, ValueError, CostScopeError, ImportError) as error:
+        print(f"cost producer setup failed: {error}", file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        print("cost producer interrupted; durable rows remain", file=sys.stderr)
+        return 130
+    print(
+        f"cost producer completed: rank={rank} "
+        f"published={status.published_count}/{status.total_count} "
+        f"failed={status.failed_count} scope_digest={scope.digest}"
+    )
+    return 0
+
+
+if __name__ == "__main__":  # pragma: no cover - exercised via subprocess tests
+    raise SystemExit(main())

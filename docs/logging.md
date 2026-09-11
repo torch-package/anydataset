@@ -108,15 +108,11 @@ the full pool or sample-ID stream. Their `disk_retention_bounded=false` field
 means the temporary table may grow to the readiness request size, while
 `memory_retention_bounded=true` describes the process heap.
 
-`cost_producer_failure_retention_growth` and
-`cost_source_failure_retention_growth` (the legacy demand path) report the
-in-memory per-index failure-detail previews. Those previews are bounded to 128
-entries by default (or the configured `failure_detail_limit`); complete
-failure rows remain authoritative in SQLite, and the legacy source preview
-retains only bounded exception type/message snapshots rather than traceback
-frames. When the cap is crossed,
-`cost_producer_failure_retention_truncated` or
-`cost_source_failure_retention_truncated` records the first eviction.
+`cost_producer_failure_retention_growth` reports the in-memory per-index
+failure-detail preview. The preview is bounded to 128 entries by default (or
+the configured `failure_detail_limit`); complete failure rows remain
+authoritative in SQLite. When the cap is crossed,
+`cost_producer_failure_retention_truncated` records the first eviction.
 `CostProducerStatus.errors_truncated` and `retained_error_count` expose the
 same state to in-process callers. `process_max_rss_bytes` is a peak,
 process-wide counter rather than an allocation delta, and is `null` when

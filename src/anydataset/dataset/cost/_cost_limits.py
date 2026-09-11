@@ -19,15 +19,10 @@ _NONBLOCKING_LOCK_TIMEOUT = 1e-6
 _NONBLOCKING_LOCAL_TIMEOUT = 0.01
 _NONBLOCKING_SQLITE_TIMEOUT_MS = 1
 _INDEX_BATCH_ROWS = 256
-# Active claims are an in-process point-query cache, not the source of truth.
-# A long-lived manifest can observe millions of distinct claim IDs over its
-# lifetime (especially when leases expire before a retry), so keep only a
-# bounded recent window.  Misses fall back to the indexed SQLite row.
-_MAX_ACTIVE_CLAIM_CACHE_ENTRIES = 4096
 # All manifest batch entry points are internal implementation helpers, but
-# they can still receive caller-owned iterables through legacy adapters. Keep
-# one shared hard ceiling so an accidental/infinite iterable fails after a
-# bounded probe rather than being materialized into several parallel lists.
+# they can still receive caller-owned iterables. Keep one shared hard ceiling
+# so an accidental/infinite iterable fails after a bounded probe rather than
+# being materialized into several parallel lists.
 _MAX_COST_BATCH_ENTRIES = 4096
 # Configuration knobs that control planner/producer materialization use the
 # same entry ceiling.  Keep this alias next to the batch helper so sibling
@@ -93,9 +88,13 @@ _MAX_COST_JSON_NODES = 65_536
 # explicit maintenance job after the diagnostic is emitted.
 _MAX_COST_ARTIFACT_FILES = 65_536
 _MAX_TAIL_REPAIR_BYTES = 64 * 1024
-_DEFAULT_PREFETCH_WINDOW = 256
-_DEFAULT_WAIT_TIMEOUT = 300.0
-_DEFAULT_CLAIM_TIMEOUT = 300.0
+_DEFAULT_LOCK_POLL_INTERVAL = 0.01
+# A cold producer legitimately needs time to cover the first shuffled bucket
+# pool, but a misconfigured deployment (no producer started, wrong manifest)
+# should surface as a timeout in minutes rather than five. 60s bounds the
+# complete consumer wait; pass ``wait_timeout=`` explicitly for shards whose
+# first pool is known to take longer.
+_DEFAULT_WAIT_TIMEOUT = 60.0
 _READER_WAIT_EVENT_CAPACITY = 256
 _GROUP_IDENTITY_SCHEMA_VERSION = 1
 _PRODUCER_SESSION_SCHEMA_VERSION = 1

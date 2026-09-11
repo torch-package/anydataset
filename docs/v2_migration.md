@@ -69,16 +69,18 @@ producer now commits computed costs in batches (`publish_batch_size=256` by
 default); configure a smaller value only when lower first-publication latency
 outweighs durable write throughput.
 
-`ManifestCostSource.compute_if_missing(index, row)` remains the synchronous
-producer-side boundary for the implementation transition. It must be called
-only by the producer, never by the planner or a `DataLoader` worker. Background
-producer code that can move on to independent work should use
-`try_compute_if_missing(index, row)` instead. It returns `None` without
-polling when another process owns the sample, when a bounded lock/index
-operation is busy, or when the caller loses its lease before publication; an
-integer means the cost is durable or was published concurrently. Operational
-wait durations and stage attribution are in persistent run logs rather than a
-public fallback-stats object.
+The producer-side `ManifestCostSource.compute_if_missing()`,
+`try_compute_if_missing()`, claim state, and per-index prefetch APIs are
+removed. Construct an explicit rank-local `CostProducer`, start it for the
+complete scope, and pass its read-only `CostReader` or `ManifestCostSource`
+facade to the planner. When the training process must keep a `fork`
+multiprocessing context, run the producer out of process instead:
+`ManifestCostSource.spawn_producer(...)` / `SubprocessCostProducer` or the
+`python -m anydataset.dataset.cost.produce` CLI. A cost miss waits for durable
+publication within the
+configured reader timeout; it never computes in the planner or a `DataLoader`
+worker. An old `claims.jsonl` manifest is rejected and must be migrated by
+publishing the desired costs into a fresh manifest.
 
 Compatibility that protects an external or persisted contract stays at its
 boundary: scalar `sample_id(index)` implementations are expanded only by

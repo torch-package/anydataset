@@ -38,6 +38,8 @@ from .dataset.cost import (
     CostStageStats,
     LocalShardScope,
     ManifestCostSource,
+    SubprocessCostProducer,
+    run_cost_producer,
 )
 from .dataset.batching import LengthBucketStatus, LengthBucketTelemetry, PlanShortfall
 from .dataset.source.registry import register_source
@@ -80,6 +82,8 @@ __all__ = [
     "LengthBucketStatus",
     "LengthBucketTelemetry",
     "ManifestCostSource",
+    "SubprocessCostProducer",
+    "run_cost_producer",
     "PlanShortfall",
     "LocalShardScope",
     "JsonlAuditSink",

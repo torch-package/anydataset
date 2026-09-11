@@ -1,8 +1,8 @@
 """Persistent cost metadata public API.
 
 The implementation is split by stable responsibility while this package keeps
-the historical ``anydataset.dataset.cost`` import, pickle, and private-hook
-surface available to existing callers.
+the ``anydataset.dataset.cost`` import path and private diagnostic hooks
+available across the split.
 """
 
 from __future__ import annotations
@@ -14,14 +14,13 @@ from typing import Any as _Any
 from . import _core as _core
 from . import _cost_limits as _cost_limits
 from . import manifest as _manifest
+from . import producer_process as _producer_process
 from . import source as _source
 from . import types as _types
 
-# Keep the private control-plane names that sibling planner modules historically
-# imported from ``dataset.cost`` explicit.  The compatibility loop below still
-# forwards the broader legacy surface at runtime, while these declarations let
-# static analyzers see the stable split-module owners instead of treating the
-# package as a dynamic-only namespace.
+# Keep the private control-plane names that sibling planner modules import from
+# ``dataset.cost`` explicit. These declarations let static analyzers see the
+# stable split-module owners instead of treating the package as dynamic-only.
 _CONSUMER_REPORT_RECENT_ENTRIES = _cost_limits._CONSUMER_REPORT_RECENT_ENTRIES
 _MAX_CONSUMER_REPORT_NO_PROGRESS_CHUNKS = (
     _cost_limits._MAX_CONSUMER_REPORT_NO_PROGRESS_CHUNKS
@@ -60,6 +59,8 @@ CostManifest = _manifest.CostManifest
 CostSource = _source.CostSource
 ManifestCostSource = _source.ManifestCostSource
 CostManifestMismatch = _types.CostManifestMismatch
+SubprocessCostProducer = _producer_process.SubprocessCostProducer
+run_cost_producer = _producer_process.run_cost_producer
 
 __all__ = [
     "CostBucketError",
@@ -83,13 +84,15 @@ __all__ = [
     "CostStageStats",
     "LocalShardScope",
     "ManifestCostSource",
+    "SubprocessCostProducer",
+    "run_cost_producer",
 ]
 
 _IMPLEMENTATION_MODULES = (_core, _cost_limits, _manifest, _source, _types)
 
-# The monolithic module historically exposed a broad set of private helpers
-# and constants. Preserve those reads during the migration; the public API is
-# still constrained by ``__all__`` above.
+# A few sibling modules and diagnostics use private implementation names through
+# this package. Keep those split-module reads available without widening the
+# public API in ``__all__`` above.
 for _module in _IMPLEMENTATION_MODULES:
     for _name, _value in vars(_module).items():
         if _name.startswith("__"):
@@ -113,7 +116,7 @@ _source.CostManifest = CostManifest
 
 
 class _CostPackageModule(_ModuleType):
-    """Forward legacy module-level monkeypatches to split implementations."""
+    """Forward package-level diagnostic monkeypatches to implementations."""
 
     def __setattr__(self, name: str, value: _Any) -> None:
         super().__setattr__(name, value)
