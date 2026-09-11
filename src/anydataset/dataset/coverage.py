@@ -93,9 +93,7 @@ class _CompletedIndexes:
         if not isinstance(index, int) or isinstance(index, bool):
             raise TypeError("coverage index must be an integer.")
         if index < 0 or index >= expected:
-            raise IndexError(
-                f"coverage index {index} is outside [0, {expected})."
-            )
+            raise IndexError(f"coverage index {index} is outside [0, {expected}).")
 
 
 class CoverageAbortedError(RuntimeError):

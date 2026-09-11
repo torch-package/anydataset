@@ -247,6 +247,7 @@ def _refresh_optional_wrapper_types(
     """
 
     if resolver is None:
+
         def _default_resolver(module: str, name: str) -> type[Any]:
             return cast(type[Any], getattr(import_module(module, __package__), name))
 

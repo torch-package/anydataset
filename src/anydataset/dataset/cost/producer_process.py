@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import multiprocessing
 import pickle
+from multiprocessing.process import BaseProcess
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
@@ -225,7 +226,7 @@ class SubprocessCostProducer:
             maximum=_MAX_COST_COMPUTE_WORKERS,
         )
         self.allow_degraded = allow_degraded
-        self._process: multiprocessing.process.BaseProcess | None = None
+        self._process: BaseProcess | None = None
 
     @property
     def pid(self) -> int | None:
@@ -245,9 +246,7 @@ class SubprocessCostProducer:
         """Spawn the producer child process and return this handle."""
 
         if self._process is not None:
-            raise RuntimeError(
-                "SubprocessCostProducer.start may only be called once."
-            )
+            raise RuntimeError("SubprocessCostProducer.start may only be called once.")
         payload = (
             self.manifest_path,
             self.context,
@@ -364,7 +363,7 @@ class SubprocessCostProducer:
         except ValueError:
             return None
 
-    def _require_process(self) -> multiprocessing.process.BaseProcess:
+    def _require_process(self) -> BaseProcess:
         process = self._process
         if process is None:
             raise RuntimeError("SubprocessCostProducer has not been started.")

@@ -193,7 +193,9 @@ def test_manifest_cost_source_spawn_producer_requires_scope(
     tmp_path: Path,
 ) -> None:
     source = ManifestCostSource(
-        CostManifest(tmp_path / "costs", CostContext("spawn-facade-noscope-v1"), rank=0),
+        CostManifest(
+            tmp_path / "costs", CostContext("spawn-facade-noscope-v1"), rank=0
+        ),
         _sample_id,
     )
     try:

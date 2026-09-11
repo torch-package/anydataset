@@ -41,13 +41,9 @@ def _write_sidecar(
         payload_groups_path(root),
         {
             "version": groups_module.PAYLOAD_GROUPS_VERSION,
-            "sample_count": sum(
-                group[2] for bucket in raw_groups for group in bucket
-            ),
+            "sample_count": sum(group[2] for bucket in raw_groups for group in bucket),
             "fingerprints": {
-                path.relative_to(root).as_posix(): list(
-                    stat_fingerprint(path.stat())
-                )
+                path.relative_to(root).as_posix(): list(stat_fingerprint(path.stat()))
                 for path in (samples, manifest)
             },
             "groups": raw_groups,

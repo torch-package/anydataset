@@ -291,9 +291,7 @@ class ResumeHelpersTest(unittest.TestCase):
         self.assertEqual(consumed, 1)
 
     def test_compact_completed_indexes_bounds_fragment_rows(self):
-        with mock.patch(
-            "anydataset._runtime.resume._MAX_RESUME_FRAGMENT_ENTRIES", 2
-        ):
+        with mock.patch("anydataset._runtime.resume._MAX_RESUME_FRAGMENT_ENTRIES", 2):
             with self.assertRaisesRegex(ValueError, "supported limit"):
                 compact_completed_index_entries(
                     (("a", ()), ("b", ()), ("c", ())),

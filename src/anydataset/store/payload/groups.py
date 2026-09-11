@@ -662,16 +662,8 @@ def _stream_group_array(
             state.index_sum += count * (2 * start + step * (count - 1)) // 2
             state.index_square_sum += (
                 count * start * start
-                + start
-                * step
-                * count
-                * (count - 1)
-                + step
-                * step
-                * count
-                * (count - 1)
-                * (2 * count - 1)
-                // 6
+                + start * step * count * (count - 1)
+                + step * step * count * (count - 1) * (2 * count - 1) // 6
             )
             state.group_count += 1
             if state.first_index is None or start < state.first_index:

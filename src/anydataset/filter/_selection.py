@@ -56,6 +56,7 @@ def _read_lineage(
         return _read_decision_lineage(catalog, entry, allow_scan=True)
     return _read_decision_lineage(catalog, entry)
 
+
 _REFERENCED_SELECTION_STATE_FIELDS = frozenset(
     {
         "_universe",
@@ -138,9 +139,7 @@ def _catalog_delta(
             # Preserve the old object so downstream cursors remain on the same
             # immutable snapshot after an explicitly validated rebind.
             return previous, ()
-        if allow_rebind and (
-            values[0] == previous[0] and values[-1] == previous[-1]
-        ):
+        if allow_rebind and (values[0] == previous[0] and values[-1] == previous[-1]):
             # A v1 catalog has no prefix digest.  A cold reader (for example a
             # restored worker) can therefore only bind an equal-length snapshot
             # at its tail boundary without replaying the complete history.
@@ -192,7 +191,9 @@ def _segment_delta(
                 not _same_segment(old, new)
                 for old, new in zip(previous, values, strict=True)
             ):
-                raise ValueError("Decision source segment prefix changed between reads.")
+                raise ValueError(
+                    "Decision source segment prefix changed between reads."
+                )
         elif not (
             _same_segment(previous[0], values[0])
             and _same_segment(previous[-1], values[-1])
@@ -214,7 +215,9 @@ def _segment_delta(
                     strict=True,
                 )
             ):
-                raise ValueError("Decision source segment prefix changed between reads.")
+                raise ValueError(
+                    "Decision source segment prefix changed between reads."
+                )
         elif not (
             _same_segment(previous[0], values[0])
             and _same_segment(previous[-1], values[previous_count - 1])
@@ -606,7 +609,9 @@ def _validate_referenced_selection_pickle_state(
     if type(values["_metrics"]) is not bool:
         raise TypeError("Referenced decision selection pickle metrics must be boolean.")
     if type(values["_allow_scan"]) is not bool:
-        raise TypeError("Referenced decision selection pickle allow_scan must be boolean.")
+        raise TypeError(
+            "Referenced decision selection pickle allow_scan must be boolean."
+        )
     if type(values["_alignment_deferred"]) is not bool:
         raise TypeError(
             "Referenced decision selection pickle alignment cursor must be boolean."
@@ -1105,9 +1110,7 @@ class _ReferencedDecisionSelection:
                 metrics=self._metrics,
                 max_new_samples=self._max_new_samples,
                 max_samples=(
-                    None
-                    if self._allow_scan
-                    else _MAX_DECISION_ALIGNMENT_SCAN
+                    None if self._allow_scan else _MAX_DECISION_ALIGNMENT_SCAN
                 ),
             )
             lineages: dict[int, tuple[str, ...]] | None = None
@@ -1156,7 +1159,9 @@ class _ReferencedDecisionSelection:
                                 sample_id,
                                 (),
                             ):
-                                self._target_source_positions[target_position] = position
+                                self._target_source_positions[target_position] = (
+                                    position
+                                )
                                 self._source_target_positions.setdefault(
                                     position,
                                     [],
@@ -1166,9 +1171,7 @@ class _ReferencedDecisionSelection:
                         catalog,
                         new_entries,
                         max_samples=(
-                            None
-                            if self._allow_scan
-                            else _MAX_DECISION_ALIGNMENT_SCAN
+                            None if self._allow_scan else _MAX_DECISION_ALIGNMENT_SCAN
                         ),
                     )
             if entries_changed:
@@ -1309,8 +1312,7 @@ class _ReferencedDecisionSelection:
                 target_count,
                 max_count=(
                     None
-                    if self._allow_scan
-                    or target_count <= _MAX_DECISION_ALIGNMENT_SCAN
+                    if self._allow_scan or target_count <= _MAX_DECISION_ALIGNMENT_SCAN
                     else _MAX_DECISION_ALIGNMENT_SCAN
                 ),
             )
@@ -1339,7 +1341,10 @@ class _ReferencedDecisionSelection:
                     self._alignment_deferred = True
                     self._aligned_target_count = target_count
                     return
-                if loaded and loaded + entry.sample_count > _MAX_DECISION_ALIGNMENT_SCAN:
+                if (
+                    loaded
+                    and loaded + entry.sample_count > _MAX_DECISION_ALIGNMENT_SCAN
+                ):
                     self._alignment_deferred = True
                     self._aligned_target_count = target_count
                     return
@@ -1372,8 +1377,10 @@ class _ReferencedDecisionSelection:
         tracked_count = target_count
         if max_count is not None:
             tracked_count = min(target_count, previous_count + max_count)
-        if not self._aligned_target_ids and previous_count and (
-            max_count is None or previous_count <= max_count
+        if (
+            not self._aligned_target_ids
+            and previous_count
+            and (max_count is None or previous_count <= max_count)
         ):
             previous_ids = self.universe.sample_ids(tuple(range(previous_count)))
             previous_id_set = set(previous_ids)
@@ -1613,14 +1620,12 @@ class _ReferencedDecisionSelection:
             self._refresh()
         target_count = self._target_count()
         if self._mapping_mode == "aligned":
-            if (
-                not self._alignment_deferred
-                and (
-                    self._allow_scan
-                    or self._alignment_checked >= min(
-                        target_count,
-                        self._covered,
-                    )
+            if not self._alignment_deferred and (
+                self._allow_scan
+                or self._alignment_checked
+                >= min(
+                    target_count,
+                    self._covered,
                 )
             ):
                 return self._index.selected_count_before(target_count)
@@ -1644,7 +1649,10 @@ class _ReferencedDecisionSelection:
         covered = min(stop, self._covered, len(self.universe))
         if covered <= self._alignment_checked:
             return
-        if not self._allow_scan and covered - self._alignment_checked > _MAX_DECISION_ALIGNMENT_SCAN:
+        if (
+            not self._allow_scan
+            and covered - self._alignment_checked > _MAX_DECISION_ALIGNMENT_SCAN
+        ):
             raise RuntimeError(
                 "decision alignment lookup would require an unbounded sample_id "
                 "scan; pass allow_scan=True or use an indexed source mapping."
@@ -1688,9 +1696,8 @@ class _ReferencedDecisionSelection:
             )
         if target_count <= self._covered:
             self._check_alignment_until(target_count)
-        if (
-            self._mapping_mode == "aligned"
-            and self._alignment_checked < min(target_count, self._covered)
+        if self._mapping_mode == "aligned" and self._alignment_checked < min(
+            target_count, self._covered
         ):
             raise RuntimeError(
                 "decision selection cardinality requires complete sample_id "
@@ -1705,10 +1712,8 @@ class _ReferencedDecisionSelection:
         self._ensure_open()
         if not self._follow:
             if self._mapping_mode == "aligned":
-                return (
-                    not self._alignment_deferred
-                    and self._alignment_checked
-                    >= min(self._target_count(), self._covered)
+                return not self._alignment_deferred and self._alignment_checked >= min(
+                    self._target_count(), self._covered
                 )
             assert self._target_source_positions is not None
             return len(self._target_source_positions) >= self._target_count() and all(
@@ -1922,7 +1927,9 @@ class _LiveDecisionSelection:
         self._poll_interval = cast(float, state["poll_interval"])
         allow_scan = state["allow_scan"]
         if type(allow_scan) is not bool:
-            raise TypeError("Live decision selection pickle allow_scan must be boolean.")
+            raise TypeError(
+                "Live decision selection pickle allow_scan must be boolean."
+            )
         self._allow_scan = allow_scan
         self._segments = cast(tuple[DatasetSegment, ...], state["segments"])
         entries = state["entries"]
@@ -2004,9 +2011,7 @@ class _LiveDecisionSelection:
                     rule=self._rule,
                     input_id=self._input_id,
                     max_samples=(
-                        None
-                        if self._allow_scan
-                        else _MAX_DECISION_ALIGNMENT_SCAN
+                        None if self._allow_scan else _MAX_DECISION_ALIGNMENT_SCAN
                     ),
                 )
             if catalog is not None and entries_changed:
@@ -2030,7 +2035,11 @@ class _LiveDecisionSelection:
                         if entry.sample_count > _MAX_DECISION_ALIGNMENT_SCAN:
                             self._lineage_deferred = True
                             break
-                        if samples and samples + entry.sample_count > _MAX_DECISION_ALIGNMENT_SCAN:
+                        if (
+                            samples
+                            and samples + entry.sample_count
+                            > _MAX_DECISION_ALIGNMENT_SCAN
+                        ):
                             self._lineage_deferred = True
                             break
                         samples += entry.sample_count

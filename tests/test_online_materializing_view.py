@@ -846,7 +846,9 @@ def test_fixed_prefix_is_retained_while_variable_delta_is_gc(
 ) -> None:
     provenance = {"input_id": "source-v1"}
     source = tmp_path / "source-fragments"
-    _write_materialized_fragment(source, "source", tuple(range(5)), provenance=provenance)
+    _write_materialized_fragment(
+        source, "source", tuple(range(5)), provenance=provenance
+    )
     packed = pack_materializer_fragments(
         source,
         tmp_path / "packed-fragments",
@@ -1358,7 +1360,9 @@ def test_segment_gc_removes_committed_fragments_and_resume_uses_catalog(
     )
     assert first.completed_samples == 1
     assert first_provider.samples == [0]
-    assert not tuple(path for path in staging.iterdir() if path.name.startswith("batch-"))
+    assert not tuple(
+        path for path in staging.iterdir() if path.name.startswith("batch-")
+    )
 
     second_provider = _ProviderState()
     second = materializer.produce(
@@ -1370,7 +1374,9 @@ def test_segment_gc_removes_committed_fragments_and_resume_uses_catalog(
     # The deleted [0, 1) fragment is represented by the catalog watermark,
     # so the resumed producer computes only the next sample.
     assert second_provider.samples == [1]
-    assert not tuple(path for path in staging.iterdir() if path.name.startswith("batch-"))
+    assert not tuple(
+        path for path in staging.iterdir() if path.name.startswith("batch-")
+    )
 
 
 def test_reopen_observes_commits_before_producer_returns(tmp_path: Path) -> None:

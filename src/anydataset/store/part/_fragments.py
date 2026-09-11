@@ -32,7 +32,9 @@ def fragment_paths(
         raw_fixed = layout.get("fixed_fragments", ())
         if not isinstance(raw_fixed, list):
             raise ValueError("Fragment layout fixed_fragments must be a list.")
-        _guard_fragment_count(len(raw_fixed), _MAX_FRAGMENT_LAYOUT_ENTRIES, "fixed layout fragments")
+        _guard_fragment_count(
+            len(raw_fixed), _MAX_FRAGMENT_LAYOUT_ENTRIES, "fixed layout fragments"
+        )
         fixed_fragments = frozenset(cast(list[str], raw_fixed))
     else:
         fixed_fragments = frozenset()
@@ -69,15 +71,13 @@ def fragment_paths(
                     )
             elif fragment.name.startswith("fixed-"):
                 raise ValueError(
-                    "Fixed fragment is not listed by layout metadata: "
-                    f"{fragment}."
+                    f"Fixed fragment is not listed by layout metadata: {fragment}."
                 )
             elif metadata_path.is_file():
                 metadata = fragment_metadata(fragment)
                 if "sample_start" in metadata:
                     raise ValueError(
-                        "Fixed fragment is not listed by layout metadata: "
-                        f"{fragment}."
+                        f"Fixed fragment is not listed by layout metadata: {fragment}."
                     )
         if metadata_path.is_file() and (
             include_fixed or fragment.name not in fixed_fragments
@@ -133,13 +133,13 @@ def read_fragment_layout(root: str | Path) -> Mapping[str, object] | None:
     if len(set(fixed_fragments)) != len(fixed_fragments):
         raise ValueError("Fragment layout fixed_fragments must be unique.")
     if any(
-        name in {".", ".."} or "/" in name or "\\" in name
-        for name in fixed_fragments
+        name in {".", ".."} or "/" in name or "\\" in name for name in fixed_fragments
     ):
         raise ValueError("Fragment layout fixed_fragments must be direct child names.")
-    if len(fixed_fragments) != (
-        sample_count + fragment_samples - 1
-    ) // fragment_samples:
+    if (
+        len(fixed_fragments)
+        != (sample_count + fragment_samples - 1) // fragment_samples
+    ):
         raise ValueError(
             "Fragment layout fixed_fragments count does not match sample_count."
         )

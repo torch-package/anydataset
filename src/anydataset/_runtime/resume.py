@@ -329,7 +329,9 @@ class CompactIndexes(Sequence[int]):
     def __getitem__(self, index: int | slice) -> int | tuple[int, ...]:
         if isinstance(index, slice):
             positions = range(len(self))[index]
-            _guard_resume_count(len(positions), _MAX_RESUME_SLICE_ITEMS, "compact index slice")
+            _guard_resume_count(
+                len(positions), _MAX_RESUME_SLICE_ITEMS, "compact index slice"
+            )
             return tuple(self[position] for position in positions)
         position = index
         if position < 0:
@@ -443,7 +445,9 @@ class ComplementIndexes(Sequence[int]):
     def __getitem__(self, index: int | slice) -> int | tuple[int, ...]:
         if isinstance(index, slice):
             positions = range(len(self))[index]
-            _guard_resume_count(len(positions), _MAX_RESUME_SLICE_ITEMS, "missing index slice")
+            _guard_resume_count(
+                len(positions), _MAX_RESUME_SLICE_ITEMS, "missing index slice"
+            )
             return tuple(self[position] for position in positions)
         if index < 0:
             index += len(self)
@@ -459,10 +463,7 @@ class ComplementIndexes(Sequence[int]):
             while low < high:
                 candidate = (low + high) // 2
                 missing_through_candidate = (
-                    candidate
-                    - prefix_stop
-                    + 1
-                    - bisect_right(explicit, candidate)
+                    candidate - prefix_stop + 1 - bisect_right(explicit, candidate)
                 )
                 if missing_through_candidate > local:
                     high = candidate
@@ -643,9 +644,7 @@ def compact_completed_index_entries(
     entry_iterator: Iterator[tuple[str, Iterable[int]]] | None = None
     try:
         entry_iterator = iter(entries)
-        for fragment_number, (_fragment_id, indexes) in enumerate(
-            entry_iterator, 1
-        ):
+        for fragment_number, (_fragment_id, indexes) in enumerate(entry_iterator, 1):
             if fragment_number > _MAX_RESUME_FRAGMENT_ENTRIES:
                 _guard_resume_count(
                     fragment_number,
@@ -698,9 +697,7 @@ def compact_completed_index_entries(
         _close_resume_iterator(entry_iterator)
 
 
-def _validated_fragment_indexes(
-    indexes: Iterable[int], expected: int
-) -> Iterator[int]:
+def _validated_fragment_indexes(indexes: Iterable[int], expected: int) -> Iterator[int]:
     """Yield one fragment's indexes while validating order and bounds."""
 
     last_fragment_index: int | None = None

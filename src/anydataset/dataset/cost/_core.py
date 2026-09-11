@@ -947,9 +947,7 @@ class CostReader:
                 detached_session_phase: str | None = None
                 if producer is None:
                     try:
-                        detached_lease_active = (
-                            self.manifest._producer_lease_active()
-                        )
+                        detached_lease_active = self.manifest._producer_lease_active()
                     except BaseException:
                         detached_lease_active = None
                     try:

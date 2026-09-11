@@ -1106,8 +1106,7 @@ class SelectionView(MapStyleABC):
         if indexed_intersection is not None:
             return len(indexed_intersection)
         if all(
-            isinstance(selection, IncrementalSelection)
-            for selection in self.selections
+            isinstance(selection, IncrementalSelection) for selection in self.selections
         ):
             resolved_intersection = _resolved_indexed_selection_intersection(
                 self.selections,
@@ -1285,9 +1284,13 @@ class SelectionView(MapStyleABC):
         state = self._index_state
         with state.lock:
             sample_count = len(self.universe)
-            coverage_limit = sample_count if max_covered is None else min(
-                sample_count,
-                max_covered,
+            coverage_limit = (
+                sample_count
+                if max_covered is None
+                else min(
+                    sample_count,
+                    max_covered,
+                )
             )
             while state.covered < coverage_limit and (
                 selected_count is None or len(state.indices) < selected_count
@@ -1390,7 +1393,9 @@ class SelectionView(MapStyleABC):
         if type(validate) is not bool:
             raise TypeError("validate must be a boolean.")
         self._require_ready()
-        require_prepared(universe, "SelectionView.project_prefix", allow_scan=self._scan_allowed())
+        require_prepared(
+            universe, "SelectionView.project_prefix", allow_scan=self._scan_allowed()
+        )
         return SelectionView(
             universe,
             tuple(
@@ -2508,7 +2513,9 @@ def _selection_scalar_index(
     if isinstance(selection, _AppendOnlyProjectedSelection):
         return selection.selected_index(position, allow_scan=allow_scan)
 
-    if isinstance(selection, (StaticSelection, _LineageSelection, _PrefixProjectionSelection)):
+    if isinstance(
+        selection, (StaticSelection, _LineageSelection, _PrefixProjectionSelection)
+    ):
         # Call the concrete method so prefix projections retain their
         # per-access lineage validation after the cached lookup.
         return selection.selected_index(position, allow_scan=allow_scan)
@@ -2679,9 +2686,13 @@ def _fill_cached_selection(
     state.ensure_current_process()
     with state.lock:
         sample_count = len(selection.universe)
-        coverage_limit = sample_count if max_covered is None else min(
-            sample_count,
-            max_covered,
+        coverage_limit = (
+            sample_count
+            if max_covered is None
+            else min(
+                sample_count,
+                max_covered,
+            )
         )
         while state.covered < coverage_limit and (
             selected_count is None or len(state.indices) < selected_count
@@ -2949,7 +2960,9 @@ def _resolved_indexed_selection_intersection(
             not allow_scan
             and sample_count is not None
             and sample_count > _MAX_SELECTION_SCAN
-            and not isinstance(selection, (_LiveSelectionView, _AppendOnlyProjectedSelection))
+            and not isinstance(
+                selection, (_LiveSelectionView, _AppendOnlyProjectedSelection)
+            )
         ):
             # ``resolved_indices`` is optional and may itself materialize the
             # complete universe.  Defer to the caller's bounded fallback.
@@ -3106,7 +3119,9 @@ def _resolved_selection_indices(
     if (
         not allow_scan
         and sample_count > _MAX_SELECTION_SCAN
-        and not isinstance(selection, (_LiveSelectionView, _AppendOnlyProjectedSelection))
+        and not isinstance(
+            selection, (_LiveSelectionView, _AppendOnlyProjectedSelection)
+        )
     ):
         resolved_length = getattr(selection, "resolved_length", None)
         if callable(resolved_length):
@@ -3214,7 +3229,9 @@ def _indexed_sample_positions(
             if type(index) is not int or index < 0 or index >= len(universe):
                 raise ValueError("sample-id index positions must be valid integers.")
             if sample_id in positions:
-                raise ValueError(f"duplicate sample_id {sample_id!r} in universe index.")
+                raise ValueError(
+                    f"duplicate sample_id {sample_id!r} in universe index."
+                )
             positions[sample_id] = index
         if len(positions) != len(universe) or set(positions.values()) != set(
             range(len(universe))
@@ -3288,7 +3305,8 @@ def _lookup_sample_positions(
 
 def _ordered_sample_ids(positions: Mapping[str, int]) -> tuple[str, ...]:
     return tuple(
-        sample_id for sample_id, _index in sorted(positions.items(), key=lambda item: item[1])
+        sample_id
+        for sample_id, _index in sorted(positions.items(), key=lambda item: item[1])
     )
 
 

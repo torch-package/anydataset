@@ -78,7 +78,9 @@ def test_manifest_range_allows_exact_statistics_free_fallback_budget(
     )
     _remove_statistics(samples_parquet_path(root), row_group_size=row_group_size)
 
-    entries = tuple(read_samples_manifest_range(root, row_group_size, row_group_size + 1))
+    entries = tuple(
+        read_samples_manifest_range(root, row_group_size, row_group_size + 1)
+    )
     assert entries[0].sample_index == row_group_size
 
 
@@ -106,7 +108,9 @@ def test_view_manifest_range_bounds_statistics_free_fallback(
     _remove_statistics(view_manifest_parquet_path(root, view))
 
     with pytest.raises(RuntimeError, match=r"more than 4096.*allow_scan=True"):
-        tuple(read_view_manifest_range(root, view, _ROW_GROUP_SIZE, _ROW_GROUP_SIZE + 1))
+        tuple(
+            read_view_manifest_range(root, view, _ROW_GROUP_SIZE, _ROW_GROUP_SIZE + 1)
+        )
 
     entries = tuple(
         read_view_manifest_range(

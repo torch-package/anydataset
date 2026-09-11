@@ -173,9 +173,7 @@ def write_report(
 def worker_logger(source: str, logs_dir: Path, worker_id: int) -> logging.Logger:
     logs_dir.mkdir(parents=True, exist_ok=True)
     bounded_source = _bounded_path_component(source, name="source")
-    logger = logging.getLogger(
-        f"anydataset.{bounded_source}.{os.getpid()}.{worker_id}"
-    )
+    logger = logging.getLogger(f"anydataset.{bounded_source}.{os.getpid()}.{worker_id}")
     logger.setLevel(logging.INFO)
     logger.propagate = False
     for existing in tuple(logger.handlers):
@@ -367,7 +365,12 @@ def _prune_reports(reports_dir: Path, *, keep: Path | None = None) -> None:
                 warned_large_scan = True
             try:
                 stat = candidate.stat()
-                key = (int(stat.st_mtime_ns), candidate.name, candidate, int(stat.st_size))
+                key = (
+                    int(stat.st_mtime_ns),
+                    candidate.name,
+                    candidate,
+                    int(stat.st_size),
+                )
             except OSError:
                 continue
             if capacity == 0:
@@ -412,8 +415,7 @@ def _prune_reports(reports_dir: Path, *, keep: Path | None = None) -> None:
         key=lambda entry: (entry[0], entry[1]),
     )
     while (
-        len(retained) > _MAX_REPORT_FILES
-        or total_bytes > _MAX_REPORT_BYTES
+        len(retained) > _MAX_REPORT_FILES or total_bytes > _MAX_REPORT_BYTES
     ) and ordered:
         candidate = ordered.pop(0)[2]
         if keep is not None and candidate == keep:

@@ -850,9 +850,7 @@ def _read_manifest_range(
     if isinstance(start, bool) or not isinstance(start, int) or start < 0:
         raise ValueError("manifest range start must be a non-negative integer.")
     if stop is not None and (
-        isinstance(stop, bool)
-        or not isinstance(stop, int)
-        or stop < start
+        isinstance(stop, bool) or not isinstance(stop, int) or stop < start
     ):
         raise ValueError("manifest range stop must be an integer >= start or None.")
     if stop is not None and stop == start:
@@ -908,9 +906,7 @@ def _read_manifest_range(
             cache=active_cache,
         ):
             index = row.get("sample_index")
-            if type(index) is int and index >= start and (
-                stop is None or index < stop
-            ):
+            if type(index) is int and index >= start and (stop is None or index < stop):
                 yield decode(row)
 
 

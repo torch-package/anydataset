@@ -18,7 +18,9 @@ def _text_sample(index: int) -> dict[tuple[Role, Modality], TextItem]:
     }
 
 
-def test_incremental_fragment_commit_reads_only_suffix_row_groups(tmp_path: Path) -> None:
+def test_incremental_fragment_commit_reads_only_suffix_row_groups(
+    tmp_path: Path,
+) -> None:
     fragments = tmp_path / "fragments"
     fragment = fragments / "batch-000000000000-000000008191-source"
     sample_count = 8192

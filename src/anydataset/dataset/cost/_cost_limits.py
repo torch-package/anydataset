@@ -1015,9 +1015,11 @@ def _bounded_json_copy(
             return current
 
         is_mapping = isinstance(current, Mapping)
-        is_sequence = (
-            isinstance(current, Sequence)
-            and value_type not in (str, bytes, bytearray, memoryview)
+        is_sequence = isinstance(current, Sequence) and value_type not in (
+            str,
+            bytes,
+            bytearray,
+            memoryview,
         )
         if not is_mapping and not is_sequence:
             raise TypeError(f"{current_label} is not JSON serializable.")
@@ -1047,7 +1049,9 @@ def _bounded_json_copy(
                     try:
                         entry_count = len(cast(dict[object, object], current))
                     except (TypeError, ValueError, OverflowError) as error:
-                        raise TypeError(f"{current_label} must be a mapping.") from error
+                        raise TypeError(
+                            f"{current_label} must be a mapping."
+                        ) from error
                     if entry_count > _MAX_METADATA_ENTRIES:
                         reject(
                             f"{current_label} exceeds the bounded entry limit of "
@@ -1084,7 +1088,9 @@ def _bounded_json_copy(
                     try:
                         duplicate = key in result
                     except BaseException as error:
-                        raise TypeError(f"{current_label} has an invalid key.") from error
+                        raise TypeError(
+                            f"{current_label} has an invalid key."
+                        ) from error
                     if duplicate:
                         raise ValueError(f"{current_label} contains duplicate keys.")
                     result[key] = visit(
@@ -1100,8 +1106,7 @@ def _bounded_json_copy(
                 limit=_MAX_METADATA_ENTRIES,
             )
             return [
-                visit(child, depth + 1, f"{current_label} item")
-                for child in children
+                visit(child, depth + 1, f"{current_label} item") for child in children
             ]
         finally:
             active_containers.discard(marker)
@@ -1207,9 +1212,7 @@ def _encode_bounded_jsonl_row(
                 "process_max_rss_bytes": _safe_process_max_rss_bytes(),
             },
         )
-        raise ValueError(
-            f"{label} exceeds the bounded line limit of {maximum} bytes."
-        )
+        raise ValueError(f"{label} exceeds the bounded line limit of {maximum} bytes.")
     return encoded + b"\n"
 
 
@@ -1240,6 +1243,7 @@ def _bounded_json_int(token: str) -> int:
     value = int(token)
     return _bounded_cost_integer(value, name="JSON integer")
 
+
 def _nonempty_string(value: object, name: str) -> str:
     # Sample IDs are copied into SQLite keys, transient lookup dictionaries,
     # and JSONL rows.  Keep them below the tighter dedicated cap so one
@@ -1247,9 +1251,7 @@ def _nonempty_string(value: object, name: str) -> str:
     # caller-controlled identifier text.  Other identity/control strings use
     # the broader generic bound.
     maximum = (
-        _MAX_COST_SAMPLE_ID_BYTES
-        if name == "sample_id"
-        else _MAX_COST_STRING_BYTES
+        _MAX_COST_SAMPLE_ID_BYTES if name == "sample_id" else _MAX_COST_STRING_BYTES
     )
     return _bounded_cost_string(value, name, maximum=maximum)
 
@@ -1291,7 +1293,9 @@ def _normalize_string_metadata(
                 key = raw
                 value = metadata[key]  # type: ignore[index]
         except BaseException as error:
-            raise TypeError("metadata must map non-empty strings to strings.") from error
+            raise TypeError(
+                "metadata must map non-empty strings to strings."
+            ) from error
         key = _bounded_cost_string(
             key,
             "metadata key",

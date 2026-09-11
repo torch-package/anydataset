@@ -97,6 +97,7 @@ class _FixedInventoryIndexes:
             except BaseException:
                 pass
 
+
 class _FixedSourceInventory:
     """Disk-backed source/index inventory for fixed-layout packing.
 
@@ -117,7 +118,9 @@ class _FixedSourceInventory:
             database = Path(self._temporary.name) / "indexes.sqlite3"
             self._connection = sqlite3.connect(database)
             self._connection.execute("PRAGMA temp_store=FILE")
-            self._connection.execute(f"PRAGMA cache_size={-_PACK_INDEX_SPOOL_CACHE_KIB}")
+            self._connection.execute(
+                f"PRAGMA cache_size={-_PACK_INDEX_SPOOL_CACHE_KIB}"
+            )
             self._connection.execute("PRAGMA mmap_size=0")
             self._connection.execute(
                 "CREATE TABLE fragment_sources ("
@@ -348,9 +351,7 @@ def _pack_index_limit(
             "process_max_rss_bytes": _pack_rss(),
         },
     )
-    raise ValueError(
-        f"{context} exceeds the supported limit of {limit} items."
-    )
+    raise ValueError(f"{context} exceeds the supported limit of {limit} items.")
 
 
 def _pack_path_limit(
@@ -377,9 +378,7 @@ def _pack_path_limit(
             "process_max_rss_bytes": _pack_rss(),
         },
     )
-    raise ValueError(
-        f"{context} exceeds the supported limit of {limit} items."
-    )
+    raise ValueError(f"{context} exceeds the supported limit of {limit} items.")
 
 
 def _pack_group_indexes(
@@ -399,10 +398,7 @@ def _pack_group_indexes(
     ]
     indexes: list[int] = []
     try:
-        streams = (
-            (int(row[0]) for row in cursor)
-            for cursor in cursors
-        )
+        streams = ((int(row[0]) for row in cursor) for cursor in cursors)
         for index in merge(*streams):
             _pack_group_index_value(index)
             _pack_index_limit(
@@ -474,9 +470,7 @@ def pack_materializer_fragments(
     layout = _validate_fragment_layout(layout)
     if layout == "fixed":
         if fragment_samples is None:
-            raise ValueError(
-                "fragment_samples is required when layout='fixed'."
-            )
+            raise ValueError("fragment_samples is required when layout='fixed'.")
         fragment_samples = positive_int("fragment_samples", fragment_samples)
     elif fragment_samples is not None:
         fragment_samples = positive_int("fragment_samples", fragment_samples)
@@ -1082,7 +1076,9 @@ def _validate_fixed_layout_sources(
         expected_start = ordinal * size
         expected_count = min(size, total - expected_start)
         if metadata.get("fragment_id") != name:
-            raise ValueError(f"Fixed fragment metadata id does not match its name: {path}")
+            raise ValueError(
+                f"Fixed fragment metadata id does not match its name: {path}"
+            )
         if (
             type(metadata.get("sample_start")) is not int
             or metadata.get("sample_start") != expected_start
@@ -1114,9 +1110,7 @@ def _validate_fixed_layout_sources(
             )
     for path in root.iterdir():
         if path.is_dir() and path.name.startswith("fixed-") and path.name not in listed:
-            raise ValueError(
-                "Fixed fragment is not listed by layout metadata: " f"{path}"
-            )
+            raise ValueError(f"Fixed fragment is not listed by layout metadata: {path}")
 
 
 def _validate_fragment_sources(
@@ -1263,8 +1257,7 @@ def _validate_dense_indexes(
             if index < expected:
                 raise ValueError(f"Duplicate materialization fragment index {index}.")
             raise ValueError(
-                "Fixed fragment coverage has a gap before "
-                f"sample index {expected}."
+                f"Fixed fragment coverage has a gap before sample index {expected}."
             )
         expected += 1
     return expected
@@ -1299,10 +1292,9 @@ def _write_fixed_partition(
         if not chunk_paths:
             raise ValueError(
                 f"No source fragment covers fixed range [{chunk_start}, {chunk_stop})."
-        )
+            )
         has_fixed_source = any(
-            "sample_start" in fragment_metadata(path)
-            for path in chunk_paths
+            "sample_start" in fragment_metadata(path) for path in chunk_paths
         )
 
         def write(root: Path) -> Path:
@@ -1455,9 +1447,7 @@ def _write_fixed_chunk_from_samples(
                     dataset_id=dataset_id,
                     split=split,
                     views=None,
-                    max_shard_samples=(
-                        max_shard_samples or DEFAULT_MAX_SHARD_SAMPLES
-                    ),
+                    max_shard_samples=(max_shard_samples or DEFAULT_MAX_SHARD_SAMPLES),
                     max_shard_bytes=max_shard_bytes,
                     provenance=provenance,
                 )

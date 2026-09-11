@@ -279,11 +279,15 @@ class CacheManagerTest(unittest.TestCase):
     def test_runtime_logs_rotate_with_bounded_retention(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             home = Path(tmpdir)
-            with mock.patch.dict(os.environ, {"ANYDATASET_HOME": str(home)}), mock.patch.object(
-                runtime_logging, "_MAX_LOG_FILE_BYTES", 128
-            ), mock.patch.object(runtime_logging, "_MAX_LOG_FILE_GENERATIONS", 2):
+            with (
+                mock.patch.dict(os.environ, {"ANYDATASET_HOME": str(home)}),
+                mock.patch.object(runtime_logging, "_MAX_LOG_FILE_BYTES", 128),
+                mock.patch.object(runtime_logging, "_MAX_LOG_FILE_GENERATIONS", 2),
+            ):
                 for index in range(12):
-                    write_event("source", "cost_wait", {"index": index, "text": "x" * 40})
+                    write_event(
+                        "source", "cost_wait", {"index": index, "text": "x" * 40}
+                    )
                     write_warning("source", "warning-" + ("x" * 40))
 
             run_dir = next((home / "logs").iterdir())
@@ -291,16 +295,25 @@ class CacheManagerTest(unittest.TestCase):
             source_files = tuple(run_dir.glob("source.log*"))
             self.assertLessEqual(len(event_files), 3)
             self.assertLessEqual(len(source_files), 3)
-            self.assertTrue(all(path.stat().st_size <= 128 + 1024 for path in event_files))
-            self.assertTrue(all(path.stat().st_size <= 128 + 1024 for path in source_files))
+            self.assertTrue(
+                all(path.stat().st_size <= 128 + 1024 for path in event_files)
+            )
+            self.assertTrue(
+                all(path.stat().st_size <= 128 + 1024 for path in source_files)
+            )
 
     def test_reports_prune_count_after_write(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             home = Path(tmpdir)
-            with mock.patch.dict(os.environ, {"ANYDATASET_HOME": str(home)}), mock.patch.object(
-                runtime_logging, "_MAX_REPORT_FILES", 2
-            ), mock.patch.object(runtime_logging, "_MAX_REPORT_BYTES", 1024 * 1024):
-                paths = [write_report("materializer", "summary", {"index": index}) for index in range(5)]
+            with (
+                mock.patch.dict(os.environ, {"ANYDATASET_HOME": str(home)}),
+                mock.patch.object(runtime_logging, "_MAX_REPORT_FILES", 2),
+                mock.patch.object(runtime_logging, "_MAX_REPORT_BYTES", 1024 * 1024),
+            ):
+                paths = [
+                    write_report("materializer", "summary", {"index": index})
+                    for index in range(5)
+                ]
 
             reports = tuple((paths[-1].parent).glob("*.json"))
             self.assertLessEqual(len(reports), 2)
@@ -309,9 +322,11 @@ class CacheManagerTest(unittest.TestCase):
     def test_reports_prune_preexisting_backlog(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             home = Path(tmpdir)
-            with mock.patch.dict(os.environ, {"ANYDATASET_HOME": str(home)}), mock.patch.object(
-                runtime_logging, "_MAX_REPORT_FILES", 2
-            ), mock.patch.object(runtime_logging, "_MAX_REPORT_BYTES", 1024 * 1024):
+            with (
+                mock.patch.dict(os.environ, {"ANYDATASET_HOME": str(home)}),
+                mock.patch.object(runtime_logging, "_MAX_REPORT_FILES", 2),
+                mock.patch.object(runtime_logging, "_MAX_REPORT_BYTES", 1024 * 1024),
+            ):
                 run_dir = runtime_logging.run_logs_dir()
                 reports_dir = run_dir / "reports"
                 reports_dir.mkdir()

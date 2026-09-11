@@ -2,7 +2,12 @@ from __future__ import annotations
 
 import pytest
 
-from anydataset.dataset import AnyDataset, DatasetUniverse, IndexSelection, SelectionView
+from anydataset.dataset import (
+    AnyDataset,
+    DatasetUniverse,
+    IndexSelection,
+    SelectionView,
+)
 from anydataset.dataset.view import DecisionSet, project_selection, rebase_selection
 from anydataset.types import Modality, Role, Source, Spec, TextItem, TextView
 

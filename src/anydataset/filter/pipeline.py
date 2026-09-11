@@ -212,9 +212,7 @@ class BoundFilterPipeline:
                     source=self.source,
                 )
                 dataset = (
-                    decisions.open(allow_scan=True)
-                    if allow_scan
-                    else decisions.open()
+                    decisions.open(allow_scan=True) if allow_scan else decisions.open()
                 )
             return dataset
         except BaseException:

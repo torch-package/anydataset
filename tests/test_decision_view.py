@@ -1268,9 +1268,7 @@ def test_open_live_reuses_unchanged_catalog_snapshot(
     monkeypatch,
 ) -> None:
     monkeypatch.setenv("ANYDATASET_HOME", str(tmp_path / "home"))
-    view = FilterRule("live-catalog-cache", _rule_factory).bind(
-        dataset_factory=_source
-    )
+    view = FilterRule("live-catalog-cache", _rule_factory).bind(dataset_factory=_source)
     view.produce(device="cpu", write_workers=0)
 
     loads = 0

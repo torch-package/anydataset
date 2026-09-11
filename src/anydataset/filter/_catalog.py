@@ -169,9 +169,7 @@ class _DecisionLineageIndex:
             previous_count
             and catalog.entries[previous_count].start != self.entries[-1].stop
         ):
-            raise ValueError(
-                "Decision lineage catalog prefix changed between reads."
-            )
+            raise ValueError("Decision lineage catalog prefix changed between reads.")
 
         if not allow_scan:
             new_samples = 0
@@ -1386,20 +1384,20 @@ def _sync_lineage_for_publish(
 ) -> None:
     """Synchronize publication state without an implicit historical scan."""
 
-    if not allow_scan and _covered_samples(catalog.entries) > _MAX_DECISION_LINEAGE_SAMPLES:
+    if (
+        not allow_scan
+        and _covered_samples(catalog.entries) > _MAX_DECISION_LINEAGE_SAMPLES
+    ):
         # A warm index can append the newly published suffix without opening
         # historical sidecars. A cold process must fail before publishing.
-        warm_prefix = (
-            lineage.path == catalog.path
-            and (
-                _bounded_lineage_prefix_matches(catalog.entries, lineage.entries)
-                if allow_append
-                else (
-                    len(catalog.entries) == len(lineage.entries)
-                    and _bounded_lineage_prefix_matches(
-                        catalog.entries,
-                        lineage.entries,
-                    )
+        warm_prefix = lineage.path == catalog.path and (
+            _bounded_lineage_prefix_matches(catalog.entries, lineage.entries)
+            if allow_append
+            else (
+                len(catalog.entries) == len(lineage.entries)
+                and _bounded_lineage_prefix_matches(
+                    catalog.entries,
+                    lineage.entries,
                 )
             )
         )
@@ -1477,9 +1475,7 @@ def _validate_catalog_prefix(
     input_id: str | None,
     max_samples: int | None = None,
 ) -> None:
-    if max_samples is not None and (
-        type(max_samples) is not int or max_samples <= 0
-    ):
+    if max_samples is not None and (type(max_samples) is not int or max_samples <= 0):
         raise ValueError("decision catalog max_samples must be positive.")
     if len(entries) > len(segments):
         raise ValueError("Decision catalog exceeds the source segment prefix.")
@@ -1488,7 +1484,10 @@ def _validate_catalog_prefix(
         if max_samples is not None:
             if entry.sample_count > max_samples:
                 break
-            if validated_samples and validated_samples + entry.sample_count > max_samples:
+            if (
+                validated_samples
+                and validated_samples + entry.sample_count > max_samples
+            ):
                 break
         identity = filter_identity(
             segment.dataset,
@@ -1521,9 +1520,7 @@ def _validate_referenced_catalog(
 ) -> None:
     """Validate committed generations without consulting source rows or length."""
 
-    if max_samples is not None and (
-        type(max_samples) is not int or max_samples <= 0
-    ):
+    if max_samples is not None and (type(max_samples) is not int or max_samples <= 0):
         raise ValueError("referenced catalog max_samples must be positive.")
 
     expected_rule_key = rule_cache_key(
@@ -1537,7 +1534,10 @@ def _validate_referenced_catalog(
         if max_samples is not None:
             if entry.sample_count > max_samples:
                 break
-            if validated_samples and validated_samples + entry.sample_count > max_samples:
+            if (
+                validated_samples
+                and validated_samples + entry.sample_count > max_samples
+            ):
                 break
         if entry.rule_key != expected_rule_key:
             raise ValueError("Decision catalog rule key does not match.")

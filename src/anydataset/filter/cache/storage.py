@@ -838,8 +838,7 @@ def _guard_index_row_count(
         # Logging is diagnostic-only and must never replace the limit error.
         pass
     raise ValueError(
-        "filter index shard exceeds the bounded row limit of "
-        f"{limit}: {path}"
+        f"filter index shard exceeds the bounded row limit of {limit}: {path}"
     )
 
 

@@ -119,11 +119,7 @@ def _validate_world_size(value: object, *, context: str = "world_size") -> int:
         raise ValueError(f"{context} must be positive.")
     if resolved > _MAX_DDP_WORLD_SIZE:
         bits = resolved.bit_length()
-        detail = (
-            f"value={resolved}"
-            if bits <= 63
-            else f"value_bits={bits}"
-        )
+        detail = f"value={resolved}" if bits <= 63 else f"value_bits={bits}"
         raise ValueError(
             f"{context} exceeds the bounded DDP world-size limit: "
             f"{detail} limit={_MAX_DDP_WORLD_SIZE}."
@@ -562,9 +558,7 @@ class _BoundedPlanReader:
         if callable(readinto):
             count = readinto(view[:requested])
             if count is None:
-                raise OSError(
-                    "epoch plan spool reader returned no count for readinto"
-                )
+                raise OSError("epoch plan spool reader returned no count for readinto")
             if not isinstance(count, int) or count < 0 or count > requested:
                 raise OSError(
                     "epoch plan spool reader returned an invalid readinto count"
@@ -670,9 +664,7 @@ def _validate_epoch_plan_pickle_stream(
             "SHORT_BINSTRING",
         }
     )
-    blocked_opcodes = frozenset(
-        {"PERSID", "BINPERSID", "EXT1", "EXT2", "EXT4"}
-    )
+    blocked_opcodes = frozenset({"PERSID", "BINPERSID", "EXT1", "EXT2", "EXT4"})
     # ``MARK`` is not only closed by ``POP_MARK``.  The legacy container and
     # object opcodes below consume the mark together with their stack slice.
     # Tracking those consumers keeps the structural check compatible with
@@ -693,37 +685,25 @@ def _validate_epoch_plan_pickle_stream(
         }
     )
     try:
-        for opcode, argument, _position in pickletools.genops(
-            cast(BinaryIO, reader)
-        ):
+        for opcode, argument, _position in pickletools.genops(cast(BinaryIO, reader)):
             opcode_count += 1
             if opcode_count > _MAX_EPOCH_PLAN_PICKLE_OPCODES:
-                raise ValueError(
-                    "epoch plan pickle exceeds its bounded opcode limit"
-                )
+                raise ValueError("epoch plan pickle exceeds its bounded opcode limit")
             name = opcode.name
             if name in blocked_opcodes:
-                raise ValueError(
-                    f"epoch plan pickle opcode {name} is not allowed"
-                )
+                raise ValueError(f"epoch plan pickle opcode {name} is not allowed")
             if name == "MARK":
                 mark_depth += 1
                 if mark_depth > _MAX_EPOCH_PLAN_PICKLE_MARK_DEPTH:
-                    raise ValueError(
-                        "epoch plan pickle exceeds its bounded mark depth"
-                    )
+                    raise ValueError("epoch plan pickle exceeds its bounded mark depth")
             elif name in mark_consuming_opcodes:
                 mark_depth -= 1
                 if mark_depth < 0:
-                    raise ValueError(
-                        "epoch plan pickle consumes an unmatched MARK"
-                    )
+                    raise ValueError("epoch plan pickle consumes an unmatched MARK")
             elif name in {"BINPUT", "LONG_BINPUT", "MEMOIZE"}:
                 memo_count += 1
                 if memo_count > _MAX_EPOCH_PLAN_PICKLE_MEMO_ENTRIES:
-                    raise ValueError(
-                        "epoch plan pickle exceeds its bounded memo limit"
-                    )
+                    raise ValueError("epoch plan pickle exceeds its bounded memo limit")
             elif name == "FRAME":
                 if not isinstance(argument, int) or argument < 0:
                     raise ValueError("epoch plan pickle has an invalid frame size")
@@ -748,7 +728,10 @@ def _validate_epoch_plan_pickle_stream(
                         raise ValueError(
                             "epoch plan pickle uses a disallowed builtin global"
                         )
-                    if module in {"copyreg", "copy_reg"} and global_name not in _SAFE_PLAN_COPYREG:
+                    if (
+                        module in {"copyreg", "copy_reg"}
+                        and global_name not in _SAFE_PLAN_COPYREG
+                    ):
                         raise ValueError(
                             "epoch plan pickle uses a disallowed copyreg global"
                         )
@@ -770,8 +753,7 @@ def _validate_epoch_plan_pickle_stream(
         ):
             raise
         raise RuntimeError(
-            "cannot inspect disk-backed DDP epoch plan "
-            f"{ordinal} pickle stream."
+            f"cannot inspect disk-backed DDP epoch plan {ordinal} pickle stream."
         ) from error
     if not saw_stop:
         raise RuntimeError(
@@ -883,9 +865,8 @@ class _EpochPlanSpool(Generic[_T]):
             frames.seek(offset)
             final_header = _EPOCH_PLAN_FRAME.pack(payload_size)
             final_header_written = frames.write(final_header)
-            if (
-                final_header_written is not None
-                and final_header_written != len(final_header)
+            if final_header_written is not None and final_header_written != len(
+                final_header
             ):
                 raise OSError(
                     "epoch plan spool produced a short frame-header write: "
@@ -1600,7 +1581,9 @@ def _synchronized_epoch_impl(
     if local_error is None and debug_start_error is not None:
         local_error = debug_start_error
     planning_elapsed = perf_counter() - started
-    local_count = -1 if local_error is not None or spool is None else retained_plan_count
+    local_count = (
+        -1 if local_error is not None or spool is None else retained_plan_count
+    )
     _write_plan_retention_diagnostic(
         write_info if local_error is None else write_warning,
         "DDP epoch planning spooled-plan materialization finished",
@@ -1787,7 +1770,10 @@ def _synchronized_epoch_impl(
                 stacklevel=3,
             ),
         )
-    if any(count != kept_count for count in counts) and retained_plan_count > kept_count:
+    if (
+        any(count != kept_count for count in counts)
+        and retained_plan_count > kept_count
+    ):
         delivery_error = _capture_delivery_error(
             delivery_error,
             lambda: warnings.warn(
@@ -1850,7 +1836,9 @@ def _synchronized_epoch_impl(
 
         replay_iterator = replay_source
         if replay_iterator is None:
-            raise RuntimeError("DDP epoch plan spool did not provide a replay iterator.")
+            raise RuntimeError(
+                "DDP epoch plan spool did not provide a replay iterator."
+            )
         while replayed_count < kept_count:
             wanted = min(_EPOCH_PLAN_PREFLIGHT_BATCH, kept_count - replayed_count)
             chunk: deque[_T] = deque()
@@ -1887,7 +1875,9 @@ def _synchronized_epoch_impl(
                 # reports the rank-local failure.
                 chunk.clear()
 
-            needs_sentinel = chunk_preflight or replay_chunk == 0 or chunk_error is not None
+            needs_sentinel = (
+                chunk_preflight or replay_chunk == 0 or chunk_error is not None
+            )
             if needs_sentinel:
                 _synchronize_plan_preflight(
                     chunk_error,
@@ -2366,11 +2356,15 @@ def _try_emit_plan_sync_error(**fields: object) -> None:
 
 
 def _plan_operation_id(base: str | None, chunk: int) -> str:
-    prefix = "planner" if base is None else _bounded_plan_text(
-        base,
-        name="audit_operation_id",
-        limit_bytes=_MAX_PLAN_OPERATION_ID_BYTES,
-        allow_none=True,
+    prefix = (
+        "planner"
+        if base is None
+        else _bounded_plan_text(
+            base,
+            name="audit_operation_id",
+            limit_bytes=_MAX_PLAN_OPERATION_ID_BYTES,
+            allow_none=True,
+        )
     )
     # Chunk identifiers are used in filenames and audit keys downstream; keep
     # them in signed int64 before formatting.

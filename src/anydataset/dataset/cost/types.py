@@ -49,6 +49,7 @@ def _write_cost_diagnostic(
 ) -> None:
     _active_cost_diagnostic_writer()(writer, message, event=event, fields=fields)
 
+
 # These fields describe the local shard/session and must not be written into
 # the manifest-wide ``metadata.json`` context. The manifest root is shared by
 # all DDP ranks; rank-specific identity is persisted separately by CostManifest.
@@ -59,6 +60,8 @@ _RANK_LOCAL_IDENTITY_FIELDS = frozenset(
         "scope_digest",
     }
 )
+
+
 def _local_shard_scope_digest(
     indexes: Sequence[int],
     *,
@@ -100,6 +103,8 @@ def _local_shard_scope_digest(
     digest.update(str(world_size).encode("ascii"))
     digest.update(b"}")
     return digest.hexdigest()
+
+
 class CostProducerPhase(str, Enum):
     """Lifecycle phase of an explicit whole-shard cost producer.
 
@@ -113,6 +118,8 @@ class CostProducerPhase(str, Enum):
     COMPLETED = "COMPLETED"
     CANCELLED = "CANCELLED"
     FAILED = "FAILED"
+
+
 _PRODUCER_SESSION_PHASES = frozenset(
     {
         CostProducerPhase.STARTING.value,
@@ -122,10 +129,16 @@ _PRODUCER_SESSION_PHASES = frozenset(
         CostProducerPhase.FAILED.value,
     }
 )
+
+
 class CostProducerError(RuntimeError):
     """Base error raised by the explicit cost producer/reader protocol."""
+
+
 class CostProducerCancelled(CostProducerError):
     """Raised when a reader is interrupted by producer cancellation."""
+
+
 class CostProductionError(CostProducerError):
     """A sticky per-index producer failure surfaced by a reader."""
 
@@ -142,8 +155,12 @@ class CostProductionError(CostProducerError):
     @classmethod
     def from_failure(cls, failure: CostFailure) -> CostProductionError:
         return cls(failure)
+
+
 class CostScopeError(CostProducerError, ValueError):
     """Raised when an index is outside the declared rank-local scope."""
+
+
 @dataclass(init=False)
 class LocalShardScope:
     """A replayable, immutable sequence of indexes owned by one rank.
@@ -507,6 +524,8 @@ class LocalShardScope:
                 dict(self.metadata),
             ),
         )
+
+
 @dataclass
 class CostIdentity:
     """Full identity of a rank-local cost universe.
@@ -672,6 +691,8 @@ class CostIdentity:
                 dict(self.metadata),
             ),
         )
+
+
 @dataclass(frozen=True)
 class CostFailure:
     """Durable terminal failure for one sample identity."""
@@ -684,6 +705,8 @@ class CostFailure:
     index: int | None = None
     created_at: float | None = None
     metadata: Mapping[str, str] = field(default_factory=dict)
+
+
 class CostBucketError(RuntimeError):
     """A sticky failure while joining or sorting one length-bucket pool.
 
@@ -808,6 +831,8 @@ class CostBucketError(RuntimeError):
         # object graph.  Keep the original exception object for API/chaining
         # compatibility but detach links that make it a long-lived root.
         _detach_exception(cause)
+
+
 @dataclass(frozen=True)
 class CostStageStats:
     """Aggregate timing counters for one producer stage."""
@@ -819,6 +844,8 @@ class CostStageStats:
     @property
     def average_seconds(self) -> float:
         return 0.0 if self.count == 0 else self.total_seconds / self.count
+
+
 @dataclass(frozen=True)
 class CostProducerStatus:
     """Non-blocking snapshot of a whole-shard producer."""
@@ -969,6 +996,8 @@ class CostProducerStatus:
         """Whether ``errors`` contains only a bounded preview."""
 
         return self.errors_truncated
+
+
 @dataclass(frozen=True)
 class CostReaderWaitEvent:
     """Bounded request-time snapshot captured after a waited miss resolves.
@@ -994,6 +1023,8 @@ class CostReaderWaitEvent:
     position_gap_at_resolve: int | None
     publication_buffer_count_at_miss: int | None
     producer_stage_at_miss: str | None
+
+
 @dataclass(frozen=True)
 class CostReaderStatus:
     """Reader-side wait counters plus the attached producer snapshot."""
@@ -1059,6 +1090,8 @@ class CostReaderStatus:
         """Positional local-shard coverage represented by the watermark."""
 
         return None if self.producer is None else self.producer.consumer_coverage
+
+
 @dataclass(init=False)
 class CostContext:
     """Identity of one cost calculation universe.
@@ -1126,6 +1159,8 @@ class CostContext:
             type(self),
             (self.signature, self.universe_id, dict(self.metadata)),
         )
+
+
 @dataclass(init=False)
 class CostSpec(Immutable):
     """Explicit declaration of the input domain of a cost callback.
@@ -1300,6 +1335,8 @@ class CostSpec(Immutable):
                 self.dependencies,
             ),
         )
+
+
 class CostManifestMismatch(ValueError):
     """Raised when a manifest is opened with a different cost context."""
 

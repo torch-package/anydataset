@@ -109,7 +109,10 @@ def test_lineage_sync_rejects_oversized_increment_before_sidecar_read(
         entries=previous,
         sample_ids={"sample-0"},
     )
-    current = (*previous, _entry(1, 1, catalog_module._MAX_DECISION_LINEAGE_SAMPLES + 1))
+    current = (
+        *previous,
+        _entry(1, 1, catalog_module._MAX_DECISION_LINEAGE_SAMPLES + 1),
+    )
     reads = 0
 
     def fail_read(*_args: object, **_kwargs: object) -> tuple[str, ...]:

@@ -48,9 +48,7 @@ def _import_target(spec: str, *, option: str) -> Callable[..., Any]:
     if ":" in spec:
         module_name, _, attribute_path = spec.partition(":")
         if not module_name or not attribute_path:
-            raise ValueError(
-                f"{option} expects 'module:attribute', got {spec!r}."
-            )
+            raise ValueError(f"{option} expects 'module:attribute', got {spec!r}.")
     else:
         module_name, _, attribute_path = spec.rpartition(".")
         if not module_name or not attribute_path:
@@ -83,9 +81,7 @@ def _build_scope(
     world_size: int,
 ) -> LocalShardScope:
     if args.sample_count is not None and args.scope_indexes is not None:
-        raise ValueError(
-            "pass only one of --sample-count and --scope-indexes."
-        )
+        raise ValueError("pass only one of --sample-count and --scope-indexes.")
     if args.sample_count is None and args.scope_indexes is None:
         raise ValueError(
             "one of --sample-count (canonical contiguous ownership) or "
@@ -98,7 +94,15 @@ def _build_scope(
             world_size=world_size,
             dataset_revision=args.dataset_revision,
         )
-    raw = args.scope_indexes.strip()
+    scope_indexes = args.scope_indexes
+    if scope_indexes is None:
+        # Unreachable when the combined validation above passed; kept so the
+        # narrowing below does not depend on cross-branch inference.
+        raise ValueError(
+            "one of --sample-count (canonical contiguous ownership) or "
+            "--scope-indexes (explicit complete local shard) is required."
+        )
+    raw = scope_indexes.strip()
     if not raw:
         raise ValueError("--scope-indexes requires a comma-separated index list.")
     try:

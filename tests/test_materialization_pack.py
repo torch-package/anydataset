@@ -639,8 +639,8 @@ def test_pack_materializer_fragments_fixed_layout_and_incremental_tail(
         "fixed-000000000004-000000000005",
     ]
     first_inode = (
-        packed / layout["fixed_fragments"][0] / "fragment.json"
-    ).stat().st_ino
+        (packed / layout["fixed_fragments"][0] / "fragment.json").stat().st_ino
+    )
 
     delta = packed / "delta"
     DatasetFragmentWriter(
