@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from array import array
 from bisect import bisect_left, bisect_right
-from collections import OrderedDict
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,6 +16,7 @@ from .._refs import validate_entry_ref, view_path
 from ..paths import samples_parquet_path, view_manifest_parquet_path, view_ready_path
 from .io import (
     ManifestParquetCache,
+    ManifestRowGroupCache,
     manifest_parquet_cache,
     read_samples_manifest_row_group,
     # Kept as a module alias for callers/tests that introspect the legacy
@@ -48,6 +48,7 @@ class SampleManifestSequence(Sequence[SampleManifestEntry]):
         fingerprint: StatFingerprint,
         max_cached_groups: int = 2,
         manifest_cache: ManifestParquetCache | None = None,
+        row_group_cache: ManifestRowGroupCache | None = None,
     ) -> None:
         max_cached_groups = _validate_max_cached_groups(max_cached_groups)
         self.root = root
@@ -59,7 +60,11 @@ class SampleManifestSequence(Sequence[SampleManifestEntry]):
         self._manifest_cache = (
             manifest_parquet_cache() if manifest_cache is None else manifest_cache
         )
-        self._cache: OrderedDict[int, tuple[SampleManifestEntry, ...]] = OrderedDict()
+        self._row_group_cache = (
+            ManifestRowGroupCache(max_groups=max_cached_groups)
+            if row_group_cache is None
+            else row_group_cache
+        )
         self._lock = threading.RLock()
 
     def __len__(self) -> int:
@@ -100,6 +105,7 @@ class SampleManifestSequence(Sequence[SampleManifestEntry]):
             "fingerprint": self._fingerprint,
             "max_cached_groups": self._max_cached_groups,
             "manifest_cache": self._manifest_cache,
+            "row_group_cache": self._row_group_cache,
         }
 
     def __setstate__(self, state: dict[str, Any]) -> None:
@@ -113,25 +119,20 @@ class SampleManifestSequence(Sequence[SampleManifestEntry]):
             ),
             max_cached_groups=state["max_cached_groups"],
             manifest_cache=state.get("manifest_cache"),
+            row_group_cache=state.get("row_group_cache"),
         )
 
     def _row_group(self, row_group: int) -> tuple[SampleManifestEntry, ...]:
-        cached = self._cache.get(row_group)
-        if cached is not None:
-            self._cache.move_to_end(row_group)
-            return cached
-        with self._manifest_cache.activate():
-            rows = read_samples_manifest_row_group(
-                self.root,
-                row_group,
-                fingerprint=self._fingerprint,
-            )
+        rows = read_samples_manifest_row_group(
+            self.root,
+            row_group,
+            cache=self._manifest_cache,
+            row_group_cache=self._row_group_cache,
+            fingerprint=self._fingerprint,
+        )
         start = self._offsets[row_group]
         for offset, sample in enumerate(rows):
             validate_sample_entry(sample, start + offset)
-        self._cache[row_group] = rows
-        while len(self._cache) > self._max_cached_groups:
-            self._cache.popitem(last=False)
         return rows
 
 
@@ -153,6 +154,7 @@ class ViewEntryIndex:
         row_group_bounds: Sequence[tuple[int, int] | None] | None = None,
         max_cached_groups: int = 2,
         manifest_cache: ManifestParquetCache | None = None,
+        row_group_cache: ManifestRowGroupCache | None = None,
     ) -> None:
         max_cached_groups = _validate_max_cached_groups(max_cached_groups)
         self.root = root
@@ -186,7 +188,11 @@ class ViewEntryIndex:
         self._manifest_cache = (
             manifest_parquet_cache() if manifest_cache is None else manifest_cache
         )
-        self._cache: OrderedDict[int, tuple[ViewManifestEntry, ...]] = OrderedDict()
+        self._row_group_cache = (
+            ManifestRowGroupCache(max_groups=max_cached_groups)
+            if row_group_cache is None
+            else row_group_cache
+        )
         self._lock = threading.RLock()
 
     @classmethod
@@ -197,6 +203,7 @@ class ViewEntryIndex:
         *,
         sample_count: int,
         manifest_cache: ManifestParquetCache | None = None,
+        row_group_cache: ManifestRowGroupCache | None = None,
         max_cached_groups: int = 2,
     ) -> ViewEntryIndex:
         max_cached_groups = _validate_max_cached_groups(max_cached_groups)
@@ -222,6 +229,7 @@ class ViewEntryIndex:
             row_group_bounds=row_group_bounds,
             max_cached_groups=max_cached_groups,
             manifest_cache=manifest_cache,
+            row_group_cache=row_group_cache,
         )
 
     def __len__(self) -> int:
@@ -312,6 +320,7 @@ class ViewEntryIndex:
             "row_group_bounds": self._row_group_bounds,
             "max_cached_groups": self._max_cached_groups,
             "manifest_cache": self._manifest_cache,
+            "row_group_cache": self._row_group_cache,
         }
 
     def __setstate__(self, state: dict[str, Any]) -> None:
@@ -324,6 +333,7 @@ class ViewEntryIndex:
             row_group_bounds=state.get("row_group_bounds"),
             max_cached_groups=state["max_cached_groups"],
             manifest_cache=state.get("manifest_cache"),
+            row_group_cache=state.get("row_group_cache"),
         )
 
     def _candidate_row_group(self, sample_index: int) -> int:
@@ -348,12 +358,13 @@ class ViewEntryIndex:
                 yield index
 
     def _row_group(self, row_group: int) -> tuple[ViewManifestEntry, ...]:
-        cached = self._cache.get(row_group)
-        if cached is not None:
-            self._cache.move_to_end(row_group)
-            return cached
-        with self._manifest_cache.activate():
-            rows = read_view_manifest_row_group(self.root, self.view, row_group)
+        rows = read_view_manifest_row_group(
+            self.root,
+            self.view,
+            row_group,
+            cache=self._manifest_cache,
+            row_group_cache=self._row_group_cache,
+        )
         if len(rows) != self._row_groups[row_group]:
             raise ValueError(f"View {view_path(self.view)} changed while reading.")
         previous: int | None = None
@@ -388,9 +399,6 @@ class ViewEntryIndex:
                         f"View {view_path(self.view)} index changed while reading."
                     )
             previous = entry.sample_index
-        self._cache[row_group] = rows
-        while len(self._cache) > self._max_cached_groups:
-            self._cache.popitem(last=False)
         return rows
 
 
@@ -411,6 +419,7 @@ class StoreViews(Mapping[tuple[item.Role, item.Modality, item.View], StoreView])
         self._manifest_cache = (
             samples._manifest_cache if manifest_cache is None else manifest_cache
         )
+        self._row_group_cache = samples._row_group_cache
         self._views = tuple(views)
         self._view_set = frozenset(self._views)
         views_by_ref: dict[
@@ -490,6 +499,7 @@ class StoreViews(Mapping[tuple[item.Role, item.Modality, item.View], StoreView])
                 view,
                 len(self.samples),
                 manifest_cache=self._manifest_cache,
+                row_group_cache=self._row_group_cache,
                 max_cached_groups=getattr(self, "_max_cached_groups", 2),
             )
             self._cache[view] = cached
@@ -547,6 +557,7 @@ def load_view(
     sample_count: int,
     *,
     manifest_cache: ManifestParquetCache | None = None,
+    row_group_cache: ManifestRowGroupCache | None = None,
     max_cached_groups: int = 2,
 ) -> StoreView:
     if not view_ready_path(root, view).exists():
@@ -558,6 +569,7 @@ def load_view(
             view,
             sample_count=sample_count,
             manifest_cache=manifest_cache,
+            row_group_cache=row_group_cache,
             max_cached_groups=max_cached_groups,
         ),
     )

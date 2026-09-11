@@ -29,6 +29,8 @@ from ..paths import samples_parquet_path, view_manifest_parquet_path
 
 
 _DEFAULT_MAX_OPEN_MANIFESTS = 16
+_DEFAULT_MAX_CACHED_ROW_GROUPS = 16
+_ROW_GROUP_READ_ATTEMPTS = 3
 # A range read without row-group statistics has no safe way to seek to the
 # requested indexes. Keep the compatibility fallback bounded so a foreground
 # suffix read cannot silently decode an entire historical manifest.
@@ -130,6 +132,14 @@ class ManifestParquetCache:
         for parquet in files:
             _close_parquet(parquet)
 
+    def discard(self, path: str | Path) -> None:
+        """Close cached handles for one manifest path."""
+
+        self._reset_after_fork()
+        resolved = Path(path).expanduser().resolve()
+        with self._lock:
+            self._drop_path(resolved)
+
     def __getstate__(self) -> dict[str, int]:
         return {"max_open_files": self.max_open_files}
 
@@ -165,13 +175,101 @@ class ManifestParquetCache:
             _close_parquet(parquet)
 
 
+class ManifestRowGroupCache:
+    """Bound decoded manifest row groups across all indexes in one store."""
+
+    def __init__(self, max_groups: int = _DEFAULT_MAX_CACHED_ROW_GROUPS) -> None:
+        if not isinstance(max_groups, int) or isinstance(max_groups, bool):
+            raise TypeError("max_groups must be an integer.")
+        if max_groups <= 0:
+            raise ValueError("max_groups must be positive.")
+        self.max_groups = max_groups
+        self._pid = os.getpid()
+        self._groups: OrderedDict[
+            tuple[Path, int, _StatFingerprint], tuple[Any, ...]
+        ] = OrderedDict()
+        self._lock = threading.RLock()
+
+    def get(
+        self,
+        path: str | Path,
+        row_group: int,
+        *,
+        fingerprint: _StatFingerprint,
+    ) -> tuple[Any, ...] | None:
+        self._reset_after_fork()
+        resolved = Path(path).expanduser().resolve()
+        key = (resolved, row_group, fingerprint)
+        with self._lock:
+            cached = self._groups.get(key)
+            if cached is None:
+                return None
+            self._groups.move_to_end(key)
+            return cached
+
+    def put(
+        self,
+        path: str | Path,
+        row_group: int,
+        rows: Iterable[Any],
+        *,
+        fingerprint: _StatFingerprint,
+    ) -> tuple[Any, ...]:
+        self._reset_after_fork()
+        resolved = Path(path).expanduser().resolve()
+        cached = tuple(rows)
+        key = (resolved, row_group, fingerprint)
+        with self._lock:
+            stale = [
+                candidate
+                for candidate in self._groups
+                if candidate[0] == resolved
+                and candidate[1] == row_group
+                and candidate != key
+            ]
+            for candidate in stale:
+                self._groups.pop(candidate, None)
+            self._groups[key] = cached
+            self._groups.move_to_end(key)
+            while len(self._groups) > self.max_groups:
+                self._groups.popitem(last=False)
+        return cached
+
+    def clear(self) -> None:
+        self._reset_after_fork()
+        with self._lock:
+            self._groups.clear()
+
+    def __getstate__(self) -> dict[str, int]:
+        return {"max_groups": self.max_groups}
+
+    def __setstate__(self, state: dict[str, int]) -> None:
+        self.__init__(state["max_groups"])
+
+    def _reset_after_fork(self) -> None:
+        pid = os.getpid()
+        if pid == self._pid:
+            return
+        # Decoded tuples are safe to inherit, but a lock is not. Preserve the
+        # bounded warm cache and replace only the process-local synchronization.
+        self._lock = threading.RLock()
+        self._pid = pid
+
+
 _DEFAULT_CACHE = ManifestParquetCache()
+_DEFAULT_ROW_GROUP_CACHE = ManifestRowGroupCache()
 
 
 def manifest_parquet_cache() -> ManifestParquetCache:
     """Return the process-global cache used by standalone manifest helpers."""
 
     return _DEFAULT_CACHE
+
+
+def manifest_row_group_cache() -> ManifestRowGroupCache:
+    """Return the process-global decoded manifest row-group cache."""
+
+    return _DEFAULT_ROW_GROUP_CACHE
 
 
 def _active_cache(cache: ManifestParquetCache | None) -> ManifestParquetCache:
@@ -262,19 +360,20 @@ def read_samples_manifest_row_group(
     row_group: int,
     *,
     cache: ManifestParquetCache | None = None,
+    row_group_cache: ManifestRowGroupCache | None = None,
     fingerprint: _StatFingerprint | None = None,
 ) -> tuple[SampleManifestEntry, ...]:
-    return tuple(
-        _sample_entry(row)
-        for row in _read_manifest_rows(
-            samples_parquet_path(root),
-            _SAMPLE_SCHEMA,
-            kind="sample",
-            row_group=row_group,
-            cache=cache,
-            fingerprint=fingerprint,
-        )
+    path = samples_parquet_path(root)
+    rows = _read_manifest_row_group(
+        path,
+        _SAMPLE_SCHEMA,
+        kind="sample",
+        row_group=row_group,
+        cache=cache,
+        row_group_cache=row_group_cache,
+        fingerprint=fingerprint,
     )
+    return tuple(_sample_entry(row) for row in rows)
 
 
 def read_sample_manifest_index(
@@ -290,10 +389,23 @@ def read_sample_manifest_index(
             kind="sample",
             cache=active_cache,
         )
-        for batch in parquet.iter_batches(
-            batch_size=4096,
-            columns=["sample_index", "sample_id"],
-        ):
+        row_group_count = parquet.metadata.num_row_groups
+    for row_group in range(row_group_count):
+        with active_cache.hold():
+            parquet = _validated_parquet(
+                samples_parquet_path(root),
+                _SAMPLE_SCHEMA,
+                kind="sample",
+                cache=active_cache,
+            )
+            batches = tuple(
+                parquet.iter_batches(
+                    batch_size=4096,
+                    row_groups=[row_group],
+                    columns=["sample_index", "sample_id"],
+                )
+            )
+        for batch in batches:
             indexes = batch.column(0)
             sample_ids = batch.column(1)
             for position in range(len(indexes)):
@@ -399,16 +511,18 @@ def read_view_manifest_row_group(
     row_group: int,
     *,
     cache: ManifestParquetCache | None = None,
+    row_group_cache: ManifestRowGroupCache | None = None,
 ) -> tuple[ViewManifestEntry, ...]:
-    return tuple(
-        _view_entry(row)
-        for row in _read_view_manifest_rows(
-            root,
-            view,
-            row_group=row_group,
-            cache=cache,
-        )
+    path = view_manifest_parquet_path(root, view)
+    rows = _read_manifest_row_group(
+        path,
+        _VIEW_SCHEMA,
+        kind="view",
+        row_group=row_group,
+        cache=cache,
+        row_group_cache=row_group_cache,
     )
+    return tuple(_view_entry(row) for row in rows)
 
 
 def read_view_manifest_indexes(
@@ -569,7 +683,23 @@ def _read_view_manifest_indexes(
             kind="view",
             cache=active_cache,
         )
-        for batch in parquet.iter_batches(batch_size=4096, columns=["sample_index"]):
+        row_group_count = parquet.metadata.num_row_groups
+    for row_group in range(row_group_count):
+        with active_cache.hold():
+            parquet = _validated_parquet(
+                path,
+                _VIEW_SCHEMA,
+                kind="view",
+                cache=active_cache,
+            )
+            batches = tuple(
+                parquet.iter_batches(
+                    batch_size=4096,
+                    row_groups=[row_group],
+                    columns=["sample_index"],
+                )
+            )
+        for batch in batches:
             indexes = batch.column(0)
             for position in range(len(indexes)):
                 sample_index = indexes[position].as_py()
@@ -625,23 +755,81 @@ def _read_manifest_rows(
     fingerprint: _StatFingerprint | None = None,
 ) -> Iterator[dict[str, Any]]:
     active_cache = _active_cache(cache)
+    resolved = Path(path).expanduser().resolve()
+    if fingerprint is None:
+        fingerprint = _stat_fingerprint(resolved.stat())
     with active_cache.hold():
         parquet = _validated_parquet(
-            path,
+            resolved,
             fields,
             kind=kind,
             cache=active_cache,
             fingerprint=fingerprint,
         )
-        if row_group is None:
-            rows = (
-                row
-                for batch in parquet.iter_batches(batch_size=4096)
-                for row in batch.to_pylist()
+        row_groups = (
+            range(parquet.metadata.num_row_groups)
+            if row_group is None
+            else (row_group,)
+        )
+    for current_row_group in row_groups:
+        with active_cache.hold():
+            parquet = _validated_parquet(
+                resolved,
+                fields,
+                kind=kind,
+                cache=active_cache,
+                fingerprint=fingerprint,
             )
-        else:
-            rows = iter(parquet.read_row_group(row_group).to_pylist())
+            rows = tuple(parquet.read_row_group(current_row_group).to_pylist())
         yield from rows
+
+
+def _read_manifest_row_group(
+    path: str | Path,
+    fields: tuple[tuple[str, str], ...],
+    *,
+    kind: str,
+    row_group: int,
+    cache: ManifestParquetCache | None = None,
+    row_group_cache: ManifestRowGroupCache | None = None,
+    fingerprint: _StatFingerprint | None = None,
+) -> tuple[dict[str, Any], ...]:
+    resolved = Path(path).expanduser().resolve()
+    if fingerprint is None:
+        fingerprint = _stat_fingerprint(resolved.stat())
+    decoded_cache = row_group_cache or _DEFAULT_ROW_GROUP_CACHE
+    cached = decoded_cache.get(
+        resolved,
+        row_group,
+        fingerprint=fingerprint,
+    )
+    if cached is not None:
+        return cached
+    active_cache = _active_cache(cache)
+    for attempt in range(_ROW_GROUP_READ_ATTEMPTS):
+        try:
+            rows = tuple(
+                _read_manifest_rows(
+                    resolved,
+                    fields,
+                    kind=kind,
+                    row_group=row_group,
+                    cache=active_cache,
+                    fingerprint=fingerprint,
+                )
+            )
+        except SystemError:
+            active_cache.discard(resolved)
+            if attempt + 1 >= _ROW_GROUP_READ_ATTEMPTS:
+                raise
+        else:
+            return decoded_cache.put(
+                resolved,
+                row_group,
+                rows,
+                fingerprint=fingerprint,
+            )
+    raise AssertionError("unreachable row-group retry state")
 
 
 def _read_manifest_range(
@@ -672,60 +860,58 @@ def _read_manifest_range(
 
     active_cache = _active_cache(cache)
     with active_cache.hold():
-        parquet = _validated_parquet(
+        parquet = _validated_parquet(path, fields, kind=kind, cache=active_cache)
+        column_index = parquet.schema_arrow.get_field_index("sample_index")
+        metadata = parquet.metadata
+        row_group_metadata = tuple(
+            metadata.row_group(row_group)
+            for row_group in range(metadata.num_row_groups)
+        )
+    fallback_rows = 0
+    for row_group, group_metadata in enumerate(row_group_metadata):
+        statistics = (
+            group_metadata.column(column_index).statistics
+            if column_index >= 0
+            else None
+        )
+        usable_statistics = False
+        lower = upper = 0
+        if statistics is not None and statistics.has_min_max:
+            try:
+                lower = int(statistics.min)
+                upper = int(statistics.max)
+            except (TypeError, ValueError, OverflowError):
+                pass
+            else:
+                usable_statistics = lower <= upper
+            if usable_statistics and (
+                upper < start or (stop is not None and lower >= stop)
+            ):
+                continue
+
+        if not usable_statistics and not allow_scan:
+            fallback_rows += int(group_metadata.num_rows)
+            if fallback_rows > _MAX_MANIFEST_RANGE_FALLBACK_ROWS:
+                raise RuntimeError(
+                    f"{kind.capitalize()} manifest range read would "
+                    "synchronously scan more than "
+                    f"{_MAX_MANIFEST_RANGE_FALLBACK_ROWS} rows without "
+                    "usable sample_index statistics; pass allow_scan=True "
+                    "for an explicit full scan."
+                )
+
+        for row in _read_manifest_rows(
             path,
             fields,
             kind=kind,
+            row_group=row_group,
             cache=active_cache,
-        )
-        column_index = parquet.schema_arrow.get_field_index("sample_index")
-        metadata = parquet.metadata
-        fallback_rows = 0
-        for row_group in range(metadata.num_row_groups):
-            row_group_metadata = metadata.row_group(row_group)
-            statistics = (
-                row_group_metadata.column(column_index).statistics
-                if column_index >= 0
-                else None
-            )
-            usable_statistics = False
-            lower = upper = 0
-            if statistics is not None and statistics.has_min_max:
-                try:
-                    lower = int(statistics.min)
-                    upper = int(statistics.max)
-                except (TypeError, ValueError, OverflowError):
-                    pass
-                else:
-                    usable_statistics = lower <= upper
-                if usable_statistics and (
-                    upper < start or (stop is not None and lower >= stop)
-                ):
-                    continue
-
-            if not usable_statistics and not allow_scan:
-                fallback_rows += int(row_group_metadata.num_rows)
-                if fallback_rows > _MAX_MANIFEST_RANGE_FALLBACK_ROWS:
-                    raise RuntimeError(
-                        f"{kind.capitalize()} manifest range read would "
-                        "synchronously scan more than "
-                        f"{_MAX_MANIFEST_RANGE_FALLBACK_ROWS} rows without "
-                        "usable sample_index statistics; pass allow_scan=True "
-                        "for an explicit full scan."
-                    )
-
-            for row in _read_manifest_rows(
-                path,
-                fields,
-                kind=kind,
-                row_group=row_group,
-                cache=active_cache,
+        ):
+            index = row.get("sample_index")
+            if type(index) is int and index >= start and (
+                stop is None or index < stop
             ):
-                index = row.get("sample_index")
-                if type(index) is int and index >= start and (
-                    stop is None or index < stop
-                ):
-                    yield decode(row)
+                yield decode(row)
 
 
 _SAMPLE_SCHEMA = (

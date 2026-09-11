@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Share decoded store sample/view manifest row groups through a process-global
+  fork-safe `ManifestRowGroupCache` (16 groups by default) while keeping the
+  per-dataset `max_cached_groups` bound; abandoned read streams release their
+  manifest cache lock and transient Parquet read errors are retried before
+  failing.
 - Make audit streams and persistent catalogs, manifests, lineage sidecars, and
   their coordination locks use ordinary requested creation modes under the
   process `umask`; remove the previous exact-mode catalog exception.
