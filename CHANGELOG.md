@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Harden the provider service protocol: pin a wire protocol version on every
+  request/response, expose `ProviderServiceDescriptor` so `RemoteProvider`
+  and `ProviderServer` verify the bound service identity, bound each request
+  and shutdown with `request_timeout`/`startup_timeout`, refuse non-loopback
+  TCP addresses unless `allow_unsafe_tcp=True`, and never unlink a provider
+  address that is not the same socket inode it validated.
 - Add built-in speech corpus presets: `AISHELL_1`, `AISHELL_3`,
   `GIGASPEECH`, `HIFITTS2`, `LJ_SPEECH`, `TEDLIUM`, `VCTK`, `VOXPOPULI`,
   `WENETSPEECH`, and `WENETSPEECH4TTS`, built on a shared speech preset

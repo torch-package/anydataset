@@ -589,6 +589,7 @@ def test_provider_service_public_api_boundary() -> None:
         provider_service,
         [
             "ProviderServer",
+            "ProviderServiceDescriptor",
             "RemoteFilterFactory",
             "RemoteFilterPredicate",
             "RemoteProvider",

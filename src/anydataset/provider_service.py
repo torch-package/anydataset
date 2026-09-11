@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from .provider._service_identity import ProviderServiceDescriptor
 from .provider.service import (
     ProviderServer,
     RemoteFilterFactory,
@@ -13,6 +14,7 @@ from .provider.service import (
 
 __all__ = [
     "ProviderServer",
+    "ProviderServiceDescriptor",
     "RemoteFilterFactory",
     "RemoteFilterPredicate",
     "RemoteProvider",

@@ -29,7 +29,8 @@ from ._protocol import (
     _ProviderServerConfig,
 )
 from ._server import serve_provider, unlink_address
-from ._transport import request
+from ._service_identity import ProviderServiceDescriptor, validate_descriptor
+from ._transport import request, validate_address
 
 if TYPE_CHECKING:
     from multiprocessing.process import BaseProcess
@@ -48,6 +49,17 @@ class RemoteProvider:
     output: View
     address: ProviderAddress
     authkey: bytes | None = field(default_factory=_default_authkey, repr=False)
+    request_timeout: float | None = None
+    allow_unsafe_tcp: bool = False
+    descriptor: ProviderServiceDescriptor | None = None
+
+    def __post_init__(self) -> None:
+        _validate_remote_options(
+            self.address,
+            request_timeout=self.request_timeout,
+            allow_unsafe_tcp=self.allow_unsafe_tcp,
+            descriptor=self.descriptor,
+        )
 
     def __call__(self, views: ViewMap) -> Any:
         return _value(
@@ -56,12 +68,23 @@ class RemoteProvider:
                 self.authkey,
                 _ProviderCommand.CALL,
                 {key: value for key, value in views.items()},
+                timeout=self.request_timeout,
+                allow_unsafe_tcp=self.allow_unsafe_tcp,
+                expected_descriptor=self.descriptor,
             )
         )
 
     def call_batch(self, batch: SchemaBatch) -> BatchOutput:
         return _value(
-            request(self.address, self.authkey, _ProviderCommand.CALL_BATCH, batch)
+            request(
+                self.address,
+                self.authkey,
+                _ProviderCommand.CALL_BATCH,
+                batch,
+                timeout=self.request_timeout,
+                allow_unsafe_tcp=self.allow_unsafe_tcp,
+                expected_descriptor=self.descriptor,
+            )
         )
 
 
@@ -70,6 +93,18 @@ class RemoteProviderFactory:
     output: View
     addresses: Mapping[str, ProviderAddress]
     authkey: bytes | None = field(default_factory=_default_authkey, repr=False)
+    request_timeout: float | None = None
+    allow_unsafe_tcp: bool = False
+    descriptor: ProviderServiceDescriptor | None = None
+
+    def __post_init__(self) -> None:
+        for address in self.addresses.values():
+            _validate_remote_options(
+                address,
+                request_timeout=self.request_timeout,
+                allow_unsafe_tcp=self.allow_unsafe_tcp,
+                descriptor=self.descriptor,
+            )
 
     def __call__(self, device: str) -> RemoteProvider:
         try:
@@ -82,6 +117,9 @@ class RemoteProviderFactory:
             output=self.output,
             address=address,
             authkey=self.authkey,
+            request_timeout=self.request_timeout,
+            allow_unsafe_tcp=self.allow_unsafe_tcp,
+            descriptor=self.descriptor,
         )
 
 
@@ -89,10 +127,29 @@ class RemoteProviderFactory:
 class RemoteFilterPredicate:
     address: ProviderAddress
     authkey: bytes | None = field(default_factory=_default_authkey, repr=False)
+    request_timeout: float | None = None
+    allow_unsafe_tcp: bool = False
+    descriptor: ProviderServiceDescriptor | None = None
+
+    def __post_init__(self) -> None:
+        _validate_remote_options(
+            self.address,
+            request_timeout=self.request_timeout,
+            allow_unsafe_tcp=self.allow_unsafe_tcp,
+            descriptor=self.descriptor,
+        )
 
     def __call__(self, sample: Any) -> Any:
         return _value(
-            request(self.address, self.authkey, _ProviderCommand.CALL, sample)
+            request(
+                self.address,
+                self.authkey,
+                _ProviderCommand.CALL,
+                sample,
+                timeout=self.request_timeout,
+                allow_unsafe_tcp=self.allow_unsafe_tcp,
+                expected_descriptor=self.descriptor,
+            )
         )
 
 
@@ -101,6 +158,18 @@ class RemoteFilterFactory:
     addresses: Mapping[str, ProviderAddress]
     authkey: bytes | None = field(default_factory=_default_authkey, repr=False)
     device_env: str = "ANYDATASET_FILTER_DEVICE"
+    request_timeout: float | None = None
+    allow_unsafe_tcp: bool = False
+    descriptor: ProviderServiceDescriptor | None = None
+
+    def __post_init__(self) -> None:
+        for address in self.addresses.values():
+            _validate_remote_options(
+                address,
+                request_timeout=self.request_timeout,
+                allow_unsafe_tcp=self.allow_unsafe_tcp,
+                descriptor=self.descriptor,
+            )
 
     def __call__(self) -> RemoteFilterPredicate:
         device = os.environ.get(self.device_env)
@@ -115,7 +184,13 @@ class RemoteFilterFactory:
                 raise KeyError(
                     f"No remote filter address for device {device!r}."
                 ) from exc
-        return RemoteFilterPredicate(address=address, authkey=self.authkey)
+        return RemoteFilterPredicate(
+            address=address,
+            authkey=self.authkey,
+            request_timeout=self.request_timeout,
+            allow_unsafe_tcp=self.allow_unsafe_tcp,
+            descriptor=self.descriptor,
+        )
 
 
 @dataclass
@@ -127,6 +202,8 @@ class ProviderServer:
     start_method: StartMethod = "spawn"
     startup_timeout: float | None = 1200.0
     shutdown_timeout: float = 10.0
+    allow_unsafe_tcp: bool = False
+    descriptor: ProviderServiceDescriptor | None = None
     _process: BaseProcess | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -139,6 +216,11 @@ class ProviderServer:
             "shutdown_timeout",
             self.shutdown_timeout,
         )
+        validate_address(
+            self.address,
+            allow_unsafe_tcp=self.allow_unsafe_tcp,
+        )
+        validate_descriptor(self.descriptor)
 
     def start(self) -> ProviderServer:
         if self._process is not None:
@@ -156,6 +238,8 @@ class ProviderServer:
             address=self.address,
             device=worker_device,
             authkey=self.authkey,
+            allow_unsafe_tcp=self.allow_unsafe_tcp,
+            descriptor=self.descriptor,
         )
         write_info(
             "provider",
@@ -215,7 +299,13 @@ class ProviderServer:
         )
         close_request = Thread(
             target=_request_close,
-            args=(self.address, self.authkey),
+            args=(
+                self.address,
+                self.authkey,
+                self.shutdown_timeout,
+                self.allow_unsafe_tcp,
+                self.descriptor,
+            ),
             name=f"anydataset-provider-close-{self.device}",
             daemon=True,
         )
@@ -283,7 +373,20 @@ class ProviderServer:
                     f"Provider server exited during startup: {self._process.exitcode}."
                 )
             try:
-                _value(request(self.address, self.authkey, _ProviderCommand.PING, None))
+                remaining = None if deadline is None else deadline - time.monotonic()
+                if remaining is not None and remaining <= 0:
+                    raise TimeoutError("Provider server did not become ready.")
+                _value(
+                    request(
+                        self.address,
+                        self.authkey,
+                        _ProviderCommand.PING,
+                        None,
+                        timeout=remaining,
+                        allow_unsafe_tcp=self.allow_unsafe_tcp,
+                        expected_descriptor=self.descriptor,
+                    )
+                )
                 return
             except (ConnectionError, EOFError, FileNotFoundError, OSError):
                 if deadline is not None and time.monotonic() > deadline:
@@ -313,6 +416,10 @@ class ProviderServer:
             "start_method": self.start_method,
             "startup_timeout": self.startup_timeout,
             "shutdown_timeout": self.shutdown_timeout,
+            "allow_unsafe_tcp": self.allow_unsafe_tcp,
+            "provider_id": (
+                None if self.descriptor is None else self.descriptor.provider_id
+            ),
         }
 
 
@@ -324,10 +431,26 @@ class RemoteProviderError(RuntimeError):
         )
 
 
-def _request_close(address: ProviderAddress, authkey: bytes | None) -> None:
+def _request_close(
+    address: ProviderAddress,
+    authkey: bytes | None,
+    timeout: float,
+    allow_unsafe_tcp: bool,
+    descriptor: ProviderServiceDescriptor | None,
+) -> None:
     try:
-        _value(request(address, authkey, _ProviderCommand.CLOSE, None))
-    except (ConnectionError, EOFError, FileNotFoundError, OSError):
+        _value(
+            request(
+                address,
+                authkey,
+                _ProviderCommand.CLOSE,
+                None,
+                timeout=timeout,
+                allow_unsafe_tcp=allow_unsafe_tcp,
+                expected_descriptor=descriptor,
+            )
+        )
+    except (ConnectionError, EOFError, FileNotFoundError, OSError, TimeoutError):
         pass
 
 
@@ -335,3 +458,15 @@ def _value(response: _ProviderResponse) -> Any:
     if response.error is not None:
         raise RemoteProviderError(response.error)
     return response.value
+
+
+def _validate_remote_options(
+    address: ProviderAddress,
+    *,
+    request_timeout: float | None,
+    allow_unsafe_tcp: bool,
+    descriptor: ProviderServiceDescriptor | None,
+) -> None:
+    validate_address(address, allow_unsafe_tcp=allow_unsafe_tcp)
+    optional_positive_float("request_timeout", request_timeout)
+    validate_descriptor(descriptor)
