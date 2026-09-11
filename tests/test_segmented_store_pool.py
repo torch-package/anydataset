@@ -173,6 +173,65 @@ def test_live_segment_refresh_caches_unchanged_catalog_parse(
         live.close()
 
 
+def test_live_segment_refresh_rejects_catalog_shrink(tmp_path: Path) -> None:
+    root = tmp_path / "output"
+    _write_catalog(root, 2)
+    live = open_live_segmented_dataset(
+        root,
+        dataset_id="train",
+        split="train",
+        provenance=_PROVENANCE,
+        schema=_SCHEMA,
+    )
+    try:
+        _write_catalog(root, 1)
+        with pytest.raises(ValueError, match="catalog prefix changed"):
+            len(live)
+    finally:
+        live.close()
+
+
+def test_live_segment_refresh_rejects_catalog_prefix_replacement(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "output"
+    _write_catalog(root, 2)
+    live = open_live_segmented_dataset(
+        root,
+        dataset_id="train",
+        split="train",
+        provenance=_PROVENANCE,
+        schema=_SCHEMA,
+    )
+    try:
+        write_catalog(
+            root,
+            SegmentCatalog(
+                dataset_id="train",
+                split="train",
+                provenance=_PROVENANCE,
+                entries=(
+                    SegmentEntry(
+                        revision=0,
+                        start=0,
+                        sample_count=1,
+                        store_path="segments/replaced",
+                    ),
+                    SegmentEntry(
+                        revision=1,
+                        start=1,
+                        sample_count=1,
+                        store_path="segments/00000001-000000000001-000000000002",
+                    ),
+                ),
+            ),
+        )
+        with pytest.raises(ValueError, match="catalog prefix changed"):
+            len(live)
+    finally:
+        live.close()
+
+
 def test_segment_store_pool_bounds_resources_and_reuses_committed_prefix(
     tmp_path: Path,
     monkeypatch,

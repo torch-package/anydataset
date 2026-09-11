@@ -14,6 +14,9 @@
   collection `universe_id` is now a v4 digest over the ordered branch
   definitions, per-branch sample counts, and segment catalog identities
   instead of a plain name/count concatenation.
+- Fail closed when a live materialization catalog shrinks or replaces its
+  already-loaded prefix between refreshes, instead of mixing the old loaded
+  prefix with a new tail; a vanished catalog also raises for live readers.
 - Add built-in speech corpus presets: `AISHELL_1`, `AISHELL_3`,
   `GIGASPEECH`, `HIFITTS2`, `LJ_SPEECH`, `TEDLIUM`, `VCTK`, `VOXPOPULI`,
   `WENETSPEECH`, and `WENETSPEECH4TTS`, built on a shared speech preset

@@ -386,6 +386,7 @@ class SegmentDataset(MapStyleABC):
             identity_ignore_keys
         )
         self._catalog_identity: SegmentCatalog | None = None
+        self._catalog_entries: tuple[SegmentEntry, ...] = ()
         self._segments: list[DatasetSegment] = []
         self._stops: list[int] = []
         self._sample_count = 0
@@ -498,6 +499,7 @@ class SegmentDataset(MapStyleABC):
                 )
             catalog_identity = _identity_only_catalog(catalog_identity)
         self._catalog_identity = catalog_identity
+        self._catalog_entries = ()
         self._segments = []
         self._stops = []
         self._sample_count = 0
@@ -551,6 +553,10 @@ class SegmentDataset(MapStyleABC):
                 identity_ignore_keys=self._identity_ignore_keys,
             )
             if catalog is None:
+                if self._catalog_identity is not None:
+                    raise ValueError(
+                        "Materialization catalog prefix changed between live reads."
+                    )
                 if not self._follow:
                     self._sealed = True
                 return
@@ -570,10 +576,19 @@ class SegmentDataset(MapStyleABC):
                             mismatches,
                         )
                     )
+            entries = catalog.entries
+            loaded_entries = self._catalog_entries
+            if entries is not loaded_entries and (
+                len(entries) < len(loaded_entries)
+                or entries[: len(loaded_entries)] != loaded_entries
+            ):
+                raise ValueError(
+                    "Materialization catalog prefix changed between live reads."
+                )
             self._catalog_identity = _identity_only_catalog(catalog)
             self._pool.bind_catalog(catalog)
             loaded = len(self._segments)
-            for entry in catalog.entries[loaded:]:
+            for entry in entries[loaded:]:
                 if entry.start != self._sample_count:
                     raise ValueError(
                         "Materialization catalog prefix changed between live reads."
@@ -581,6 +596,7 @@ class SegmentDataset(MapStyleABC):
                 self._segments.append(_dataset_segment(self._root, entry, self._pool))
                 self._stops.append(entry.stop)
                 self._sample_count = entry.stop
+            self._catalog_entries = entries
             if (
                 not self._segment_count_warned
                 and len(catalog.entries) > _SEGMENT_COUNT_WARNING_THRESHOLD
