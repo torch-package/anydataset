@@ -26,6 +26,9 @@
 - Fail closed when a live materialization catalog shrinks or replaces its
   already-loaded prefix between refreshes, instead of mixing the old loaded
   prefix with a new tail; a vanished catalog also raises for live readers.
+- Make the TSV `root_field` load option part of the physical `Spec` identity:
+  it changes every enriched row, so two datasets that only differ in
+  `root_field` no longer share one cache/lineage identity.
 - Add built-in speech corpus presets: `AISHELL_1`, `AISHELL_3`,
   `GIGASPEECH`, `HIFITTS2`, `LJ_SPEECH`, `TEDLIUM`, `VCTK`, `VOXPOPULI`,
   `WENETSPEECH`, and `WENETSPEECH4TTS`, built on a shared speech preset

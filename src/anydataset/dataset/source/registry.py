@@ -87,7 +87,6 @@ def _register_builtin_sources() -> None:
     register_source(
         "tsv",
         _LazySourceFactory(".tsv", "TsvSource"),
-        operational_load_options=("root_field",),
     )
 
 

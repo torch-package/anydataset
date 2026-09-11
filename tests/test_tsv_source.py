@@ -266,7 +266,7 @@ class TsvSourceTest(unittest.TestCase):
                     str(path),
                 )
 
-    def test_root_field_does_not_change_physical_cache_identity(self):
+    def test_root_field_is_physical_identity(self):
         base = Spec(source="tsv", path="/data/common_voice", split="train")
         with_root = Spec(
             source="tsv",
@@ -274,10 +274,20 @@ class TsvSourceTest(unittest.TestCase):
             split="train",
             load_options={"root_field": "root"},
         )
+        other_root = Spec(
+            source="tsv",
+            path="/data/common_voice",
+            split="train",
+            load_options={"root_field": "language_root"},
+        )
 
-        self.assertEqual(base.id, with_root.id)
-        self.assertEqual(base.cache_relpath, with_root.cache_relpath)
-        self.assertNotIn("root_field", with_root.to_dict()["load_options"])
+        self.assertNotEqual(base.id, with_root.id)
+        self.assertNotEqual(with_root.id, other_root.id)
+        self.assertNotEqual(base.cache_relpath, with_root.cache_relpath)
+        self.assertEqual(
+            with_root.to_dict()["load_options"]["root_field"],
+            "root",
+        )
 
 
 if __name__ == "__main__":
