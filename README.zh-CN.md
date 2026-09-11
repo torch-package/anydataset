@@ -152,8 +152,9 @@ python -m pytest -q
 
 ## 发布
 
-Python API 的破坏性替换见 [anydataset 2.0 迁移指南](docs/v2_migration.md)。2.0 包版本
-不会自动改变 canonical store schema 或稳定数据 identity。
+破坏性行为替换见 [anydataset 3.0 迁移指南](docs/v3_migration.md)（更早的
+API 清理见 [2.0 迁移指南](docs/v2_migration.md)）。包的大版本不会自动改变
+canonical store schema 或稳定数据 identity。
 
 ```bash
 python scripts/check_release.py

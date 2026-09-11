@@ -1,6 +1,19 @@
 # Changelog
 
-## Unreleased
+## 3.0.0 - 2026-09-12
+
+- Tighten correctness defaults across identity, waits, and local IPC:
+  durable filter decisions reject positional sample identity by default,
+  cost reads require an explicitly owned whole-shard producer, provider
+  transport refuses non-loopback TCP without an explicit opt-in, live store
+  readers fail closed on catalog prefix changes, and windowed DDP loading
+  misconfiguration fails at `LoadingPlan.build()`. Existing persisted data
+  and stable identities are untouched; two derived cache identities (TSV
+  `root_field`, machine-translation `universe_id` v4) intentionally change.
+- Document all breaking replacements in
+  [`docs/v3_migration.md`](docs/v3_migration.md).
+- Pass the complete 3.0 release checker: tests, Ruff, BasedPyright, type
+  completeness, sdist/wheel build, `twine check`, and isolated wheel smoke.
 
 - Reject positional fallback sample identity in durable filter production by
   default. `MapStyleABC.sample_identity_stable` reports whether

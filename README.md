@@ -188,9 +188,10 @@ python -m pytest -q
 
 ## Release
 
-See [Migrating to anydataset 2.0](docs/v2_migration.md) for the breaking Python
-API replacements. The 2.0 package version does not change the canonical store
-schema or stable data identities.
+See [Migrating to anydataset 3.0](docs/v3_migration.md) for the breaking
+behavioral replacements (and [2.0](docs/v2_migration.md) for the earlier API
+cleanup). Package major versions do not change the canonical store schema or
+stable data identities.
 
 ```bash
 python scripts/check_release.py
