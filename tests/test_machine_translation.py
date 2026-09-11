@@ -417,6 +417,41 @@ def test_later_branch_failure_terminates_an_earlier_blocked_branch(
     assert not completed.exists()
 
 
+def test_branch_timeout_terminates_a_blocked_single_branch(tmp_path: Path) -> None:
+    started = tmp_path / "started"
+    completed = tmp_path / "completed"
+    branch = _BlockingTranslationBranch(
+        "blocked",
+        "source:blocked",
+        Lang.EN,
+        started,
+        completed,
+    )
+
+    with pytest.raises(TimeoutError, match="requested timeout"):
+        produce_branches(
+            (branch,),
+            assignments={"blocked": "cpu"},
+            max_new_samples=None,
+            runtime=Runtime(process_start_method="spawn"),
+            timeout=0.1,
+        )
+
+    assert not completed.exists()
+
+
+@pytest.mark.parametrize("timeout", (0, -1, float("inf"), True))
+def test_branch_timeout_is_finite_and_positive(timeout: object) -> None:
+    with pytest.raises((TypeError, ValueError), match="timeout"):
+        produce_branches(
+            (object(),),  # type: ignore[arg-type]
+            assignments={},
+            max_new_samples=None,
+            runtime=Runtime(process_start_method="spawn"),
+            timeout=timeout,  # type: ignore[arg-type]
+        )
+
+
 def test_source_accepts_an_unsupervised_default_role(tmp_path: Path) -> None:
     translations = _translations(tmp_path)
     source = translations.add_source(

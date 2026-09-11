@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -10,7 +12,6 @@ from ._io.permissions import validate_permissions
 from ._runtime.devices import Devices
 from ._translation.catalog import (
     CatalogBranch,
-    CatalogSource,
     CatalogStore,
     path_id,
     semantic_id,
@@ -355,13 +356,17 @@ class TranslationSource:
         *,
         assignments: Mapping[str | Lang, Devices],
         max_new_samples: int | None = None,
+        timeout: float | None = None,
     ) -> dict[str, MaterializationStatus]:
+        """Produce all branches, optionally bounding the complete operation."""
+
         self._owner._assert_active_source(self.source_id)
         return produce_branches(
             self.branches,
             assignments=assignments,
             max_new_samples=max_new_samples,
             runtime=self._owner._config.options.runtime,
+            timeout=timeout,
         )
 
     def status(self) -> dict[str, MaterializationStatus]:
@@ -523,15 +528,28 @@ class MachineTranslation:
         )
         opened: list[MapStyleABC] = []
         segments: list[DatasetSegment] = []
+        identity_sources: list[dict[str, object]] = []
         start = 0
         sealed = all(source.sealed for source in selected)
         try:
             for source in selected:
+                identity_branches: list[dict[str, object]] = []
                 for branch in self._source_branches(source.source_id):
+                    catalog_id = branch.segment_catalog_id()
                     dataset = branch.open()
                     opened.append(dataset)
                     sealed = sealed and dataset_sealed(dataset)
                     count = len(dataset)
+                    identity_branches.append(
+                        {
+                            "branch_id": branch.branch_id,
+                            "source_role": branch.source_role.value,
+                            "target_role": branch.target_role.value,
+                            "target_language": branch.target_language.value,
+                            "sample_count": count,
+                            "segment_catalog_id": catalog_id,
+                        }
+                    )
                     if count == 0:
                         continue
                     qualified = QualifiedDataset(
@@ -543,10 +561,17 @@ class MachineTranslation:
                         DatasetSegment(branch.qualified_id, start, count, qualified)
                     )
                     start += count
+                identity_sources.append(
+                    {
+                        "source_id": source.source_id,
+                        "sealed": source.sealed,
+                        "branches": identity_branches,
+                    }
+                )
             result = SegmentedDataset(
                 segments,
                 sealed=sealed,
-                universe_id=self._universe_id(selected, start),
+                universe_id=self._universe_id(identity_sources, start),
             )
             opened.clear()
             return result
@@ -562,13 +587,22 @@ class MachineTranslation:
 
     def _universe_id(
         self,
-        sources: Sequence[CatalogSource],
+        sources: Sequence[Mapping[str, object]],
         sample_count: int,
     ) -> str:
-        names = ",".join(source.source_id for source in sources)
-        return (
-            f"machine-translation-v3:{self._config.dataset_id}:{names}:{sample_count}"
-        )
+        payload = {
+            "schema_version": 4,
+            "dataset_id": self._config.dataset_id,
+            "sample_count": sample_count,
+            "sources": list(sources),
+        }
+        encoded = json.dumps(
+            payload,
+            ensure_ascii=True,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        return f"machine-translation-v4:{hashlib.sha256(encoded).hexdigest()}"
 
 
 def machine_translation(
@@ -626,9 +660,7 @@ def machine_translation(
             max_shard_bytes=max_shard_bytes,
             batch_size=batch_size,
             cost_batching=(
-                CostBatching(ordered=True)
-                if cost_batching is None
-                else cost_batching
+                CostBatching(ordered=True) if cost_batching is None else cost_batching
             ),
             shuffle=shuffle,
             seed=seed,

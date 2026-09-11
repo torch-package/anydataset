@@ -8,6 +8,12 @@
   and shutdown with `request_timeout`/`startup_timeout`, refuse non-loopback
   TCP addresses unless `allow_unsafe_tcp=True`, and never unlink a provider
   address that is not the same socket inode it validated.
+- Bound machine-translation branch production: `TranslationSource.produce()`
+  accepts `timeout` covering the whole multi-branch run (including a single
+  blocking branch), worker teardown uses bounded terminate→kill→join, and the
+  collection `universe_id` is now a v4 digest over the ordered branch
+  definitions, per-branch sample counts, and segment catalog identities
+  instead of a plain name/count concatenation.
 - Add built-in speech corpus presets: `AISHELL_1`, `AISHELL_3`,
   `GIGASPEECH`, `HIFITTS2`, `LJ_SPEECH`, `TEDLIUM`, `VCTK`, `VOXPOPULI`,
   `WENETSPEECH`, and `WENETSPEECH4TTS`, built on a shared speech preset

@@ -5,8 +5,10 @@ from __future__ import annotations
 import traceback
 from collections.abc import Mapping, Sequence
 from multiprocessing.connection import Connection, wait
+from time import monotonic
 from typing import Any, Protocol, cast
 
+from .._validation import optional_positive_float
 from .._runtime.devices import Devices, resolve_devices
 from .._runtime.parallel import (
     ProcessHandle,
@@ -17,6 +19,9 @@ from .._runtime.parallel import (
 from ..runtime import Runtime
 from ..store import MaterializationStatus
 from ..types import Lang
+
+
+_WORKER_STOP_TIMEOUT_SECONDS = 5.0
 
 
 class BranchOperation(Protocol):
@@ -43,11 +48,13 @@ def produce_branches(
     assignments: Mapping[str | Lang, Devices],
     max_new_samples: int | None,
     runtime: Runtime,
+    timeout: float | None = None,
 ) -> dict[str, MaterializationStatus]:
     if not branches:
         raise ValueError("translation source must declare at least one language.")
+    timeout = optional_positive_float("timeout", timeout)
     devices = _assignments(assignments, branches)
-    if len(branches) == 1:
+    if len(branches) == 1 and timeout is None:
         branch = branches[0]
         return {
             branch.branch_id: branch.produce(
@@ -67,6 +74,7 @@ def produce_branches(
     results: dict[str, MaterializationStatus] = {}
     context = multiprocessing_context(runtime.process_start_method)
     workers: list[tuple[BranchOperation, ProcessHandle, Connection]] = []
+    deadline = None if timeout is None else monotonic() + timeout
     try:
         for branch in branches:
             receiver, sender = context.Pipe(duplex=False)
@@ -94,10 +102,18 @@ def produce_branches(
             for branch, worker, receiver in workers
         }
         while pending_receivers or pending_workers:
+            remaining = None if deadline is None else max(0.0, deadline - monotonic())
             ready = cast(
                 list[Connection | int],
-                wait([*pending_receivers, *pending_workers]),
+                wait(
+                    [*pending_receivers, *pending_workers],
+                    timeout=remaining,
+                ),
             )
+            if not ready:
+                raise TimeoutError(
+                    "translation branches did not finish within the requested timeout."
+                )
 
             # A failed worker sends its traceback before exiting. Consume ready
             # pipes first when both the pipe and process sentinel are signaled.
@@ -127,9 +143,7 @@ def produce_branches(
     finally:
         for _branch, worker, receiver in workers:
             receiver.close()
-            if worker.is_alive():
-                worker.terminate()
-            worker.join()
+            _stop_worker(worker)
     return {branch.branch_id: results[branch.branch_id] for branch in branches}
 
 
@@ -215,6 +229,21 @@ def _produce_branch_worker(
         sender.send(("complete", status))
     finally:
         sender.close()
+
+
+def _stop_worker(worker: ProcessHandle) -> None:
+    """Reap one branch process without letting teardown block forever."""
+
+    if worker.is_alive():
+        worker.terminate()
+        worker.join(timeout=_WORKER_STOP_TIMEOUT_SECONDS)
+    else:
+        worker.join()
+    if worker.is_alive():
+        worker.kill()
+        worker.join(timeout=_WORKER_STOP_TIMEOUT_SECONDS)
+    if not worker.is_alive():
+        worker.close()
 
 
 __all__ = ["BranchOperation", "produce_branches"]
