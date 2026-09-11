@@ -18,23 +18,36 @@ class _PresetRegistration:
 
 
 _PRESETS: dict[Preset, _PresetRegistration] = {
+    Preset.AISHELL_1: _PresetRegistration("aishell_1", "AIShell1"),
+    Preset.AISHELL_3: _PresetRegistration("aishell_3", "AIShell3"),
     Preset.MNIST: _PresetRegistration("mnist", "MNIST"),
     Preset.CIFAR10: _PresetRegistration("cifar10", "CIFAR10"),
     Preset.CVSS_T: _PresetRegistration("cvss_t", "CVSST"),
     Preset.EMILIA: _PresetRegistration("emilia", "Emilia"),
     Preset.COVOST2: _PresetRegistration("covost2", "CoVoST2"),
     Preset.FLEURS: _PresetRegistration("fleurs", "Fleurs"),
+    Preset.GIGASPEECH: _PresetRegistration("gigaspeech", "GigaSpeech"),
+    Preset.HIFITTS2: _PresetRegistration("hifitts_2", "HiFiTTS2"),
     Preset.LIBRISPEECH_ASR: _PresetRegistration(
         "librispeech_asr",
         "LibriSpeechASR",
     ),
     Preset.LIBRITTS: _PresetRegistration("libritts", "LibriTTS"),
+    Preset.LJ_SPEECH: _PresetRegistration("lj_speech", "LJSpeech"),
     Preset.COMMON_VOICE: _PresetRegistration("common_voice", "CommonVoice"),
     Preset.ESC50: _PresetRegistration("esc50", "ESC50"),
     Preset.NSYNTH: _PresetRegistration("nsynth", "NSynth"),
     Preset.FSD50K: _PresetRegistration("fsd50k", "FSD50K"),
     Preset.SEED_TTS: _PresetRegistration("seed_tts", "SeedTTS"),
+    Preset.TEDLIUM: _PresetRegistration("tedlium", "TEDLIUM"),
     Preset.UNIST: _PresetRegistration("unist", "UniST"),
+    Preset.VCTK: _PresetRegistration("vctk", "VCTK"),
+    Preset.VOXPOPULI: _PresetRegistration("voxpopuli", "VoxPopuli"),
+    Preset.WENETSPEECH: _PresetRegistration("wenetspeech", "WenetSpeech"),
+    Preset.WENETSPEECH4TTS: _PresetRegistration(
+        "wenetspeech4tts",
+        "WenetSpeech4TTS",
+    ),
     Preset.WMT19: _PresetRegistration("wmt19", "WMT19"),
 }
 

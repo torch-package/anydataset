@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Add built-in speech corpus presets: `AISHELL_1`, `AISHELL_3`,
+  `GIGASPEECH`, `HIFITTS2`, `LJ_SPEECH`, `TEDLIUM`, `VCTK`, `VOXPOPULI`,
+  `WENETSPEECH`, and `WENETSPEECH4TTS`, built on a shared speech preset
+  helper. HiFiTTS-2 and WenetSpeech4TTS load JSON manifests whose audio
+  paths reference external distributions, so their samples expose
+  `AudioView.FILE` views.
 - Require an explicitly owned whole-shard `CostProducer` for every cost read.
   Remove the legacy producer-side claim/demand protocol and its entrances
   (`compute_if_missing`, `try_compute_if_missing`, per-index prefetch, and the

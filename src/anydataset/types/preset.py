@@ -10,20 +10,30 @@ from ._spec import Spec
 
 
 class Preset(_StrEnum):
+    AISHELL_1 = auto()
+    AISHELL_3 = auto()
     MNIST = auto()
     CIFAR10 = auto()
     CVSS_T = auto()
     EMILIA = auto()
     COVOST2 = auto()
     FLEURS = auto()
+    GIGASPEECH = auto()
+    HIFITTS2 = auto()
     LIBRISPEECH_ASR = auto()
     LIBRITTS = auto()
+    LJ_SPEECH = auto()
     COMMON_VOICE = auto()
     ESC50 = auto()
     NSYNTH = auto()
     FSD50K = auto()
     SEED_TTS = auto()
+    TEDLIUM = auto()
     UNIST = auto()
+    VCTK = auto()
+    VOXPOPULI = auto()
+    WENETSPEECH = auto()
+    WENETSPEECH4TTS = auto()
     WMT19 = auto()
 
     def spec(self, split: str | None = None, **load_options: Any) -> Spec:
