@@ -121,7 +121,10 @@ first. At most `compute_workers` callback futures are admitted at once, while
 the separate publication buffer remains bounded by `publish_batch_size`. The
 default is `compute_workers=1`, preserving the historical synchronous
 callback path; values above the bounded worker limit are rejected. Callbacks
-used with multiple workers must be thread-safe and reentrant. `cancel()` may
+used with multiple workers must be thread-safe and reentrant. Multiple workers
+primarily benefit blocking I/O or native operations that release the Python
+GIL; cheap or pure-Python CPU callbacks can be slower and should remain at the
+default until benchmarked. `cancel()` may
 return while an already-running callback finishes; `close(drain=False)` joins
 that work before the caller closes the manifest, and callback results that
 lose the cancellation race are discarded rather than persisted.

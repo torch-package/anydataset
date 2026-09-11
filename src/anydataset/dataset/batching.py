@@ -3305,17 +3305,6 @@ def _length_bucket_records(
         )
         if not pool:
             return False
-        try:
-            _validate_bucket_indexes(pool)
-        except ValueError as error:
-            message = (
-                "length bucket pool indexes must be unique: "
-                f"pool_number={pool_number}, "
-                f"indexes={_index_group_head(pool, _MAX_BUCKET_INDEX_PREVIEW)!r}, "
-                f"index_count={len(pool)}"
-            )
-            pool = ()
-            _raise_bucket_validation_error(message, error)
         current_pool_number = pool_number
         pool_id = _bucket_pool_id(
             costs,
@@ -4535,13 +4524,7 @@ def _bucket_index_fields(indexes: Sequence[int]) -> dict[str, object]:
 
 
 def _validate_bucket_indexes(indexes: Sequence[int]) -> None:
-    """Reject duplicate pool indexes without an unbounded Python set.
-
-    Small pools keep the cheap historical check.  Larger pools spill the
-    uniqueness key set into a temporary SQLite file; the planner already owns
-    the explicit pool materialization, but this guard must not create a second
-    resident copy proportional to that pool.
-    """
+    """Reject duplicate indexes with one pool-bounded membership set."""
 
     try:
         count = len(indexes)
@@ -4552,42 +4535,13 @@ def _validate_bucket_indexes(indexes: Sequence[int]) -> None:
             "length bucket pool indexes exceed the bounded materialization limit "
             f"of {_MAX_COST_BATCH_ENTRIES} entries."
         )
-    if count <= _MAX_BUCKET_INDEX_PREVIEW:
-        if len(set(indexes)) != count:
-            raise ValueError(
-                f"length bucket pool indexes must be unique: indexes={tuple(indexes)!r}"
-            )
-        return
-    temporary = tempfile.TemporaryDirectory(prefix="anydataset-bucket-indexes-")
-    connection: sqlite3.Connection | None = None
-    try:
-        connection = sqlite3.connect(
-            Path(temporary.name) / "indexes.sqlite3",
-            check_same_thread=False,
+    if len(set(indexes)) != count:
+        preview = _index_group_head(indexes, _MAX_BUCKET_INDEX_PREVIEW)
+        raise ValueError(
+            "length bucket pool indexes must be unique: "
+            f"indexes={preview!r}, index_count={count}, "
+            f"indexes_truncated={count > len(preview)}"
         )
-        connection.execute("PRAGMA journal_mode=OFF")
-        connection.execute("PRAGMA synchronous=OFF")
-        connection.execute("PRAGMA temp_store=FILE")
-        connection.execute(f"PRAGMA cache_size={-_ITERABLE_COST_SPOOL_CACHE_KIB}")
-        connection.execute("CREATE TABLE seen (value TEXT PRIMARY KEY) WITHOUT ROWID")
-        try:
-            connection.executemany(
-                "INSERT INTO seen(value) VALUES (?)",
-                (
-                    (str(_bounded_cost_integer(index, name="bucket index")),)
-                    for index in indexes
-                ),
-            )
-            connection.commit()
-        except sqlite3.IntegrityError as error:
-            raise ValueError(
-                "length bucket pool indexes must be unique: "
-                f"index_count={count}, indexes_truncated=True"
-            ) from error
-    finally:
-        if connection is not None:
-            connection.close()
-        temporary.cleanup()
 
 
 def _record(costs: _Costs, index: int) -> _Record:

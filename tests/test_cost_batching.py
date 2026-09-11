@@ -23,6 +23,7 @@ import anydataset
 import anydataset.dataset
 import anydataset.dataset._ddp as dataset_ddp
 import anydataset.dataset.batching as batching_module
+import anydataset.dataset.cost as cost_module
 from anydataset import AnyDataset, Source, Spec
 from anydataset.dataset import (
     AppendOnlyMapStyleABC,
@@ -864,6 +865,126 @@ def test_manifest_producer_parallelizes_callbacks_but_serializes_publication(
             f"sample-{index}" for index in range(12)
         ]
     finally:
+        producer.close(drain=False)
+        manifest.close()
+
+
+def test_parallel_producer_keeps_warm_terminal_lookups_batched(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
+    scope = LocalShardScope(range(25), rank_id=0, world_size=1)
+    warm = CostProducer(
+        manifest,
+        lambda row: row + 1,
+        lambda index: f"sample-{index}",
+        lambda index: index,
+        scope=scope,
+        publish_batch_size=8,
+        poll_interval=0.001,
+    ).start()
+    assert warm.wait(timeout=3.0).phase is CostProducerPhase.COMPLETED
+    warm.close()
+
+    lookup_batches: list[tuple[str, ...]] = []
+    original_lookup = manifest._lookup_local_result_many
+
+    def count_batches(
+        sample_ids: Sequence[str], *, blocking: bool
+    ) -> dict[str, tuple[int | None, Any]]:
+        lookup_batches.append(tuple(sample_ids))
+        return original_lookup(sample_ids, blocking=blocking)
+
+    monkeypatch.setattr(manifest, "_lookup_local_result_many", count_batches)
+
+    def reject_callback(_index: int) -> int:
+        raise AssertionError("warm cached costs must not invoke cost_row")
+
+    producer = CostProducer(
+        manifest,
+        lambda row: row,
+        lambda index: f"sample-{index}",
+        reject_callback,
+        scope=scope,
+        publish_batch_size=8,
+        compute_workers=4,
+        poll_interval=0.001,
+    ).start()
+    try:
+        assert producer.wait(timeout=3.0).phase is CostProducerPhase.COMPLETED
+        assert tuple(map(len, lookup_batches)) == (8, 8, 8, 1)
+    finally:
+        producer.close(drain=False)
+        manifest.close()
+
+
+def test_parallel_callback_slow_log_keeps_worker_index(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    head_started = Event()
+    later_started = Event()
+    release_head = Event()
+    release_later = Event()
+    later_logged = Event()
+    logged_indexes: list[int | None] = []
+    log_lock = Lock()
+
+    def capture(
+        _writer: Any,
+        _message: str,
+        *,
+        event: str,
+        fields: Mapping[str, object],
+    ) -> None:
+        if (
+            event != "cost_producer_slow"
+            or fields.get("reason") != "stage_latency"
+            or fields.get("stage") != "cost_row"
+        ):
+            return
+        index = fields.get("index")
+        with log_lock:
+            logged_indexes.append(index if isinstance(index, int) else None)
+        if index == 1:
+            later_logged.set()
+
+    monkeypatch.setattr(cost_module, "_write_cost_diagnostic", capture)
+
+    def cost_row(index: int) -> int:
+        if index == 0:
+            head_started.set()
+            assert release_head.wait(timeout=2.0)
+        elif index == 1:
+            later_started.set()
+            assert release_later.wait(timeout=2.0)
+        return index + 1
+
+    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
+    producer = CostProducer(
+        manifest,
+        lambda row: row,
+        lambda index: f"sample-{index}",
+        cost_row,
+        scope=LocalShardScope(range(2), rank_id=0, world_size=1),
+        publish_batch_size=2,
+        compute_workers=2,
+        warn_after=0.001,
+        poll_interval=0.001,
+    ).start()
+    try:
+        assert head_started.wait(timeout=1.0)
+        assert later_started.wait(timeout=1.0)
+        sleep(0.01)
+        release_later.set()
+        assert later_logged.wait(timeout=1.0)
+        release_head.set()
+        assert producer.wait(timeout=3.0).phase is CostProducerPhase.COMPLETED
+        assert 1 in logged_indexes
+    finally:
+        release_later.set()
+        release_head.set()
         producer.close(drain=False)
         manifest.close()
 
@@ -2359,6 +2480,53 @@ def test_length_bucket_rejects_duplicate_indexes() -> None:
     with pytest.raises(ValueError, match="pool indexes must be unique"):
         next(records)
     records.close()
+
+
+def test_length_bucket_validates_each_pool_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[int, ...]] = []
+    original_validate = batching_module._validate_bucket_indexes
+
+    def count_validation(indexes: Sequence[int]) -> None:
+        calls.append(tuple(indexes))
+        original_validate(indexes)
+
+    monkeypatch.setattr(
+        batching_module,
+        "_validate_bucket_indexes",
+        count_validation,
+    )
+    costs = _CallableCosts(
+        _CostRowDataset([1, 2, 3, 4]),
+        lambda row: row["cost"],
+    )
+    records = list(
+        _length_bucket_records(
+            costs,
+            range(4),
+            order=LengthBucketOrder(pool_size=4),
+            seed=11,
+            epoch=4,
+        )
+    )
+
+    assert len(records) == 4
+    assert calls == [(0, 1, 2, 3)]
+
+
+def test_length_bucket_large_pool_uniqueness_does_not_open_sqlite(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def reject_sqlite(*_args: Any, **_kwargs: Any) -> None:
+        raise AssertionError("pool-bounded uniqueness must not open SQLite")
+
+    monkeypatch.setattr(batching_module.sqlite3, "connect", reject_sqlite)
+    indexes = tuple(range(_MAX_BUCKET_INDEX_PREVIEW + 1))
+    batching_module._validate_bucket_indexes(indexes)
+
+    with pytest.raises(ValueError, match="pool indexes must be unique"):
+        batching_module._validate_bucket_indexes((*indexes[:-1], indexes[0]))
 
 
 def test_length_bucket_generator_close_shuts_down_executor() -> None:

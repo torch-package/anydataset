@@ -133,6 +133,14 @@ window cannot turn into an unbounded executor queue. The worker count is
 capped by the runtime configuration limit. Callbacks used with multiple
 workers must be thread-safe and reentrant.
 
+Threaded callback computation is an explicit latency-hiding option, not a
+universal throughput default. It is intended for blocking I/O or native work
+that releases the Python GIL; cheap or pure-Python CPU callbacks may regress
+because executor scheduling remains additional overhead. The producer keeps
+terminal-state SQLite lookup batching independent from the callback admission
+window, so enabling multiple workers does not turn a warm manifest into
+per-index lookup queries.
+
 On cancellation, queued futures are cancelled and a running user callback is
 allowed to return because Python threads cannot be safely interrupted. A
 callback result that loses the cancellation boundary is discarded rather than

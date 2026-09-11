@@ -3334,6 +3334,7 @@ class CostProducer:
             deque()
         )
         scope_sample_ids: list[str] = []
+        scope_sample_id_set: set[str] = set()
         try:
             while self._position + len(pending) < len(scope):
                 if self._cancel_event.is_set():
@@ -3359,7 +3360,7 @@ class CostProducer:
                             )
                         if self._cancel_event.is_set():
                             raise CostProducerCancelled("cost producer cancelled")
-                        if candidate_sample_id in scope_sample_ids:
+                        if candidate_sample_id in scope_sample_id_set:
                             raise CostScopeError(
                                 "local shard scope maps more than one index to the same "
                                 f"sample_id within one batch: sample_id={candidate_sample_id!r}, "
@@ -3367,11 +3368,13 @@ class CostProducer:
                             )
                         candidates.append((candidate_index, candidate_sample_id))
                         scope_sample_ids.append(candidate_sample_id)
+                        scope_sample_id_set.add(candidate_sample_id)
                     if len(scope_sample_ids) >= self.publish_batch_size:
                         self.manifest._record_producer_scope_sample_ids(
                             scope_sample_ids
                         )
                         scope_sample_ids.clear()
+                        scope_sample_id_set.clear()
                     with self._condition:
                         self._current_index = candidates[0][0]
                         self._current_stage = "lookup"
@@ -3403,18 +3406,20 @@ class CostProducer:
                         )
                     if self._cancel_event.is_set():
                         raise CostProducerCancelled("cost producer cancelled")
-                    if sample_id in scope_sample_ids:
+                    if sample_id in scope_sample_id_set:
                         raise CostScopeError(
                             "local shard scope maps more than one index to the same "
                             f"sample_id within one batch: sample_id={sample_id!r}, "
                             f"index={index}."
                         )
                     scope_sample_ids.append(sample_id)
+                    scope_sample_id_set.add(sample_id)
                     if len(scope_sample_ids) >= self.publish_batch_size:
                         self.manifest._record_producer_scope_sample_ids(
                             scope_sample_ids
                         )
                         scope_sample_ids.clear()
+                        scope_sample_id_set.clear()
                 with self._condition:
                     self._current_index = index
                     self._current_stage = "lookup"
@@ -3470,6 +3475,7 @@ class CostProducer:
             if scope_sample_ids:
                 self.manifest._record_producer_scope_sample_ids(scope_sample_ids)
                 scope_sample_ids.clear()
+                scope_sample_id_set.clear()
             self._validate_completion()
             with self._condition:
                 terminal_phase = (
@@ -3507,6 +3513,8 @@ class CostProducer:
             row = self._run_stage(
                 "cost_row",
                 lambda: self.cost_row(index),  # type: ignore[misc]
+                diagnostic_index=index,
+                publish_current_stage=False,
             )
             if self._cancel_event.is_set():
                 raise CostProducerCancelled("cost producer cancelled")
@@ -3516,7 +3524,12 @@ class CostProducer:
             return _CostComputeResult(stage="cost_row", error=error)
         try:
             cost = _positive_int(
-                self._run_stage("cost_fn", lambda: self.cost_fn(row)),
+                self._run_stage(
+                    "cost_fn",
+                    lambda: self.cost_fn(row),
+                    diagnostic_index=index,
+                    publish_current_stage=False,
+                ),
                 "cost",
             )
             if self._cancel_event.is_set():
@@ -3564,11 +3577,13 @@ class CostProducer:
         """Run callback computation with a bounded, ordered executor window.
 
         At most ``compute_workers`` work items are retained between lookup and
-        producer-thread consumption.  Futures are consumed FIFO, so a faster
-        later callback can never publish ahead of an earlier index.  The
-        executor is shut down with pending futures cancelled on every exit;
-        running user callbacks are allowed to return, since Python threads
-        cannot be safely interrupted.
+        producer-thread consumption.  A separate terminal-lookup buffer holds
+        at most ``min(publish_batch_size, _INDEX_BATCH_ROWS)`` small results so
+        rolling callback admission does not degrade SQLite reads to one query
+        per index.  Futures are consumed FIFO, so a faster later callback can
+        never publish ahead of an earlier index.  The executor is shut down
+        with pending futures cancelled on every exit; running user callbacks
+        are allowed to return, since Python threads cannot be safely interrupted.
         """
 
         executor = ThreadPoolExecutor(
@@ -3581,6 +3596,7 @@ class CostProducer:
             tuple[int, str, tuple[int | None, CostFailure | None]]
         ] = deque()
         scope_sample_ids: list[str] = []
+        scope_sample_id_set: set[str] = set()
         try:
             while (
                 self._position + len(pending) + len(work_queue) < len(scope)
@@ -3602,8 +3618,11 @@ class CostProducer:
                         raise CostProducerCancelled("cost producer cancelled")
                     if batched_lookup and not prefetched:
                         candidates: list[tuple[int, str]] = []
+                        remaining = len(scope) - (
+                            self._position + len(pending) + len(work_queue)
+                        )
                         candidate_limit = min(
-                            self.compute_workers - len(work_queue),
+                            remaining,
                             self.publish_batch_size,
                             _INDEX_BATCH_ROWS,
                         )
@@ -3634,7 +3653,7 @@ class CostProducer:
                                 raise CostProducerCancelled(
                                     "cost producer cancelled"
                                 )
-                            if candidate_sample_id in scope_sample_ids:
+                            if candidate_sample_id in scope_sample_id_set:
                                 raise CostScopeError(
                                     "local shard scope maps more than one index to the "
                                     f"same sample_id within one batch: sample_id={candidate_sample_id!r}, "
@@ -3642,11 +3661,13 @@ class CostProducer:
                                 )
                             candidates.append((candidate_index, candidate_sample_id))
                             scope_sample_ids.append(candidate_sample_id)
+                            scope_sample_id_set.add(candidate_sample_id)
                         if len(scope_sample_ids) >= self.publish_batch_size:
                             self.manifest._record_producer_scope_sample_ids(
                                 scope_sample_ids
                             )
                             scope_sample_ids.clear()
+                            scope_sample_id_set.clear()
                         with self._condition:
                             self._current_index = candidates[0][0]
                             self._current_stage = "lookup"
@@ -3683,18 +3704,20 @@ class CostProducer:
                             )
                         if self._cancel_event.is_set():
                             raise CostProducerCancelled("cost producer cancelled")
-                        if sample_id in scope_sample_ids:
+                        if sample_id in scope_sample_id_set:
                             raise CostScopeError(
                                 "local shard scope maps more than one index to the "
                                 f"same sample_id within one batch: sample_id={sample_id!r}, "
                                 f"index={index}."
                             )
                         scope_sample_ids.append(sample_id)
+                        scope_sample_id_set.add(sample_id)
                         if len(scope_sample_ids) >= self.publish_batch_size:
                             self.manifest._record_producer_scope_sample_ids(
                                 scope_sample_ids
                             )
                             scope_sample_ids.clear()
+                            scope_sample_id_set.clear()
                         with self._condition:
                             self._current_index = index
                             self._current_stage = "lookup"
@@ -3725,7 +3748,9 @@ class CostProducer:
                 work = work_queue.popleft()
                 with self._condition:
                     self._current_index = work.index
-                    self._current_stage = "lookup"
+                    self._current_stage = (
+                        "cost_callbacks" if work.future is not None else "lookup"
+                    )
                     self._notify_change_locked()
                 if work.future is None:
                     cached, failure = work.lookup
@@ -3784,6 +3809,7 @@ class CostProducer:
             if scope_sample_ids:
                 self.manifest._record_producer_scope_sample_ids(scope_sample_ids)
                 scope_sample_ids.clear()
+                scope_sample_id_set.clear()
             self._validate_completion()
             with self._condition:
                 terminal_phase = (
@@ -4184,13 +4210,24 @@ class CostProducer:
         )
         return failure
 
-    def _run_stage(self, stage: str, operation: Callable[[], Any]) -> Any:
+    def _run_stage(
+        self,
+        stage: str,
+        operation: Callable[[], Any],
+        *,
+        diagnostic_index: int | None = None,
+        publish_current_stage: bool = True,
+    ) -> Any:
         last_error: BaseException | None = None
         for attempt in range(self.retries + 1):
             if self._cancel_event.is_set():
                 raise CostProducerCancelled("cost producer cancelled")
             try:
-                with self._stage(stage):
+                with self._stage(
+                    stage,
+                    diagnostic_index=diagnostic_index,
+                    publish_current_stage=publish_current_stage,
+                ):
                     return operation()
             except BaseException as error:
                 last_error = error
@@ -4210,11 +4247,18 @@ class CostProducer:
         raise last_error
 
     @contextmanager
-    def _stage(self, stage: str) -> Iterator[None]:
+    def _stage(
+        self,
+        stage: str,
+        *,
+        diagnostic_index: int | None = None,
+        publish_current_stage: bool = True,
+    ) -> Iterator[None]:
         started = time.monotonic()
-        with self._condition:
-            self._current_stage = stage
-            self._notify_change_locked()
+        if publish_current_stage:
+            with self._condition:
+                self._current_stage = stage
+                self._notify_change_locked()
         try:
             yield
         finally:
@@ -4239,7 +4283,11 @@ class CostProducer:
                         "elapsed_seconds": elapsed,
                         "rank": self.manifest.rank,
                         "rank_id": self.manifest.rank,
-                        "index": self._current_index,
+                        "index": (
+                            self._current_index
+                            if diagnostic_index is None
+                            else diagnostic_index
+                        ),
                         "scope_digest": None
                         if self._scope is None
                         else self._scope.digest,
@@ -4844,7 +4892,8 @@ class CostProducer:
                 "dominant_stage": dominant_stage,
                 "last_progress_stage": (
                     dominant_stage
-                    if self._current_stage in {None, "lookup", "claim"}
+                    if self._current_stage
+                    in {None, "lookup", "claim", "cost_callbacks"}
                     else self._current_stage
                 ),
                 "rank": rank_id,
@@ -4914,6 +4963,17 @@ class CostProducer:
             # event, but use the stable stage vocabulary for attribution.
             if self._current_stage in {"lookup", "claim"}:
                 return "schedule"
+            if self._current_stage == "cost_callbacks":
+                callback_metrics = (
+                    (name, self._stage_metrics[name])
+                    for name in ("cost_row", "cost_fn")
+                    if name in self._stage_metrics
+                )
+                return max(
+                    callback_metrics,
+                    key=lambda item: item[1].total_seconds,
+                    default=("schedule", CostStageStats()),
+                )[0]
             return self._current_stage
         if self._stage_metrics:
             return max(
