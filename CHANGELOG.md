@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Reject positional fallback sample identity in durable filter production by
+  default. `MapStyleABC.sample_identity_stable` reports whether
+  `sample_id()` values are native lineage keys; `AnyDataset` reports `False`
+  while its physical source lacks `sample_id()` because the
+  `spec:<id>:<position>` fallback silently misaligns after source reordering.
+  `FilterRule.bind()` refuses such datasets unless the new
+  `allow_positional_sample_ids=True` opt-in is passed, and the decision
+  lineage write boundary additionally rejects resolved positional ids even
+  when a delegating wrapper reported stable identity.
 - Harden the provider service protocol: pin a wire protocol version on every
   request/response, expose `ProviderServiceDescriptor` so `RemoteProvider`
   and `ProviderServer` verify the bound service identity, bound each request

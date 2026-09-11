@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import partial
@@ -22,6 +24,7 @@ from ..dataset.view import (
 from ..runtime import ProducerHandle, Runtime
 from ..permissions import WritePermissions
 from ..types import Spec
+from ..dataset._segment import DatasetSegment
 from ._catalog import (
     _DecisionCatalog,
     _DecisionCatalogEntry,
@@ -155,6 +158,7 @@ class DecisionView:
     max_new_samples: int = 100_000
     permissions: WritePermissions | None = None
     source: DecisionSource | None = None
+    allow_positional_sample_ids: bool = False
     _session: FilterExecutionSession = field(init=False, repr=False, compare=False)
     _lineage: _DecisionLineageIndex = field(
         init=False,
@@ -217,6 +221,8 @@ class DecisionView:
             raise ValueError("max_new_samples must be positive.")
         if self.source is not None and not isinstance(self.source, DecisionSource):
             raise TypeError("source must be a DecisionSource or None.")
+        if type(self.allow_positional_sample_ids) is not bool:
+            raise TypeError("allow_positional_sample_ids must be a boolean.")
         self.permissions = validate_permissions(self.permissions)
         self._session = FilterExecutionSession(self.rule)
 
@@ -232,6 +238,7 @@ class DecisionView:
             max_new_samples=self.max_new_samples,
             permissions=self.permissions,
             source=self.source,
+            allow_positional_sample_ids=self.allow_positional_sample_ids,
         )
 
     @property
@@ -338,15 +345,12 @@ class DecisionView:
                 segments,
                 rule=self.rule,
                 input_id=self.input_id,
-                max_samples=(
-                    None if allow_scan else _MAX_LINEAGE_VALIDATION_SAMPLES
-                ),
+                max_samples=(None if allow_scan else _MAX_LINEAGE_VALIDATION_SAMPLES),
             )
             if catalog is not None:
-                reuse_lineage = (
-                    self._lineage.path == catalog.path
-                    and len(self._lineage.entries) >= len(entries)
-                )
+                reuse_lineage = self._lineage.path == catalog.path and len(
+                    self._lineage.entries
+                ) >= len(entries)
                 if allow_scan or reuse_lineage:
                     synced = self._lineage.sync(catalog, allow_scan=allow_scan)
                     lineage_entries = entries[synced.previous_count :]
@@ -485,6 +489,10 @@ class DecisionView:
                 # historical lineage validation.
                 allow_prepare=True,
             )
+            _require_stable_segment_identity(
+                segments,
+                allow_positional=self.allow_positional_sample_ids,
+            )
             catalog = self._load_catalog(universe)
             if catalog is None:
                 self._lineage.clear()
@@ -503,9 +511,7 @@ class DecisionView:
                 segments,
                 rule=self.rule,
                 input_id=self.input_id,
-                max_samples=(
-                    None if allow_scan else _MAX_LINEAGE_VALIDATION_SAMPLES
-                ),
+                max_samples=(None if allow_scan else _MAX_LINEAGE_VALIDATION_SAMPLES),
             )
             history_samples = _covered_samples(entries)
             lineage_warm = (
@@ -529,7 +535,14 @@ class DecisionView:
                     allow_scan=allow_scan,
                 )
                 missing_lineages = (
-                    (entry, _segment_sample_ids(segments[index]))
+                    (
+                        entry,
+                        _assert_durable_sample_ids(
+                            segments[index],
+                            _segment_sample_ids(segments[index]),
+                            allow_positional=self.allow_positional_sample_ids,
+                        ),
+                    )
                     for index, entry in enumerate(entries)
                     if not _decision_lineage_exists(
                         catalog,
@@ -549,9 +562,7 @@ class DecisionView:
                 entries[synced.previous_count :],
                 segments[synced.previous_count :],
                 stored_lineages=synced.lineages,
-                max_samples=(
-                    None if allow_scan else _MAX_LINEAGE_VALIDATION_SAMPLES
-                ),
+                max_samples=(None if allow_scan else _MAX_LINEAGE_VALIDATION_SAMPLES),
                 allow_scan=allow_scan,
             )
             while len(catalog.entries) < len(segments):
@@ -575,7 +586,11 @@ class DecisionView:
                 catalog = _publish_decision_entry(
                     catalog,
                     entry,
-                    sample_ids=_segment_sample_ids(target),
+                    sample_ids=_assert_durable_sample_ids(
+                        target,
+                        _segment_sample_ids(target),
+                        allow_positional=self.allow_positional_sample_ids,
+                    ),
                     lineage=self._lineage,
                     permissions=self.permissions,
                     allow_scan=allow_scan,
@@ -613,7 +628,11 @@ class DecisionView:
                     catalog = _publish_decision_entry(
                         catalog,
                         entry,
-                        sample_ids=_segment_sample_ids(target),
+                        sample_ids=_assert_durable_sample_ids(
+                            target,
+                            _segment_sample_ids(target),
+                            allow_positional=self.allow_positional_sample_ids,
+                        ),
                         lineage=self._lineage,
                         permissions=self.permissions,
                         allow_scan=allow_scan,
@@ -668,15 +687,12 @@ class DecisionView:
                 segments,
                 rule=self.rule,
                 input_id=self.input_id,
-                max_samples=(
-                    None if allow_scan else _MAX_LINEAGE_VALIDATION_SAMPLES
-                ),
+                max_samples=(None if allow_scan else _MAX_LINEAGE_VALIDATION_SAMPLES),
             )
             if catalog is not None:
-                reuse_lineage = (
-                    self._lineage.path == catalog.path
-                    and len(self._lineage.entries) >= len(entries)
-                )
+                reuse_lineage = self._lineage.path == catalog.path and len(
+                    self._lineage.entries
+                ) >= len(entries)
                 if allow_scan or reuse_lineage:
                     synced = self._lineage.sync(catalog, allow_scan=allow_scan)
                     lineage_entries = entries[synced.previous_count :]
@@ -802,15 +818,12 @@ class DecisionView:
                 segments,
                 rule=self.rule,
                 input_id=self.input_id,
-                max_samples=(
-                    None if allow_scan else _MAX_LINEAGE_VALIDATION_SAMPLES
-                ),
+                max_samples=(None if allow_scan else _MAX_LINEAGE_VALIDATION_SAMPLES),
             )
             if catalog is not None:
-                reuse_lineage = (
-                    self._lineage.path == catalog.path
-                    and len(self._lineage.entries) >= len(entries)
-                )
+                reuse_lineage = self._lineage.path == catalog.path and len(
+                    self._lineage.entries
+                ) >= len(entries)
                 if allow_scan or reuse_lineage:
                     synced = self._lineage.sync(catalog, allow_scan=allow_scan)
                     lineage_entries = entries[synced.previous_count :]
@@ -1048,6 +1061,66 @@ def _source(dataset: object) -> tuple[MapStyleABC, MapStyleABC]:
     if not isinstance(dataset, MapStyleABC):
         raise TypeError("decision inputs require a map-style dataset.")
     return dataset, dataset
+
+
+_POSITIONAL_SAMPLE_ID_PATTERNS = (
+    # ``AnyDataset`` positional fallback: spec ids are 16 hex characters.
+    # Both anchors matter: without ``\A`` a native id ending in the
+    # positional shape would be rejected as a suffix match.
+    re.compile(r"\Aspec:[0-9a-f]{16}:[0-9]+\Z"),
+    # Audit-wrapper positional fallback.
+    re.compile(r"\Aindex:[0-9]+\Z"),
+)
+
+
+def _assert_durable_sample_ids(
+    segment: DatasetSegment,
+    ids: Sequence[str],
+    *,
+    allow_positional: bool,
+) -> tuple[str, ...]:
+    """Refuse positional fallback IDs at the durable lineage write boundary.
+
+    Delegating wrappers can report stable identity while forwarding a
+    positional base, so the persisted values themselves are the authoritative
+    check.
+    """
+
+    values = tuple(ids)
+    if not allow_positional and any(
+        pattern.search(value) is not None
+        for value in values
+        for pattern in _POSITIONAL_SAMPLE_ID_PATTERNS
+    ):
+        raise RuntimeError(
+            "durable decision production requires stable sample identity; "
+            f"segment {segment.segment_id!r} resolved positional fallback "
+            "sample ids that silently misalign when the physical source "
+            "reorders, inserts, or deletes rows. Bind a source with native "
+            "sample_id(), or pass allow_positional_sample_ids=True."
+        )
+    return values
+
+
+def _require_stable_segment_identity(
+    segments: Sequence[DatasetSegment],
+    *,
+    allow_positional: bool,
+) -> None:
+    """Refuse durable lineage over positional fallback identity by default."""
+
+    if allow_positional:
+        return
+    for segment in segments:
+        if not segment.dataset.sample_identity_stable:
+            raise RuntimeError(
+                "durable decision production requires stable sample identity; "
+                f"segment {segment.segment_id!r} only provides positional "
+                "spec:<id>:<position> keys that silently misalign when the "
+                "physical source reorders, inserts, or deletes rows. Bind a "
+                "source with native sample_id(), or pass "
+                "allow_positional_sample_ids=True."
+            )
 
 
 def _decision_status(

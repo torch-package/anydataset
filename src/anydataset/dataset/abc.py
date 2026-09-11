@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import operator
+from importlib import import_module
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Iterator, Sequence
@@ -379,6 +380,17 @@ class MapStyleABC(_DatasetOperations, Dataset, ABC):
     def __getitem__(self, index: int) -> Sample:
         raise NotImplementedError
 
+    @property
+    def sample_identity_stable(self) -> bool:
+        """Whether ``sample_id`` values are stable source-native lineage keys.
+
+        Durable artifacts (decision catalogs, cost manifests) reject datasets
+        whose identity can silently change; override this to report ``False``
+        when ``sample_id()`` may degrade to positional keys.
+        """
+
+        return callable(getattr(self, "sample_id", None))
+
     def loading(self, preset: str = "sequential") -> LoadingPlan:
         """Return a configurable loading plan builder for this dataset."""
 
@@ -589,6 +601,15 @@ class LiveMapStyleABC(AppendOnlyMapStyleABC, ABC):
 
 
 class AnyDataset(_Base, MapStyleABC):
+    @property
+    def sample_identity_stable(self) -> bool:
+        # The positional ``spec:<id>:<position>`` fallback changes silently
+        # when the physical source reorders, inserts, or deletes rows.  Only
+        # a prepared source with a native ``sample_id`` provides durable
+        # lineage keys.
+        dataset = self._dataset
+        return dataset is not None and callable(getattr(dataset, "sample_id", None))
+
     @property
     def selected_store_views(
         self,
@@ -1179,9 +1200,10 @@ def _write_dataset(
     dataset_factory: Callable[[], Any] | None,
     permissions: WritePermissions | None,
 ) -> Path:
-    from ..store.writer import DatasetWriter
-
-    writer = DatasetWriter(
+    # ``store.reader`` subclasses ``MapStyleABC`` from this module, so a
+    # static writer import would close an import cycle; resolve it lazily
+    # like the optional wrappers in ``_guards``.
+    writer = import_module("anydataset.store.writer").DatasetWriter(
         output_dir,
         dataset_id=dataset_id,
         split=split,

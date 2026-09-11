@@ -35,6 +35,9 @@ class _PlanningRows(MapStyleABC):
         self.cost_calls.append(index)
         return {"frames": (self.values[index] + 1) * 10}
 
+    def sample_id(self, index: int) -> str:
+        return f"planning:{self.values[index]}"
+
     def _shuffle(
         self,
         *,

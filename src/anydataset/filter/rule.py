@@ -231,11 +231,21 @@ class FilterRule:
         max_new_samples: int = 100_000,
         permissions: WritePermissions | None = None,
         source: DecisionSource | None = None,
+        allow_positional_sample_ids: bool = False,
     ) -> DecisionView:
-        """Bind this rule to one complete decision universe."""
+        """Bind this rule to one complete decision universe.
+
+        Durable decisions require stable sample identity: a dataset whose
+        ``sample_id()`` degrades to positional ``spec:<id>:<position>`` keys
+        silently misaligns the catalog when the physical source reorders,
+        inserts, or deletes rows.  Pass ``allow_positional_sample_ids=True``
+        only for throwaway caches over sources you control.
+        """
 
         from .decision import DecisionView
 
+        if type(allow_positional_sample_ids) is not bool:
+            raise TypeError("allow_positional_sample_ids must be a boolean.")
         selected = ("accept",) if labels is None else normalized_labels(labels)
         return DecisionView(
             rule=self,
@@ -246,7 +256,9 @@ class FilterRule:
             max_new_samples=max_new_samples,
             permissions=validate_permissions(permissions),
             source=source,
+            allow_positional_sample_ids=allow_positional_sample_ids,
         )
+
 
 def validate_string(name: str, value: str) -> None:
     if not isinstance(value, str):
