@@ -171,6 +171,63 @@ def test_loading_build_allows_cold_store_prepare_without_scan() -> None:
     assert dataset.prepare_calls == 1
 
 
+def _simulate_ddp(monkeypatch, world_size: int) -> None:
+    monkeypatch.setattr("torch.distributed.is_available", lambda: True)
+    monkeypatch.setattr("torch.distributed.is_initialized", lambda: True)
+    monkeypatch.setattr("torch.distributed.get_world_size", lambda: world_size)
+    monkeypatch.setattr("torch.distributed.get_rank", lambda: 0)
+
+
+def test_loading_build_rejects_window_mode_without_planner_group(
+    monkeypatch,
+) -> None:
+    dataset = _ColdDataset(source=Source.STORE)
+    _simulate_ddp(monkeypatch, world_size=2)
+
+    with pytest.raises(
+        RuntimeError,
+        match="window.*requires an explicit planner process group",
+    ):
+        dataset.loading().batching(batch_size=1).build()
+
+
+def test_loading_build_rejects_default_group_as_planner_group(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from torch import distributed as dist
+
+    dataset = _ColdDataset(source=Source.STORE)
+    _simulate_ddp(monkeypatch, world_size=2)
+    default_group = object()
+    monkeypatch.setattr(dist, "group", SimpleNamespace(WORLD=default_group))
+
+    with pytest.raises(ValueError, match="must be a separate process group"):
+        dataset.loading().batching(
+            batch_size=1,
+            planner_process_group=default_group,
+        ).build()
+
+
+@pytest.mark.parametrize(
+    ("world_size", "initialized"),
+    [(1, True), (2, False)],
+)
+def test_loading_build_keeps_window_default_outside_multi_rank_ddp(
+    monkeypatch,
+    world_size: int,
+    initialized: bool,
+) -> None:
+    dataset = _ColdDataset(source=Source.STORE)
+    monkeypatch.setattr("torch.distributed.is_available", lambda: True)
+    monkeypatch.setattr("torch.distributed.is_initialized", lambda: initialized)
+    monkeypatch.setattr("torch.distributed.get_world_size", lambda: world_size)
+    monkeypatch.setattr("torch.distributed.get_rank", lambda: 0)
+
+    loader = dataset.loading().batching(batch_size=1).runtime(collate_fn=list).build()
+
+    assert list(loader) == [[1]]
+
+
 def test_loading_builds_sequential_dataloader() -> None:
     dataloader = (
         _dataset([1, 2, 3])

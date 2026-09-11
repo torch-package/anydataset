@@ -29,6 +29,10 @@
 - Make the TSV `root_field` load option part of the physical `Spec` identity:
   it changes every enriched row, so two datasets that only differ in
   `root_field` no longer share one cache/lineage identity.
+- Pre-check windowed DDP planning configuration in `LoadingPlan.build()`:
+  when `torch.distributed` is already initialized with more than one rank,
+  building without an explicit `planner_process_group` (or with the default
+  WORLD group) fails immediately instead of at the first `__iter__`.
 - Add built-in speech corpus presets: `AISHELL_1`, `AISHELL_3`,
   `GIGASPEECH`, `HIFITTS2`, `LJ_SPEECH`, `TEDLIUM`, `VCTK`, `VOXPOPULI`,
   `WENETSPEECH`, and `WENETSPEECH4TTS`, built on a shared speech preset

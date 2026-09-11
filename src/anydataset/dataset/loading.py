@@ -93,6 +93,7 @@ class LoadingPlan:
             "distributed_plan_window",
             self.distributed_plan_window,
         )
+        _distributed_plan_sync(self.distributed_plan_sync)
         if self.locality_window is not None:
             _bounded_positive_int("locality_window", self.locality_window)
         if self.max_batch_samples is not None:
@@ -327,6 +328,10 @@ class LoadingPlan:
             "LoadingPlan.build",
             allow_store_prepare=True,
         )
+        _require_window_planner_group(
+            self.distributed_plan_sync,
+            self.planner_process_group,
+        )
         from .batching import _DataLoader
 
         return _DataLoader(
@@ -466,6 +471,47 @@ def _distributed_plan_sync(value: str) -> DistributedPlanSync:
     if value in ("epoch", "window"):
         return cast(DistributedPlanSync, value)
     raise ValueError("distributed_plan_sync must be 'epoch' or 'window'.")
+
+
+def _require_window_planner_group(
+    sync_mode: DistributedPlanSync,
+    process_group: object | None,
+) -> None:
+    """Fail window-mode DDP misconfiguration at build time, not first batch.
+
+    The authoritative checks still run at iteration; this pre-flight only
+    covers the state that is already visible when ``build()`` is called, so
+    loaders assembled after ``torch.distributed`` initialization fail fast
+    instead of hanging or erroring inside the first ``__iter__``.
+    """
+
+    if sync_mode != "window":
+        return
+    try:
+        from torch import distributed as dist
+    except ImportError:
+        return
+    if not dist.is_available() or not dist.is_initialized():
+        return
+    try:
+        world_size = dist.get_world_size()
+    except Exception:
+        return
+    if type(world_size) is not int or world_size <= 1:
+        return
+    if process_group is None:
+        raise RuntimeError(
+            "distributed_plan_sync='window' requires an explicit planner "
+            "process group. Create it before DataLoader iteration and pass it "
+            "as planner_process_group; refusing to fall back to epoch planning "
+            "because that would scan the full rank-local shard before batch 1."
+        )
+    default_group = getattr(getattr(dist, "group", None), "WORLD", None)
+    if default_group is not None and process_group is default_group:
+        raise ValueError(
+            "planner_process_group must be a separate process group; "
+            "the default DDP group is reserved for model collectives."
+        )
 
 
 def _bool(name: str, value: bool) -> bool:
