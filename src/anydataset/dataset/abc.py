@@ -937,6 +937,20 @@ class AnyDataset(_Base, MapStyleABC):
             return cost_row(index)
         return dataset[index]
 
+    def cost_rows(self, indexes: Sequence[int]) -> tuple[Any, ...]:
+        """Batch form of :meth:`cost_row` for windowed cost production.
+
+        Forwards to the physical source's batch accessor when it has one
+        (store readers read row groups in order); otherwise degrades to the
+        per-row ``cost_row`` contract without parsing.
+        """
+
+        dataset = self.dataset
+        batch = getattr(dataset, "cost_rows", None)
+        if callable(batch):
+            return tuple(batch(indexes))
+        return tuple(self.cost_row(index) for index in indexes)
+
     def refresh(self) -> DatasetGrowth | None:
         dataset = self.dataset
         refresh = getattr(dataset, "refresh", None)

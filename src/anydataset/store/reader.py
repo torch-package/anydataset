@@ -278,6 +278,16 @@ class StoreDataset(MapStyleABC):
             self._ensure_open()
             return self.samples[_store_index(index, len(self))]
 
+    def cost_rows(self, indexes: Sequence[int]) -> tuple[SampleManifestEntry, ...]:
+        """Return one ordered cost-row batch while reading row groups in order."""
+
+        with self._reader_lock_for_current_process():
+            self._ensure_open()
+            length = len(self.samples)
+            normalized = tuple(_store_index(index, length) for index in indexes)
+            resolved = {index: self.samples[index] for index in sorted(set(normalized))}
+            return tuple(resolved[index] for index in normalized)
+
     def _shuffle(
         self,
         *,

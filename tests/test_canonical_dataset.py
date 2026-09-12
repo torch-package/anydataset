@@ -89,6 +89,16 @@ class _PhysicalCostRows:
         return "cheap", self.rows[index]
 
 
+class _PhysicalBatchCostRows(_PhysicalCostRows):
+    def __init__(self, rows):
+        super().__init__(rows)
+        self.cost_rows_calls = []
+
+    def cost_rows(self, indexes):
+        self.cost_rows_calls.append(tuple(indexes))
+        return tuple(("cheap", self.rows[index]) for index in indexes)
+
+
 class CanonicalDatasetTest(unittest.TestCase):
     def test_generic_dataset_rejects_preset_inputs(self):
         for dataset_type in (AnyDataset, IterableAnyDataset):
@@ -134,6 +144,24 @@ class CanonicalDatasetTest(unittest.TestCase):
         dataset._dataset = _PhysicalCostRows([{"duration": 2.5}])
 
         self.assertEqual(dataset.cost_row(0), ("cheap", {"duration": 2.5}))
+
+    def test_cost_rows_forwards_physical_batch_and_falls_back_per_row(self):
+        batched = AnyDataset(Spec(source=Source.HF, path="unused"))
+        batched._dataset = _PhysicalBatchCostRows(
+            [{"duration": 1.0}, {"duration": 2.0}]
+        )
+        self.assertEqual(
+            batched.cost_rows((1, 0)),
+            (("cheap", {"duration": 2.0}), ("cheap", {"duration": 1.0})),
+        )
+        self.assertEqual(batched._dataset.cost_rows_calls, [(1, 0)])
+
+        per_row = AnyDataset(Spec(source=Source.HF, path="unused"))
+        per_row._dataset = _PhysicalCostRows([{"duration": 1.0}, {"duration": 2.0}])
+        self.assertEqual(
+            per_row.cost_rows((1, 0)),
+            (("cheap", {"duration": 2.0}), ("cheap", {"duration": 1.0})),
+        )
 
     def test_dataset_pickle_preserves_subclass_state_and_drops_cached_data(self):
         dataset = _StatefulAnyDataset(Spec(source=Source.HF, path="unused"))

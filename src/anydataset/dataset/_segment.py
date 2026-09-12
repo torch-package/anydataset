@@ -165,6 +165,11 @@ class SegmentedDataset(MapStyleABC):
         segment, local_index = self._locate(index)
         return segment.dataset.cost_row(local_index)
 
+    def cost_rows(self, indexes: Sequence[int]) -> tuple[Any, ...]:
+        self._ensure_open()
+        normalized = tuple(_position(index, len(self)) for index in indexes)
+        return tuple(_batch_segment_cost_rows(self._segments, self._stops, normalized))
+
     def _shuffle(
         self,
         *,
@@ -449,6 +454,41 @@ def _batch_segment_read(
         for (output_index, _local), value in zip(selected, values):
             output[output_index] = value
     return [cast(Sample, value) for value in output]
+
+
+def _batch_segment_cost_rows(
+    segments: Sequence[DatasetSegment],
+    stops: Sequence[int],
+    positions: Sequence[int],
+) -> list[Any]:
+    """Resolve cost rows in one batch per segment when the segment has it.
+
+    Segments without a batch ``cost_rows`` accessor degrade to the historical
+    per-row ``cost_row`` calls; output order always matches the request.
+    """
+
+    if not positions:
+        return []
+    requests: dict[int, list[tuple[int, int]]] = {}
+    for output_index, index in enumerate(positions):
+        segment_index = bisect_right(stops, index)
+        requests.setdefault(segment_index, []).append(
+            (output_index, index - segments[segment_index].start)
+        )
+    output: list[Any | None] = [None] * len(positions)
+    for segment_index, selected in requests.items():
+        dataset = segments[segment_index].dataset
+        local_indexes = tuple(local for _output, local in selected)
+        batch = getattr(dataset, "cost_rows", None)
+        if callable(batch):
+            values = tuple(batch(local_indexes))
+        else:
+            values = tuple(dataset.cost_row(local) for local in local_indexes)
+        for (output_index, _local), value in zip(selected, values, strict=True):
+            output[output_index] = value
+    if any(value is None for value in output):
+        raise AssertionError("segment cost-row routing left an unresolved row.")
+    return cast(list[Any], output)
 
 
 def _batch_segment_sample_ids(

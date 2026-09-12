@@ -323,6 +323,48 @@ def test_segmented_dataset_preserves_child_shuffle_and_fixed_prefix() -> None:
     }
 
 
+def test_segmented_dataset_cost_rows_batches_per_segment() -> None:
+    class _BatchCostRowsSource(_Dataset):
+        def __init__(self, sample_ids: Sequence[str]) -> None:
+            super().__init__(sample_ids)
+            self.cost_rows_calls: list[tuple[int, ...]] = []
+            self.cost_row_calls: list[int] = []
+
+        def cost_row(self, index: int) -> str:
+            self.cost_row_calls.append(index)
+            return f"row-{self.sample_ids[index]}"
+
+        def cost_rows(self, indexes: Sequence[int]) -> tuple[str, ...]:
+            self.cost_rows_calls.append(tuple(indexes))
+            return tuple(f"row-{self.sample_ids[index]}" for index in indexes)
+
+    class _PerRowCostRowSource(_Dataset):
+        def __init__(self, sample_ids: Sequence[str]) -> None:
+            super().__init__(sample_ids)
+            self.cost_row_calls: list[int] = []
+
+        def cost_row(self, index: int) -> str:
+            self.cost_row_calls.append(index)
+            return f"row-{self.sample_ids[index]}"
+
+    first = _BatchCostRowsSource(("a", "b"))
+    second = _PerRowCostRowSource(("c", "d"))
+    dataset = SegmentedDataset(
+        (
+            DatasetSegment("first", 0, 2, first),
+            DatasetSegment("second", 2, 2, second),
+        ),
+        sealed=True,
+    )
+
+    rows = dataset.cost_rows((3, 0, -1))
+
+    assert rows == ("row-d", "row-a", "row-d")
+    assert first.cost_rows_calls == [(0,)]
+    assert first.cost_row_calls == []
+    assert second.cost_row_calls == [1, 1]
+
+
 def test_segmented_dataset_shuffle_rejects_closed_dataset() -> None:
     dataset = SegmentedDataset((), sealed=True)
     dataset.close()

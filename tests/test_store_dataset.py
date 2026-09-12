@@ -45,6 +45,7 @@ from anydataset.store.manifest.io import (
     read_sample_manifest_index,
     write_samples_manifest,
 )
+from anydataset.store.manifest import index as manifest_index
 from anydataset.store.payload.groups import PayloadGroupCache, read_payload_groups
 from anydataset.store.payload.files import files_dir
 from anydataset.store.paths import (
@@ -282,6 +283,70 @@ class StoreSourceTest(unittest.TestCase):
         self.assertIsInstance(row, SampleManifestEntry)
         self.assertEqual(row.sample_index, 0)
         self.assertTrue(row.sample_id)
+
+    def test_store_sample_row_group_validates_once(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            output = Path(tmpdir) / "dataset"
+            DatasetWriter(output, dataset_id="validate-once").write(
+                [
+                    _audio_sample(waveform=torch.tensor([[float(index)]]))
+                    for index in range(6)
+                ]
+            )
+            dataset = read_store_dataset(output)
+            original = manifest_index.validate_sample_entry
+            calls: list[int] = []
+
+            def counting(sample: object, index: int) -> None:
+                calls.append(index)
+                original(sample, index)  # type: ignore[arg-type]
+
+            with mock.patch.object(manifest_index, "validate_sample_entry", counting):
+                first = dataset.cost_row(0)
+                second = dataset.cost_row(0)
+                third = dataset.cost_row(3)
+
+            self.assertEqual(first.sample_index, 0)
+            self.assertEqual(second.sample_index, first.sample_index)
+            self.assertEqual(third.sample_index, 3)
+            self.assertEqual(
+                calls,
+                list(range(6)),
+                "each row-group row must validate exactly once, not per access",
+            )
+
+    def test_store_dataset_cost_rows_batch_preserves_request_order(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            output = Path(tmpdir) / "dataset"
+            DatasetWriter(output, dataset_id="cost-rows-batch").write(
+                [
+                    _audio_sample(waveform=torch.tensor([[float(index)]]))
+                    for index in range(6)
+                ]
+            )
+            dataset = read_store_dataset(output)
+
+            rows = dataset.cost_rows((4, 0, -1, 4))
+
+        self.assertIsInstance(rows, tuple)
+        self.assertEqual([row.sample_index for row in rows], [4, 0, 5, 4])
+
+    def test_store_wrapper_cost_rows_forwards_to_reader_batch(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            output = Path(tmpdir) / "dataset"
+            DatasetWriter(output, dataset_id="wrapper-cost-rows").write(
+                [
+                    _audio_sample(waveform=torch.tensor([[float(index)]]))
+                    for index in range(3)
+                ]
+            )
+            wrapper = AnyDataset.from_store(output)
+
+            rows = wrapper.cost_rows((2, 0))
+
+        self.assertIsInstance(rows, tuple)
+        self.assertEqual([row.sample_index for row in rows], [2, 0])
+        self.assertTrue(all(isinstance(row, SampleManifestEntry) for row in rows))
 
     def test_store_dataset_supports_concurrent_getitem_and_cost_row(self):
         with tempfile.TemporaryDirectory() as tmpdir:

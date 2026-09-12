@@ -9,6 +9,12 @@
   dominated by that repeated validation (a 4096-row group validated once per
   access); the instance fingerprint still pins the store revision each cache
   is valid for.
+- Add the `cost_rows` batch surface to the store read path:
+  `StoreDataset.cost_rows(indexes)` mirrors `sample_ids` (row-group-ordered
+  batch read), `SegmentedDataset.cost_rows` groups a request per immutable
+  segment and forwards to the segment's batch accessor (degrading to per-row
+  `cost_row` when absent), and `AnyDataset.cost_rows` forwards to the physical
+  source's batch accessor with the same per-row degradation.
 - Add optional batch identity resolution to the serial cost producer,
   symmetric to `cost_rows`: `CostProducer`, `run_cost_producer()`,
   `SubprocessCostProducer`, `ManifestCostSource.spawn_producer()`, and the
