@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from array import array
 from bisect import bisect_left, bisect_right
+from collections import OrderedDict
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -65,6 +66,14 @@ class SampleManifestSequence(Sequence[SampleManifestEntry]):
             if row_group_cache is None
             else row_group_cache
         )
+        # Validated entry tuples are the cached value handed to readers.
+        # Re-running validate_sample_entry over a whole group (4096 rows) on
+        # every random access dominated per-index storage round-trips; the
+        # instance fingerprint pins the store revision this cache is valid
+        # for, and a new revision constructs a new sequence.
+        self._validated_groups: OrderedDict[int, tuple[SampleManifestEntry, ...]] = (
+            OrderedDict()
+        )
         self._lock = threading.RLock()
 
     def __len__(self) -> int:
@@ -123,6 +132,9 @@ class SampleManifestSequence(Sequence[SampleManifestEntry]):
         )
 
     def _row_group(self, row_group: int) -> tuple[SampleManifestEntry, ...]:
+        cached = self._validated_groups.get(row_group)
+        if cached is not None:
+            return cached
         rows = read_samples_manifest_row_group(
             self.root,
             row_group,
@@ -133,6 +145,10 @@ class SampleManifestSequence(Sequence[SampleManifestEntry]):
         start = self._offsets[row_group]
         for offset, sample in enumerate(rows):
             validate_sample_entry(sample, start + offset)
+        self._validated_groups[row_group] = rows
+        self._validated_groups.move_to_end(row_group)
+        while len(self._validated_groups) > self._max_cached_groups:
+            self._validated_groups.popitem(last=False)
         return rows
 
 

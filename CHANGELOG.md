@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Cache validated sample-manifest row groups: `SampleManifestSequence` now
+  retains the validated entry tuple per row group (bounded by
+  `max_cached_groups`) instead of re-running `validate_sample_entry` over the
+  whole group on every random access. Per-index storage round-trips were
+  dominated by that repeated validation (a 4096-row group validated once per
+  access); the instance fingerprint still pins the store revision each cache
+  is valid for.
 - Add optional batch identity resolution to the serial cost producer,
   symmetric to `cost_rows`: `CostProducer`, `run_cost_producer()`,
   `SubprocessCostProducer`, `ManifestCostSource.spawn_producer()`, and the
