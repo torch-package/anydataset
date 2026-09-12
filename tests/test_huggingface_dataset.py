@@ -128,7 +128,8 @@ class HuggingFaceDatasetTest(unittest.TestCase):
         data_files = calls[0][1]["data_files"]
         self.assertEqual(prepared, [{"value": 1}])
         self.assertIs(type(data_files), dict)
-        self.assertEqual(data_files, {"train": ("audio/*.tar",)})
+        self.assertEqual(data_files, {"train": ["audio/*.tar"]})
+        self.assertIs(type(data_files["train"]), list)
         self.assertIsInstance(spec.load_options["data_files"], MappingProxyType)
 
     def test_prepare_rejects_streaming(self):

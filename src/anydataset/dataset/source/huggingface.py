@@ -50,7 +50,12 @@ def _prepare_hf(spec: Spec, cache_path: Path) -> Any:
 
     if spec.split is None:
         raise ValueError("huggingface source requires Spec.split.")
+    # Specs freeze nested mappings for immutability. Hugging Face Datasets
+    # distinguishes a plain dict from other Mapping implementations when it
+    # sanitizes ``data_files``; thaw the options before crossing that boundary.
     load_kwargs = _load_kwargs(spec.load_options)
+    if "data_files" in load_kwargs:
+        load_kwargs["data_files"] = _normalize_data_files(load_kwargs["data_files"])
     streaming = load_kwargs.pop("streaming", False)
     if streaming is not False:
         raise ValueError(
@@ -69,6 +74,16 @@ def _prepare_hf(spec: Spec, cache_path: Path) -> Any:
     # Keep the third-party cache inside AnyDataset's physical source identity.
     dataset_kwargs["cache_dir"] = str(cache_path)
     return load_dataset(spec.path, **dataset_kwargs)
+
+
+def _normalize_data_files(value: Any) -> Any:
+    """Use plain dict/list containers accepted by datasets' pattern sanitizer."""
+
+    if isinstance(value, Mapping):
+        return {key: _normalize_data_files(child) for key, child in value.items()}
+    if isinstance(value, (tuple, list)):
+        return [_normalize_data_files(child) for child in value]
+    return value
 
 
 def _prepare_hf_disk(spec: Spec) -> Any:

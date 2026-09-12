@@ -198,6 +198,18 @@ class AudioTokenizerProvider(nn.Module, AudioProvider):
             )
         return waveform.unsqueeze(0), _sample_rate(sample_rate)
 
+    def _waveform(self, views: Mapping[AudioView, Any]) -> tuple[torch.Tensor, int]:
+        _require_waveform_view(views)
+        return cast(tuple[torch.Tensor, int], views[AudioView.WAVEFORM])
+
+    def _waveform_batch(
+        self,
+        batch: SchemaBatch,
+        ref: tuple[Role, Modality],
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        _require_waveform_view(batch.sample[ref].views)
+        return super()._waveform_batch(batch, ref)
+
     def _batch_values(
         self, audio: torch.Tensor, sample_rate: int
     ) -> tuple[_TokenView, ...]:
@@ -207,22 +219,28 @@ class AudioTokenizerProvider(nn.Module, AudioProvider):
 
 
 def _audio_refs(batch: SchemaBatch) -> tuple[tuple[Role, Modality], ...]:
-    refs: list[tuple[Role, Modality]] = []
-    for ref, item in batch.sample.items():
-        if ref[1] is not Modality.AUDIO:
-            continue
-        if AudioView.FILE in item.views:
-            raise ValueError(
-                "Audio token provider rejects AudioView.FILE; decode file views "
-                "before provider execution and pass AudioView.WAVEFORM."
-            )
-        if AudioView.WAVEFORM in item.views:
-            refs.append(ref)
+    audio_refs = tuple(ref for ref in batch.sample if ref[1] is Modality.AUDIO)
+    for ref in audio_refs:
+        _require_waveform_view(batch.sample[ref].views)
+    refs = tuple(
+        ref for ref in audio_refs if AudioView.WAVEFORM in batch.sample[ref].views
+    )
     if not refs:
         raise ValueError(
             "Audio token provider call_batch expects at least one audio input."
         )
     return tuple(refs)
+
+
+def _require_waveform_view(views: Mapping[AudioView, Any]) -> None:
+    if AudioView.WAVEFORM in views:
+        return
+    if AudioView.FILE in views:
+        raise ValueError(
+            "Audio tokenizer provider requires AudioView.WAVEFORM; "
+            "the dataset parser must decode AudioView.FILE first."
+        )
+    raise ValueError("Audio tokenizer provider expects an audio waveform input view.")
 
 
 def _batched_waveform(waveform: torch.Tensor) -> torch.Tensor:
