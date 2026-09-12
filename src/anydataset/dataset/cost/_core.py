@@ -2120,6 +2120,9 @@ class _CostComputeWork:
     future: Future[_CostComputeResult] | None
 
 
+_NO_PREFETCHED_ROW = object()
+
+
 class CostProducer:
     """Explicit continuous producer for one rank-local whole-shard scope."""
 
@@ -2143,6 +2146,7 @@ class CostProducer:
         warn_after: float = 1.0,
         allow_degraded: bool = False,
         row_fn: Callable[[int], Any] | None = None,
+        cost_rows: Callable[[Sequence[int]], Sequence[Any]] | None = None,
         max_retries: int | None = None,
         failure_detail_limit: int = _DEFAULT_FAILURE_DETAIL_LIMIT,
         compute_workers: int = 1,
@@ -2157,6 +2161,8 @@ class CostProducer:
             raise TypeError("cost_row must be callable or None.")
         if row_fn is not None and not callable(row_fn):
             raise TypeError("row_fn must be callable or None.")
+        if cost_rows is not None and not callable(cost_rows):
+            raise TypeError("cost_rows must be callable or None.")
         if cost_row is not None and row_fn is not None:
             raise TypeError("pass only one of cost_row and row_fn.")
         if cost_row is None:
@@ -2179,6 +2185,10 @@ class CostProducer:
             )
         if cost_spec is not None:
             if cost_spec.domain == "sample":
+                if cost_rows is not None:
+                    raise TypeError(
+                        "cost_rows is only valid for a row-domain CostSpec."
+                    )
                 if sample_fn is not None and cost_row is not None:
                     raise TypeError(
                         "pass only one of sample_fn and cost_row for a sample CostSpec."
@@ -2229,6 +2239,11 @@ class CostProducer:
             "compute_workers",
             maximum=_MAX_COST_COMPUTE_WORKERS,
         )
+        if cost_rows is not None and compute_workers > 1:
+            raise TypeError(
+                "cost_rows batch fetching is only implemented for the serial "
+                "producer; pass compute_workers=1 or omit cost_rows."
+            )
         if type(allow_degraded) is not bool:
             raise TypeError("allow_degraded must be a boolean.")
         self.manifest = manifest
@@ -2236,6 +2251,7 @@ class CostProducer:
         self.cost_spec = cost_spec
         self.sample_id = sample_id
         self.cost_row = cost_row
+        self.cost_rows = cost_rows
         self._initial_scope = scope
         self._initial_identity = identity
         self.retries = retries
@@ -3248,9 +3264,9 @@ class CostProducer:
                 self._fail_terminal(error)
             return
         pending: list[tuple[int, str, int]] = []
-        prefetched: deque[tuple[int, str, tuple[int | None, CostFailure | None]]] = (
-            deque()
-        )
+        prefetched: deque[
+            tuple[int, str, tuple[int | None, CostFailure | None], Any]
+        ] = deque()
         scope_sample_ids: list[str] = []
         scope_sample_id_set: set[str] = set()
         try:
@@ -3304,13 +3320,20 @@ class CostProducer:
                             blocking=False,
                         ),
                     )
+                    window_rows = self._prefetch_window_rows(
+                        candidates,
+                        terminal_states,
+                    )
                     prefetched.extend(
-                        (index, sample_id, terminal_states[sample_id])
-                        for index, sample_id in candidates
+                        (index, sample_id, terminal_states[sample_id], row)
+                        for (index, sample_id), row in zip(candidates, window_rows)
                     )
                 prefetched_lookup: tuple[int | None, CostFailure | None] | None = None
+                prefetched_row: Any = _NO_PREFETCHED_ROW
                 if prefetched:
-                    index, sample_id, prefetched_lookup = prefetched.popleft()
+                    index, sample_id, prefetched_lookup, prefetched_row = (
+                        prefetched.popleft()
+                    )
                 else:
                     index = scope.indexes[self._position + len(pending)]
                     with self._condition:
@@ -3347,6 +3370,7 @@ class CostProducer:
                         index,
                         sample_id,
                         lookup_result=prefetched_lookup,
+                        prefetched_row=prefetched_row,
                     )
                 else:
                     result = self._produce_index(index, sample_id)
@@ -3866,12 +3890,92 @@ class CostProducer:
             )
         )
 
+    def _prefetch_window_rows(
+        self,
+        candidates: Sequence[tuple[int, str]],
+        lookup_results: Mapping[str, tuple[int | None, CostFailure | None]],
+    ) -> list[Any]:
+        """Batch-fetch rows for one window's lookup misses.
+
+        Returns one entry per candidate.  ``_NO_PREFETCHED_ROW`` means the
+        index needs no row (already durable) or that a terminal batch failure
+        degraded the window back to the historical per-index ``cost_row``
+        fetch, whose per-index failures then go through the normal durable
+        ledger unchanged.  The batch must return the rows in request order.
+        """
+
+        rows: list[Any] = [_NO_PREFETCHED_ROW] * len(candidates)
+        batch_rows = self.cost_rows
+        if batch_rows is None:
+            return rows
+        missing_positions = [
+            position
+            for position, (_index, sample_id) in enumerate(candidates)
+            if lookup_results[sample_id] == (None, None)
+        ]
+        if not missing_positions:
+            return rows
+        indexes = tuple(candidates[position][0] for position in missing_positions)
+        with self._condition:
+            self._current_index = indexes[0]
+            self._notify_change_locked()
+        try:
+            fetched = self._run_stage(
+                "cost_row",
+                lambda: batch_rows(indexes),
+                diagnostic_index=indexes[0],
+            )
+        except CostProducerCancelled:
+            raise
+        except BaseException as error:
+            # A batch read failure is not attributed to any single index:
+            # degrade to per-index fetches so durable failure semantics stay
+            # identical to the non-batch producer.
+            self._warn_cost_rows_degraded(
+                reason="batch_error",
+                error_type=type(error).__name__,
+                indexes=indexes,
+            )
+            return rows
+        if isinstance(fetched, Sequence) and len(fetched) == len(missing_positions):
+            for position, row in zip(missing_positions, fetched):
+                rows[position] = row
+        else:
+            self._warn_cost_rows_degraded(
+                reason="malformed_result",
+                error_type=type(fetched).__name__,
+                indexes=indexes,
+            )
+        return rows
+
+    def _warn_cost_rows_degraded(
+        self,
+        *,
+        reason: str,
+        error_type: str,
+        indexes: tuple[int, ...],
+    ) -> None:
+        _write_cost_diagnostic(
+            write_warning,
+            "cost_rows batch fetch degraded to per-index cost_row",
+            event="cost_producer_cost_rows_degraded",
+            fields={
+                "reason": reason,
+                "error_type": error_type,
+                "batch_size": len(indexes),
+                "index": indexes[0],
+                "rank": self.manifest.rank,
+                "rank_id": self.manifest.rank,
+            },
+        )
+
     def _produce_index(
         self,
         index: int,
         sample_id: str,
         *,
         lookup_result: tuple[int | None, CostFailure | None] | None = None,
+        prefetched_row: Any = _NO_PREFETCHED_ROW,
     ) -> str | int:
         """Resolve one cursor entry or return a cost for batched publication."""
 
@@ -3893,33 +3997,38 @@ class CostProducer:
             return "failed"
 
         row: Any
-        try:
-            row = self._run_stage(
-                "cost_row",
-                lambda: self.cost_row(index),  # type: ignore[misc]
-            )
-            if self._cancel_event.is_set():
-                raise CostProducerCancelled("cost producer cancelled")
-        except CostProducerCancelled:
-            raise
-        except BaseException as error:
-            # Cancellation discards the result of an in-flight callback.  A
-            # callback may raise only after ``cancel()`` has set the event, so
-            # checking solely on entry to ``_run_stage`` is insufficient.  Do
-            # not turn that cancelled attempt into a sticky failure that would
-            # poison a later producer restart for the same cost identity.
-            if self._cancel_event.is_set():
-                raise CostProducerCancelled("cost producer cancelled") from error
-            failure = self._record_failure_with_cancellation_boundary(
-                index,
-                sample_id,
-                "cost_row",
-                error,
-            )
-            if failure is None:
-                return "published"
-            self._remember_error(index, failure)
-            return "failed"
+        if prefetched_row is not _NO_PREFETCHED_ROW:
+            # The batch window already fetched this row; the "cost_row" stage
+            # timing was recorded for the window fetch itself.
+            row = prefetched_row
+        else:
+            try:
+                row = self._run_stage(
+                    "cost_row",
+                    lambda: self.cost_row(index),  # type: ignore[misc]
+                )
+                if self._cancel_event.is_set():
+                    raise CostProducerCancelled("cost producer cancelled")
+            except CostProducerCancelled:
+                raise
+            except BaseException as error:
+                # Cancellation discards the result of an in-flight callback.  A
+                # callback may raise only after ``cancel()`` has set the event, so
+                # checking solely on entry to ``_run_stage`` is insufficient.  Do
+                # not turn that cancelled attempt into a sticky failure that would
+                # poison a later producer restart for the same cost identity.
+                if self._cancel_event.is_set():
+                    raise CostProducerCancelled("cost producer cancelled") from error
+                failure = self._record_failure_with_cancellation_boundary(
+                    index,
+                    sample_id,
+                    "cost_row",
+                    error,
+                )
+                if failure is None:
+                    return "published"
+                self._remember_error(index, failure)
+                return "failed"
         try:
             cost = _positive_int(
                 self._run_stage("cost_fn", lambda: self.cost_fn(row)),

@@ -143,6 +143,18 @@ terminal-state SQLite lookup batching independent from the callback admission
 window, so enabling multiple workers does not turn a warm manifest into
 per-index lookup queries.
 
+Row fetching can be batched with an optional `cost_rows` callback
+(`indexes -> rows`, in request order) on the serial producer
+(`compute_workers=1`). When provided, the producer fetches one row batch per
+lookup window for the window's misses instead of calling `cost_row` once per
+index; this matters for physical sources where each row read is a storage
+round-trip (materialized tokenized stores measured 2-8 rows/s per-row versus
+thousands of rows/s with row-group reads). A terminal batch failure, a wrong
+result length, or a non-sequence return degrades the window back to per-index
+`cost_row` fetches, so durable failure semantics are unchanged and the batch
+mode is not part of cost identity. `cost_rows` is rejected with a
+sample-domain `CostSpec` and with `compute_workers > 1`.
+
 On cancellation, queued futures are cancelled and a running user callback is
 allowed to return because Python threads cannot be safely interrupted. A
 callback result that loses the cancellation boundary is discarded rather than

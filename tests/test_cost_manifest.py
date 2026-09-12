@@ -2609,6 +2609,212 @@ def test_producer_publishes_configured_batches(
         manifest.close()
 
 
+def test_producer_cost_rows_batches_window_fetches(tmp_path: Path) -> None:
+    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
+    batch_calls: list[tuple[int, ...]] = []
+    seen_rows: list[object] = []
+    per_row_calls: list[int] = []
+
+    def cost_rows(indexes: Any) -> list[object]:
+        batch_calls.append(tuple(int(index) for index in indexes))
+        rows = [f"row-{index}" for index in indexes]
+        return rows
+
+    def cost_fn(row: object) -> int:
+        seen_rows.append(row)
+        return len(str(row)) + 1
+
+    producer = CostProducer(
+        manifest,
+        cost_fn,
+        lambda index: f"sample-{index}",
+        lambda index: per_row_calls.append(index),
+        scope=LocalShardScope(range(7), rank_id=0, world_size=1),
+        publish_batch_size=3,
+        poll_interval=0.001,
+        cost_rows=cost_rows,
+    ).start()
+
+    try:
+        status = producer.wait(timeout=2.0)
+        assert status.phase is CostProducerPhase.COMPLETED
+        assert status.published_count == 7
+        assert batch_calls == [(0, 1, 2), (3, 4, 5), (6,)]
+        assert seen_rows == [f"row-{index}" for index in range(7)]
+        assert per_row_calls == []
+        assert [manifest.lookup(f"sample-{index}") for index in range(7)] == [
+            len(f"row-{index}") + 1 for index in range(7)
+        ]
+    finally:
+        producer.close(drain=False)
+        manifest.close()
+
+
+def test_producer_cost_rows_batch_failure_degrades_to_per_row(
+    tmp_path: Path,
+) -> None:
+    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
+
+    def cost_rows(indexes: Any) -> list[object]:
+        raise RuntimeError("batch fetch failed")
+
+    producer = CostProducer(
+        manifest,
+        lambda row: int(row) + 1,
+        lambda index: f"sample-{index}",
+        lambda index: index,
+        scope=LocalShardScope(range(7), rank_id=0, world_size=1),
+        publish_batch_size=3,
+        poll_interval=0.001,
+        retries=0,
+        cost_rows=cost_rows,
+    ).start()
+
+    try:
+        status = producer.wait(timeout=2.0)
+        assert status.phase is CostProducerPhase.COMPLETED
+        assert status.published_count == 7
+        assert [manifest.lookup(f"sample-{index}") for index in range(7)] == [
+            index + 1 for index in range(7)
+        ]
+    finally:
+        producer.close(drain=False)
+        manifest.close()
+
+
+def test_producer_cost_rows_length_mismatch_degrades_to_per_row(
+    tmp_path: Path,
+) -> None:
+    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
+
+    def cost_rows(indexes: Any) -> list[object]:
+        return [0 for _index in indexes][:-1]
+
+    producer = CostProducer(
+        manifest,
+        lambda row: int(row) + 1,
+        lambda index: f"sample-{index}",
+        lambda index: index,
+        scope=LocalShardScope(range(4), rank_id=0, world_size=1),
+        publish_batch_size=4,
+        poll_interval=0.001,
+        retries=0,
+        cost_rows=cost_rows,
+    ).start()
+
+    try:
+        status = producer.wait(timeout=2.0)
+        assert status.phase is CostProducerPhase.COMPLETED
+        assert status.published_count == 4
+        assert [manifest.lookup(f"sample-{index}") for index in range(4)] == [
+            index + 1 for index in range(4)
+        ]
+    finally:
+        producer.close(drain=False)
+        manifest.close()
+
+
+def test_producer_cost_rows_skips_already_durable_rows(tmp_path: Path) -> None:
+    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
+    scope = LocalShardScope(range(5), rank_id=0, world_size=1)
+    seed_producer = CostProducer(
+        manifest,
+        lambda row: int(row) + 1,
+        lambda index: f"sample-{index}",
+        lambda index: index,
+        scope=scope,
+        publish_batch_size=4,
+        poll_interval=0.001,
+    ).start()
+    try:
+        seed_status = seed_producer.wait(timeout=2.0)
+        assert seed_status.phase is CostProducerPhase.COMPLETED
+    finally:
+        seed_producer.close(drain=False)
+
+    batch_calls: list[tuple[int, ...]] = []
+
+    def cost_rows(indexes: Any) -> list[object]:
+        batch_calls.append(tuple(int(index) for index in indexes))
+        return [index * 10 for index in indexes]
+
+    producer = CostProducer(
+        manifest,
+        lambda row: int(row) + 1,
+        lambda index: f"sample-{index}",
+        lambda index: index,
+        scope=scope,
+        publish_batch_size=4,
+        poll_interval=0.001,
+        cost_rows=cost_rows,
+    ).start()
+
+    try:
+        status = producer.wait(timeout=2.0)
+        assert status.phase is CostProducerPhase.COMPLETED
+        assert status.published_count == 5
+        assert batch_calls == []
+        assert [manifest.lookup(f"sample-{index}") for index in range(5)] == [
+            index + 1 for index in range(5)
+        ]
+    finally:
+        producer.close(drain=False)
+        manifest.close()
+
+
+def test_producer_prefetch_window_rows_requests_only_misses(
+    tmp_path: Path,
+) -> None:
+    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
+    requested: list[tuple[int, ...]] = []
+
+    def cost_rows(indexes: Any) -> list[object]:
+        requested.append(tuple(int(index) for index in indexes))
+        return [f"row-{index}" for index in indexes]
+
+    producer = CostProducer(
+        manifest,
+        lambda row: 1,
+        lambda index: f"sample-{index}",
+        lambda index: index,
+        scope=LocalShardScope(range(3), rank_id=0, world_size=1),
+        retries=0,
+        cost_rows=cost_rows,
+    )
+    try:
+        rows = producer._prefetch_window_rows(
+            [(0, "sample-0"), (1, "sample-1"), (2, "sample-2")],
+            {
+                "sample-0": (7, None),
+                "sample-1": (None, None),
+                "sample-2": (None, None),
+            },
+        )
+        assert requested == [(1, 2)]
+        assert rows[0] is cost_module._core._NO_PREFETCHED_ROW
+        assert rows[1:] == ["row-1", "row-2"]
+    finally:
+        producer.close(drain=False)
+        manifest.close()
+
+
+def test_producer_cost_rows_requires_serial_compute(tmp_path: Path) -> None:
+    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
+    try:
+        with pytest.raises(TypeError, match="serial"):
+            CostProducer(
+                manifest,
+                lambda row: 1,
+                lambda index: f"sample-{index}",
+                lambda index: index,
+                scope=LocalShardScope((0,), rank_id=0, world_size=1),
+                compute_workers=2,
+                cost_rows=lambda indexes: list(indexes),
+            )
+    finally:
+        manifest.close()
+
+
 def test_rank_local_batch_conflict_does_not_partially_append(tmp_path: Path) -> None:
     manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
     manifest._publish_local("sample-1", 7)

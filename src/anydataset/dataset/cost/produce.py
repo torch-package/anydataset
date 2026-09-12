@@ -190,6 +190,14 @@ def _build_parser() -> argparse.ArgumentParser:
         help="dotted import path of the producer-side row loader",
     )
     parser.add_argument(
+        "--cost-rows",
+        default=None,
+        help=(
+            "optional dotted import path of a batch row loader "
+            "(indexes -> rows in request order; serial producer only)"
+        ),
+    )
+    parser.add_argument(
         "--sample-id",
         required=True,
         help="dotted import path of the stable sample identity callable",
@@ -231,6 +239,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         scope = _build_scope(args, rank=rank, world_size=world_size)
         cost_fn = _import_target(args.cost_fn, option="--cost-fn")
         cost_row = _import_target(args.cost_row, option="--cost-row")
+        cost_rows = (
+            None
+            if args.cost_rows is None
+            else _import_target(args.cost_rows, option="--cost-rows")
+        )
         sample_id = _import_target(args.sample_id, option="--sample-id")
         context = CostContext(
             signature=args.signature,
@@ -261,6 +274,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             publish_batch_size=args.publish_batch_size,
             poll_interval=args.poll_interval,
             allow_degraded=args.allow_degraded,
+            cost_rows=cost_rows,
         )
     except (CostProducerError, CostProducerCancelled) as error:
         print(f"cost producer did not complete: {error}", file=sys.stderr)

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import threading
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from typing import Any, Protocol, runtime_checkable
 
 from ..._validation import positive_float
@@ -208,6 +208,7 @@ class ManifestCostSource:
         failure_detail_limit: int = _DEFAULT_FAILURE_DETAIL_LIMIT,
         compute_workers: int = 1,
         allow_degraded: bool = False,
+        cost_rows: Callable[[Sequence[int]], Sequence[Any]] | None = None,
     ) -> SubprocessCostProducer:
         """Start a producer in a dedicated child process and return its handle.
 
@@ -246,6 +247,7 @@ class ManifestCostSource:
             failure_detail_limit=failure_detail_limit,
             compute_workers=compute_workers,
             allow_degraded=allow_degraded,
+            cost_rows=cost_rows,
         ).start()
 
     def get(

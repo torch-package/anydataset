@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- Add optional batch row fetching to the serial cost producer:
+  `CostProducer`, `run_cost_producer()`, `SubprocessCostProducer`,
+  `ManifestCostSource.spawn_producer()`, and the
+  `python -m anydataset.dataset.cost.produce` CLI accept a `cost_rows`
+  callback (`indexes -> rows`, in request order, `compute_workers=1` only)
+  that fetches one row batch per lookup window for the window's misses
+  instead of calling `cost_row` per index. A terminal batch failure or a
+  malformed batch result degrades the window to the historical per-index
+  fetch, so durable failure semantics and cost identity are unchanged; the
+  combination with a sample-domain `CostSpec` or `compute_workers > 1` is
+  rejected. Restores the fork's bulk row-group warm throughput for physical
+  sources whose per-row read is a storage round-trip.
 - Restore the total `cost_row` contract on wrapper layers: `AnyDataset.cost_row`
   falls back to the unparsed physical row (skipping `parse_fn`, which
   materializes large tensors and bottlenecked UniST / HF warm cost scanning)

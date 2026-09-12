@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import multiprocessing
 import pickle
+from collections.abc import Sequence
 from multiprocessing.process import BaseProcess
 from pathlib import Path
 from typing import Any, Callable, Mapping
@@ -66,6 +67,7 @@ def run_cost_producer(
     failure_detail_limit: int = _DEFAULT_FAILURE_DETAIL_LIMIT,
     compute_workers: int = 1,
     allow_degraded: bool = False,
+    cost_rows: Callable[[Sequence[int]], Sequence[Any]] | None = None,
 ) -> CostProducerStatus:
     """Construct and run one whole-shard producer to its terminal state.
 
@@ -94,6 +96,7 @@ def run_cost_producer(
             failure_detail_limit=failure_detail_limit,
             compute_workers=compute_workers,
             allow_degraded=allow_degraded,
+            cost_rows=cost_rows,
         ).start()
         try:
             return producer.wait()
@@ -186,6 +189,7 @@ class SubprocessCostProducer:
         failure_detail_limit: int = _DEFAULT_FAILURE_DETAIL_LIMIT,
         compute_workers: int = 1,
         allow_degraded: bool = False,
+        cost_rows: Callable[[Sequence[int]], Sequence[Any]] | None = None,
     ) -> None:
         if not isinstance(scope, LocalShardScope):
             raise TypeError("scope must be a LocalShardScope.")
@@ -199,12 +203,15 @@ class SubprocessCostProducer:
             identity, (CostIdentity, CostContext)
         ):
             raise TypeError("identity must be CostIdentity, CostContext, or None.")
+        if cost_rows is not None and not callable(cost_rows):
+            raise TypeError("cost_rows must be callable or None.")
         self.manifest_path = Path(manifest_path)
         self.context = context
         self.rank = rank
         self.cost_fn = cost_fn
         self.sample_id = sample_id
         self.cost_row = cost_row
+        self.cost_rows = cost_rows
         self.scope = scope
         self.identity = identity
         self.retries = _non_negative_int(retries, "retries")
@@ -266,6 +273,7 @@ class SubprocessCostProducer:
                 "failure_detail_limit": self.failure_detail_limit,
                 "compute_workers": self.compute_workers,
                 "allow_degraded": self.allow_degraded,
+                "cost_rows": self.cost_rows,
             },
         )
         try:

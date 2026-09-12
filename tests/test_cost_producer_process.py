@@ -37,6 +37,10 @@ def _cost_row(index: int) -> int:
     return index * 10
 
 
+def _cost_rows(indexes: object) -> list[int]:
+    return [int(index) * 10 for index in indexes]  # type: ignore[arg-type]
+
+
 def _sample_id(index: int) -> str:
     return f"sample-{index}"
 
@@ -107,6 +111,61 @@ def test_subprocess_producer_publishes_costs_and_completes(
     finally:
         reader.close()
         manifest.close()
+
+
+def test_subprocess_producer_accepts_cost_rows_batch_loader(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "costs"
+    context = CostContext("subprocess-producer-cost-rows-v1")
+    scope = LocalShardScope(range(6), rank_id=0, world_size=1)
+
+    handle = SubprocessCostProducer(
+        path,
+        context,
+        0,
+        _cost_fn,
+        _sample_id,
+        _cost_row,
+        scope=scope,
+        poll_interval=0.01,
+        cost_rows=_cost_rows,
+    ).start()
+
+    try:
+        assert handle.wait(timeout=_SPAWN_WAIT_TIMEOUT) == 0
+    finally:
+        handle.stop()
+
+    snapshot = handle.session_status()
+    assert snapshot is not None
+    assert snapshot["phase"] == CostProducerPhase.COMPLETED.value
+    assert snapshot["published_count"] == 6
+
+    manifest = CostManifest(path, context, rank=0)
+    reader = CostReader(manifest, _sample_id, scope=scope, poll_interval=0.01)
+    try:
+        values = reader.wait_for(list(range(6)), timeout=5.0)
+        assert values == {index: index * 10 + 1 for index in range(6)}
+    finally:
+        reader.close()
+        manifest.close()
+
+
+def test_subprocess_producer_rejects_non_callable_cost_rows(
+    tmp_path: Path,
+) -> None:
+    with pytest.raises(TypeError, match="cost_rows"):
+        SubprocessCostProducer(
+            tmp_path / "costs",
+            CostContext("v1"),
+            0,
+            _cost_fn,
+            _sample_id,
+            _cost_row,
+            scope=LocalShardScope(range(3), rank_id=0, world_size=1),
+            cost_rows=1,
+        )
 
 
 def test_subprocess_producer_failure_marks_failed_session(
