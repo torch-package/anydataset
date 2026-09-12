@@ -209,6 +209,7 @@ class ManifestCostSource:
         compute_workers: int = 1,
         allow_degraded: bool = False,
         cost_rows: Callable[[Sequence[int]], Sequence[Any]] | None = None,
+        sample_ids: Callable[[Sequence[int]], Sequence[str]] | None = None,
     ) -> SubprocessCostProducer:
         """Start a producer in a dedicated child process and return its handle.
 
@@ -248,6 +249,7 @@ class ManifestCostSource:
             compute_workers=compute_workers,
             allow_degraded=allow_degraded,
             cost_rows=cost_rows,
+            sample_ids=sample_ids,
         ).start()
 
     def get(

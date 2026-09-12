@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- Add optional batch identity resolution to the serial cost producer,
+  symmetric to `cost_rows`: `CostProducer`, `run_cost_producer()`,
+  `SubprocessCostProducer`, `ManifestCostSource.spawn_producer()`, and the
+  CLI (`--sample-ids`) accept a `sample_ids` callback
+  (`indexes -> ids`, in request order, `compute_workers=1` only) that
+  resolves one lookup window's candidate identities in a single call
+  instead of one `sample_id(index)` per index. Per-entry validation,
+  duplicate-scope detection, and failure semantics are unchanged; a batch
+  error or malformed result degrades the window to per-index resolution
+  with a diagnostic warning. Together with `cost_rows` this removes the
+  per-index storage round-trips from the whole-shard production loop.
 - Add optional batch row fetching to the serial cost producer:
   `CostProducer`, `run_cost_producer()`, `SubprocessCostProducer`,
   `ManifestCostSource.spawn_producer()`, and the

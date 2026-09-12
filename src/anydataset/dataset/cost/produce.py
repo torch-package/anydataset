@@ -203,6 +203,14 @@ def _build_parser() -> argparse.ArgumentParser:
         help="dotted import path of the stable sample identity callable",
     )
     parser.add_argument(
+        "--sample-ids",
+        default=None,
+        help=(
+            "optional dotted import path of a batch identity resolver "
+            "(indexes -> ids in request order; serial producer only)"
+        ),
+    )
+    parser.add_argument(
         "--compute-workers",
         type=int,
         default=1,
@@ -245,6 +253,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             else _import_target(args.cost_rows, option="--cost-rows")
         )
         sample_id = _import_target(args.sample_id, option="--sample-id")
+        sample_ids = (
+            None
+            if args.sample_ids is None
+            else _import_target(args.sample_ids, option="--sample-ids")
+        )
         context = CostContext(
             signature=args.signature,
             universe_id=args.universe_id,
@@ -275,6 +288,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             poll_interval=args.poll_interval,
             allow_degraded=args.allow_degraded,
             cost_rows=cost_rows,
+            sample_ids=sample_ids,
         )
     except (CostProducerError, CostProducerCancelled) as error:
         print(f"cost producer did not complete: {error}", file=sys.stderr)

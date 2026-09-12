@@ -2815,6 +2815,153 @@ def test_producer_cost_rows_requires_serial_compute(tmp_path: Path) -> None:
         manifest.close()
 
 
+def test_producer_sample_ids_batches_window_resolution(tmp_path: Path) -> None:
+    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
+    batch_calls: list[tuple[int, ...]] = []
+    per_id_calls: list[int] = []
+
+    def sample_ids(indexes: Any) -> list[str]:
+        batch_calls.append(tuple(int(index) for index in indexes))
+        return [f"sid-{index}" for index in indexes]
+
+    def per_index_sample_id(index: int) -> str:
+        per_id_calls.append(index)
+        return f"sample-{index}"
+
+    producer = CostProducer(
+        manifest,
+        lambda row: int(row) + 1,
+        per_index_sample_id,
+        lambda index: index,
+        scope=LocalShardScope(range(7), rank_id=0, world_size=1),
+        publish_batch_size=3,
+        poll_interval=0.001,
+        sample_ids=sample_ids,
+    ).start()
+
+    try:
+        status = producer.wait(timeout=2.0)
+        assert status.phase is CostProducerPhase.COMPLETED
+        assert status.published_count == 7
+        assert batch_calls == [(0, 1, 2), (3, 4, 5), (6,)]
+        assert per_id_calls == []
+        assert [manifest.lookup(f"sid-{index}") for index in range(7)] == [
+            index + 1 for index in range(7)
+        ]
+    finally:
+        producer.close(drain=False)
+        manifest.close()
+
+
+def test_producer_sample_ids_batch_failure_degrades_to_per_index(
+    tmp_path: Path,
+) -> None:
+    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
+
+    def sample_ids(indexes: Any) -> list[str]:
+        raise RuntimeError("batch identity failed")
+
+    producer = CostProducer(
+        manifest,
+        lambda row: int(row) + 1,
+        lambda index: f"sample-{index}",
+        lambda index: index,
+        scope=LocalShardScope(range(7), rank_id=0, world_size=1),
+        publish_batch_size=3,
+        poll_interval=0.001,
+        retries=0,
+        sample_ids=sample_ids,
+    ).start()
+
+    try:
+        status = producer.wait(timeout=2.0)
+        assert status.phase is CostProducerPhase.COMPLETED
+        assert status.published_count == 7
+        assert [manifest.lookup(f"sample-{index}") for index in range(7)] == [
+            index + 1 for index in range(7)
+        ]
+    finally:
+        producer.close(drain=False)
+        manifest.close()
+
+
+def test_producer_sample_ids_length_mismatch_degrades_to_per_index(
+    tmp_path: Path,
+) -> None:
+    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
+
+    def sample_ids(indexes: Any) -> list[str]:
+        return [f"sid-{index}" for index in indexes][:-1]
+
+    producer = CostProducer(
+        manifest,
+        lambda row: int(row) + 1,
+        lambda index: f"sample-{index}",
+        lambda index: index,
+        scope=LocalShardScope(range(4), rank_id=0, world_size=1),
+        publish_batch_size=4,
+        poll_interval=0.001,
+        retries=0,
+        sample_ids=sample_ids,
+    ).start()
+
+    try:
+        status = producer.wait(timeout=2.0)
+        assert status.phase is CostProducerPhase.COMPLETED
+        assert status.published_count == 4
+        assert [manifest.lookup(f"sample-{index}") for index in range(4)] == [
+            index + 1 for index in range(4)
+        ]
+    finally:
+        producer.close(drain=False)
+        manifest.close()
+
+
+def test_producer_sample_ids_requires_serial_compute(tmp_path: Path) -> None:
+    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
+    try:
+        with pytest.raises(TypeError, match="serial"):
+            CostProducer(
+                manifest,
+                lambda row: 1,
+                lambda index: f"sample-{index}",
+                lambda index: index,
+                scope=LocalShardScope((0,), rank_id=0, world_size=1),
+                compute_workers=2,
+                sample_ids=lambda indexes: [f"sample-{index}" for index in indexes],
+            )
+    finally:
+        manifest.close()
+
+
+def test_producer_sample_ids_rejects_duplicate_ids_across_window(
+    tmp_path: Path,
+) -> None:
+    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
+
+    def sample_ids(indexes: Any) -> list[str]:
+        return ["sid-dup" for _index in indexes]
+
+    producer = CostProducer(
+        manifest,
+        lambda row: int(row) + 1,
+        lambda index: f"sample-{index}",
+        lambda index: index,
+        scope=LocalShardScope(range(3), rank_id=0, world_size=1),
+        publish_batch_size=3,
+        poll_interval=0.001,
+        sample_ids=sample_ids,
+    ).start()
+
+    try:
+        with pytest.raises(CostProducerError):
+            producer.wait(timeout=2.0)
+        assert len(manifest) == 0
+    finally:
+        producer.close(drain=False)
+        manifest.close()
+
+
 def test_rank_local_batch_conflict_does_not_partially_append(tmp_path: Path) -> None:
     manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
     manifest._publish_local("sample-1", 7)

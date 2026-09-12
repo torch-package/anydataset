@@ -2147,6 +2147,7 @@ class CostProducer:
         allow_degraded: bool = False,
         row_fn: Callable[[int], Any] | None = None,
         cost_rows: Callable[[Sequence[int]], Sequence[Any]] | None = None,
+        sample_ids: Callable[[Sequence[int]], Sequence[str]] | None = None,
         max_retries: int | None = None,
         failure_detail_limit: int = _DEFAULT_FAILURE_DETAIL_LIMIT,
         compute_workers: int = 1,
@@ -2163,6 +2164,8 @@ class CostProducer:
             raise TypeError("row_fn must be callable or None.")
         if cost_rows is not None and not callable(cost_rows):
             raise TypeError("cost_rows must be callable or None.")
+        if sample_ids is not None and not callable(sample_ids):
+            raise TypeError("sample_ids must be callable or None.")
         if cost_row is not None and row_fn is not None:
             raise TypeError("pass only one of cost_row and row_fn.")
         if cost_row is None:
@@ -2244,6 +2247,11 @@ class CostProducer:
                 "cost_rows batch fetching is only implemented for the serial "
                 "producer; pass compute_workers=1 or omit cost_rows."
             )
+        if sample_ids is not None and compute_workers > 1:
+            raise TypeError(
+                "sample_ids batch resolution is only implemented for the serial "
+                "producer; pass compute_workers=1 or omit sample_ids."
+            )
         if type(allow_degraded) is not bool:
             raise TypeError("allow_degraded must be a boolean.")
         self.manifest = manifest
@@ -2252,6 +2260,7 @@ class CostProducer:
         self.sample_id = sample_id
         self.cost_row = cost_row
         self.cost_rows = cost_rows
+        self.sample_ids = sample_ids
         self._initial_scope = scope
         self._initial_identity = identity
         self.retries = retries
@@ -3275,21 +3284,26 @@ class CostProducer:
                     raise CostProducerCancelled("cost producer cancelled")
                 if batched_lookup and not prefetched:
                     candidates: list[tuple[int, str]] = []
-                    while self._position + len(pending) + len(candidates) < len(
-                        scope
-                    ) and len(candidates) < min(
-                        self.publish_batch_size, _INDEX_BATCH_ROWS
-                    ):
-                        candidate_index = scope.indexes[
-                            self._position + len(pending) + len(candidates)
-                        ]
-                        with self._condition:
-                            self._current_index = candidate_index
-                            self._current_stage = "sample_id"
-                            self._notify_change_locked()
-                        with self._stage("sample_id"):
+                    window_start = self._position + len(pending)
+                    window_limit = min(self.publish_batch_size, _INDEX_BATCH_ROWS)
+                    window_indexes = scope.indexes[
+                        window_start : window_start + window_limit
+                    ]
+                    window_ids = self._resolve_window_sample_ids(window_indexes)
+                    for candidate_index, resolved_id in zip(window_indexes, window_ids):
+                        if resolved_id is None:
+                            with self._condition:
+                                self._current_index = candidate_index
+                                self._current_stage = "sample_id"
+                                self._notify_change_locked()
+                            with self._stage("sample_id"):
+                                candidate_sample_id = _nonempty_string(
+                                    self.sample_id(candidate_index),
+                                    "sample_id",
+                                )
+                        else:
                             candidate_sample_id = _nonempty_string(
-                                self.sample_id(candidate_index),
+                                resolved_id,
                                 "sample_id",
                             )
                         if self._cancel_event.is_set():
@@ -3888,6 +3902,76 @@ class CostProducer:
                 and getattr(method, "__func__", None) is implementation
                 for method, implementation in manifest_methods
             )
+        )
+
+    def _resolve_window_sample_ids(
+        self,
+        indexes: Sequence[int],
+    ) -> tuple[str | None, ...]:
+        """Resolve one window's sample ids, batching when available.
+
+        ``None`` entries mean no batch result is usable for the window (no
+        callback, a terminal batch error, or a malformed result) and the
+        caller falls back to the historical per-index ``sample_id``
+        resolution with identical validation and failure semantics.  The
+        batch must return one string per requested index, in request order.
+        """
+
+        resolved: list[str | None] = [None] * len(indexes)
+        batch_ids = self.sample_ids
+        if batch_ids is None or not indexes:
+            return tuple(resolved)
+        requested = tuple(indexes)
+        with self._condition:
+            self._current_index = requested[0]
+            self._notify_change_locked()
+        try:
+            fetched = self._run_stage(
+                "sample_id",
+                lambda: batch_ids(requested),
+                diagnostic_index=requested[0],
+            )
+        except CostProducerCancelled:
+            raise
+        except BaseException as error:
+            self._warn_sample_ids_degraded(
+                reason="batch_error",
+                error_type=type(error).__name__,
+                indexes=requested,
+            )
+            return tuple(resolved)
+        if (
+            isinstance(fetched, Sequence)
+            and len(fetched) == len(requested)
+            and all(isinstance(value, str) for value in fetched)
+        ):
+            return tuple(fetched)
+        self._warn_sample_ids_degraded(
+            reason="malformed_result",
+            error_type=type(fetched).__name__,
+            indexes=requested,
+        )
+        return tuple(resolved)
+
+    def _warn_sample_ids_degraded(
+        self,
+        *,
+        reason: str,
+        error_type: str,
+        indexes: tuple[int, ...],
+    ) -> None:
+        _write_cost_diagnostic(
+            write_warning,
+            "sample_ids batch resolution degraded to per-index sample_id",
+            event="cost_producer_sample_ids_degraded",
+            fields={
+                "reason": reason,
+                "error_type": error_type,
+                "batch_size": len(indexes),
+                "index": indexes[0],
+                "rank": self.manifest.rank,
+                "rank_id": self.manifest.rank,
+            },
         )
 
     def _prefetch_window_rows(

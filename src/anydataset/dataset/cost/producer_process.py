@@ -68,6 +68,7 @@ def run_cost_producer(
     compute_workers: int = 1,
     allow_degraded: bool = False,
     cost_rows: Callable[[Sequence[int]], Sequence[Any]] | None = None,
+    sample_ids: Callable[[Sequence[int]], Sequence[str]] | None = None,
 ) -> CostProducerStatus:
     """Construct and run one whole-shard producer to its terminal state.
 
@@ -97,6 +98,7 @@ def run_cost_producer(
             compute_workers=compute_workers,
             allow_degraded=allow_degraded,
             cost_rows=cost_rows,
+            sample_ids=sample_ids,
         ).start()
         try:
             return producer.wait()
@@ -190,6 +192,7 @@ class SubprocessCostProducer:
         compute_workers: int = 1,
         allow_degraded: bool = False,
         cost_rows: Callable[[Sequence[int]], Sequence[Any]] | None = None,
+        sample_ids: Callable[[Sequence[int]], Sequence[str]] | None = None,
     ) -> None:
         if not isinstance(scope, LocalShardScope):
             raise TypeError("scope must be a LocalShardScope.")
@@ -205,6 +208,8 @@ class SubprocessCostProducer:
             raise TypeError("identity must be CostIdentity, CostContext, or None.")
         if cost_rows is not None and not callable(cost_rows):
             raise TypeError("cost_rows must be callable or None.")
+        if sample_ids is not None and not callable(sample_ids):
+            raise TypeError("sample_ids must be callable or None.")
         self.manifest_path = Path(manifest_path)
         self.context = context
         self.rank = rank
@@ -212,6 +217,7 @@ class SubprocessCostProducer:
         self.sample_id = sample_id
         self.cost_row = cost_row
         self.cost_rows = cost_rows
+        self.sample_ids = sample_ids
         self.scope = scope
         self.identity = identity
         self.retries = _non_negative_int(retries, "retries")
@@ -274,6 +280,7 @@ class SubprocessCostProducer:
                 "compute_workers": self.compute_workers,
                 "allow_degraded": self.allow_degraded,
                 "cost_rows": self.cost_rows,
+                "sample_ids": self.sample_ids,
             },
         )
         try:

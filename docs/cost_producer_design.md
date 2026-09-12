@@ -155,6 +155,18 @@ result length, or a non-sequence return degrades the window back to per-index
 mode is not part of cost identity. `cost_rows` is rejected with a
 sample-domain `CostSpec` and with `compute_workers > 1`.
 
+Identity resolution has the same window batching: an optional `sample_ids`
+callback (`indexes -> ids`, in request order, serial producer only) resolves
+one lookup window's candidate identities in a single call instead of one
+`sample_id(index)` per index. This matters for the same storage-round-trip
+reason as `cost_rows` (positional store identity was measured at ~8 ids/s
+per-row). Per-entry validation and duplicate-scope detection are unchanged;
+a terminal batch error, a wrong length, or a non-string entry degrades the
+window to per-index `sample_id` resolution with a diagnostic warning.
+`sample_ids` is rejected with `compute_workers > 1`. With both callbacks
+provided, the serial producer's per-index storage traffic collapses to two
+windowed reads per lookup window (identity + rows).
+
 On cancellation, queued futures are cancelled and a running user callback is
 allowed to return because Python threads cannot be safely interrupted. A
 callback result that loses the cancellation boundary is discarded rather than
