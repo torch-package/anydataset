@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- Restore the total `cost_row` contract on wrapper layers: `AnyDataset.cost_row`
+  falls back to the unparsed physical row (skipping `parse_fn`, which
+  materializes large tensors and bottlenecked UniST / HF warm cost scanning)
+  when the physical source has no dedicated `cost_row`, instead of raising
+  `NotImplementedError`; `AuditedMapDataset.cost_row` degrades to the wrapped
+  dataset's row the same way while keeping the read audited. The
+  speaker / index-view / online-filter / materializer wrappers still raise
+  pending an equivalent upstream decision.
+
 ## 3.0.0 - 2026-09-12
 
 - Tighten correctness defaults across identity, waits, and local IPC:

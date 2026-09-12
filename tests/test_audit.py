@@ -774,6 +774,34 @@ def test_dataset_identity_failure_is_a_point_event(tmp_path: Path) -> None:
     sink.discard()
 
 
+def test_cost_row_falls_back_to_wrapped_row(tmp_path: Path) -> None:
+    sink = JsonlAuditSink(tmp_path, flush_interval=0)
+    dataset = AuditedMapDataset(_Rows([7]), name="fallback", sink=sink)
+
+    assert dataset.cost_row(0) == 7
+
+    reads = [
+        record
+        for record in sink._records
+        if record["event"] == "dataset_read_start" and record["operation"] == "cost_row"
+    ]
+    assert len(reads) == 1
+    sink.discard()
+
+
+def test_cost_row_prefers_wrapped_cost_row(tmp_path: Path) -> None:
+    sink = JsonlAuditSink(tmp_path, flush_interval=0)
+
+    class _CheapRows(_Rows):
+        def cost_row(self, index: int) -> int:
+            return self.rows[index] + 100
+
+    dataset = AuditedMapDataset(_CheapRows([7]), name="cheap", sink=sink)
+
+    assert dataset.cost_row(0) == 107
+    sink.discard()
+
+
 def test_audited_loader_records_worker_iterator_startup(tmp_path: Path) -> None:
     sink = JsonlAuditSink(tmp_path, flush_interval=0)
     loader = AuditedDataLoader(

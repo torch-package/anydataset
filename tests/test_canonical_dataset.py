@@ -75,6 +75,20 @@ class _ExtendedTextReq(TextReq):
     tag: str
 
 
+class _PhysicalCostRows:
+    def __init__(self, rows):
+        self.rows = list(rows)
+
+    def __len__(self):
+        return len(self.rows)
+
+    def __getitem__(self, index):
+        return self.rows[index]
+
+    def cost_row(self, index):
+        return "cheap", self.rows[index]
+
+
 class CanonicalDatasetTest(unittest.TestCase):
     def test_generic_dataset_rejects_preset_inputs(self):
         for dataset_type in (AnyDataset, IterableAnyDataset):
@@ -102,6 +116,24 @@ class CanonicalDatasetTest(unittest.TestCase):
     def test_dataset_rejects_non_callable_parser(self):
         with self.assertRaisesRegex(TypeError, "parse_fn"):
             AnyDataset(Spec(source=Source.HF, path="unused"), parse_fn=0)
+
+    def test_cost_row_falls_back_to_unparsed_physical_row(self):
+        def parse_fn(row):
+            raise AssertionError("parse_fn must not run for cost rows")
+
+        dataset = AnyDataset(
+            Spec(source=Source.HF, path="unused"),
+            parse_fn=parse_fn,
+        )
+        dataset._dataset = [{"duration": 2.5, "text": "hello"}]
+
+        self.assertEqual(dataset.cost_row(0), {"duration": 2.5, "text": "hello"})
+
+    def test_cost_row_prefers_physical_cost_row(self):
+        dataset = AnyDataset(Spec(source=Source.HF, path="unused"))
+        dataset._dataset = _PhysicalCostRows([{"duration": 2.5}])
+
+        self.assertEqual(dataset.cost_row(0), ("cheap", {"duration": 2.5}))
 
     def test_dataset_pickle_preserves_subclass_state_and_drops_cached_data(self):
         dataset = _StatefulAnyDataset(Spec(source=Source.HF, path="unused"))

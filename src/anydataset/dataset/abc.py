@@ -923,15 +923,19 @@ class AnyDataset(_Base, MapStyleABC):
         return value
 
     def cost_row(self, index: int) -> Any:
+        """Return the cheap cost-planning row without parsing.
+
+        A physical source without a dedicated ``cost_row`` still exposes its
+        unparsed row: running ``parse_fn`` here materializes large tensors
+        and was a UniST / HF warm bottleneck, so the fallback deliberately
+        returns the raw physical row instead.
+        """
+
         dataset = self.dataset
         cost_row = getattr(dataset, "cost_row", None)
         if callable(cost_row):
             return cost_row(index)
-        raise NotImplementedError(
-            f"{type(self).__qualname__} cannot provide cost_row() because "
-            f"wrapped dataset {type(dataset).__qualname__} has no explicit "
-            "cost_row capability"
-        )
+        return dataset[index]
 
     def refresh(self) -> DatasetGrowth | None:
         dataset = self.dataset

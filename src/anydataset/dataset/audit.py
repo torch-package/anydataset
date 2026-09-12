@@ -837,15 +837,16 @@ class AuditedMapDataset(Dataset[Any]):
 
     def cost_row(self, index: int) -> Any:
         method = getattr(self.dataset, "cost_row", None)
-        if not callable(method):
-            raise NotImplementedError(
-                f"{type(self).__qualname__} cannot provide cost_row() because "
-                f"wrapped dataset {type(self.dataset).__qualname__} has no "
-                "explicit cost_row capability"
-            )
+        if callable(method):
 
-        def reader() -> Any:
-            return method(index)
+            def reader() -> Any:
+                return method(index)
+        else:
+            # Without a dedicated cheap row accessor, degrade to the wrapped
+            # dataset's row: the cost_row contract must stay total, and
+            # raising here pushed HF-backed pipelines into full parsing.
+            def reader() -> Any:
+                return self.dataset[index]
 
         return self._read("cost_row", (index,), reader)
 
