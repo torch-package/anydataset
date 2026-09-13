@@ -3128,6 +3128,43 @@ def test_shared_index_writer_gate_covers_failure_and_refresh_writes(
         manifest.close()
 
 
+def test_producer_start_retries_identity_reconcile_when_index_is_busy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
+    scope = LocalShardScope((0,), rank_id=0, world_size=1)
+    identity = _identity_for_scope(scope)
+    calls = 0
+    original = manifest._ensure_identity
+
+    def busy_then_ready(candidate: CostIdentity) -> CostIdentity:
+        nonlocal calls
+        calls += 1
+        if calls <= 2:
+            raise TimeoutError("simulated shared index contention")
+        return original(candidate)
+
+    monkeypatch.setattr(manifest, "_ensure_identity", busy_then_ready)
+    producer = CostProducer(
+        manifest,
+        lambda row: int(row) + 1,
+        lambda index: f"sample-{index}",
+        lambda index: index,
+        scope=scope,
+        identity=identity,
+        retry_delay=0.001,
+        wait_timeout=1.0,
+        poll_interval=0.001,
+    )
+    try:
+        assert producer.start().wait(timeout=2.0).phase is CostProducerPhase.COMPLETED
+        assert calls == 3
+    finally:
+        producer.close(drain=False)
+        manifest.close()
+
+
 def test_producer_reports_pending_batch_depth_and_cancellation_discards_it(
     tmp_path: Path,
 ) -> None:

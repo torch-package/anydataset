@@ -2509,7 +2509,30 @@ class CostProducer:
             # reader could be created between the scope check and identity
             # initialization, and avoids leaving an identity file behind when
             # startup is rejected for a scope mismatch.
-            normalized_identity = self.manifest._ensure_identity(normalized_identity)
+            # Identity initialization reconciles the rank-local append log and
+            # therefore takes the same shared SQLite writer gate as normal
+            # publication.  Do not let the manifest's short per-attempt lock
+            # timeout turn startup contention into a terminal producer error;
+            # retry the whole operation within the producer's explicit
+            # operation budget, just like the publication stage below.
+            # The identity handshake performs bounded file/SQLite I/O.  Do
+            # not hold the producer condition while waiting for another rank;
+            # cancellation, status, and reader registration must remain
+            # responsive during cold-start contention.
+            self._condition.release()
+            try:
+                normalized_identity = self._ensure_identity_with_retry(
+                    normalized_identity
+                )
+            finally:
+                self._condition.acquire()
+            if self._closed:
+                raise RuntimeError("CostProducer is closed.")
+            if (
+                self._cancel_event.is_set()
+                or self._phase is CostProducerPhase.CANCELLED
+            ):
+                raise CostProducerCancelled("cost producer cancelled")
             producer_lease = FileLease(
                 self.manifest.producer_lease_path,
                 mode="exclusive",
@@ -4304,6 +4327,53 @@ class CostProducer:
                         delay = min(base * jitter, remaining)
                     if delay > 0.0:
                         self._wait_for_change(delay)
+
+    def _ensure_identity_with_retry(self, identity: CostIdentity) -> CostIdentity:
+        """Retry rank identity initialization while the shared index is busy."""
+
+        started = time.monotonic()
+        deadline = started + self.wait_timeout
+        attempts = 0
+        warned = False
+        while True:
+            if self._cancel_event.is_set():
+                raise CostProducerCancelled("cost producer cancelled")
+            try:
+                return cast(
+                    CostIdentity,
+                    _manifest_call(lambda: self.manifest._ensure_identity(identity)),
+                )
+            except _CostManifestBusy:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    raise
+                attempts += 1
+                if not warned and attempts > self.publish_retries:
+                    warned = True
+                    _write_cost_diagnostic(
+                        write_warning,
+                        "cost producer identity initialization is contended; continuing until wait timeout",
+                        event="cost_producer_identity_contention",
+                        fields={
+                            "rank": self.manifest.rank,
+                            "rank_id": self.manifest.rank,
+                            "attempts": attempts,
+                            "configured_publish_retries": self.publish_retries,
+                            "wait_timeout_seconds": self.wait_timeout,
+                            "remaining_seconds": remaining,
+                            "elapsed_seconds": max(0.0, time.monotonic() - started),
+                            "manifest_path": self.manifest.path,
+                        },
+                    )
+                if self.retry_delay <= 0.0:
+                    delay = 0.0
+                else:
+                    exponent = min(attempts - 1, 6)
+                    base = self.retry_delay * (2**exponent)
+                    jitter = self._manifest_retry_rng.uniform(0.5, 1.5)
+                    delay = min(base * jitter, remaining)
+                if delay > 0.0:
+                    self._cancel_event.wait(delay)
 
     def _record_index_failure(
         self,
