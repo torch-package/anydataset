@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import random
 import sqlite3
 import threading
 import time
@@ -2283,6 +2284,10 @@ class CostProducer:
         # ``CostProducerStatus.degraded``.
         self.allow_degraded = allow_degraded
         self._lock = threading.RLock()
+        # Manifest operations are retried by the producer thread.  Keep the
+        # jitter source private to this producer so ranks that start together
+        # do not repeatedly wake and contend on the same SQLite write lock.
+        self._manifest_retry_rng = random.Random()
         self._condition = threading.Condition(self._lock)
         # Cancellation and the final durable success/failure transition share
         # one producer-local linearization gate.  A cancellation request that
@@ -4227,7 +4232,8 @@ class CostProducer:
     ) -> Any:
         """Retry one rank-local manifest operation without recomputing cost."""
 
-        deadline = time.monotonic() + self.wait_timeout
+        started = time.monotonic()
+        deadline = started + self.wait_timeout
         attempts = 0
         budget_warning_emitted = False
         with self._stage(stage):
@@ -4267,13 +4273,35 @@ class CostProducer:
                                 "configured_publish_retries": self.publish_retries,
                                 "wait_timeout_seconds": self.wait_timeout,
                                 "remaining_seconds": remaining,
+                                "elapsed_seconds": max(0.0, time.monotonic() - started),
                                 "scope_digest": (
                                     None if self._scope is None else self._scope.digest
                                 ),
+                                "manifest_path": self.manifest.path,
                                 "current_index": self._current_index,
+                                "next_position": self._position,
+                                "published_frontier": self._published_count,
+                                "processed_count": self._processed_count,
+                                "pending_publication_count": (
+                                    self._pending_publication_count
+                                ),
+                                "scope_index_count": (
+                                    0 if self._scope is None else len(self._scope)
+                                ),
                             },
                         )
-                    delay = min(self.retry_delay, remaining)
+                    # A fixed retry interval lets all ranks convoy on the
+                    # shared SQLite sidecar.  Back off geometrically and add
+                    # bounded per-producer jitter; the explicit stage
+                    # deadline remains the correctness boundary and no
+                    # computed cost is discarded during these retries.
+                    if self.retry_delay <= 0.0:
+                        delay = 0.0
+                    else:
+                        exponent = min(attempts - 1, 6)
+                        base = self.retry_delay * (2**exponent)
+                        jitter = self._manifest_retry_rng.uniform(0.5, 1.5)
+                        delay = min(base * jitter, remaining)
                     if delay > 0.0:
                         self._wait_for_change(delay)
 

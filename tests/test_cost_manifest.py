@@ -6,6 +6,7 @@ import pickle
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import FrozenInstanceError
 from itertools import count
 from multiprocessing import get_context
@@ -3050,6 +3051,81 @@ def test_concurrent_rank_local_batches_count_overlapping_ids_once(
     finally:
         for manifest in manifests:
             manifest.close()
+
+
+def test_shared_index_writer_gate_serializes_rank_publishers(
+    tmp_path: Path,
+) -> None:
+    """The derived SQLite sidecar has one bounded cross-rank writer gate."""
+
+    path = tmp_path / "costs"
+    manifests = (
+        CostManifest(path, CostContext("v1"), rank=0),
+        CostManifest(path, CostContext("v1"), rank=1),
+    )
+    acquired = threading.Event()
+
+    def contender() -> None:
+        with manifests[1]._index_write_lock():
+            acquired.set()
+
+    try:
+        with manifests[0]._index_write_lock():
+            thread = threading.Thread(target=contender)
+            thread.start()
+            assert not acquired.wait(timeout=0.05)
+        thread.join(timeout=1.0)
+        assert not thread.is_alive()
+        assert acquired.is_set()
+    finally:
+        for manifest in manifests:
+            manifest.close()
+
+
+def test_shared_index_writer_gate_covers_failure_and_refresh_writes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
+    original_gate = manifest._index_write_lock
+    gated_operations: list[bool] = []
+
+    @contextmanager
+    def tracked_gate(*, blocking: bool = True):
+        gated_operations.append(blocking)
+        with original_gate(blocking=blocking):
+            yield
+
+    monkeypatch.setattr(manifest, "_index_write_lock", tracked_gate)
+
+    def assert_gated(operation: Any) -> None:
+        previous = len(gated_operations)
+        operation()
+        assert len(gated_operations) > previous
+
+    try:
+        assert_gated(
+            lambda: manifest.record_failure(
+                "global-failure",
+                stage="cost_fn",
+                error="failed",
+            )
+        )
+        assert_gated(lambda: manifest.clear_failure("global-failure"))
+        assert_gated(
+            lambda: manifest.record_failure(
+                "local-failure",
+                stage="cost_fn",
+                error="failed",
+                local=True,
+            )
+        )
+        assert_gated(lambda: manifest.clear_failure("local-failure", local=True))
+        assert_gated(lambda: manifest._count(local=True))
+        assert_gated(lambda: manifest._covered_prefix(("missing",), local=True))
+        assert_gated(lambda: manifest._missing_local_coverage(("missing",)))
+    finally:
+        manifest.close()
 
 
 def test_producer_reports_pending_batch_depth_and_cancellation_discards_it(

@@ -17,7 +17,7 @@ from typing import Any, NoReturn, cast
 from ..._io.files import StatFingerprint, atomic_write_text
 from ..._io.locking import FileLease, FileLock, FileLockError
 from ..._io.permissions import make_directory
-from ..._runtime.logging import write_info
+from ..._runtime.logging import write_info, write_warning
 from ..._validation import positive_float
 from ._cost_limits import (
     _active_cost_diagnostic_writer,
@@ -193,6 +193,12 @@ class CostManifest:
         self._identity_path = self.path / f"identity.rank-{self.rank}.json"
         self._identity_lock_path = self.path / f".identity.rank-{self.rank}.lock"
         self._index_path = self.path / "costs.index.sqlite3"
+        # SQLite permits only one writer per database file. Rank shards may
+        # append independently, but their derived index is shared; this gate
+        # keeps those writer transactions from repeatedly colliding in the
+        # SQLite busy timeout. It is process-safe (flock); callers keep the
+        # gate outside nested index operations rather than acquiring it twice.
+        self._index_write_lock_path = self.path / ".costs.index.lock"
         self._shard_path = self.path / f"costs.rank-{self.rank}.jsonl"
         self._manifest_lock_path = self.path / ".manifest.lock"
         self._shard_lock_path = self.path / f".costs.rank-{self.rank}.lock"
@@ -1198,63 +1204,71 @@ class CostManifest:
             separators=(",", ":"),
         )
         shard_name = self._shard_path.name
-        # Publication takes local -> shard. Keep the same prefix here so a
-        # callback failure cannot race a successful append.
+        # Publication takes local -> index gate -> shard. Keep the same prefix
+        # here so a callback failure cannot race a successful append.
         with self._local_lock(blocking=True):
-            with self._shard_lock(blocking=True):
-                # Reconcile a suffix that may have been appended by another
-                # manifest handle before deciding whether this failure is
-                # still unpublished.  The shard lock makes the refresh and
-                # the terminal-state probe one serialized boundary.
-                self._refresh_owned_shard_for_append(blocking=True)
-                published = self._index.execute(
-                    """
-                    SELECT 1 FROM cost_rows
-                    WHERE shard = ? AND sample_id = ?
-                    LIMIT 1
-                    """,
-                    (shard_name, sample_id),
-                ).fetchone()
-                if published is not None:
-                    # Remove an older transient row opportunistically.  The
-                    # delete is committed below and is also performed by the
-                    # publication path for the normal winner-first order.
-                    self._index.execute(
-                        "DELETE FROM local_failure_rows WHERE shard = ? AND sample_id = ?",
-                        (shard_name, sample_id),
-                    )
-                    self._index.commit()
-                    return None
-                created_at = time.time()
-                self._index.execute(
-                    """
-                    INSERT OR IGNORE INTO local_failure_rows(
-                        shard, sample_id, local_index, stage, error_type, message,
-                        attempts, created_at, metadata
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        shard_name,
-                        sample_id,
-                        index,
-                        stage,
-                        error_type,
-                        message,
-                        attempts,
-                        created_at,
-                        encoded_metadata,
-                    ),
-                )
-                self._index.commit()
-                row = self._index.execute(
-                    """
-                    SELECT sample_id, stage, error_type, message, attempts,
-                           local_index, created_at, metadata
-                    FROM local_failure_rows
-                    WHERE shard = ? AND sample_id = ?
-                    """,
-                    (shard_name, sample_id),
-                ).fetchone()
+            with self._index_write_lock(blocking=True):
+                with self._shard_lock(blocking=True):
+                    # Reconcile a suffix that may have been appended by another
+                    # manifest handle before deciding whether this failure is
+                    # still unpublished. The shard lock makes the refresh and
+                    # the terminal-state probe one serialized boundary.
+                    self._refresh_owned_shard_for_append(blocking=True)
+                    self._index.execute("BEGIN IMMEDIATE")
+                    try:
+                        published = self._index.execute(
+                            """
+                            SELECT 1 FROM cost_rows
+                            WHERE shard = ? AND sample_id = ?
+                            LIMIT 1
+                            """,
+                            (shard_name, sample_id),
+                        ).fetchone()
+                        if published is not None:
+                            # Remove an older transient row opportunistically.
+                            self._index.execute(
+                                "DELETE FROM local_failure_rows "
+                                "WHERE shard = ? AND sample_id = ?",
+                                (shard_name, sample_id),
+                            )
+                            self._index.commit()
+                            return None
+                        created_at = time.time()
+                        self._index.execute(
+                            """
+                            INSERT OR IGNORE INTO local_failure_rows(
+                                shard, sample_id, local_index, stage, error_type, message,
+                                attempts, created_at, metadata
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                shard_name,
+                                sample_id,
+                                index,
+                                stage,
+                                error_type,
+                                message,
+                                attempts,
+                                created_at,
+                                encoded_metadata,
+                            ),
+                        )
+                        self._index.commit()
+                        row = self._index.execute(
+                            """
+                            SELECT sample_id, stage, error_type, message, attempts,
+                                   local_index, created_at, metadata
+                            FROM local_failure_rows
+                            WHERE shard = ? AND sample_id = ?
+                            """,
+                            (shard_name, sample_id),
+                        ).fetchone()
+                    except BaseException:
+                        try:
+                            self._index.rollback()
+                        except sqlite3.Error:
+                            pass
+                        raise
         if row is None:
             raise RuntimeError("failed to persist cost producer failure")
         return _cost_failure_from_row(
@@ -1318,35 +1332,47 @@ class CostManifest:
             sort_keys=True,
             separators=(",", ":"),
         )
+        # Failure rows live in the shared SQLite sidecar just like published
+        # costs.  Keep this maintenance write behind the manifest-wide gate so
+        # it cannot contend with a rank producer's index transaction.
         with self._local_lock(blocking=True):
-            self._index.execute(
-                """
-                INSERT OR IGNORE INTO failure_rows(
-                    sample_id, shard, local_index, stage, error_type, message,
-                    attempts, created_at, metadata
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    sample_id,
-                    self._shard_path.name,
-                    index,
-                    stage,
-                    error_type,
-                    message,
-                    attempts,
-                    created_at,
-                    encoded_metadata,
-                ),
-            )
-            self._index.commit()
-            row = self._index.execute(
-                """
-                SELECT sample_id, stage, error_type, message, attempts,
-                       local_index, created_at, metadata
-                FROM failure_rows WHERE sample_id = ?
-                """,
-                (sample_id,),
-            ).fetchone()
+            with self._index_write_lock(blocking=True):
+                self._index.execute("BEGIN IMMEDIATE")
+                try:
+                    self._index.execute(
+                        """
+                        INSERT OR IGNORE INTO failure_rows(
+                            sample_id, shard, local_index, stage, error_type, message,
+                            attempts, created_at, metadata
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            sample_id,
+                            self._shard_path.name,
+                            index,
+                            stage,
+                            error_type,
+                            message,
+                            attempts,
+                            created_at,
+                            encoded_metadata,
+                        ),
+                    )
+                    self._index.commit()
+                    row = self._index.execute(
+                        """
+                        SELECT sample_id, stage, error_type, message, attempts,
+                               local_index, created_at, metadata
+                        FROM failure_rows WHERE sample_id = ?
+                        """,
+                        (sample_id,),
+                    ).fetchone()
+                except BaseException:
+                    try:
+                        self._index.rollback()
+                    except sqlite3.Error:
+                        pass
+                    raise
         if row is None:
             raise RuntimeError("failed to persist cost producer failure")
         return _cost_failure_from_row(
@@ -1361,41 +1387,64 @@ class CostManifest:
         if type(local) is not bool:
             raise TypeError("local must be a boolean.")
         with self._local_lock(blocking=True):
-            if local:
-                self._index.execute(
-                    "DELETE FROM local_failure_rows WHERE shard = ? AND sample_id = ?",
-                    (self._shard_path.name, sample_id),
-                )
-            else:
-                self._index.execute(
-                    "DELETE FROM failure_rows WHERE sample_id = ?", (sample_id,)
-                )
-            self._index.commit()
+            with self._index_write_lock(blocking=True):
+                try:
+                    if local:
+                        # Match the producer lock order (local -> index -> shard)
+                        # so clearing a rank-local failure cannot race the
+                        # publication/failure CAS boundary.
+                        with self._shard_lock(blocking=True):
+                            self._index.execute("BEGIN IMMEDIATE")
+                            self._index.execute(
+                                "DELETE FROM local_failure_rows "
+                                "WHERE shard = ? AND sample_id = ?",
+                                (self._shard_path.name, sample_id),
+                            )
+                            self._index.commit()
+                    else:
+                        self._index.execute("BEGIN IMMEDIATE")
+                        self._index.execute(
+                            "DELETE FROM failure_rows WHERE sample_id = ?", (sample_id,)
+                        )
+                        self._index.commit()
+                except BaseException:
+                    try:
+                        self._index.rollback()
+                    except sqlite3.Error:
+                        pass
+                    raise
 
     def put(self, sample_id: str, cost: int) -> None:
         """Append one validated row, preserving an existing value."""
 
         sample_id = _nonempty_string(sample_id, "sample_id")
         cost = _positive_int(cost, "cost")
+        # Reconcile the manifest-wide view before entering the maintenance
+        # lock hierarchy. The local-handle lock is released before acquiring
+        # ``.manifest.lock`` so identity migration (manifest -> local) cannot
+        # deadlock this path (local -> manifest).
         with self._local_lock():
-            # Public writes are a maintenance/synchronization boundary. Make
-            # every known shard current before checking for an existing value;
-            # otherwise an unindexed row on another rank could later replay as
-            # a conflicting duplicate. This blocking refresh is never used by
-            # the foreground planner path.
             self._refresh_unlocked(blocking=True)
-            with self._manifest_lock(blocking=True):
-                with self._shard_lock(blocking=True):
-                    self._refresh_owned_shard_for_append(blocking=True)
-                    existing = self._lookup_index(sample_id)
-                    if existing is not None:
-                        if existing != cost:
-                            raise ValueError(
-                                f"manifest cost conflict for sample_id={sample_id!r}: "
-                                f"existing={existing}, new={cost}."
-                            )
-                    else:
-                        self._append_cost_unlocked(sample_id, cost)
+        # Public writes are a maintenance/synchronization boundary. Make
+        # every known shard current before checking for an existing value;
+        # otherwise an unindexed row on another rank could later replay as a
+        # conflicting duplicate. This blocking refresh is never used by the
+        # foreground planner path. Keep the lock order manifest -> local ->
+        # index gate -> rank shard, matching schema/identity maintenance.
+        with self._manifest_lock(blocking=True):
+            with self._local_lock():
+                with self._index_write_lock(blocking=True):
+                    with self._shard_lock(blocking=True):
+                        self._refresh_owned_shard_for_append(blocking=True)
+                        existing = self._lookup_index(sample_id)
+                        if existing is not None:
+                            if existing != cost:
+                                raise ValueError(
+                                    f"manifest cost conflict for sample_id={sample_id!r}: "
+                                    f"existing={existing}, new={cost}."
+                                )
+                        else:
+                            self._append_cost_unlocked(sample_id, cost)
 
     def _publish_local(
         self,
@@ -1449,42 +1498,44 @@ class CostManifest:
             return {}
 
         with self._local_lock(blocking=blocking):
-            with self._shard_lock(blocking=blocking):
-                self._refresh_owned_shard_for_append(blocking=blocking)
-                published: dict[str, int] = {}
-                to_append: list[tuple[str, int]] = []
-                cleanup_failures: list[tuple[str, str]] = []
-                for sample_id, cost in normalized:
-                    existing = self._lookup_index(
-                        sample_id,
-                        shard=self._shard_path,
-                    )
-                    if existing is not None and existing != cost:
-                        raise ValueError(
-                            "manifest cost conflict for rank-local sample_id="
-                            f"{sample_id!r}: existing={existing}, new={cost}."
+            with self._index_write_lock(blocking=blocking):
+                with self._shard_lock(blocking=blocking):
+                    self._refresh_owned_shard_for_append(blocking=blocking)
+                    published: dict[str, int] = {}
+                    to_append: list[tuple[str, int]] = []
+                    cleanup_failures: list[tuple[str, str]] = []
+                    for sample_id, cost in normalized:
+                        existing = self._lookup_index(
+                            sample_id,
+                            shard=self._shard_path,
                         )
-                    published[sample_id] = cost
-                    if existing is None:
-                        to_append.append((sample_id, cost))
-                    else:
-                        # A durable cost is authoritative over an earlier local
-                        # failure even when this batch reuses an existing row.
-                        cleanup_failures.append((self._shard_path.name, sample_id))
+                        if existing is not None and existing != cost:
+                            raise ValueError(
+                                "manifest cost conflict for rank-local sample_id="
+                                f"{sample_id!r}: existing={existing}, new={cost}."
+                            )
+                        published[sample_id] = cost
+                        if existing is None:
+                            to_append.append((sample_id, cost))
+                        else:
+                            # A durable cost is authoritative over an earlier local
+                            # failure even when this batch reuses an existing row.
+                            cleanup_failures.append((self._shard_path.name, sample_id))
 
-                if to_append:
-                    self._append_costs_unlocked(
-                        to_append,
-                        cleanup_failures=cleanup_failures,
-                    )
-                elif cleanup_failures:
-                    self._index.executemany(
-                        "DELETE FROM local_failure_rows "
-                        "WHERE shard = ? AND sample_id = ?",
-                        cleanup_failures,
-                    )
-                    self._index.commit()
-                return published
+                    if to_append:
+                        self._append_costs_unlocked(
+                            to_append,
+                            cleanup_failures=cleanup_failures,
+                        )
+                    elif cleanup_failures:
+                        self._index.execute("BEGIN IMMEDIATE")
+                        self._index.executemany(
+                            "DELETE FROM local_failure_rows "
+                            "WHERE shard = ? AND sample_id = ?",
+                            cleanup_failures,
+                        )
+                        self._index.commit()
+                    return published
 
     def refresh(self) -> None:
         """Merge rows appended by other ranks or a background producer."""
@@ -1531,8 +1582,9 @@ class CostManifest:
                 ).fetchone()
             else:
                 if shard_name == self._shard_path.name:
-                    with self._shard_lock(blocking=True):
-                        self._refresh_owned_shard_for_append(blocking=True)
+                    with self._index_write_lock(blocking=True):
+                        with self._shard_lock(blocking=True):
+                            self._refresh_owned_shard_for_append(blocking=True)
                 else:
                     # Explicit foreign-shard probes are maintenance-only and
                     # retain the manifest-wide reconciliation semantics.
@@ -1591,8 +1643,9 @@ class CostManifest:
             with self._local_lock(blocking=True):
                 # Refresh only this rank's shard. Other ranks may be appending
                 # concurrently and cannot affect this producer's local coverage.
-                with self._shard_lock(self._shard_path, blocking=True):
-                    self._refresh_owned_shard_for_append(blocking=True)
+                with self._index_write_lock(blocking=True):
+                    with self._shard_lock(self._shard_path, blocking=True):
+                        self._refresh_owned_shard_for_append(blocking=True)
                 shard_name = self._shard_path.name
                 # Stay below SQLite's common 999-parameter limit. Probe one
                 # extra value at the finite boundary so an infinite stream is
@@ -1793,8 +1846,9 @@ class CostManifest:
             source = iter(sample_ids)
             with self._local_lock():
                 if shard_name == self._shard_path.name:
-                    with self._shard_lock(blocking=True):
-                        self._refresh_owned_shard_for_append(blocking=True)
+                    with self._index_write_lock(blocking=True):
+                        with self._shard_lock(blocking=True):
+                            self._refresh_owned_shard_for_append(blocking=True)
                 else:
                     self._refresh_unlocked(blocking=True)
                 # Duplicate detection used to retain a Python set for the
@@ -1928,12 +1982,17 @@ class CostManifest:
             if self._schema_ready():
                 return
             try:
+                # Keep schema writes in the same global SQLite writer
+                # discipline as producer publication. The lock order is
+                # manifest -> index gate -> SQLite transaction; maintenance
+                # callers such as ``put`` follow that order too.
                 with self._manifest_lock(blocking=False):
                     if self._schema_ready():
                         return
-                    self._ensure_metadata()
-                    self._ensure_index()
-                    return
+                    with self._index_write_lock(blocking=True):
+                        self._ensure_metadata()
+                        self._ensure_index()
+                        return
             except TimeoutError as error:
                 last_contention = error
 
@@ -2341,8 +2400,10 @@ class CostManifest:
                 cost INTEGER NOT NULL,
                 PRIMARY KEY (sample_id, shard)
             ) WITHOUT ROWID;
-            CREATE INDEX IF NOT EXISTS cost_rows_by_sample
-                ON cost_rows (sample_id);
+            -- The WITHOUT ROWID primary key is already ordered by
+            -- ``sample_id``. Do not create a second sample-id B-tree: on a
+            -- large manifest it doubles index maintenance for every publish
+            -- without improving the point-lookup plan.
             CREATE INDEX IF NOT EXISTS cost_rows_by_shard
                 ON cost_rows (shard);
             CREATE TABLE IF NOT EXISTS manifest_stats (
@@ -2742,14 +2803,37 @@ class CostManifest:
     def _shard_lock_for(self, shard: Path) -> Path:
         return self.path / f".{shard.stem}.lock"
 
+    @contextmanager
+    def _index_write_lock(self, *, blocking: bool = True) -> Iterator[None]:
+        """Serialize writes to the shared SQLite sidecar across ranks.
+
+        JSONL shards remain independently owned and are still the recovery
+        source of truth. This short-lived gate only protects the derived index
+        transaction, preventing otherwise legitimate rank writers from
+        repeatedly exhausting SQLite's busy timeout. ``FileLock`` is released
+        by the kernel if a process crashes, so lease and replay semantics are
+        unchanged.
+        """
+
+        if type(blocking) is not bool:
+            raise TypeError("blocking must be a boolean.")
+        timeout = self.lock_wait_timeout if blocking else _NONBLOCKING_LOCK_TIMEOUT
+        with FileLock(
+            self._index_write_lock_path,
+            wait_timeout=timeout,
+            poll_interval=self.lock_poll_interval,
+        ):
+            yield
+
     def _reconcile_owned_shard(self, *, blocking: bool) -> None:
         """Import only this rank's unindexed JSONL suffix into SQLite."""
 
         if type(blocking) is not bool:
             raise TypeError("blocking must be a boolean.")
         with self._local_lock(blocking=blocking):
-            with self._shard_lock(blocking=blocking):
-                self._refresh_owned_shard_for_append(blocking=blocking)
+            with self._index_write_lock(blocking=blocking):
+                with self._shard_lock(blocking=blocking):
+                    self._refresh_owned_shard_for_append(blocking=blocking)
 
     def _refresh_owned_shard_for_append(self, *, blocking: bool) -> None:
         """Make the owned shard cursor exact before appending one row.
@@ -2870,8 +2954,13 @@ class CostManifest:
                 line_number=(0 if previous is None else previous.line_number)
                 + len(normalized_rows),
             )
+            transaction_started = time.monotonic()
             try:
-                self._index.execute("BEGIN")
+                # Take SQLite's RESERVED lock before any reads in the write
+                # transaction. This avoids a deferred read-to-write upgrade
+                # surfacing SQLITE_BUSY after the process already owns the
+                # manifest-wide writer gate.
+                self._index.execute("BEGIN IMMEDIATE")
                 self._index_rows(normalized_rows, self._shard_path)
                 if normalized_cleanup:
                     self._index.executemany(
@@ -2883,6 +2972,23 @@ class CostManifest:
                     self._save_shard_state(self._shard_path, state)
                 self._index.commit()
             except BaseException:
+                transaction_elapsed = max(0.0, time.monotonic() - transaction_started)
+                _write_cost_diagnostic(
+                    write_warning,
+                    "cost manifest index transaction failed",
+                    event="cost_manifest_index_transaction",
+                    fields={
+                        "operation": "append",
+                        "status": "failed",
+                        "rank": self.rank,
+                        "rank_id": self.rank,
+                        "manifest_path": self.path,
+                        "rows_in_transaction": len(normalized_rows),
+                        "elapsed_seconds": transaction_elapsed,
+                        "elapsed_ms": transaction_elapsed * 1000.0,
+                        "sqlite_index_bytes": self._index_size_bytes(),
+                    },
+                )
                 # The append-only row is intentionally retained as the
                 # recovery source of truth.  Roll back the cursor/index so a
                 # later refresh can replay that row after SQLite contention.
@@ -2891,9 +2997,40 @@ class CostManifest:
                 except BaseException:
                     pass
                 raise
+            transaction_elapsed = max(0.0, time.monotonic() - transaction_started)
+            # Keep the normal path quiet; a slow transaction is precisely the
+            # signal needed to diagnose cross-rank SQLite starvation.  The
+            # threshold intentionally matches the configured lock budget so a
+            # single event identifies transactions capable of exhausting a
+            # peer's busy timeout.
+            if transaction_elapsed >= max(self.lock_wait_timeout, 0.25):
+                _write_cost_diagnostic(
+                    write_warning,
+                    "cost manifest index transaction is slow",
+                    event="cost_manifest_index_transaction",
+                    fields={
+                        "operation": "append",
+                        "status": "committed",
+                        "rank": self.rank,
+                        "rank_id": self.rank,
+                        "manifest_path": self.path,
+                        "rows_in_transaction": len(normalized_rows),
+                        "elapsed_seconds": transaction_elapsed,
+                        "elapsed_ms": transaction_elapsed * 1000.0,
+                        "sqlite_index_bytes": self._index_size_bytes(),
+                    },
+                )
             if cursor_current:
                 self._shard_state[self._shard_path] = state
             self._revision += 1
+
+    def _index_size_bytes(self) -> int | None:
+        """Return the sidecar size for bounded transaction diagnostics."""
+
+        try:
+            return int(self._index_path.stat().st_size)
+        except (OSError, ValueError):
+            return None
 
     def _index_rows(self, costs: Sequence[tuple[str, int]], shard: Path) -> None:
         """Index one newly appended batch in the active SQLite transaction."""
@@ -2936,6 +3073,22 @@ class CostManifest:
             )
 
     def _refresh_unlocked(
+        self,
+        *,
+        assume_locked: bool = False,
+        blocking: bool = True,
+    ) -> bool:
+        # Refresh imports append-only JSONL rows into the shared SQLite
+        # sidecar. Keep that derived-index write path behind the same
+        # cross-rank gate as producer publication; otherwise a reader-side
+        # refresh can still starve an active producer.
+        with self._index_write_lock(blocking=blocking):
+            return self._refresh_unlocked_impl(
+                assume_locked=assume_locked,
+                blocking=blocking,
+            )
+
+    def _refresh_unlocked_impl(
         self,
         *,
         assume_locked: bool = False,
@@ -3146,14 +3299,14 @@ class CostManifest:
                         sample_id = _nonempty_string(row.get("sample_id"), "sample_id")
                         cost = _positive_int(row.get("cost"), "cost")
                         if not transaction_open:
-                            self._index.execute("BEGIN")
+                            self._index.execute("BEGIN IMMEDIATE")
                             transaction_open = True
                         self._index_row(sample_id, shard, cost)
                         pending += 1
                         if pending >= _INDEX_BATCH_ROWS:
                             commit_chunk()
                     if not transaction_open:
-                        self._index.execute("BEGIN")
+                        self._index.execute("BEGIN IMMEDIATE")
                         transaction_open = True
                     commit_chunk()
                 except BaseException:
