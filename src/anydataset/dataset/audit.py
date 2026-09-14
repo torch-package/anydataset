@@ -806,13 +806,21 @@ class AuditedMapDataset(Dataset[Any]):
     """Dataset wrapper observing item access and costs."""
 
     def __init__(
-        self, dataset: Dataset[Any], *, name: str, sink: AuditSink | None = None
+        self,
+        dataset: Dataset[Any],
+        *,
+        name: str,
+        sink: AuditSink | None = None,
+        getitems_breakdown: bool = False,
     ) -> None:
         if not isinstance(dataset, Dataset):
             raise TypeError("audited datasets must wrap a torch Dataset.")
         if not isinstance(name, str) or not name:
             raise ValueError("audited dataset name must be a non-empty string.")
+        if not isinstance(getitems_breakdown, bool):
+            raise TypeError("getitems_breakdown must be a bool.")
         self.dataset, self.name, self.sink = dataset, name, sink
+        self.getitems_breakdown = getitems_breakdown
 
     def __len__(self) -> int:
         return len(cast(Sized, self.dataset))
@@ -822,8 +830,37 @@ class AuditedMapDataset(Dataset[Any]):
 
     def __getitems__(self, indexes: Sequence[int]) -> list[Any]:
         values = tuple(indexes)
+        parent_operation_id = (
+            f"dataset-read-{next(_dataset_read_sequence)}"
+            if self.getitems_breakdown
+            else None
+        )
         method = getattr(self.dataset, "__getitems__", None)
-        if callable(method):
+        # Per-item breakdown is deliberately opt-in. It forces the scalar
+        # path—even when the wrapped dataset has a native ``__getitems__``—so
+        # every child has an exact span. This is a debugging mode and may
+        # change the wrapped reader's batching/side-effect behavior.
+        if self.getitems_breakdown:
+
+            def reader() -> list[Any]:
+                result: list[Any] = []
+                for item_position, index in enumerate(values):
+                    assert parent_operation_id is not None
+                    item_operation_id = (
+                        f"{parent_operation_id}:item:{item_position}"
+                    )
+                    value = self._read(
+                        "getitem",
+                        (index,),
+                        lambda index=index: self.dataset[index],
+                        operation_id=item_operation_id,
+                        parent_operation_id=parent_operation_id,
+                        item_position=item_position,
+                    )
+                    result.append(value)
+                return result
+
+        elif callable(method):
             typed_method = cast(Callable[[list[int]], Iterable[Any]], method)
 
             def reader() -> list[Any]:
@@ -833,7 +870,13 @@ class AuditedMapDataset(Dataset[Any]):
             def reader() -> list[Any]:
                 return [self.dataset[index] for index in values]
 
-        return self._read("getitems", values, reader)
+        result = self._read(
+            "getitems",
+            values,
+            reader,
+            operation_id=parent_operation_id,
+        )
+        return result
 
     def cost_row(self, index: int) -> Any:
         method = getattr(self.dataset, "cost_row", None)
@@ -901,10 +944,17 @@ class AuditedMapDataset(Dataset[Any]):
         return getattr(dataset, name)
 
     def _read(
-        self, operation: str, indexes: Sequence[int], reader: Callable[[], _T]
+        self,
+        operation: str,
+        indexes: Sequence[int],
+        reader: Callable[[], _T],
+        *,
+        operation_id: str | None = None,
+        parent_operation_id: str | None = None,
+        item_position: int | None = None,
     ) -> _T:
         values = tuple(int(index) for index in indexes)
-        operation_id = f"dataset-read-{next(_dataset_read_sequence)}"
+        operation_id = operation_id or f"dataset-read-{next(_dataset_read_sequence)}"
         started = time.perf_counter_ns()
         self._emit(
             "dataset_read_start",
@@ -912,17 +962,35 @@ class AuditedMapDataset(Dataset[Any]):
             operation=operation,
             indexes=values,
             operation_id=operation_id,
+            parent_operation_id=parent_operation_id,
+            item_position=item_position,
             execution_scope="worker" if get_worker_info() is not None else "foreground",
             blocks_train_loop=get_worker_info() is None,
         )
         sample_ids: tuple[str, ...] | None = None
         global_indexes: tuple[int, ...] | None = None
+        identity_started = time.perf_counter_ns()
+        identity_latency_ms = 0.0
+        reader_latency_ms = 0.0
+        reader_started: int | None = None
         try:
             with _use_audit_sink(self.sink):
                 sample_ids = _sample_ids(self, values, self.sink)
                 global_indexes = _global_indexes(self, values, self.sink)
+                identity_latency_ms = (
+                    time.perf_counter_ns() - identity_started
+                ) / 1_000_000.0
+                reader_started = time.perf_counter_ns()
                 result = reader()
+                reader_latency_ms = (
+                    time.perf_counter_ns() - reader_started
+                ) / 1_000_000.0
         except BaseException as error:
+            if reader_started is not None:
+                reader_latency_ms = (
+                    time.perf_counter_ns() - reader_started
+                ) / 1_000_000.0
+            elapsed_ms = (time.perf_counter_ns() - started) / 1_000_000.0
             self._emit(
                 "dataset_read_error",
                 dataset=self.name,
@@ -931,15 +999,24 @@ class AuditedMapDataset(Dataset[Any]):
                 global_indexes=global_indexes,
                 sample_ids=sample_ids,
                 operation_id=operation_id,
+                parent_operation_id=parent_operation_id,
+                item_position=item_position,
                 execution_scope="worker"
                 if get_worker_info() is not None
                 else "foreground",
                 blocks_train_loop=get_worker_info() is None,
-                latency_ms=(time.perf_counter_ns() - started) / 1_000_000.0,
+                latency_ms=elapsed_ms,
+                identity_latency_ms=identity_latency_ms,
+                reader_latency_ms=reader_latency_ms,
+                overhead_latency_ms=max(
+                    0.0, elapsed_ms - identity_latency_ms - reader_latency_ms
+                ),
+                timing_schema_version=1,
                 error_type=type(error).__name__,
                 error=str(error)[:500],
             )
             raise
+        elapsed_ms = (time.perf_counter_ns() - started) / 1_000_000.0
         self._emit(
             "dataset_read_done",
             dataset=self.name,
@@ -948,9 +1025,17 @@ class AuditedMapDataset(Dataset[Any]):
             global_indexes=global_indexes,
             sample_ids=sample_ids,
             operation_id=operation_id,
+            parent_operation_id=parent_operation_id,
+            item_position=item_position,
             execution_scope="worker" if get_worker_info() is not None else "foreground",
             blocks_train_loop=get_worker_info() is None,
-            latency_ms=(time.perf_counter_ns() - started) / 1_000_000.0,
+            latency_ms=elapsed_ms,
+            identity_latency_ms=identity_latency_ms,
+            reader_latency_ms=reader_latency_ms,
+            overhead_latency_ms=max(
+                0.0, elapsed_ms - identity_latency_ms - reader_latency_ms
+            ),
+            timing_schema_version=1,
             result_count=_result_count(result),
         )
         return result
@@ -1190,6 +1275,7 @@ class AuditedDataLoader(DataLoader[Any]):
         *args: Any,
         audit_name: str | None = None,
         audit_sink: AuditSink | None = None,
+        getitems_breakdown: bool = False,
         batch_report: BatchReporter | None = None,
         wait_recorder: Callable[[object, float], None] | None = None,
         **kwargs: Any,
@@ -1209,6 +1295,8 @@ class AuditedDataLoader(DataLoader[Any]):
                 "multiprocessing_context", positional_context
             ),
         )
+        if not isinstance(getitems_breakdown, bool):
+            raise TypeError("getitems_breakdown must be a bool.")
         auditing = audit_enabled() or audit_sink is not None
         effective_name = audit_name or ("dataloader" if auditing else None)
         if auditing:
@@ -1218,6 +1306,7 @@ class AuditedDataLoader(DataLoader[Any]):
                     dataset,
                     name=effective_name or "dataloader",
                     sink=audit_sink,
+                    getitems_breakdown=getitems_breakdown,
                 )
                 if args:
                     args = (audited, *args[1:])
@@ -1244,12 +1333,11 @@ class AuditedDataLoader(DataLoader[Any]):
                 kwargs["worker_init_fn"] = _ChainedWorkerInit(
                     worker_init, sink=audit_sink
                 )
-        self.audit_name, self.audit_sink, self.batch_report, self.wait_recorder = (
-            effective_name,
-            audit_sink,
-            batch_report,
-            wait_recorder,
-        )
+        self.audit_name = effective_name
+        self.audit_sink = audit_sink
+        self.batch_report = batch_report
+        self.wait_recorder = wait_recorder
+        self.getitems_breakdown = getitems_breakdown
         with _use_audit_sink(audit_sink):
             super().__init__(*args, **kwargs)
         if auditing:
@@ -1392,15 +1480,26 @@ def _dataloader_start_method(
 
 
 def audit_dataset(
-    dataset: object, *, name: str, sink: AuditSink | None = None
+    dataset: object,
+    *,
+    name: str,
+    sink: AuditSink | None = None,
+    getitems_breakdown: bool = False,
 ) -> object:
+    if not isinstance(getitems_breakdown, bool):
+        raise TypeError("getitems_breakdown must be a bool.")
     if not audit_enabled() and sink is None:
         return dataset
     if isinstance(dataset, (AuditedMapDataset, IterableDataset)) or not isinstance(
         dataset, Dataset
     ):
         return dataset
-    return AuditedMapDataset(dataset, name=name, sink=sink)
+    return AuditedMapDataset(
+        dataset,
+        name=name,
+        sink=sink,
+        getitems_breakdown=getitems_breakdown,
+    )
 
 
 def audit_collate(

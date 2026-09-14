@@ -4,7 +4,9 @@ import json
 import multiprocessing
 import os
 import stat
+import time
 from collections import OrderedDict
+from collections.abc import Sequence
 from pathlib import Path
 from threading import Event, Thread
 from types import SimpleNamespace
@@ -802,6 +804,139 @@ def test_cost_row_prefers_wrapped_cost_row(tmp_path: Path) -> None:
     sink.discard()
 
 
+def test_callable_cost_stages_are_audited(tmp_path: Path) -> None:
+    class CostRows(_PlanDataset):
+        def cost_row(self, index: int) -> int:
+            return self.rows[index]
+
+    def slow_cost(row: int) -> int:
+        time.sleep(0.005)
+        return row + 1
+
+    sink = JsonlAuditSink(tmp_path, flush_interval=0)
+    with pytest.warns(RuntimeWarning, match="execute synchronously"):
+        sampler = _BatchSampler(
+            CostRows([1, 2]),
+            costs=slow_cost,
+            max_batch_memory=5,
+            sampler=None,
+            shuffle=False,
+            seed=0,
+            epoch=0,
+            audit_name="cost-stage-loader",
+            audit_sink=sink,
+        )
+        assert list(sampler) == [[0, 1]]
+
+    stage_events = [
+        record
+        for record in sink._records
+        if record["event"] in {
+            "cost_row_start",
+            "cost_row_done",
+            "cost_fn_start",
+            "cost_fn_done",
+        }
+    ]
+    assert [record["event"] for record in stage_events] == [
+        "cost_row_start",
+        "cost_row_done",
+        "cost_fn_start",
+        "cost_fn_done",
+        "cost_row_start",
+        "cost_row_done",
+        "cost_fn_start",
+        "cost_fn_done",
+    ]
+    assert all(record["timing_schema_version"] == 1 for record in stage_events)
+    for start, done in zip(stage_events[::2], stage_events[1::2]):
+        assert start["operation_id"] == done["operation_id"]
+        assert done["latency_ms"] >= 0.0
+    closed = next(
+        record
+        for record in sink._records
+        if record["event"] == "planner_iterator_closed"
+    )
+    assert closed["planner_cost_row_ms"] > 0.0
+    assert closed["planner_cost_fn_ms"] >= 0.01
+    assert closed["dominant_stage"] == "cost_fn"
+    sink.discard()
+
+
+def test_dataset_read_error_reports_reader_latency(tmp_path: Path) -> None:
+    class RaisingRows(_Rows):
+        def __getitem__(self, index: int) -> int:
+            del index
+            raise RuntimeError("read failed")
+
+    sink = JsonlAuditSink(tmp_path, flush_interval=0)
+    dataset = AuditedMapDataset(RaisingRows([1]), name="error-timed", sink=sink)
+
+    with pytest.raises(RuntimeError, match="read failed"):
+        dataset[0]
+
+    error = next(
+        record
+        for record in sink._records
+        if record["event"] == "dataset_read_error"
+    )
+    assert error["reader_latency_ms"] > 0.0
+    assert error["timing_schema_version"] == 1
+    sink.discard()
+
+
+def test_dataset_read_reports_identity_and_reader_timings(tmp_path: Path) -> None:
+    sink = JsonlAuditSink(tmp_path, flush_interval=0)
+    dataset = AuditedMapDataset(_Rows([7]), name="timed", sink=sink)
+
+    assert dataset[0] == 7
+
+    done = next(
+        record
+        for record in sink._records
+        if record["event"] == "dataset_read_done"
+    )
+    assert done["timing_schema_version"] == 1
+    assert done["identity_latency_ms"] >= 0.0
+    assert done["reader_latency_ms"] >= 0.0
+    assert done["overhead_latency_ms"] >= 0.0
+    assert done["latency_ms"] >= done["reader_latency_ms"]
+    sink.discard()
+
+
+def test_getitems_breakdown_emits_scalar_children(tmp_path: Path) -> None:
+    class NativeRows(_Rows):
+        def __getitems__(self, indexes: Sequence[int]) -> list[int]:
+            raise AssertionError("debug breakdown should use scalar reads")
+
+    sink = JsonlAuditSink(tmp_path, flush_interval=0)
+    dataset = AuditedMapDataset(
+        NativeRows([3, 4]),
+        name="breakdown",
+        sink=sink,
+        getitems_breakdown=True,
+    )
+
+    assert dataset.__getitems__([0, 1]) == [3, 4]
+
+    children = [
+        record
+        for record in sink._records
+        if record["event"] == "dataset_read_done"
+        and record["operation"] == "getitem"
+    ]
+    assert [record["indexes"] for record in children] == [[0], [1]]
+    assert [record["item_position"] for record in children] == [0, 1]
+    parent = next(
+        record
+        for record in sink._records
+        if record["event"] == "dataset_read_done"
+        and record["operation"] == "getitems"
+    )
+    assert all(record["parent_operation_id"] == parent["operation_id"] for record in children)
+    sink.discard()
+
+
 def test_audited_loader_records_worker_iterator_startup(tmp_path: Path) -> None:
     sink = JsonlAuditSink(tmp_path, flush_interval=0)
     loader = AuditedDataLoader(
@@ -1059,6 +1194,11 @@ def test_cost_planner_records_closed_batch_spans(tmp_path: Path) -> None:
     assert closed["reason"] == "source_exhausted"
     assert closed["planned_batches"] == 2
     assert closed["planned_samples"] == 3
+    assert closed["planner_summary_schema_version"] == 1
+    assert closed["planner_ready_operations"] == 2
+    assert closed["planner_total_ms"] >= closed["planner_compute_ms"]
+    assert 0.0 <= closed["planner_wait_fraction"] <= 1.0
+    assert 0.0 <= closed["planner_compute_fraction"] <= 1.0
 
 
 def test_cost_planner_audits_unbounded_iterable_cost_retention() -> None:
@@ -1166,6 +1306,54 @@ def test_cost_planner_closes_batch_span_before_consumer_runs(tmp_path: Path) -> 
         if record["event"] in {"planner_batch_done", "planner_batch_error"}
     }
     assert starts == terminals
+    sink.discard()
+
+
+def test_cost_planner_reports_wait_and_compute_split(tmp_path: Path) -> None:
+    class Reader:
+        def wait_for(self, indexes, *, timeout=None):
+            del timeout
+            time.sleep(0.002)
+            return {index: 1 for index in indexes}
+
+        def get(self, index: int, *, timeout=None) -> int:
+            del timeout
+            return index + 1
+
+    sink = JsonlAuditSink(tmp_path, flush_interval=0)
+    sampler = _BatchSampler(
+        _PlanDataset([1, 2]),
+        costs=Reader(),
+        max_batch_memory=2,
+        sampler=None,
+        shuffle=False,
+        seed=0,
+        epoch=0,
+        audit_name="planner-wait-loader",
+        audit_sink=sink,
+    )
+
+    assert list(sampler) == [[0, 1]]
+    closed = next(
+        record
+        for record in sink._records
+        if record["event"] == "planner_iterator_closed"
+    )
+    ready = next(
+        record
+        for record in sink._records
+        if record["event"] == "planner_batch_done"
+        and record["status"] == "ready"
+    )
+    assert ready["planner_wait_ms"] > 0.0
+    assert ready["planner_sync_ms"] == 0.0
+    assert ready["planner_compute_ms"] >= 0.0
+    assert closed["planner_wait_ms"] > 0.0
+    assert closed["planner_sync_ms"] == 0.0
+    assert closed["planner_compute_ms"] >= 0.0
+    assert closed["planner_wait_fraction"] > 0.0
+    assert closed["planner_sync_fraction"] == 0.0
+    assert closed["dominant_stage"] == "cost_wait"
     sink.discard()
 
 
