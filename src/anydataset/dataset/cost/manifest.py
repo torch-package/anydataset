@@ -2375,7 +2375,7 @@ class CostManifest:
         if group is None:
             raise CostManifestMismatch(
                 "rank-local cost identity exists without group-identity.json; "
-                "reopen with allow_scan=True and start a matching producer for "
+                "reopen with allow_scan=True and run a matching standalone producer for "
                 "an explicit all-rank identity migration."
             )
 

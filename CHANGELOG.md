@@ -31,6 +31,13 @@
 - Keep the 3.0 finite map-style cost path as the compatibility boundary;
   4.0 streaming state uses only `DurableCostBackend` and never opens a finite
   manifest as an iterable session.
+- Isolate finite cost production behind the standalone
+  `anydataset-cost-producer` process. Training-side `CostReader` and
+  `ManifestCostSource` are detached readers only; the producer-construction
+  symbols are no longer public. Add count- and time-based publication
+  controls (`publish_batch_size` and `publish_interval`) and record publication
+  count, rows/publication, producer/consumer rates, cache state, and wait
+  counters in diagnostics so partial scans are observable.
 - Cache validated sample-manifest row groups: `SampleManifestSequence` now
   retains the validated entry tuple per row group (bounded by
   `max_cached_groups`) instead of re-running `validate_sample_entry` over the
@@ -45,9 +52,8 @@
   `cost_row` when absent), and `AnyDataset.cost_rows` forwards to the physical
   source's batch accessor with the same per-row degradation.
 - Add optional batch identity resolution to the serial cost producer,
-  symmetric to `cost_rows`: `CostProducer`, `run_cost_producer()`,
-  `SubprocessCostProducer`, `ManifestCostSource.spawn_producer()`, and the
-  CLI (`--sample-ids`) accept a `sample_ids` callback
+  symmetric to `cost_rows`; the standalone CLI (`--sample-ids`) accepts a
+  `sample_ids` callback
   (`indexes -> ids`, in request order, `compute_workers=1` only) that
   resolves one lookup window's candidate identities in a single call
   instead of one `sample_id(index)` per index. Per-entry validation,
@@ -55,10 +61,8 @@
   error or malformed result degrades the window to per-index resolution
   with a diagnostic warning. Together with `cost_rows` this removes the
   per-index storage round-trips from the whole-shard production loop.
-- Add optional batch row fetching to the serial cost producer:
-  `CostProducer`, `run_cost_producer()`, `SubprocessCostProducer`,
-  `ManifestCostSource.spawn_producer()`, and the
-  `python -m anydataset.dataset.cost.produce` CLI accept a `cost_rows`
+- Add optional batch row fetching to the serial cost producer; the
+  `python -m anydataset.dataset.cost.produce` CLI accepts a `cost_rows`
   callback (`indexes -> rows`, in request order, `compute_workers=1` only)
   that fetches one row batch per lookup window for the window's misses
   instead of calling `cost_row` per index. A terminal batch failure or a

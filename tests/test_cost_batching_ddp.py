@@ -28,10 +28,10 @@ from anydataset.dataset.batching import _BatchSampler
 from anydataset.dataset.cost import (
     CostContext,
     CostManifest,
-    CostProducer,
     CostProducerError,
     LocalShardScope,
 )
+from anydataset.dataset.cost._core import CostProducer
 
 
 _BUCKET_SAMPLE_COUNT = 8

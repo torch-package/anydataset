@@ -1,12 +1,7 @@
-"""Process-backed cost producer for fork-context DataLoader deployments.
+"""Implementation helpers for the standalone cost-producer command.
 
-A thread-backed :class:`CostProducer` cannot coexist with forking DataLoader
-workers in one process. This module moves the producer into a dedicated child
-process (``spawn`` context) while the training process keeps only read-only
-handles: no producer thread exists there, so a ``fork`` multiprocessing context
-stays valid. Only lightweight configuration crosses the process boundary --
-manifest path, context/identity, rank, scope, and picklable callbacks -- and
-the child constructs its own manifest and producer handles.
+The command constructs the manifest and producer only inside its own process;
+training imports the detached reader APIs and never owns this lifecycle.
 """
 
 from __future__ import annotations
@@ -23,6 +18,7 @@ from ..._validation import positive_float
 from ._cost_limits import (
     _DEFAULT_FAILURE_DETAIL_LIMIT,
     _DEFAULT_PUBLISH_BATCH_SIZE,
+    _DEFAULT_PUBLISH_INTERVAL_SECONDS,
     _DEFAULT_WAIT_TIMEOUT,
     _MAX_COST_COMPUTE_WORKERS,
     _PRODUCER_QUEUE_POLL_SECONDS,
@@ -48,7 +44,7 @@ _SUBPROCESS_PRODUCER_PROCESS_NAME = "anydataset-cost-producer-process"
 _STOP_JOIN_TIMEOUT_SECONDS = 30.0
 
 
-def run_cost_producer(
+def _run_cost_producer(
     manifest_path: str | Path,
     context: CostContext | CostIdentity,
     rank: int,
@@ -61,6 +57,7 @@ def run_cost_producer(
     retries: int = 2,
     publish_retries: int = 2,
     publish_batch_size: int = _DEFAULT_PUBLISH_BATCH_SIZE,
+    publish_interval: float = _DEFAULT_PUBLISH_INTERVAL_SECONDS,
     retry_delay: float = 0.05,
     wait_timeout: float = _DEFAULT_WAIT_TIMEOUT,
     poll_interval: float = _PRODUCER_QUEUE_POLL_SECONDS,
@@ -72,11 +69,10 @@ def run_cost_producer(
 ) -> CostProducerStatus:
     """Construct and run one whole-shard producer to its terminal state.
 
-    This is the child-side body shared by the subprocess handle and the
-    ``python -m anydataset.dataset.cost.produce`` entry point. The manifest and
-    producer handles are created inside the calling process and closed before
-    returning. ``CostProducerError``/``CostProducerCancelled`` propagate from
-    the terminal wait; a closed scope keeps its already-durable rows.
+    The manifest and producer handles are created inside the standalone
+    producer process and closed before returning. ``CostProducerError`` /
+    ``CostProducerCancelled`` propagate from the terminal wait; a closed scope
+    keeps its already-durable rows.
     """
 
     manifest = CostManifest(manifest_path, context, rank=rank)
@@ -91,6 +87,7 @@ def run_cost_producer(
             retries=retries,
             publish_retries=publish_retries,
             publish_batch_size=publish_batch_size,
+            publish_interval=publish_interval,
             retry_delay=retry_delay,
             wait_timeout=wait_timeout,
             poll_interval=poll_interval,
@@ -109,7 +106,7 @@ def run_cost_producer(
 
 
 def _subprocess_producer_entry(payload: tuple[Any, ...]) -> None:
-    """Spawn target: run one producer process to its terminal state."""
+    """Spawn target for the private compatibility subprocess handle."""
 
     (
         manifest_path,
@@ -120,7 +117,7 @@ def _subprocess_producer_entry(payload: tuple[Any, ...]) -> None:
         cost_row,
         options,
     ) = payload
-    run_cost_producer(
+    _run_cost_producer(
         manifest_path,
         context,
         rank,
@@ -153,8 +150,13 @@ def read_producer_session_snapshot(
     return value
 
 
-class SubprocessCostProducer:
-    """Handle for one whole-shard cost producer running in a child process.
+class _SubprocessCostProducer:
+    """Retained private name for old internal imports; construction is disabled.
+
+    4.0 intentionally removed the training-side subprocess handle. The
+    standalone command is the only producer entrance; keeping this private
+    name avoids treating an old internal import as a public API while making
+    accidental construction fail explicitly.
 
     The handle owns no threads, SQLite connections, or manifest state in the
     parent process, so a ``fork``-context DataLoader with workers remains
@@ -185,6 +187,7 @@ class SubprocessCostProducer:
         retries: int = 2,
         publish_retries: int = 2,
         publish_batch_size: int = _DEFAULT_PUBLISH_BATCH_SIZE,
+        publish_interval: float = _DEFAULT_PUBLISH_INTERVAL_SECONDS,
         retry_delay: float = 0.05,
         wait_timeout: float = _DEFAULT_WAIT_TIMEOUT,
         poll_interval: float = _PRODUCER_QUEUE_POLL_SECONDS,
@@ -226,6 +229,10 @@ class SubprocessCostProducer:
             publish_batch_size,
             "publish_batch_size",
         )
+        self.publish_interval = _finite_non_negative_float(
+            publish_interval,
+            "publish_interval",
+        )
         self.retry_delay = _finite_non_negative_float(retry_delay, "retry_delay")
         self.wait_timeout = positive_float("wait_timeout", wait_timeout)
         self.poll_interval = positive_float("poll_interval", poll_interval)
@@ -240,6 +247,10 @@ class SubprocessCostProducer:
         )
         self.allow_degraded = allow_degraded
         self._process: BaseProcess | None = None
+        raise RuntimeError(
+            "cost production is isolated to the anydataset-cost-producer "
+            "command; training processes cannot create a producer handle"
+        )
 
     @property
     def pid(self) -> int | None:
@@ -255,11 +266,13 @@ class SubprocessCostProducer:
         process = self._process
         return None if process is None else process.exitcode
 
-    def start(self) -> SubprocessCostProducer:
+    def start(self) -> _SubprocessCostProducer:
         """Spawn the producer child process and return this handle."""
 
         if self._process is not None:
-            raise RuntimeError("SubprocessCostProducer.start may only be called once.")
+            raise RuntimeError(
+                "cost producer subprocess start may only be called once."
+            )
         payload = (
             self.manifest_path,
             self.context,
@@ -273,6 +286,7 @@ class SubprocessCostProducer:
                 "retries": self.retries,
                 "publish_retries": self.publish_retries,
                 "publish_batch_size": self.publish_batch_size,
+                "publish_interval": self.publish_interval,
                 "retry_delay": self.retry_delay,
                 "wait_timeout": self.wait_timeout,
                 "poll_interval": self.poll_interval,
@@ -287,7 +301,7 @@ class SubprocessCostProducer:
             pickle.dumps(payload)
         except (TypeError, AttributeError, pickle.PicklingError) as error:
             raise TypeError(
-                "SubprocessCostProducer requires picklable callbacks and "
+                "cost producer subprocess requires picklable callbacks and "
                 "identity objects because they cross a spawn process "
                 "boundary; use module-level functions instead of lambdas or "
                 f"closures: {error}"
@@ -314,6 +328,7 @@ class SubprocessCostProducer:
                 "scope_index_count": len(self.scope),
                 "compute_workers": self.compute_workers,
                 "publish_batch_size": self.publish_batch_size,
+                "publish_interval_seconds": self.publish_interval,
                 "allow_degraded": self.allow_degraded,
                 "parent_fork_loader_compatible": True,
             },
@@ -388,7 +403,7 @@ class SubprocessCostProducer:
         """Reject process transfer of the child-process ownership handle."""
 
         raise TypeError(
-            "SubprocessCostProducer is parent-process-local and cannot be "
+            "cost producer subprocess is parent-process-local and cannot be "
             "pickled; construct a fresh handle from its descriptor in the "
             "owning process."
         )
@@ -399,13 +414,9 @@ class SubprocessCostProducer:
             exitcode = self._process.exitcode
             phase = "running" if self._process.is_alive() else f"exit={exitcode}"
         return (
-            f"SubprocessCostProducer(manifest={self.manifest_path}, "
+            f"_SubprocessCostProducer(manifest={self.manifest_path}, "
             f"rank={self.rank}, pid={self.pid}, state={phase})"
         )
 
 
-__all__ = [
-    "SubprocessCostProducer",
-    "read_producer_session_snapshot",
-    "run_cost_producer",
-]
+__all__: list[str] = []

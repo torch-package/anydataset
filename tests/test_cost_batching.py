@@ -54,12 +54,12 @@ from anydataset.dataset.cost import (
     CostBucketError,
     CostContext,
     CostManifest,
-    CostProducer,
     CostProducerCancelled,
     CostProducerPhase,
     LocalShardScope,
     _planner_group_identity,
 )
+from anydataset.dataset.cost._core import CostProducer
 
 
 _PLANNER_GROUP = object()

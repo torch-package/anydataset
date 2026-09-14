@@ -13,13 +13,13 @@ from anydataset.dataset import (
     CostContext,
     CostManifest,
     CostManifestMismatch,
-    CostProducer,
     CostProducerCancelled,
     CostProducerError,
     CostProducerPhase,
     CostReader,
     LocalShardScope,
 )
+from anydataset.dataset.cost._core import CostProducer
 
 
 _CONTEXT = CostContext("producer-session-v1")

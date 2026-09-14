@@ -33,7 +33,7 @@ Use these paths for application code:
   planner configuration, index selection, explicit-order `OrderedIndexView`,
   ordered lineage lookup through `select_sample_ids(...)` /
   `MissingSampleIdsError`, `CostContext`, `CostManifest`,
-  and the read-only `ManifestCostSource` / explicit `CostProducer` contract (with
+  and the read-only `ManifestCostSource` / detached `CostReader` contract (with
   `CostBucketError` for pool join/sort failures); generic collate
   helpers, fixed `SelectionView`, and morphology
   collate/view contracts, plus `SegmentedDataset` / `DatasetSegment` for
@@ -111,19 +111,18 @@ manifest = CostManifest(
 
 `anydataset_cost_home()` reads `ANYDATASET_COST_HOME` when set and otherwise
 uses the cost subdirectory under `ANYDATASET_HOME`; all DDP ranks sharing a
-manifest must use the same override. The target contract has one explicit
-`CostProducer` per rank-local whole-shard scope. The training/workflow
-orchestrator starts and owns that producer independently of `DataLoader`
-creation; the planner uses only the read-only `ManifestCostSource` facade. The
-producer continues through the complete local shard and its durable rows can
-be reused across epochs and runs when the cost identity is unchanged. The
-producer batches rank-local publication by default
-(`publish_batch_size=256`); lower values reduce first-result visibility latency
-at the cost of more JSONL flushes and SQLite transactions.
+manifest must use the same override. Cost production runs in one standalone
+`anydataset-cost-producer` process per rank-local whole-shard scope. Training
+uses only the read-only `ManifestCostSource` facade; it does not construct or
+own producer state. Durable rows can be reused across epochs and runs when the
+cost identity is unchanged. The producer batches rank-local publication by
+default (`publish_batch_size=256`) and flushes a partial batch at
+`publish_interval=0.25` seconds; lower limits reduce first-result visibility
+latency at the cost of more JSONL flushes and SQLite transactions.
 For callback-heavy costs, pass `compute_workers > 1` to run `cost_row` and
 `cost_fn` concurrently in a bounded FIFO window. Only those user callbacks
 run in the pool: lookup, durable failure records, publication, session
-markers, and producer counters remain on the producer thread. Results are
+markers, and producer counters remain on the producer process. Results are
 consumed and committed in local-shard order, even when later callbacks finish
 first. At most `compute_workers` callback futures are admitted at once, while
 the separate publication buffer remains bounded by `publish_batch_size`. The
@@ -152,16 +151,14 @@ outcomes whose sum equals the demand count. The built loader also exposes
 Reader waits remain useful publication-latency diagnostics; bucket read-ahead
 does not prove that a bucket blocked the caller.
 
-An active thread-backed `CostProducer` is incompatible with forking DataLoader
-workers. The loader rejects that combination; use a `spawn`/`forkserver`
-multiprocessing context or `num_workers=0` on every rank, or move the producer
-out of the training process entirely: `SubprocessCostProducer` (also reachable
-as `ManifestCostSource.spawn_producer(...)`) runs the whole-shard producer in a
-dedicated `spawn` child and leaves the training process thread-free, so a
-`fork` context stays valid. The equivalent standalone process is
-`python -m anydataset.dataset.cost.produce`, which resolves callbacks by dotted
-import path and exits `0` only on `COMPLETED`; `run_cost_producer(...)` is the
-shared in-process body for precompute scripts.
+Training-side cost APIs are consumer-only. `CostReader` and
+`ManifestCostSource` poll durable rows and never construct, attach, or spawn a
+producer. Run `anydataset-cost-producer` (equivalently
+`python -m anydataset.dataset.cost.produce`) as a separate supervised process;
+it resolves callbacks by dotted import path and exits `0` only on `COMPLETED`.
+This keeps DataLoader worker creation independent from cost production. Its
+`--publish-batch-size` and `--publish-interval` options bound durable commit
+size and first-visible publication latency independently.
 
 An unresolved durable per-index failure makes the producer terminally
 `FAILED` by default; this prevents a successful marker from hiding missing

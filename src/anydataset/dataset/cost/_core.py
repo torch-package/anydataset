@@ -43,6 +43,7 @@ from ._cost_limits import (
     _CONSUMER_REPORT_RECENT_ENTRIES,
     _DEFAULT_FAILURE_DETAIL_LIMIT,
     _DEFAULT_PUBLISH_BATCH_SIZE,
+    _DEFAULT_PUBLISH_INTERVAL_SECONDS,
     _DEFAULT_WAIT_TIMEOUT,
     _GROUP_IDENTITY_SCHEMA_VERSION,
     _INDEX_BATCH_ROWS,
@@ -866,9 +867,8 @@ class CostReader:
 
             if producer is None and self.scope is None:
                 raise RuntimeError(
-                    "cost manifest miss has no producer; no explicit "
-                    "CostProducer is attached; start a "
-                    "rank-local whole-shard producer before reading costs."
+                    "cost manifest miss has no producer; start the standalone "
+                    "rank-local whole-shard cost producer before reading costs."
                 )
             if producer_status is not None:
                 if producer_status.cancel_requested:
@@ -1043,9 +1043,9 @@ class CostReader:
                     else:
                         timeout_hint = (
                             "; no live producer owns this rank manifest; start "
-                            "a CostProducer, SubprocessCostProducer, or the "
-                            "'python -m anydataset.dataset.cost.produce' CLI "
-                            "before reading"
+                            "the standalone 'anydataset-cost-producer' process "
+                            "(or 'python -m anydataset.dataset.cost.produce') "
+                            "before training reads costs"
                         )
                 else:
                     timeout_hint = ""
@@ -2141,6 +2141,7 @@ class CostProducer:
         retries: int = 2,
         publish_retries: int = 2,
         publish_batch_size: int = _DEFAULT_PUBLISH_BATCH_SIZE,
+        publish_interval: float = _DEFAULT_PUBLISH_INTERVAL_SECONDS,
         retry_delay: float = 0.05,
         wait_timeout: float = _DEFAULT_WAIT_TIMEOUT,
         poll_interval: float = _PRODUCER_QUEUE_POLL_SECONDS,
@@ -2230,6 +2231,10 @@ class CostProducer:
             publish_batch_size,
             "publish_batch_size",
         )
+        publish_interval = _finite_non_negative_float(
+            publish_interval,
+            "publish_interval",
+        )
         retry_delay = _finite_non_negative_float(retry_delay, "retry_delay")
         wait_timeout = positive_float("wait_timeout", wait_timeout)
         poll_interval = positive_float("poll_interval", poll_interval)
@@ -2267,6 +2272,7 @@ class CostProducer:
         self.retries = retries
         self.publish_retries = publish_retries
         self.publish_batch_size = publish_batch_size
+        self.publish_interval = publish_interval
         self.retry_delay = retry_delay
         self.wait_timeout = wait_timeout
         self.poll_interval = poll_interval
@@ -2314,6 +2320,10 @@ class CostProducer:
         self._position = 0
         self._processed_count = 0
         self._published_count = 0
+        self._publication_count = 0
+        self._publication_row_count = 0
+        self._cache_hit_count = 0
+        self._computed_count = 0
         self._failed_count = 0
         self._pending_publication_count = 0
         self._current_index: int | None = None
@@ -2670,6 +2680,7 @@ class CostProducer:
                     else _bounded_error_type_name(selected_scope.indexes)
                 ),
                 "publication_buffer_limit": self.publish_batch_size,
+                "publish_interval_seconds": self.publish_interval,
                 "compute_workers": self.compute_workers,
                 "compute_mode": (
                     "thread_pool" if self._parallel_compute_enabled() else "serial"
@@ -3127,10 +3138,16 @@ class CostProducer:
             "total_count": len(scope),
             "processed_count": self._processed_count,
             "published_count": self._published_count,
+            "publication_count": self._publication_count,
+            "publication_row_count": self._publication_row_count,
+            "cache_hit_count": self._cache_hit_count,
+            "computed_count": self._computed_count,
             "failed_count": self._failed_count,
             "next_position": self._position,
             "current_index": self._current_index,
             "current_stage": self._current_stage,
+            "publish_batch_size": self.publish_batch_size,
+            "publish_interval_seconds": self.publish_interval,
         }
         if self._last_error is not None:
             failure = self._last_error
@@ -3301,6 +3318,7 @@ class CostProducer:
                 self._fail_terminal(error)
             return
         pending: list[tuple[int, str, int]] = []
+        pending_started_at: float | None = None
         prefetched: deque[
             tuple[int, str, tuple[int | None, CostFailure | None], Any]
         ] = deque()
@@ -3432,6 +3450,7 @@ class CostProducer:
                     # when later indexes were already cached or failed.
                     self._publish_prepared_batch(pending)
                     pending.clear()
+                    pending_started_at = None
                 with self._condition:
                     if result == "published":
                         self._published_count += 1
@@ -3440,6 +3459,8 @@ class CostProducer:
                     elif result == "failed":
                         self._failed_count += 1
                     elif isinstance(result, int) and not isinstance(result, bool):
+                        if not pending:
+                            pending_started_at = time.monotonic()
                         pending.append((index, sample_id, result))
                         self._pending_publication_count = len(pending)
                     else:
@@ -3452,10 +3473,17 @@ class CostProducer:
                     self._notify_change_locked()
                 if pending and (
                     len(pending) >= self.publish_batch_size
+                    or (
+                        self.publish_interval > 0.0
+                        and pending_started_at is not None
+                        and time.monotonic() - pending_started_at
+                        >= self.publish_interval
+                    )
                     or self._position + len(pending) >= len(scope)
                 ):
                     self._publish_prepared_batch(pending)
                     pending.clear()
+                    pending_started_at = None
             if scope_sample_ids:
                 self.manifest._record_producer_scope_sample_ids(scope_sample_ids)
                 scope_sample_ids.clear()
@@ -3575,6 +3603,7 @@ class CostProducer:
             thread_name_prefix="anydataset-cost-compute",
         )
         pending: list[tuple[int, str, int]] = []
+        pending_started_at: float | None = None
         work_queue: deque[_CostComputeWork] = deque()
         prefetched: deque[tuple[int, str, tuple[int | None, CostFailure | None]]] = (
             deque()
@@ -3732,6 +3761,8 @@ class CostProducer:
                 if work.future is None:
                     cached, failure = work.lookup
                     if cached is not None:
+                        with self._condition:
+                            self._cache_hit_count += 1
                         result: str | int = "published"
                     elif failure is not None:
                         self._remember_error(work.index, failure)
@@ -3758,6 +3789,7 @@ class CostProducer:
                 if pending and result in {"published", "failed"}:
                     self._publish_prepared_batch(pending)
                     pending.clear()
+                    pending_started_at = None
                 with self._condition:
                     if result == "published":
                         self._published_count += 1
@@ -3766,6 +3798,8 @@ class CostProducer:
                     elif result == "failed":
                         self._failed_count += 1
                     elif isinstance(result, int) and not isinstance(result, bool):
+                        if not pending:
+                            pending_started_at = time.monotonic()
                         pending.append((work.index, work.sample_id, result))
                         self._pending_publication_count = len(pending)
                     else:
@@ -3778,10 +3812,17 @@ class CostProducer:
                     self._notify_change_locked()
                 if pending and (
                     len(pending) >= self.publish_batch_size
+                    or (
+                        self.publish_interval > 0.0
+                        and pending_started_at is not None
+                        and time.monotonic() - pending_started_at
+                        >= self.publish_interval
+                    )
                     or self._position + len(pending) >= len(scope)
                 ):
                     self._publish_prepared_batch(pending)
                     pending.clear()
+                    pending_started_at = None
 
             if scope_sample_ids:
                 self.manifest._record_producer_scope_sample_ids(scope_sample_ids)
@@ -4103,6 +4144,8 @@ class CostProducer:
         else:
             cached, failure = lookup_result
         if cached is not None:
+            with self._condition:
+                self._cache_hit_count += 1
             return "published"
         if failure is not None:
             self._remember_error(index, failure)
@@ -4208,6 +4251,9 @@ class CostProducer:
             )
         with self._condition:
             self._published_count += len(pending)
+            self._publication_count += 1
+            self._publication_row_count += len(pending)
+            self._computed_count += len(pending)
             self._processed_count += len(pending)
             self._position += len(pending)
             self._pending_publication_count = 0
@@ -4554,6 +4600,10 @@ class CostProducer:
             failure_detail_evicted_count = self._failure_detail_evicted_count
             started_at = self._started_at
             completed_at = self._completed_at
+            publication_count = self._publication_count
+            publication_row_count = self._publication_row_count
+            cache_hit_count = self._cache_hit_count
+            computed_count = self._computed_count
         _write_cost_diagnostic(
             write_info,
             "cost producer completed local shard",
@@ -4566,6 +4616,19 @@ class CostProducer:
                 "total_count": 0 if scope is None else len(scope),
                 "compute_workers": self.compute_workers,
                 "publish_batch_size": self.publish_batch_size,
+                "publish_interval_seconds": self.publish_interval,
+                "publication_count": publication_count,
+                "publication_row_count": publication_row_count,
+                "cache_hit_count": cache_hit_count,
+                "computed_count": computed_count,
+                "cache_hit_ratio": (
+                    cache_hit_count / published_count if published_count else 0.0
+                ),
+                "average_rows_per_publication": (
+                    0.0
+                    if publication_count == 0
+                    else publication_row_count / publication_count
+                ),
                 "compute_mode": (
                     "thread_pool" if self._parallel_compute_enabled() else "serial"
                 ),
@@ -5125,6 +5188,7 @@ class CostProducer:
                 "consumer_rate_rows_per_second": consumer_rate,
                 "queue_depth": self._pending_publication_count,
                 "publish_batch_size": self.publish_batch_size,
+                "publish_interval_seconds": self.publish_interval,
                 "compute_workers": self.compute_workers,
                 "stage_metrics": stage_metrics,
                 "last_error": (

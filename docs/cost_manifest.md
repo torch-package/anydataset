@@ -6,13 +6,13 @@ version (plus any model, codec, tokenizer, or runtime identity that changes the
 value). `CostManifest` stores one durable cost row per index in that universe;
 `ManifestCostSource` exposes those rows through a read-only lookup surface.
 
-There is one explicit `CostProducer` for each rank-local whole-shard scope. It
-continuously walks that scope, computes and publishes every missing row, and
-keeps going when no loader request is pending. Its lifecycle is owned by the
-training/workflow orchestrator and is independent of `DataLoader` creation or
-teardown. A durable manifest can therefore be reused by later epochs and runs
-while its identity is unchanged. The first training step may wait for the
-producer, but every wait is bounded and observable.
+There is one standalone cost-producer process for each rank-local whole-shard
+scope. It continuously walks that scope, computes and publishes every missing
+row, and keeps going when no loader request is pending. Training owns only a
+detached `CostReader`/`ManifestCostSource`; it cannot construct, attach, or
+spawn a producer. A durable manifest can therefore be reused by later epochs
+and runs while its identity is unchanged. The first training step may wait for
+the producer, but every wait is bounded and observable.
 
 The planner and `DataLoader` do not run `cost_row`/`cost_fn`, submit a per-index
 demand lane, or implicitly start a producer. Their control messages are limited
@@ -115,39 +115,35 @@ locks. The manifest object itself is not a process-shared handle and is
 intentionally not picklable. The same applies to `CostProducer` and
 `CostReader`: their SQLite connections, locks, conditions, and live
 lease/session state belong to the process that created them. For a
-process-backed producer, construct the manifest and producer inside that
-process (or pass only a lightweight descriptor such as path, context/identity,
-rank, and scope indexes), then construct a fresh read-only `CostReader` in each
-consumer process. A `DataLoader` worker must never receive a live producer or
-manifest handle via `spawn`/`fork`; use the reader protocol from the owning
-rank's coordinator and open any worker-local read handles explicitly after
-process startup.
+process-backed producer, the standalone command constructs the manifest and
+producer in that process, then training constructs fresh read-only `CostReader`
+handles in each consumer process. A `DataLoader` worker must never receive a
+live producer or manifest handle via `spawn`/`fork`; open any worker-local read
+handles explicitly after process startup.
 
-Two shipped entry points make that process placement explicit:
-`SubprocessCostProducer` (or `ManifestCostSource.spawn_producer(...)`, which
-reuses the facade's manifest descriptor, declared scope, identity, and
-`sample_id`) spawns a dedicated producer child with the `spawn` multiprocessing
-context and returns a parent-side handle with `wait`/`poll`/`stop` plus a
-best-effort read of the durable session marker. Because the training process
-then owns no producer thread, a `fork` multiprocessing context stays valid for
-DataLoader workers. Callbacks must be picklable module-level functions or
-objects; from a REPL or notebook, use
-`python -m anydataset.dataset.cost.produce` instead — it resolves callbacks by
-dotted import path (`module:attribute`), builds the rank-local scope from
+The shipped producer entry point is the standalone
+`anydataset-cost-producer` command (equivalently
+`python -m anydataset.dataset.cost.produce`). It resolves callbacks by dotted
+import path (`module:attribute`), builds the rank-local scope from
 `--sample-count` or `--scope-indexes`, and exits `0` only when the whole shard
-reached `COMPLETED`. `run_cost_producer(...)` is the shared in-process body
-used by both entry points and suits precompute scripts. The child is a
-daemon: it dies with the parent, the OS releases the rank-local lease, and
-already-durable rows remain reusable.
+reaches `COMPLETED`. The training process receives no producer handle, thread,
+callback, or manifest writer. A supervisor may restart the command using only
+its lightweight descriptor; already durable rows remain reusable.
 
-The explicit whole-shard `CostProducer` owns the rank lane with an exclusive
-producer lease, walks its scope, and publishes computed costs in rank-local
-batches. There is no producer-side `ManifestCostSource` callback, claim token,
+The producer implementation owns the rank lane with an exclusive producer
+lease, walks its scope, and publishes computed costs in rank-local batches.
+There is no producer-side `ManifestCostSource` callback, claim token,
 per-index prefetch API, or foreground computation fallback. A
-`ManifestCostSource` is a read-only facade over `CostReader`; attach an
-explicitly owned producer when the orchestrator needs the convenience facade,
-or construct a reader directly. This keeps producer lifetime independent from
-any loader.
+`ManifestCostSource` is a read-only facade over a detached `CostReader`; its
+life cycle is independent from any loader and it never starts production.
+
+Publication has two independent ceilings: `publish_batch_size` (default 256)
+limits rows per durable commit, while `publish_interval` (default 0.25 seconds)
+flushes a partial batch even when callbacks are slow or sparse. Set the
+interval to `0` for count-only publication. Producer completion logs include
+publication count, rows per publication, producer/consumer rates, and the
+configured ceilings, so first-visible latency can be compared with training
+consumption without waiting for the full scan.
 
 `cost_for(index, row)` never claims a miss, invokes `cost_row`, invokes
 `cost_fn`, or starts a producer. It polls the persistent point index without
@@ -179,15 +175,14 @@ loader's stable rank ownership. An out-of-scope read raises `CostScopeError`;
 the reader never widens or repartitions the producer scope.
 
 Producer calculation and publication batching are independent concerns. The
-explicit rank-local `CostProducer` calculates monotonically, buffers at most
+standalone producer calculates monotonically, buffers at most
 `publish_batch_size` computed costs (default 256), and appends/indexes the
 complete buffer under one shard lock and one SQLite transaction. The final
 partial batch is flushed before completion. Its JSONL append precedes the
 SQLite commit, so a failed commit leaves a replayable suffix rather than
 silently losing computed rows. `queue_depth` reports this unpublished buffer;
-it is not a reader-demand queue. A producer can serve multiple readers on the
-same identity, and closing one reader does not stop it. Only an explicit
-orchestrator `cancel`/`close` ends production.
+it is not a reader-demand queue. Multiple detached readers can use the same
+identity. Stopping the producer is an external process-supervisor action.
 
 Several retention structures are intentionally visible in diagnostics. A
 one-pass iterable supplied to the cost-aware planner writes every consumed
@@ -211,28 +206,15 @@ total failures from the in-memory preview. `cost_iterable_cache_*`,
 geometric milestones. They are diagnostics about memory policy, not a claim
 that the durable manifest is incomplete.
 
-`cancel()` is a prompt cancellation request: it wakes readers immediately but
-cannot forcibly interrupt an arbitrary `cost_row` or `cost_fn` callback. The
-rank-local producer lease remains held until that callback exits and the worker
-reaches a terminal state. `close(drain=False)` cancels the remaining cursor and
-then joins the worker; it may therefore wait for the active callback, but once it
-returns the caller may safely close the producer's `CostManifest` handle and no
-late publication can use that handle. `close(drain=True)` instead lets the whole
-declared scope finish before joining.
-
-Reader registration is checked against the producer's current rank-local scope
-and persisted identity. A reader may attach while production is active or replay
-a completed producer when the declarations match; attachment after cancellation,
-failure, or producer close is rejected. Closing the producer closes every
-attached reader, not only its canonical convenience reader, and wakes blocked
-waiters before returning from the lifecycle transition.
-
-A live producer owns the rank lane with an exclusive producer lease, and a
-second producer for that rank fails fast. `poll_interval` controls consumer
-point-lookup polling. Readers only poll indexed durable publications and never
-submit work to a producer. An old `claims.jsonl` manifest is not replayed or
-silently upgraded; the constructor rejects it and an explicit migration must
-publish the desired rows into a new manifest.
+Producer cancellation and restart are process-supervisor operations. The
+rank-local producer lease remains held until the isolated callback process
+exits; already durable rows remain reusable after termination. A live producer
+owns the rank lane with an exclusive lease, and a second producer for that
+rank fails fast. `poll_interval` controls detached consumer point-lookup
+polling. Readers only poll indexed durable publications and never submit work
+to a producer. An old `claims.jsonl` manifest is not replayed or silently
+upgraded; the constructor rejects it and an explicit migration must publish the
+desired rows into a new manifest.
 
 The split-lock layout is a single protocol for one manifest. Do not run a
 writer using an old `.costs.lock` protocol concurrently with a writer using

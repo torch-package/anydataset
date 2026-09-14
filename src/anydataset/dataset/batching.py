@@ -705,7 +705,7 @@ class _CallableCosts(Sequence[int]):
         self._lock = RLock()
         # A CostReader is deliberately not bound to the dataset.  Binding a
         # ``cost_row`` callback here used to create a loader-owned producer;
-        # the explicit CostProducer now owns that callback and may outlive any
+        # the standalone producer process owns that callback and may outlive any
         # number of loaders.  Keep all reader interaction on the read-only
         # methods below.
         self._consumed_watermark = -1
@@ -4426,8 +4426,8 @@ def _costs(
     if callable(costs):
         warnings.warn(
             "callable costs execute synchronously in the DataLoader planner; "
-            "use an explicit rank-local CostProducer and CostReader for "
-            "continuous asynchronous whole-shard production",
+            "run anydataset-cost-producer separately and use a detached "
+            "CostReader for continuous asynchronous whole-shard production",
             RuntimeWarning,
             stacklevel=3,
         )

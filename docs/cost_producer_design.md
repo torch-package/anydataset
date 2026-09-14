@@ -1,14 +1,11 @@
 # Cost Producer Design
 
-> Status: implemented core contract. `CostProducer` now advances a complete
-> rank-local scope independently of the planner, and `CostReader`/bucketing
-> only wait for and read published rows. The shipped producer is a
-> caller-owned background thread in the rank process that creates it. An
-> orchestrator may place that handle in a dedicated process per rank, but that
-> process placement is deployment policy rather than an implicit library
-> behavior. The dedicated cross-process bucket request API and migration of
-> older tests are still integration work. The sections below describe the
-> implemented behavior and the remaining boundaries explicitly.
+> Status: implemented 4.0 contract. `CostProducer` advances a complete
+> rank-local scope only inside the standalone `anydataset-cost-producer` OS
+> process, while `CostReader`/bucketing only wait for and read published rows.
+> Training-side APIs are detached readers; they cannot construct, attach, or
+> spawn a producer. Publication size and interval are independently tunable,
+> and producer/consumer/cache telemetry is emitted to the structured log.
 
 ## Goals
 
@@ -63,26 +60,22 @@ row accidentally.
 
 ## Topology
 
-There is one producer handle per `(rank, local-shard scope, cost identity)` in
-the owning rank process by default. The shipped handle runs a background
-thread, opens the manifest in that process, and writes only that rank's
-manifest shard. A deployment may instead create the handle inside a dedicated
-producer process for the rank; in that topology the manifest must also be
-opened in that process, and only path/context/rank configuration should cross
-the process boundary. `SubprocessCostProducer` and the
-`python -m anydataset.dataset.cost.produce` CLI are the shipped forms of that
-placement. The planner (or a rank-local coordinator) owns a
-read-only `CostReader`. Creating or destroying a DataLoader does not implicitly
-start or stop the producer. A producer can serve multiple loaders on the same
-rank when they declare the same immutable scope and cost identity.
+There is one standalone producer process per `(rank, local-shard scope, cost
+identity)`. It opens the manifest in that process and writes only that rank's
+manifest shard; only path/context/rank configuration and callback import paths
+cross the process boundary. The public producer entry point is
+`anydataset-cost-producer` (or `python -m anydataset.dataset.cost.produce`).
+The planner (or a rank-local coordinator) owns only a read-only detached
+`CostReader`. Creating or destroying a DataLoader does not implicitly start or
+stop the producer.
 
 ```text
 rank r
-  rank process: CostProducer + background thread
+  standalone cost-producer process
     canonical local-shard cursor
-      -> lookup (producer thread)
+      -> lookup (producer loop)
       -> bounded callback pool: cost_row -> cost_fn
-      -> FIFO result hand-off -> publication buffer (producer thread)
+      -> FIFO result hand-off -> publication buffer (producer loop)
                                   |
                          batched JSONL + SQLite commit
                                   |
@@ -195,15 +188,9 @@ The cost calculation itself is producer-driven. Control requests are
 batch-level declarations and progress notifications only; they do not name
 individual cost indexes to compute.
 
-Conceptual interfaces:
+Training-facing conceptual interfaces:
 
 ```python
-class CostProducer:
-    def start(self, scope: LocalShardScope, identity: CostIdentity) -> ProducerHandle: ...
-    def status(self) -> CostProducerStatus: ...
-    def cancel(self) -> None: ...
-    def close(self, *, drain: bool = True) -> None: ...
-
 class CostReader:
     def get(self, index: int, *, timeout: float | None = None) -> int: ...
     def wait_for(
@@ -224,6 +211,11 @@ class BucketReader:
     def get_pool(self, request_id: RequestId, *, timeout: float | None = None) -> BucketPool: ...
 ```
 
+The producer is not a training-side interface. A supervisor starts
+`anydataset-cost-producer` (or `python -m anydataset.dataset.cost.produce`) with
+callback import paths and a whole-shard scope; its durable session marker and
+manifest rows are the process boundary.
+
 The coordinator sends `declare_epoch`, batched `request_pool`, exact consumed
 index sets, and lifecycle messages. A proven contiguous-prefix watermark
 remains a compatibility path. A pool request identifies the indexes to join
@@ -241,17 +233,11 @@ or for a row that is neither published nor durably failed by the deadline,
 raises an explicit error with scope and producer status. The target protocol
 has no per-index production request or read-triggered compatibility path.
 
-Reader registration is validated against the producer's current scope and
-identity under the producer lock. Readers may join an active producer (or
-replay a completed producer) only when those declarations match; registration
-after cancellation, failure, or producer close is rejected. `close()` closes
-all attached reader views, including readers constructed directly with the
-producer, while `cancel()` wakes existing waiters before the worker finishes
-its current callback. `cancel()` only requests that prompt transition; the
-rank-local producer lease remains held until the callback actually exits.
-`close(drain=False)` cancels the remaining cursor and joins that worker, so it
-may wait for an uninterruptible callback but guarantees that the caller-owned
-manifest handle is no longer in use when it returns.
+Reader declarations are validated against the persisted scope and identity.
+Readers may open while the standalone producer is active or replay a completed
+producer only when those declarations match. Reader `close()` only releases
+the read handle; it never stops or cancels the producer. Cancellation and
+restart are supervisor operations, and already durable rows remain reusable.
 
 ## Cost and bucket pipeline
 
@@ -379,9 +365,8 @@ capability. Missing capability names the offending wrapper in the startup
 error instead of failing inside a DataLoader worker.
 
 `from_sample` is the explicit escape hatch for costs that require decoding a
-payload or running a model. It is allowed only in the producer-owned execution
-context (the shipped background thread, or an explicitly dedicated producer
-process) and is never a reason for the planner or a DataLoader worker to load a
+payload or running a model. It is allowed only in the standalone producer
+process and is never a reason for the planner or a DataLoader worker to load a
 full sample.
 
 ## DDP and DataLoader boundaries
@@ -428,33 +413,22 @@ main process. DataLoader worker lifecycle is independent of producer
 lifecycle; worker restart must not cause cost recomputation or manifest
 mutation.
 
-The shipped producer is thread-backed, so a rank must not fork DataLoader
-workers after that producer is active: inherited Python/SQLite locks are not a
-valid process boundary. The runtime rejects an effective `fork` context while
-any `CostProducer` worker is live. Concurrent training must use
-`multiprocessing_context="spawn"` or `"forkserver"` (or `num_workers=0`), and
-every rank must make the same choice. A dedicated producer-process deployment
-keeps the same rule inside the process that owns its manifest handle.
+The producer is process-isolated from training. The standalone process owns the
+manifest writer, callbacks, lease, and publication session; training workers
+receive only detached read handles created after process startup.
 
-Two process-backed entry points remove that constraint from the training
-process without changing the manifest protocol. `SubprocessCostProducer`
-spawns a dedicated producer child (always with the `spawn` multiprocessing
-context) from a lightweight descriptor — manifest path, context/identity,
-rank, scope, and picklable callbacks — and the child constructs its own
-manifest and producer handles; the parent keeps only the child-process handle
-(`wait`/`poll`/`stop`, plus a best-effort read of the durable session marker)
-and no producer thread, so an effective `fork` loader context stays valid in
-the training process. `ManifestCostSource.spawn_producer(...)` is the facade
-convenience that reuses the source's manifest descriptor, declared scope,
-identity, and `sample_id`. Callbacks must be importable module-level functions
-or picklable objects because they cross the spawn boundary; from a REPL or
-notebook use the CLI instead. The equivalent standalone process is
-`python -m anydataset.dataset.cost.produce`, which resolves callbacks by
-dotted import path (`module:attribute`), builds the scope from
-`--sample-count`/`--scope-indexes`, runs the whole shard to its terminal
-state, and exits `0` only on `COMPLETED`. The child is a daemon: the OS
-releases the rank-local lease if the parent dies, and `stop()` terminates it
-abruptly, leaving already-durable rows and a replayable JSONL tail.
+The standalone process resolves callbacks by dotted import path
+(`module:attribute`), builds the scope from `--sample-count`/`--scope-indexes`,
+runs the whole shard to its terminal state, and exits `0` only on
+`COMPLETED`. Training cannot construct or own a producer. A supervisor can
+restart the process after failure; the rank-local lease and append-only JSONL
+tail make already-durable rows reusable without recomputing them.
+
+Publication is configured independently from callback throughput:
+`publish_batch_size` bounds rows per commit and `publish_interval` bounds the
+time a partial batch remains invisible. Completion and slow-stage events record
+publication count, average rows per publication, producer rows/s, consumer
+rows/s, queue depth, cache hits, and reader wait counts.
 
 ## Observability and slow-producer diagnostics
 
@@ -515,11 +489,12 @@ covered the requested row. Non-positive values identify a publication or
 visibility delay after that cursor position. Producer and consumer average
 rates alone never prove that no individual request stalled.
 
-The first-batch target is overlap, not zero latency: producer startup and its
-first publication batch run concurrently with planner/DataLoader setup. A
-reader may wait until the batch containing its index commits. The irreducible
-cost-function latency is measured separately from IPC, batched manifest
-publication, bucket, and worker startup time.
+The first-batch target is overlap, not zero latency: the supervisor starts the
+producer before planner/DataLoader setup, and its first publication batch runs
+concurrently with training initialization. A reader may wait until the batch
+containing its index commits. The irreducible cost-function latency is measured
+separately from process startup, batched manifest publication, bucket, and
+worker startup time.
 
 For a cold length-bucket pass, the strict performance boundary is the first
 batch returned to the caller on each rank. Any pool demand that blocked before
@@ -536,7 +511,7 @@ collective.
 
 ## Cross-Process Session Handshake
 
-An in-memory `CostProducerStatus` wakes readers in the same process, but it
+An in-memory `CostProducerStatus` is internal to the producer process and
 cannot carry a terminal reason to a detached reader in another process. The
 rank-local manifest therefore keeps one atomic session snapshot at
 `producer-session.rank-N.json`. It is deliberately separate from the durable
@@ -602,22 +577,20 @@ DataLoader behavior:
 1. **Completed:** typed cost domains, complete `CostIdentity`, startup
    capability/purity validation, and removal of the silent `__getitem__`
    fallback.
-2. **Completed:** read-only `CostReader` plus an explicit per-rank
-   `CostProducer`, with durable rows, sticky failures, identity checks, and
-   bounded waits.
+2. **Completed:** read-only `CostReader` plus a standalone per-rank producer
+   process, with durable rows, sticky failures, identity checks, and bounded
+   waits.
 3. **Completed:** continuous traversal of the declared whole local shard,
    restart by rescanning the scope and skipping durable coverage, cancellation,
    retries, batched rank-local publication, and stage-specific diagnostics. The
-   explicit producer does not use per-row claims. The shipped producer is
-   thread-backed; a process-per-rank launcher remains the orchestrator's
-   responsibility.
+   producer does not use per-row claims; publication size and interval are
+   independently configurable.
 4. **Completed (in-process):** length bucketing reuses the reader and waits
    once per pool before its independent join/sort work. Bucket output remains
    separate from the cost manifest. A standalone cross-process `BucketReader`
    or durable derived bucket namespace is not yet exposed.
-5. **Remaining integration:** wire producer startup, lifetime, and explicit
-   local-shard declarations into the training orchestrator, and make
-   DataLoader/worker setup consume the reader without owning producer state.
+5. **Completed:** producer startup is the standalone command, and
+   DataLoader/worker setup consumes only detached reader state.
 6. **Completed validation:** tests cover explicit producer/reader startup,
    rank-local scope, lag warnings, timeout/error propagation, removal of
    producer-side claim/prefetch entrances, and the shared manifest/store I/O

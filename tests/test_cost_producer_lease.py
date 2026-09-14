@@ -13,7 +13,6 @@ import anydataset.dataset.cost as cost_module
 from anydataset.dataset import (
     CostContext,
     CostManifest,
-    CostProducer,
     CostProducerError,
     CostProducerPhase,
     CostProductionError,
@@ -21,6 +20,7 @@ from anydataset.dataset import (
     LocalShardScope,
     ManifestCostSource,
 )
+from anydataset.dataset.cost._core import CostProducer
 
 
 def test_local_shard_scope_digest_is_cached_after_construction(

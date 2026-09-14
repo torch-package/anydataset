@@ -28,7 +28,7 @@ import sys
 from collections.abc import Callable, Sequence
 from typing import Any
 
-from .producer_process import run_cost_producer
+from .producer_process import _run_cost_producer
 from .types import (
     CostContext,
     CostIdentity,
@@ -220,7 +220,16 @@ def _build_parser() -> argparse.ArgumentParser:
         "--publish-batch-size",
         type=int,
         default=256,
-        help="durable publication batch size (default 256)",
+        help="maximum rows per durable publication (default 256)",
+    )
+    parser.add_argument(
+        "--publish-interval",
+        type=float,
+        default=0.25,
+        help=(
+            "maximum seconds before publishing a partial batch; "
+            "0 disables time-based flush (default 0.25)"
+        ),
     )
     parser.add_argument(
         "--poll-interval",
@@ -274,7 +283,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 cost_row_version=args.cost_row_version,
                 cost_fn_version=args.cost_fn_version,
             )
-        status = run_cost_producer(
+        status = _run_cost_producer(
             args.manifest,
             context,
             rank,
@@ -285,6 +294,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             identity=identity,
             compute_workers=args.compute_workers,
             publish_batch_size=args.publish_batch_size,
+            publish_interval=args.publish_interval,
             poll_interval=args.poll_interval,
             allow_degraded=args.allow_degraded,
             cost_rows=cost_rows,
