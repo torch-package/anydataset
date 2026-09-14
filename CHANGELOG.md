@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Serialize all shared cost-manifest SQLite mutations through a manifest-wide
+  writer gate, use `BEGIN IMMEDIATE` for append/replay/failure transactions,
+  and add bounded contention/transaction diagnostics. JSONL remains the
+  crash-recovery source of truth; unsupported network-filesystem locking is
+  documented explicitly.
 - Cache validated sample-manifest row groups: `SampleManifestSequence` now
   retains the validated entry tuple per row group (bounded by
   `max_cached_groups`) instead of re-running `validate_sample_entry` over the

@@ -74,24 +74,36 @@ if the initializer exits. The whole wait remains bounded by the configured
 `lock_wait_timeout`; ready manifests do not queue every rank through the setup
 lock.
 Each shard append or refresh uses the lock for that shard
-(`.costs.rank-N.lock`), which lets different ranks write and refresh different
-shards concurrently. File-lock polling defaults to 10ms and can be overridden
-with `lock_poll_interval=` or `ANYDATASET_COST_LOCK_POLL_SECONDS`; the generic
-`FileLock` default remains independent. A reader may refresh more than its own
-shard, but it takes the corresponding shard lock for each one. Stable indexed
-lookups do not acquire a process lock when their cursors are current. SQLite
-transactions remain short and use its own bounded busy timeout. Cost
-calculation always runs outside all manifest locks. The manifest object itself
-is not a process-shared handle and is intentionally not picklable. The same
-applies to `CostProducer` and `CostReader`: their SQLite connections, locks,
-conditions, and live lease/session state belong to the process that created
-them. For a process-backed producer, construct the manifest and producer
-inside that process (or pass only a lightweight descriptor such as path,
-context/identity, rank, and scope indexes), then construct a fresh read-only
-`CostReader` in each consumer process. A `DataLoader` worker must never receive
-a live producer or manifest handle via `spawn`/`fork`; use the reader protocol
-from the owning rank's coordinator and open any worker-local read handles
-explicitly after process startup.
+(`.costs.rank-N.lock`), while every shared-sidecar SQLite mutation (producer publication,
+rank-local or global failure updates, suffix replay/refresh, and maintenance
+deletes) also takes the manifest-wide `.costs.index.lock` gate. JSONL appends
+remain rank-local; the gate only serializes those derived-index transactions
+so independent rank writers do not repeatedly collide in SQLite's busy
+timeout. Write paths use the fixed lock order `manifest -> local handle ->
+index gate -> shard` (with the manifest/local prefixes omitted when they are
+not needed), and write transactions start with `BEGIN IMMEDIATE` to avoid a
+deferred read-to-write upgrade. File-lock polling defaults to 10ms and can be
+overridden with `lock_poll_interval=` or `ANYDATASET_COST_LOCK_POLL_SECONDS`;
+the generic `FileLock` default remains independent. A reader may refresh more
+than its own shard, but it takes the corresponding shard lock for each one.
+Stable indexed lookups do not acquire a process lock when their cursors are
+current. SQLite transactions use their own bounded busy timeout, and
+slow/failed append transactions emit structured
+`cost_manifest_index_transaction` diagnostics with row count, elapsed time,
+and sidecar size. The gate relies on kernel `flock` semantics; a network
+filesystem whose locking is advisory or unreliable is not a supported
+shared-sidecar topology. Cost calculation always runs outside all manifest
+locks. The manifest object itself is not a process-shared handle and is
+intentionally not picklable. The same applies to `CostProducer` and
+`CostReader`: their SQLite connections, locks, conditions, and live
+lease/session state belong to the process that created them. For a
+process-backed producer, construct the manifest and producer inside that
+process (or pass only a lightweight descriptor such as path, context/identity,
+rank, and scope indexes), then construct a fresh read-only `CostReader` in each
+consumer process. A `DataLoader` worker must never receive a live producer or
+manifest handle via `spawn`/`fork`; use the reader protocol from the owning
+rank's coordinator and open any worker-local read handles explicitly after
+process startup.
 
 Two shipped entry points make that process placement explicit:
 `SubprocessCostProducer` (or `ManifestCostSource.spawn_producer(...)`, which
