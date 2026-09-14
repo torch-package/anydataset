@@ -17,11 +17,13 @@ store manifest/part/payload helper 和 provider wire protocol 都是内部实现
 | 把 provider 放到独立进程 | `anydataset.provider_service` | server 与 remote client factory |
 | 构造通用质量规则 | `anydataset.quality` | text、translation、speech rule builder |
 | 固化当前可见设备与后台 producer 生命周期 | `anydataset.runtime` | `resolve_devices`、`ProducerHandle`、`ProducerStatus` |
+| 超大数据集的双数据槽位轮换与固定 cost 元数据 | `anydataset.virtual_disk`（或 `anydataset.store.virtual_disk`） | `VirtualDisk`、`ActiveChunk` |
 
 ## `anydataset`
 
 顶层模块负责“从什么物理 source 得到 canonical dataset”以及跨语言 workflow 的组装。内置
-preset 一律是 map-style；真正流式的自定义 source 才使用 `IterableAnyDataset`。
+preset 默认是 map-style；自定义流式 source 和显式 `Emilia(...).streaming()` 视图使用
+`IterableAnyDataset`。
 
 ```python
 from anydataset import AnyDataset, Preset

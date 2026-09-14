@@ -40,6 +40,13 @@ from .dataset.cost import (
     ManifestCostSource,
     SubprocessCostProducer,
     run_cost_producer,
+    StreamingCostAdapter,
+    StreamingCostError,
+    StreamingCostFailure,
+    StreamingCostStatus,
+    StreamingMapWindow,
+    StreamingQueueFull,
+    StreamingSampleExpired,
 )
 from .dataset.batching import LengthBucketStatus, LengthBucketTelemetry, PlanShortfall
 from .dataset.source.registry import register_source
@@ -84,6 +91,13 @@ __all__ = [
     "ManifestCostSource",
     "SubprocessCostProducer",
     "run_cost_producer",
+    "StreamingCostAdapter",
+    "StreamingCostError",
+    "StreamingCostFailure",
+    "StreamingCostStatus",
+    "StreamingMapWindow",
+    "StreamingQueueFull",
+    "StreamingSampleExpired",
     "PlanShortfall",
     "LocalShardScope",
     "JsonlAuditSink",

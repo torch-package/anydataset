@@ -52,6 +52,15 @@ Use these paths for application code:
   explicit store migration; payload integrity checks; and retained-file leasing
   and cleanup. A selected input may return a `SelectionView` projected onto the
   committed prefix rather than the bare concatenated segment dataset.
+- `anydataset.virtual_disk`: the explicit two-data-slot ring and fixed metadata
+  slot for oversized training datasets. `VirtualDisk` publishes complete
+  prefetched chunks, leases active readers, rotates roles atomically, and
+  persists reusable metadata/cost values. Import it from this focused module
+  rather than from the top-level facade.
+- `anydataset.dataset.cost`: `StreamingCostAdapter` and
+  `StreamingMapWindow` provide the bounded pseudo-map cost surface for
+  unknown-length iterable sources. Use them instead of fabricating a complete
+  `LocalShardScope`.
 - `pack_materialization_segments()` and `pack_materializer_fragments()` create a
   new packed root from materialization segments or private resume fragments.
   Segment packing holds the source producer lock and preserves the catalog's
@@ -202,7 +211,9 @@ manifest format, or persisted data.
 
 Built-in presets are map-style and are constructed through
 `AnyDataset.preset()`. `IterableAnyDataset` is constructed directly for custom
-streaming sources; it does not expose a preset constructor.
+streaming sources; it does not expose a preset constructor. Emilia additionally
+offers `Emilia(...).streaming()` as an explicit typed iterable view while its
+default constructor remains map-style.
 
 ## POSIX write permissions
 

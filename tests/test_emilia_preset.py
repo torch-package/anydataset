@@ -5,7 +5,7 @@ from typing import Any, cast
 
 import pytest
 
-from anydataset import AnyDataset, Lang, Preset, Source
+from anydataset import AnyDataset, IterableAnyDataset, Lang, Preset, Source
 from anydataset.presets import Emilia
 from anydataset.types import (
     AudioItem,
@@ -153,6 +153,16 @@ def test_maps_every_official_language(label: str, language: Lang) -> None:
 
 def test_concrete_preset_is_map_style() -> None:
     assert isinstance(Emilia(), AnyDataset)
+
+
+def test_streaming_view_preserves_physical_spec_and_parser() -> None:
+    dataset = Emilia(language="en", subset="emilia", revision="r1").streaming()
+
+    assert isinstance(dataset, IterableAnyDataset)
+    assert dataset.spec.source is Source.HF
+    assert dataset.spec.load_options["streaming"] is True
+    assert dataset.spec.load_options["revision"] == "r1"
+    assert dataset.spec.load_options["data_files"] == {"train": ("Emilia/EN/*.tar",)}
 
 
 @pytest.mark.parametrize("split", ["", " ", 3])

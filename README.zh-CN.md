@@ -42,8 +42,8 @@ pip install -e '.[huggingface,audio,dev]'
 使用内置数据集时，`AnyDataset.preset()` 同时提供 source 和 parser。内置 preset 全部是
 map-style：`MNIST`、`CIFAR10`、`FSD50K`、`COMMON_VOICE`、`COVOST2`、`CVSS_T`、
 `EMILIA`、`FLEURS`、`LIBRISPEECH_ASR`、`LIBRITTS`、`ESC50`、`NSYNTH`、`SEED_TTS`、`UNIST` 和
-`WMT19`；`IterableAnyDataset` 只用于真正
-流式-only 的自定义 source。两个构造器都接受 `transforms=...` 做 parse 之后的
+`WMT19`；`IterableAnyDataset` 用于真正流式-only 的自定义 source。Emilia 还提供显式的
+`Emilia(...).streaming()` typed 视图，同时 `Emilia(...)` 保持 map-style。两个构造器都接受 `transforms=...` 做 parse 之后的
 item-level 变换。
 
 ```python
@@ -136,6 +136,7 @@ runtime logs、ACL、owner、UID 或 GID。完整所有权边界见
 - [Provider 进程服务](docs/provider_service.md)——远端 provider/filter 执行。
 - [性能说明](docs/performance.md)——性能边界与 benchmark 入口。
 - [日志说明](docs/logging.md)——source/materializer/filter 的 run 日志。
+- [三槽位虚拟盘](docs/virtual_disk.md)——两个数据槽位在训练读取与后台下载处理之间轮换，第三个槽位固化 cost 和元数据。
 - [质量阈值](docs/speech_quality.md) 与[翻译质量](docs/translation_quality.md)。
 - [Python 兼容性](docs/python_compatibility.md)——支持的 Python 版本。
 

@@ -86,9 +86,9 @@ default-role audio/text sample. The decoded `mp3` field becomes
 canonical language, speaker id, and source duration. The dataset publishes
 English, Chinese, German, French, Japanese, and Korean rows. Its default
 physical split is `train`; language and edition selection are physical shard
-options rather than canonical sample fields. The official repository is gated
-and very large, so the preset keeps the map-style `Source.HF` contract and does
-not enable `streaming=True`.
+options rather than canonical sample fields. `Emilia(...)` remains map-style;
+`Emilia(...).streaming()` explicitly returns an `IterableAnyDataset` backed by
+Hugging Face streaming for datasets that cannot be materialized locally.
 
 ```python
 from anydataset.presets import Emilia
@@ -97,6 +97,9 @@ train = Emilia(split="train")
 
 # Restrict the physical download to German shards from the original edition.
 german = Emilia(language="de", subset="emilia")
+
+# Preserve the same source selection and parser while reading shards lazily.
+german_stream = german.streaming()
 ```
 
 ## UniST

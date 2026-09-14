@@ -66,6 +66,7 @@ def _register_builtin_sources() -> None:
     register_source(
         Source.HF,
         _LazySourceFactory(".huggingface", "HuggingFaceSource"),
+        operational_load_options=("streaming",),
     )
     register_source(
         Source.HF_DISK,

@@ -7,6 +7,30 @@
   and add bounded contention/transaction diagnostics. JSONL remains the
   crash-recovery source of truth; unsupported network-filesystem locking is
   documented explicitly.
+- Allow explicit Hugging Face `streaming=True` through a replayable native-
+  sharding facade, without changing source identity, and add
+  `Emilia(...).streaming()` while preserving the preset's map-style default.
+- Add `StreamingCostAdapter` and pinned `StreamingMapWindow` for unknown-length
+  iterable sources. Streaming costs use bounded retention, explicit
+  `StreamingQueueFull`/`StreamingSampleExpired` states, stable-ID metadata
+  reuse, and priority plus aging to prevent old rows from starvation.
+- Add the explicit `VirtualDisk` three-slot ring for datasets whose complete
+  payloads do not fit on the local/NAS volume. Two bounded data slots rotate
+  between leased `active` training I/O and background `prefetch`; a third
+  metadata slot is fixed across rotations and persists JSON metadata plus
+  reusable cost values. Chunk publication is quota-checked, symlink-safe, and
+  atomic; active leases prevent a swap from invalidating readers. See
+  [`docs/virtual_disk.md`](docs/virtual_disk.md). Repeated ID lookups can use
+  the warm `open_cost_reader()` handle and bounded batch reads.
+- Make streaming cost persistence durable and quota-aware: the independent
+  ID-keyed backend now uses checksummed A/B header generations, torn-pointer
+  recovery, explicit log compaction, sticky-failure rollback, and whole-
+  metadata-slot accounting when opened through `VirtualDisk`. Add explicit
+  streaming `demand()`/`demand_many()` aliases while keeping finite manifest
+  priority compatibility read-only.
+- Keep the 3.0 finite map-style cost path as the compatibility boundary;
+  4.0 streaming state uses only `DurableCostBackend` and never opens a finite
+  manifest as an iterable session.
 - Cache validated sample-manifest row groups: `SampleManifestSequence` now
   retains the validated entry tuple per row group (bounded by
   `max_cached_groups`) instead of re-running `validate_sample_entry` over the

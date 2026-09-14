@@ -30,7 +30,7 @@ from .producer_process import SubprocessCostProducer
 class CostSource(Protocol):
     """Planner protocol for cost sources needing the sample index."""
 
-    def cost_for(self, index: int, row: Any) -> int: ...
+    def cost_for(self, index: int, row: Any, *, priority: int = 0) -> int: ...
 
 
 class ManifestCostSource:
@@ -373,10 +373,16 @@ class ManifestCostSource:
                     continue
                 return self._ready_frontier == target_count
 
-    def cost_for(self, index: int, row: Any = None) -> int:
+    def cost_for(
+        self,
+        index: int,
+        row: Any = None,
+        *,
+        priority: int = 0,
+    ) -> int:
         """Wait for and return an explicitly produced durable cost."""
 
-        del row
+        del row, priority
         return self.get(index)
 
     def close(self) -> None:

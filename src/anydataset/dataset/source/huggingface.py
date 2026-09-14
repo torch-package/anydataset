@@ -1,8 +1,9 @@
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from ..._runtime.sharding import iter_map_style_shard
 from ...types import Spec
@@ -19,6 +20,9 @@ class HuggingFaceSource:
         num_shards: int,
         shard_id: int,
     ) -> Iterator[tuple[int, Any]]:
+        if isinstance(dataset, _StreamingHuggingFaceDataset):
+            yield from dataset.iter_shard(num_shards=num_shards, shard_id=shard_id)
+            return
         yield from iter_map_style_shard(dataset, num_shards, shard_id)
 
 
@@ -57,11 +61,8 @@ def _prepare_hf(spec: Spec, cache_path: Path) -> Any:
     if "data_files" in load_kwargs:
         load_kwargs["data_files"] = _normalize_data_files(load_kwargs["data_files"])
     streaming = load_kwargs.pop("streaming", False)
-    if streaming is not False:
-        raise ValueError(
-            "Hugging Face streaming is not supported. Omit `streaming` or set "
-            "`streaming=False`, or use Source.HF_DISK for local map-style data."
-        )
+    if type(streaming) is not bool:
+        raise TypeError("Hugging Face streaming must be a boolean.")
     config_name = load_kwargs.pop("config_name", None)
     if config_name is not None:
         if "name" in load_kwargs:
@@ -73,7 +74,46 @@ def _prepare_hf(spec: Spec, cache_path: Path) -> Any:
     }
     # Keep the third-party cache inside AnyDataset's physical source identity.
     dataset_kwargs["cache_dir"] = str(cache_path)
+    if streaming:
+        dataset_kwargs["streaming"] = True
+        return _StreamingHuggingFaceDataset(load_dataset(spec.path, **dataset_kwargs))
     return load_dataset(spec.path, **dataset_kwargs)
+
+
+@dataclass
+class _StreamingHuggingFaceDataset:
+    """Replayable sharding facade for one Hugging Face streaming split."""
+
+    dataset: Any
+
+    def __iter__(self) -> Iterator[Any]:
+        yield from self.dataset
+
+    def iter_shard(
+        self,
+        *,
+        num_shards: int,
+        shard_id: int,
+    ) -> Iterator[tuple[int, Any]]:
+        if num_shards <= 0 or shard_id < 0 or shard_id >= num_shards:
+            raise ValueError("invalid streaming shard")
+        shard = self.dataset
+        shard_fn = getattr(shard, "shard", None)
+        if num_shards > 1:
+            if not callable(shard_fn):
+                raise RuntimeError(
+                    "Hugging Face streaming dataset does not provide native sharding."
+                )
+            # ``IterableDataset.shard`` defaults to contiguous partitioning.
+            # Use modulo ownership so the local position reconstructs the
+            # stable source-global index expected by AnyDataset's identity and
+            # cost scopes, without scanning preceding contiguous shards.
+            shard = shard_fn(num_shards, shard_id, contiguous=False)
+        for local_index, row in enumerate(cast(Iterable[Any], shard)):
+            # IterableDataset.shard uses modulo ownership by default, so this
+            # reconstructs the stable global index used by downstream identity
+            # and cost scopes without materializing the stream.
+            yield shard_id + local_index * num_shards, row
 
 
 def _normalize_data_files(value: Any) -> Any:

@@ -38,6 +38,13 @@ from .cost import (
     ManifestCostSource,
     SubprocessCostProducer,
     run_cost_producer,
+    StreamingCostAdapter,
+    StreamingCostError,
+    StreamingCostFailure,
+    StreamingCostStatus,
+    StreamingMapWindow,
+    StreamingQueueFull,
+    StreamingSampleExpired,
 )
 from .collate import FieldGroup, FieldRef, SchemaBatch, collate_fn
 from .audit import (
@@ -160,6 +167,13 @@ __all__ = [
     "ManifestCostSource",
     "SubprocessCostProducer",
     "run_cost_producer",
+    "StreamingCostAdapter",
+    "StreamingCostError",
+    "StreamingCostFailure",
+    "StreamingCostStatus",
+    "StreamingMapWindow",
+    "StreamingQueueFull",
+    "StreamingSampleExpired",
     "MissingSampleIdsError",
     "SampleIdLookupUnavailableError",
     "NamespacedConcatDataset",

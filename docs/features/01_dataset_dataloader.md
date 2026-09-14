@@ -95,9 +95,10 @@ audio、target audio、source text 和 target text。是否把这些字段用于
 
 当前内置 preset 是 `MNIST`、`CIFAR10`、`FLEURS`、`LIBRISPEECH_ASR`、
 `LIBRITTS`、`COMMON_VOICE`、`COVOST2`、`CVSS_T`、`EMILIA`、`ESC50`、`NSYNTH`、`FSD50K`、
-`UNIST`、`SEED_TTS` 和 `WMT19`，全部为 map-style，通过 `AnyDataset.preset()` 创建。新增 preset 时只把物理
+`UNIST`、`SEED_TTS` 和 `WMT19`，默认均为 map-style，通过 `AnyDataset.preset()` 创建。Emilia 另提供
+显式 `Emilia(...).streaming()` iterable 视图。新增 preset 时只把物理
 `Spec` 和 raw row 到 canonical `Sample` 的映射放进 preset；过滤、模型编码、训练采样
-权重等业务规则留在调用方或更高层模块。Hugging Face `streaming=True` 被显式拒绝。
+权重等业务规则留在调用方或更高层模块。Hugging Face `streaming=True` 必须显式开启。
 
 数据集专属参数使用 typed preset 类：`CommonVoice` 只接收 `languages`，`Fleurs` 使用
 `locale`，`WMT19` 使用 `source_lang` / `target_lang`，其 `config_name` 由 preset 保留并
@@ -183,7 +184,7 @@ modulo shard：每项是 `(sample_index, raw_row)`，`sample_index` 从 `shard_i
 对应关系，这两项仍由 source 契约负责。
 
 `hf-disk`、`store`、`tsv` 和 `sharded_csv` 的 prepared dataset 支持按全局下标随机读取。
-Hugging Face `streaming=True` 在 `Source.HF` 入口显式拒绝；需要可索引本地数据时使用
+Hugging Face `streaming=True` 在 `Source.HF` 入口显式开启流式读取；需要可索引本地数据时使用
 `Source.HF_DISK`。dataset 层的 `iter_shard()` 是唯一的全局 modulo shard 语义，产出
 `(sample_index, sample)`；`IterableAnyDataset` 默认要求 source-native 分片，不会
 机会主义地调用 raw dataset 的 `shard()` 或扫描完整流。兼容旧 source 时必须显式传入

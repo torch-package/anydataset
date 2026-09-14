@@ -664,7 +664,7 @@ class _IndexGroupSampler(Protocol):
 class _IndexedCostSource(Protocol):
     """Cost source that can use the stable dataset index for cache lookup."""
 
-    def cost_for(self, index: int, row: Any) -> int: ...
+    def cost_for(self, index: int, row: Any, *, priority: int = 0) -> int: ...
 
 
 _CostSource = _IndexedCostSource | CostReader

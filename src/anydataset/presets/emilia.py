@@ -5,7 +5,7 @@ from collections.abc import Mapping, Sequence
 from numbers import Real
 from typing import Any
 
-from ..dataset.abc import AnyDataset
+from ..dataset.abc import AnyDataset, IterableAnyDataset
 from ..permissions import WritePermissions
 from ..rowmap import load_audio
 from ..types import (
@@ -66,6 +66,30 @@ class Emilia(AnyDataset):
             parse_fn=_parse_emilia_row,
             transforms=transforms,
             cache_permissions=cache_permissions,
+        )
+
+    def streaming(self) -> IterableAnyDataset:
+        """Return an iterable Emilia view backed by HF streaming mode.
+
+        The default :class:`Emilia` instance remains map-style for backwards
+        compatibility.  This explicit opt-in preserves the same physical
+        source selection, parser and transforms while asking Hugging Face to
+        iterate shards lazily.
+        """
+
+        options = dict(self.spec.load_options)
+        options["streaming"] = True
+        return IterableAnyDataset(
+            Spec(
+                source=Source.HF,
+                path=self.spec.path,
+                split=self.spec.split,
+                version=self.spec.version,
+                load_options=options,
+            ),
+            parse_fn=_parse_emilia_row,
+            transforms=self.transforms,
+            cache_permissions=self.cache_permissions,
         )
 
 
