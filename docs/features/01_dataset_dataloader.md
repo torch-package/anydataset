@@ -441,6 +441,15 @@ warning、audit 或 balance-key 异常不能改变其他 rank 的 collective 路
 只使用 planner group，不复用 default model group。`distributed_plan_sync="epoch"` 是显式的
 全量保守模式，其首步延迟等于完整 rank-local planning 时间。
 
+`drop_distributed_tail=False` 在 window 模式下表示保留覆盖：rank-local batch 数出现偏差时，
+planner 把较少一侧已经满足预算的 batch 进一步拆分到当前 window 的最大 batch 数。拆分不会
+复制/丢弃 sample、不会跨 rank 移动 ownership，也不会提高 `sum` 或 `padded_max` 的显存上限。
+如果某个 rank 没有 batch，或已有 batch 全是 singleton、没有足够 sample 可以拆到目标步数，
+planner 明确失败并建议增大 chunk、减少 rank，或由训练 orchestrator 显式支持 uneven input；
+它不会生成空/重复 batch。epoch 模式仍要求原生 batch 数相等，因为磁盘 spool 不能在不做第二次
+全量保留的情况下安全改写 batch 边界。`drop_distributed_tail=True` 保持原有行为，只截断各 rank
+最后多出的完整 batch，并记录 warning/audit。
+
 独立 planner group 只隔离通信载荷，不解除 NCCL 对多个 process group 的全局 collective
 顺序要求。orchestrator 必须让所有 rank 以相同 loader/window/model 顺序推进，不能从不同
 线程并发执行 planner 和 model collective；异步 collective 必须在进入另一个 group 前

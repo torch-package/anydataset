@@ -5198,6 +5198,57 @@ def test_distributed_planning_requires_equal_counts_without_tail_drop() -> None:
         list(synchronized_plans(plans(), drop_tail=False, plan_window=8, mode="epoch"))
 
 
+def test_window_planning_rebatches_without_dropping_rank_local_samples() -> None:
+    plans = [
+        _Plan(
+            records=(
+                _Record(index=0, cost=8),
+                _Record(index=1, cost=7),
+                _Record(index=2, cost=6),
+            ),
+            cost=21,
+        ),
+        _Plan(
+            records=(
+                _Record(index=3, cost=5),
+                _Record(index=4, cost=4),
+                _Record(index=5, cost=3),
+            ),
+            cost=12,
+        ),
+    ]
+
+    with (
+        mock.patch("anydataset.dataset._ddp._rank_id", return_value=0),
+        mock.patch(
+            "anydataset.dataset._ddp._call_plan_counts",
+            return_value=(2, 3),
+        ),
+    ):
+        result = list(
+            dataset_ddp._synchronized_windows(
+                plans,
+                drop_tail=False,
+                world_size=2,
+                window=8,
+                rebatch=batching_module._rebatch_plans_for_equal_steps,
+                process_group=_PLANNER_GROUP,
+            )
+        )
+
+    assert len(result) == 3
+    assert [record.index for plan in result for record in plan.records] == list(range(6))
+    assert sum(plan.cost for plan in result) == 33
+    assert max(plan.cost for plan in result) <= max(plan.cost for plan in plans)
+
+
+def test_tail_rebatch_fails_when_rank_has_insufficient_split_capacity() -> None:
+    plans = [_Plan(records=(_Record(index=0, cost=8),), cost=8)]
+
+    with pytest.raises(RuntimeError, match="local_samples=1 required_plans=2"):
+        batching_module._rebatch_plans_for_equal_steps(plans, 2)
+
+
 def test_distributed_plan_window_is_loader_configurable() -> None:
     loader = (
         _dataset([1])
@@ -5302,6 +5353,7 @@ def test_batch_sampler_passes_stable_plan_identity_to_ddp_handshake(
 
     assert next(iter(sampler)) == [0]
     assert len(captured) == 1
+    assert captured[0]["rebatch"] is None
     identity = captured[0]["plan_identity"]
     assert isinstance(identity, str)
     fields = json.loads(identity)
@@ -5328,6 +5380,33 @@ def test_batch_sampler_passes_stable_plan_identity_to_ddp_handshake(
         "seed": 17,
         "shuffle": True,
     }
+
+
+def test_batch_sampler_enables_upstream_tail_rebatch_for_window_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: list[object] = []
+    original = batching_module.synchronized_plans
+
+    def wrapped(plans, **kwargs):
+        captured.append(kwargs.get("rebatch"))
+        return original(plans, **kwargs)
+
+    monkeypatch.setattr(batching_module, "synchronized_plans", wrapped)
+    sampler = batching_module._BatchSampler(
+        _dataset([0, 1]),
+        costs=None,
+        max_batch_memory=2,
+        sampler=None,
+        shuffle=False,
+        seed=0,
+        epoch=0,
+        distributed_plan_sync="window",
+        drop_distributed_tail=False,
+    )
+
+    assert list(sampler) == [[0, 1]]
+    assert captured == [batching_module._rebatch_plans_for_equal_steps]
 
 
 def test_batch_sampler_rejects_epoch_plan_shortfall_before_next_epoch(

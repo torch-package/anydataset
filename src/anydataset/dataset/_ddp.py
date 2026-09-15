@@ -81,8 +81,8 @@ _MAX_PLAN_OPERATION_ID_BYTES = 64 * 1024
 # being materialized before the audit sink gets a chance to apply its own JSON
 # limits.
 _MAX_AUDIT_FIELD_ENTRIES = 256
-_PLAN_CONFIG_COUNT = 4
-_PLAN_IDENTITY_MODULUS = (1 << 61) - 1
+_PLAN_CONFIG_COUNT = 6
+_PLAN_IDENTITY_MODULUS = (1 << 63) // _PLAN_CONFIG_COUNT - 1
 _COLLECTIVE_STREAM_LOCK = threading.RLock()
 _ACTIVE_PLANNER_PROCESS_GROUP: ContextVar[object | None] = ContextVar(
     "anydataset_active_planner_process_group",
@@ -1132,6 +1132,7 @@ def synchronized_plans(
     audit_operation_id: str | None = None,
     audit_fields: dict[str, object] | None = None,
     before_yield: Callable[[_T], None] | None = None,
+    rebatch: Callable[[Sequence[_T], int], Sequence[_T]] | None = None,
     plan_count_out: list[int] | None = None,
     process_group: object | None = None,
 ) -> Iterator[_T]:
@@ -1148,7 +1149,11 @@ def synchronized_plans(
     verifies that every rank selected the same planner group.  Callers must
     therefore enter iterator preflight in the same rank order while the default
     group is quiescent; all later window collectives use the planner group.
-    This function never creates a process group.
+    When ``drop_tail`` is false, ``rebatch`` may preserve every plan payload by
+    splitting local plans to the largest rank-local count in a bounded window.
+    The callback must return exactly the requested number of plans and must
+    not duplicate or discard payload.  This function never creates a process
+    group.
     """
 
     process_group = _effective_process_group(process_group)
@@ -1159,6 +1164,7 @@ def synchronized_plans(
         _plan_sync_mode(mode)
         _positive_plan_window(plan_window)
         _plan_drop_tail(drop_tail)
+        _plan_rebatch(rebatch, drop_tail=drop_tail, mode=mode)
         _resolve_plan_identity(plan_identity)
         _validate_plan_count_out(plan_count_out)
         yield from _local_plans(
@@ -1181,6 +1187,7 @@ def synchronized_plans(
         sync_mode = _plan_sync_mode(mode)
         _positive_plan_window(plan_window)
         _plan_drop_tail(drop_tail)
+        _plan_rebatch(rebatch, drop_tail=drop_tail, mode=sync_mode)
         _resolve_plan_identity(plan_identity)
         _validate_plan_count_out(plan_count_out)
         yield from _local_plans(
@@ -1215,6 +1222,16 @@ def synchronized_plans(
     except TypeError as error:
         drop_tail_error = error
         synchronized_drop_tail = True
+    rebatch_error: TypeError | ValueError | None = None
+    try:
+        synchronized_rebatch = _plan_rebatch(
+            rebatch,
+            drop_tail=synchronized_drop_tail,
+            mode=sync_mode,
+        )
+    except (TypeError, ValueError) as error:
+        rebatch_error = error
+        synchronized_rebatch = None
     identity_error: BaseException | None = None
     try:
         synchronized_identity = _resolve_plan_identity(plan_identity)
@@ -1231,12 +1248,17 @@ def synchronized_plans(
         or process_group_error is not None
         or window_error is not None
         or drop_tail_error is not None
+        or rebatch_error is not None
         or identity_error is not None
         or plan_count_error is not None
     ):
         agreement_code = -1
     else:
-        config_code = mode_code if synchronized_drop_tail else mode_code + 2
+        config_code = (
+            mode_code
+            if synchronized_drop_tail
+            else mode_code + (4 if synchronized_rebatch is not None else 2)
+        )
         agreement_code = _plan_agreement_code(
             config_code,
             synchronized_identity,
@@ -1268,6 +1290,7 @@ def synchronized_plans(
             f"rank={_rank_id()} local_mode={mode!r} "
             f"local_window={plan_window!r} "
             f"local_drop_tail={drop_tail!r} "
+            f"local_rebatch={rebatch is not None!r} "
             f"local_plan_identity={plan_identity!r} "
             f"local_process_group={process_group_identity!r} "
             f"codes={mode_codes}; configure every rank with the same valid mode "
@@ -1281,6 +1304,8 @@ def synchronized_plans(
         raise window_error
     if drop_tail_error is not None:
         raise drop_tail_error
+    if rebatch_error is not None:
+        raise rebatch_error
     if identity_error is not None:
         raise identity_error
     if plan_count_error is not None:
@@ -1326,6 +1351,7 @@ def synchronized_plans(
             audit_operation_id=audit_operation_id,
             audit_fields=audit_fields,
             before_yield=before_yield,
+            rebatch=synchronized_rebatch,
             plan_count_out=plan_count_out,
             process_group=process_group,
         )
@@ -1932,6 +1958,7 @@ def _synchronized_windows(
     audit_operation_id: str | None = None,
     audit_fields: dict[str, object] | None = None,
     before_yield: Callable[[_T], None] | None = None,
+    rebatch: Callable[[Sequence[_T], int], Sequence[_T]] | None = None,
     plan_count_out: list[int] | None = None,
     process_group: object | None = None,
 ) -> Iterator[_T]:
@@ -2040,7 +2067,7 @@ def _synchronized_windows(
                 ),
             )
         else:
-            kept = min(counts)
+            kept = min(counts) if drop_tail or rebatch is None else max(counts)
             if kept == 0 and any(count > 0 for count in counts):
                 failure = (
                     "rank_balance",
@@ -2051,7 +2078,11 @@ def _synchronized_windows(
                         f"local_count={local_count} counts={counts} kept={kept}."
                     ),
                 )
-            elif any(count != kept for count in counts) and not drop_tail:
+            elif (
+                any(count != kept for count in counts)
+                and not drop_tail
+                and rebatch is None
+            ):
                 failure = (
                     "rank_balance",
                     RuntimeError(
@@ -2081,6 +2112,26 @@ def _synchronized_windows(
             )
             raise error
         delivery_error: BaseException | None = None
+        accepted: list[_T] = local
+        accepted_balance_keys = local_balance_keys
+        if (
+            rebatch is not None
+            and not drop_tail
+            and any(count != kept for count in counts)
+        ):
+            try:
+                accepted = list(rebatch(local, kept))
+                if len(accepted) != kept:
+                    raise RuntimeError(
+                        "dataloader tail rebatch returned an invalid plan count: "
+                        f"rank={rank_id} chunk={chunk} expected={kept} "
+                        f"actual={len(accepted)}."
+                    )
+                accepted_balance_keys = _balance_keys(accepted, balance_key)
+            except BaseException as error:
+                delivery_error = error
+                accepted = []
+                accepted_balance_keys = None
         delivery_error = _capture_delivery_error(
             delivery_error,
             lambda: _emit_plan_event(
@@ -2127,7 +2178,7 @@ def _synchronized_windows(
                 ),
             )
         try:
-            balanced = _balanced_prefix(local, local_balance_keys, kept)
+            balanced = _balanced_prefix(accepted, accepted_balance_keys, kept)
         except BaseException as error:
             delivery_error = error if delivery_error is None else delivery_error
             balanced = []
@@ -2461,6 +2512,21 @@ def _plan_drop_tail(value: object) -> bool:
     return value
 
 
+def _plan_rebatch(
+    value: Callable[[Sequence[_T], int], Sequence[_T]] | None,
+    *,
+    drop_tail: bool,
+    mode: Literal["epoch", "window"],
+) -> Callable[[Sequence[_T], int], Sequence[_T]] | None:
+    if value is not None and not callable(value):
+        raise TypeError("rebatch must be callable or None.")
+    if value is not None and drop_tail:
+        raise ValueError("rebatch requires drop_tail=False.")
+    if value is not None and mode != "window":
+        raise ValueError("tail rebatching requires mode='window'.")
+    return value
+
+
 def _plan_identity(value: object) -> str | None:
     if value is None:
         return None
@@ -2499,7 +2565,7 @@ def _plan_agreement_code(
     plan_window: int | None = None,
     process_group_identity: str | None = None,
 ) -> int:
-    """Pack a stable identity digest and four-way config into signed int64."""
+    """Pack a stable identity digest and six-way config into signed int64."""
 
     config_code = _bounded_index(
         config_code,
