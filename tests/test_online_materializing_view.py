@@ -31,6 +31,7 @@ from anydataset.store import (
 )
 from anydataset.permissions import WritePermissions
 from anydataset.store.materialize import materializer as materializer_module
+from anydataset.store.part import commit as store_parts
 from anydataset.store.materialize.materializer import ViewMaterializer
 from anydataset.store.materialize import segments as segment_module
 from anydataset.store.materialize.segments import (
@@ -884,6 +885,39 @@ def test_fixed_prefix_is_retained_while_variable_delta_is_gc(
         publisher.publish()
         assert not (packed / "delta").exists()
         assert all(path.is_dir() for path in fixed_paths)
+    finally:
+        publisher.close()
+
+
+def test_segment_publisher_links_immutable_fragment_payloads(
+    tmp_path: Path,
+) -> None:
+    provenance = {"input_id": "source-v1"}
+    fragments = tmp_path / "fragments"
+    _write_materialized_fragment(fragments, "fragment-0", (0,), provenance=provenance)
+
+    publisher = SegmentPublisher(
+        tmp_path / "output",
+        fragments,
+        dataset_id="train",
+        split="train",
+        provenance=provenance,
+        schema=_SCHEMA,
+        max_shard_samples=10,
+        max_shard_bytes=None,
+        completed=(),
+    )
+    try:
+        with mock.patch.object(
+            store_parts.os,
+            "link",
+            wraps=os.link,
+        ) as link:
+            publisher.record((0,))
+            publisher.publish()
+        # The immutable fragment tar and its optional offset index are linked
+        # into the segment; no payload bytes are copied on this filesystem.
+        assert link.call_count >= 1
     finally:
         publisher.close()
 

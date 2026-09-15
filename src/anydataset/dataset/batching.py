@@ -22,6 +22,7 @@ from bisect import bisect_left
 from collections import OrderedDict, deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
+from contextvars import ContextVar
 from dataclasses import dataclass
 from itertools import islice
 from math import isfinite
@@ -71,6 +72,7 @@ from .audit import (
     AuditedDataLoader,
     BatchReporter,
     _use_audit_sink,
+    audit_enabled,
     audit_event,
     audit_flush,
     validate_dataloader_cost_producer_fork,
@@ -153,6 +155,61 @@ _CONSUMED_INDEX_REPORT_BATCH_SIZE = 1024
 # not a Python-side value buffer.
 _ITERABLE_COST_SPOOL_COMMIT_INTERVAL = 1024
 _ITERABLE_COST_SPOOL_CACHE_KIB = 1024
+
+# A planner batch may spend part of its foreground time waiting for durable
+# costs.  Keep this tiny context-local accumulator so the surrounding batch
+# span can report wait/compute fractions without coupling the cost reader to a
+# particular sampler instance.  Context-local state also avoids cross-loader
+# contamination when multiple loaders are advanced in the same thread.
+_planner_wait_seconds: ContextVar[dict[str, float] | None] = ContextVar(
+    "anydataset_planner_wait_seconds",
+    default=None,
+)
+
+
+def _record_planner_wait(started: float) -> None:
+    context = _planner_wait_seconds.get()
+    if context is not None:
+        context["seconds"] = context.get("seconds", 0.0) + max(
+            0.0, time.perf_counter() - started
+        )
+
+
+def _next_planner_item(
+    iterator: Iterator[_Plan],
+    *,
+    wait_source: object | None = None,
+    sync_timing: Mapping[str, float] | None = None,
+    timing_out: dict[str, float] | None = None,
+) -> _Plan:
+    """Advance a plan iterator and expose wait/sync timing even on failure."""
+
+    timing = {"seconds": 0.0}
+    wait_baseline = getattr(wait_source, "wait_seconds_total", None)
+    if not isinstance(wait_baseline, (int, float)):
+        wait_baseline = None
+    sync_baseline = 0.0 if sync_timing is None else sync_timing.get("seconds", 0.0)
+    token = _planner_wait_seconds.set(timing)
+    try:
+        return next(iterator)
+    finally:
+        source_total = getattr(wait_source, "wait_seconds_total", None)
+        source_delta = (
+            max(0.0, float(source_total) - float(wait_baseline))
+            if wait_baseline is not None and isinstance(source_total, (int, float))
+            else 0.0
+        )
+        sync_total = (
+            sync_baseline
+            if sync_timing is None
+            else sync_timing.get("seconds", sync_baseline)
+        )
+        if timing_out is not None:
+            timing_out["wait_ms"] = max(timing["seconds"], source_delta) * 1000.0
+            timing_out["sync_ms"] = max(0.0, sync_total - sync_baseline) * 1000.0
+            timing_out["cost_row_ms"] = timing.get("cost_row", 0.0) * 1000.0
+            timing_out["cost_fn_ms"] = timing.get("cost_fn", 0.0) * 1000.0
+        _planner_wait_seconds.reset(token)
 
 
 # Keep the historical batching helper names as dynamic wrappers. The config
@@ -703,6 +760,7 @@ class _CallableCosts(Sequence[int]):
         self._sample_count = len(dataset)
         self._cache: OrderedDict[int, int] = OrderedDict()
         self._lock = RLock()
+        self._wait_seconds_total = 0.0
         # A CostReader is deliberately not bound to the dataset.  Binding a
         # ``cost_row`` callback here used to create a loader-owned producer;
         # the standalone producer process owns that callback and may outlive any
@@ -728,6 +786,64 @@ class _CallableCosts(Sequence[int]):
         return self.reader_supported and callable(
             getattr(self.cost_fn, "_wait_for_cancelable", None)
         )
+
+    @property
+    def wait_seconds_total(self) -> float:
+        """Cumulative reader wait, including waits in bucket worker threads."""
+
+        with self._lock:
+            return self._wait_seconds_total
+
+    def _record_wait_total(self, elapsed: float) -> None:
+        with self._lock:
+            self._wait_seconds_total += max(0.0, elapsed)
+
+    def _run_cost_stage(
+        self,
+        stage: str,
+        index: int,
+        operation: Callable[[], Any],
+    ) -> Any:
+        """Time a synchronous cost-row/cost-fn callback for foreground audit."""
+
+        if not audit_enabled():
+            return operation()
+        operation_id = f"cost-{stage}-{uuid4().hex}"
+        started = time.perf_counter_ns()
+        fields = {
+            "stage": stage,
+            "index": index,
+            "operation_id": operation_id,
+            "execution_scope": "foreground",
+            "blocks_train_loop": True,
+            "timing_schema_version": 1,
+        }
+        _safe_audit_event(f"{stage}_start", **fields)
+        try:
+            result = operation()
+        except BaseException as error:
+            elapsed = (time.perf_counter_ns() - started) / 1_000_000_000.0
+            context = _planner_wait_seconds.get()
+            if context is not None:
+                context[stage] = context.get(stage, 0.0) + elapsed
+            _safe_audit_event(
+                f"{stage}_error",
+                latency_ms=elapsed * 1000.0,
+                error_type=_bounded_type_name(error),
+                error=_iterable_cost_error_text(error),
+                **fields,
+            )
+            raise
+        elapsed = (time.perf_counter_ns() - started) / 1_000_000_000.0
+        context = _planner_wait_seconds.get()
+        if context is not None:
+            context[stage] = context.get(stage, 0.0) + elapsed
+        _safe_audit_event(
+            f"{stage}_done",
+            latency_ms=elapsed * 1000.0,
+            **fields,
+        )
+        return result
 
     def wait_for(
         self,
@@ -756,29 +872,41 @@ class _CallableCosts(Sequence[int]):
         if not callable(wait_for):
             # A minimal reader may only expose ``get``.  Looking up each value
             # still remains read-only; no cost callback is available here.
-            for index in values:
-                self._reader_get(index, timeout=timeout)
+            wait_started = time.perf_counter()
+            try:
+                for index in values:
+                    self._reader_get(index, timeout=timeout)
+            finally:
+                elapsed = max(0.0, time.perf_counter() - wait_started)
+                _record_planner_wait(wait_started)
+                self._record_wait_total(elapsed)
             return None
         typed_wait = cast(Callable[..., object], wait_for)
         # Built-in manifest readers expose a private cancel-aware hook.  Keep
         # the public compatibility protocol permissive for third-party
         # readers that only accept ``timeout``.
         cancelable = getattr(self.cost_fn, "_wait_for_cancelable", None)
-        if cancel_event is not None and callable(cancelable):
-            typed_cancelable = cast(Callable[..., object], cancelable)
-            result = typed_cancelable(
-                values,
-                timeout=timeout,
-                cancel_event=cancel_event,
-            )
-        elif cancel_event is not None:
-            raise TypeError(
-                "asynchronous length bucketing requires a cancel-aware cost "
-                "reader; use CostReader/ManifestCostSource or provide "
-                "_wait_for_cancelable(indexes, timeout=..., cancel_event=...)"
-            )
-        else:
-            result = typed_wait(values, timeout=timeout)
+        wait_started = time.perf_counter()
+        try:
+            if cancel_event is not None and callable(cancelable):
+                typed_cancelable = cast(Callable[..., object], cancelable)
+                result = typed_cancelable(
+                    values,
+                    timeout=timeout,
+                    cancel_event=cancel_event,
+                )
+            elif cancel_event is not None:
+                raise TypeError(
+                    "asynchronous length bucketing requires a cancel-aware cost "
+                    "reader; use CostReader/ManifestCostSource or provide "
+                    "_wait_for_cancelable(indexes, timeout=..., cancel_event=...)"
+                )
+            else:
+                result = typed_wait(values, timeout=timeout)
+        finally:
+            elapsed = max(0.0, time.perf_counter() - wait_started)
+            _record_planner_wait(wait_started)
+            self._record_wait_total(elapsed)
         if result is None:
             return None
         if not isinstance(result, Mapping):
@@ -1076,17 +1204,29 @@ class _CallableCosts(Sequence[int]):
                     # declared lightweight cost row.  Crucially this branch
                     # is never reached for a source exposing ``get``.
                     row = (
-                        self.dataset.cost_row(resolved)
+                        self._run_cost_stage(
+                            "cost_row",
+                            resolved,
+                            lambda: self.dataset.cost_row(resolved),
+                        )
                         if bool(getattr(self.cost_fn, "cost_row_required", True))
                         else None
                     )
                     indexed = cast(_IndexedCostSource, self.cost_fn)
                     cached = _bounded_cost_integer(
-                        indexed.cost_for(resolved, row),
+                        self._run_cost_stage(
+                            "cost_fn",
+                            resolved,
+                            lambda: indexed.cost_for(resolved, row),
+                        ),
                         name="sample cost",
                     )
                 else:
-                    row = self.dataset.cost_row(resolved)
+                    row = self._run_cost_stage(
+                        "cost_row",
+                        resolved,
+                        lambda: self.dataset.cost_row(resolved),
+                    )
                     # ``_is_indexed_cost_source`` is a structural runtime
                     # check, so basedpyright cannot narrow the remaining
                     # union to a plain callable on its own.  The branch is
@@ -1095,7 +1235,11 @@ class _CallableCosts(Sequence[int]):
                     # checkers as well.
                     typed_cost_fn = cast(Callable[[Any], int], self.cost_fn)
                     cached = _bounded_cost_integer(
-                        typed_cost_fn(row),
+                        self._run_cost_stage(
+                            "cost_fn",
+                            resolved,
+                            lambda: typed_cost_fn(row),
+                        ),
                         name="sample cost",
                     )
                 self._cache[resolved] = cached
@@ -2571,6 +2715,158 @@ class _BatchSampler(Sampler[list[int]]):
         planned_samples = 0
         plan_sequence = 0
         sample_count: int | None = None
+        planner_operations = 0
+        planner_errors = 0
+        planner_ready_count = 0
+        planner_total_ms = 0.0
+        planner_wait_ms = 0.0
+        planner_sync_ms = 0.0
+        planner_cost_row_ms = 0.0
+        planner_cost_fn_ms = 0.0
+        plan_sync_timing = {"seconds": 0.0}
+        # Keep percentile retention bounded even for very long epochs. The
+        # aggregate totals remain exact; percentiles are computed over this
+        # recent bounded sample and are explicitly labelled as such below.
+        planner_ready_latencies: deque[float] = deque(maxlen=4096)
+
+        def record_planner_operation(
+            elapsed_ms: float,
+            wait_ms: float,
+            sync_ms: float,
+            cost_row_ms: float,
+            cost_fn_ms: float,
+            *,
+            ready: bool = False,
+            error: bool = False,
+        ) -> None:
+            nonlocal planner_operations, planner_errors, planner_ready_count
+            nonlocal planner_total_ms, planner_wait_ms, planner_sync_ms
+            nonlocal planner_cost_row_ms, planner_cost_fn_ms
+            planner_operations += 1
+            planner_total_ms += max(0.0, elapsed_ms)
+            bounded_wait_ms = max(0.0, min(elapsed_ms, wait_ms))
+            planner_wait_ms += bounded_wait_ms
+            remaining_ms = max(0.0, elapsed_ms - bounded_wait_ms)
+            bounded_sync_ms = max(
+                0.0,
+                min(remaining_ms, sync_ms),
+            )
+            planner_sync_ms += bounded_sync_ms
+            remaining_ms -= bounded_sync_ms
+            bounded_cost_row_ms = max(0.0, min(remaining_ms, cost_row_ms))
+            planner_cost_row_ms += bounded_cost_row_ms
+            remaining_ms -= bounded_cost_row_ms
+            planner_cost_fn_ms += max(0.0, min(remaining_ms, cost_fn_ms))
+            if ready:
+                planner_ready_count += 1
+                planner_ready_latencies.append(max(0.0, elapsed_ms))
+            if error:
+                planner_errors += 1
+
+        def planner_summary_fields() -> dict[str, object]:
+            values = sorted(planner_ready_latencies)
+            if values:
+                p50 = values[(len(values) - 1) // 2]
+                p95 = values[min(len(values) - 1, int(len(values) * 0.95))]
+                maximum = values[-1]
+            else:
+                p50 = p95 = maximum = 0.0
+            compute_ms = max(
+                0.0,
+                planner_total_ms
+                - planner_wait_ms
+                - planner_sync_ms
+                - planner_cost_row_ms
+                - planner_cost_fn_ms,
+            )
+            dominant = max(
+                (
+                    ("cost_wait", planner_wait_ms),
+                    ("plan_sync", planner_sync_ms),
+                    ("cost_row", planner_cost_row_ms),
+                    ("cost_fn", planner_cost_fn_ms),
+                    ("planner", compute_ms),
+                ),
+                key=lambda item: item[1],
+            )
+            dominant_stage = "none" if dominant[1] <= 0.0 else dominant[0]
+            return {
+                "planner_summary_schema_version": 1,
+                "planner_operations": planner_operations,
+                "planner_ready_operations": planner_ready_count,
+                "planner_error_operations": planner_errors,
+                "planner_total_ms": planner_total_ms,
+                "planner_wait_ms": planner_wait_ms,
+                "planner_sync_ms": planner_sync_ms,
+                "planner_cost_row_ms": planner_cost_row_ms,
+                "planner_cost_fn_ms": planner_cost_fn_ms,
+                "planner_compute_ms": compute_ms,
+                "planner_dominant_stage": dominant_stage,
+                "dominant_stage": dominant_stage,
+                "planner_wait_fraction": (
+                    0.0 if planner_total_ms <= 0.0 else planner_wait_ms / planner_total_ms
+                ),
+                "planner_sync_fraction": (
+                    0.0 if planner_total_ms <= 0.0 else planner_sync_ms / planner_total_ms
+                ),
+                "planner_cost_row_fraction": (
+                    0.0
+                    if planner_total_ms <= 0.0
+                    else planner_cost_row_ms / planner_total_ms
+                ),
+                "planner_cost_fn_fraction": (
+                    0.0
+                    if planner_total_ms <= 0.0
+                    else planner_cost_fn_ms / planner_total_ms
+                ),
+                "planner_compute_fraction": (
+                    0.0 if planner_total_ms <= 0.0 else compute_ms / planner_total_ms
+                ),
+                "planner_latency_p50_ms": p50,
+                "planner_latency_p95_ms": p95,
+                "planner_latency_max_ms": maximum,
+                "planner_latency_sample_count": len(planner_ready_latencies),
+                "planner_latency_sample_bounded": True,
+            }
+
+        def planner_batch_timing_fields(
+            elapsed_ms: float,
+            timing: Mapping[str, float],
+        ) -> dict[str, object]:
+            wait_ms = max(0.0, min(elapsed_ms, timing.get("wait_ms", 0.0)))
+            remaining_ms = max(0.0, elapsed_ms - wait_ms)
+            sync_ms = max(0.0, min(remaining_ms, timing.get("sync_ms", 0.0)))
+            remaining_ms -= sync_ms
+            cost_row_ms = max(
+                0.0,
+                min(remaining_ms, timing.get("cost_row_ms", 0.0)),
+            )
+            remaining_ms -= cost_row_ms
+            cost_fn_ms = max(
+                0.0,
+                min(remaining_ms, timing.get("cost_fn_ms", 0.0)),
+            )
+            compute_ms = max(0.0, remaining_ms - cost_fn_ms)
+            dominant = max(
+                (
+                    ("cost_wait", wait_ms),
+                    ("plan_sync", sync_ms),
+                    ("cost_row", cost_row_ms),
+                    ("cost_fn", cost_fn_ms),
+                    ("planner", compute_ms),
+                ),
+                key=lambda item: item[1],
+            )
+            dominant_stage = "none" if dominant[1] <= 0.0 else dominant[0]
+            return {
+                "planner_wait_ms": wait_ms,
+                "planner_sync_ms": sync_ms,
+                "planner_cost_row_ms": cost_row_ms,
+                "planner_cost_fn_ms": cost_fn_ms,
+                "planner_compute_ms": compute_ms,
+                "planner_dominant_stage": dominant_stage,
+                "dominant_stage": dominant_stage,
+            }
         # ``synchronized_plans`` fills this before its first DDP yield.  A
         # local path fills it when exhausted, so the same iterator contract is
         # available without a process group.
@@ -2590,6 +2886,7 @@ class _BatchSampler(Sampler[list[int]]):
                     blocks_train_loop=True,
                     **common,
                 )
+                batch_timing: dict[str, float] = {}
                 try:
                     if synchronized is None:
                         plan_audit_fields: dict[str, object] = {
@@ -2730,6 +3027,7 @@ class _BatchSampler(Sampler[list[int]]):
                                 ),
                                 plan_count_out=plan_count_box,
                                 process_group=self.planner_process_group,
+                                _timing_out=plan_sync_timing,
                             )
                         )
                     try:
@@ -2737,8 +3035,14 @@ class _BatchSampler(Sampler[list[int]]):
                         # DDP length collectives) do not accept loader kwargs;
                         # carry the explicit sink through this producer call.
                         with _use_audit_sink(self.audit_sink):
-                            plan = next(synchronized)
+                            plan = _next_planner_item(
+                                synchronized,
+                                wait_source=self.costs,
+                                sync_timing=plan_sync_timing,
+                                timing_out=batch_timing,
+                            )
                     except StopIteration:
+                        elapsed_ms = (time.perf_counter_ns() - planner_started) / 1_000_000.0
                         expected_count = (
                             plan_count_box[0] if len(plan_count_box) == 1 else None
                         )
@@ -2771,6 +3075,13 @@ class _BatchSampler(Sampler[list[int]]):
                                 **common,
                             )
                             raise shortfall
+                        record_planner_operation(
+                            elapsed_ms,
+                            batch_timing.get("wait_ms", 0.0),
+                            batch_timing.get("sync_ms", 0.0),
+                            batch_timing.get("cost_row_ms", 0.0),
+                            batch_timing.get("cost_fn_ms", 0.0),
+                        )
                         _safe_audit_event(
                             "planner_batch_done",
                             sink=self.audit_sink,
@@ -2780,8 +3091,8 @@ class _BatchSampler(Sampler[list[int]]):
                             planned_batches=planned_batches,
                             planned_samples=planned_samples,
                             status="exhausted",
-                            latency_ms=(time.perf_counter_ns() - planner_started)
-                            / 1_000_000.0,
+                            latency_ms=elapsed_ms,
+                            **planner_batch_timing_fields(elapsed_ms, batch_timing),
                             execution_scope="foreground",
                             blocks_train_loop=True,
                             **common,
@@ -2797,6 +3108,7 @@ class _BatchSampler(Sampler[list[int]]):
                             reason="source_exhausted",
                             execution_scope="metadata",
                             blocks_train_loop=False,
+                            **planner_summary_fields(),
                             **common,
                         )
                         return
@@ -2804,6 +3116,15 @@ class _BatchSampler(Sampler[list[int]]):
                     batch = list(indexes)
                     planned_batches += 1
                     planned_samples += len(batch)
+                    elapsed_ms = (time.perf_counter_ns() - planner_started) / 1_000_000.0
+                    record_planner_operation(
+                        elapsed_ms,
+                        batch_timing.get("wait_ms", 0.0),
+                        batch_timing.get("sync_ms", 0.0),
+                        batch_timing.get("cost_row_ms", 0.0),
+                        batch_timing.get("cost_fn_ms", 0.0),
+                        ready=True,
+                    )
                     _safe_audit_event(
                         "planner_batch_done",
                         sink=self.audit_sink,
@@ -2814,13 +3135,22 @@ class _BatchSampler(Sampler[list[int]]):
                         planned_batches=planned_batches,
                         planned_samples=planned_samples,
                         status="ready",
-                        latency_ms=(time.perf_counter_ns() - planner_started)
-                        / 1_000_000.0,
+                        latency_ms=elapsed_ms,
+                        **planner_batch_timing_fields(elapsed_ms, batch_timing),
                         execution_scope="foreground",
                         blocks_train_loop=True,
                         **common,
                     )
                 except BaseException as error:
+                    elapsed_ms = (time.perf_counter_ns() - planner_started) / 1_000_000.0
+                    record_planner_operation(
+                        elapsed_ms,
+                        batch_timing.get("wait_ms", 0.0),
+                        batch_timing.get("sync_ms", 0.0),
+                        batch_timing.get("cost_row_ms", 0.0),
+                        batch_timing.get("cost_fn_ms", 0.0),
+                        error=True,
+                    )
                     _safe_audit_event(
                         "planner_batch_error",
                         sink=self.audit_sink,
@@ -2830,8 +3160,8 @@ class _BatchSampler(Sampler[list[int]]):
                         planned_batches=planned_batches,
                         planned_samples=planned_samples,
                         status="error",
-                        latency_ms=(time.perf_counter_ns() - planner_started)
-                        / 1_000_000.0,
+                        latency_ms=elapsed_ms,
+                        **planner_batch_timing_fields(elapsed_ms, batch_timing),
                         error_type=_bounded_type_name(error),
                         error=_iterable_cost_error_text(error),
                         execution_scope="foreground",
@@ -2851,6 +3181,7 @@ class _BatchSampler(Sampler[list[int]]):
                         error=_iterable_cost_error_text(error),
                         execution_scope="metadata",
                         blocks_train_loop=False,
+                        **planner_summary_fields(),
                         **common,
                     )
                     _safe_audit_flush(sink=self.audit_sink)
@@ -2865,6 +3196,7 @@ class _BatchSampler(Sampler[list[int]]):
                 sample_count=sample_count,
                 planned_batches=planned_batches,
                 planned_samples=planned_samples,
+                **planner_summary_fields(),
                 status="cancelled",
                 reason="consumer_closed",
                 execution_scope="metadata",

@@ -887,6 +887,7 @@ def test_parallel_callback_slow_log_keeps_worker_index(
     release_later = Event()
     later_logged = Event()
     logged_indexes: list[int | None] = []
+    slow_fields: list[Mapping[str, object]] = []
     log_lock = Lock()
 
     def capture(
@@ -905,6 +906,7 @@ def test_parallel_callback_slow_log_keeps_worker_index(
         index = fields.get("index")
         with log_lock:
             logged_indexes.append(index if isinstance(index, int) else None)
+            slow_fields.append(dict(fields))
         if index == 1:
             later_logged.set()
 
@@ -940,6 +942,8 @@ def test_parallel_callback_slow_log_keeps_worker_index(
         release_head.set()
         assert producer.wait(timeout=3.0).phase is CostProducerPhase.COMPLETED
         assert 1 in logged_indexes
+        assert all(fields["diagnostic_schema_version"] == 1 for fields in slow_fields)
+        assert all("stage_metrics" in fields for fields in slow_fields)
     finally:
         release_later.set()
         release_head.set()
@@ -4018,6 +4022,7 @@ def test_length_bucket_validates_and_serializes_fields() -> None:
 
 def test_plan_sync_audit_separates_local_planning_from_collective_wait() -> None:
     sink = _RecordingAuditSink()
+    timing: dict[str, float] = {}
 
     def plans():
         assert sink.records == []
@@ -4043,6 +4048,7 @@ def test_plan_sync_audit_separates_local_planning_from_collective_wait() -> None
                 audit_name="train",
                 audit_sink=sink,
                 audit_operation_id="planner:0",
+                _timing_out=timing,
             )
         ) == [1]
 
@@ -4058,6 +4064,7 @@ def test_plan_sync_audit_separates_local_planning_from_collective_wait() -> None
     assert done["latency_ms"] == pytest.approx(200.0)
     assert done["counts"] == (1, 1)
     assert done["local_count"] == 1
+    assert timing["seconds"] == pytest.approx(0.2)
 
 
 def test_plan_sync_audit_fields_cannot_override_span_context() -> None:

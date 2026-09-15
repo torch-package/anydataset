@@ -159,7 +159,13 @@
   该快速路径依赖 fragment 原子
   发布后不可原地修改。在线 segment 发布还会只传入与目标 sample range 相交的
   fragment，避免每个 segment 重新发现并校验全部 sibling；范围只覆盖 fragment 一部分时
-  会 repack，避免最终 shard 保留 manifest 外 payload。
+  会 repack，避免最终 shard 保留 manifest 外 payload。完整 immutable fragment 发布则只
+  重写 manifest，并 hardlink payload tar/index（跨文件系统或显式权限策略下回退为 copy），
+  不再产生一次 payload 读写。
+- materialization pack 的默认 `repack` 路径直接合并 manifest 和 raw payload bytes，不再
+  反序列化 `Sample` 或 tensor；`payload_mode="reuse"` 可进一步只合并 manifest 并复用
+  payload shards。segment pack 通过 `pack-state.json` 复用稳定 prefix，只重写可继续填充的
+  tail 与新增 segments；旧 pack 布局没有 sidecar 时仍可读取和再次完整打包。
 - `BackgroundWriteSink` 支持 thread 和 process backend；materializer/filter 默认使用
   thread writer，保留 provider/filter 计算和落盘重叠，同时避免把大 write job 通过
   process pipe pickle 传输。

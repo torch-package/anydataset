@@ -48,6 +48,7 @@ _PRESETS: dict[Preset, _PresetRegistration] = {
         "wenetspeech4tts",
         "WenetSpeech4TTS",
     ),
+    Preset.YODAS: _PresetRegistration("yodas", "YODAS"),
     Preset.WMT19: _PresetRegistration("wmt19", "WMT19"),
 }
 

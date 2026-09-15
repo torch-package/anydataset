@@ -63,8 +63,18 @@ Use these paths for application code:
   `LocalShardScope`.
 - `pack_materialization_segments()` and `pack_materializer_fragments()` create a
   new packed root from materialization segments or private resume fragments.
-  Segment packing holds the source producer lock and preserves the catalog's
-  `sealed` state. Fragment packing defaults to the legacy variable layout;
+  Segment packing captures the catalog under the source producer lock, releases
+  it during normal payload work, and preserves the catalog's `sealed` state
+  (a separate pack lock serializes pack/cleanup jobs, and
+  `cleanup_source=True` remains exclusive through deletion). Both packers
+  merge raw payload bytes without decoding samples; `payload_mode="reuse"`
+  instead keeps immutable tar/index shards by hardlink or copy fallback.
+  Repacking an unsealed packed segment root reuses stable prefix groups and
+  rewrites only its open tail plus newly appended segments. Legacy packed roots
+  without the incremental sidecar detect and reuse their historical bare-shard
+  prefix when a producer has appended new segments. `target_segment_samples=N`
+  adds a soft sample-count bound alongside `group_size`.
+  Fragment packing defaults to the legacy variable layout;
   `layout="fixed"` plus `fragment_samples=K` validates a dense prefix and
   records fixed ranges in `layout.json`. Repacking a fixed root with the same
   K rewrites only its tail and variable delta; changing K performs a full
@@ -73,7 +83,11 @@ Use these paths for application code:
   snapshot/fork by default. Pass `cleanup_source=True` for a one-shot task that
   removes the quiescent source only after atomic publication; cleanup failures
   are raised with both roots retained for retry. The CLI exposes the same
-  contract through `--layout`, `--fragment-samples`, and `--cleanup-source`.
+  contract through `--layout`, `--fragment-samples`, `--payload-mode`,
+  `--target-segment-samples`, and `--cleanup-source`.
+  When the original segment root is much larger than the newly materialized
+  suffix, pass `base=...` (or CLI `--base`) with the earlier packed root; the
+  base watermark is copied/linked and only the suffix is packed.
   Fixed-prefix fragments remain physically retained by the online publisher
   for same-K reuse; published variable deltas live in the canonical segment
   catalog and may be reclaimed from staging.

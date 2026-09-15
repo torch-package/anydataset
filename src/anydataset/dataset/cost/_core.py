@@ -4511,6 +4511,7 @@ class CostProducer:
             yield
         finally:
             elapsed = time.monotonic() - started
+            slow_fields: dict[str, object] | None = None
             with self._condition:
                 previous = self._stage_metrics.get(stage, CostStageStats())
                 self._stage_metrics[stage] = CostStageStats(
@@ -4518,8 +4519,23 @@ class CostProducer:
                     total_seconds=previous.total_seconds + elapsed,
                     last_seconds=elapsed,
                 )
+                if self.warn_after > 0.0 and elapsed >= self.warn_after:
+                    slow_fields = {
+                        "current_stage": self._current_stage,
+                        "producer_phase": self._phase.value,
+                        "queue_depth": self._pending_publication_count,
+                        "stage_metrics": {
+                            name: {
+                                "count": stats.count,
+                                "total_seconds": stats.total_seconds,
+                                "average_seconds": stats.average_seconds,
+                                "last_seconds": stats.last_seconds,
+                            }
+                            for name, stats in self._stage_metrics.items()
+                        },
+                    }
                 self._notify_change_locked()
-            if self.warn_after > 0.0 and elapsed >= self.warn_after:
+            if slow_fields is not None:
                 _write_cost_diagnostic(
                     write_warning,
                     "cost producer stage is slow",
@@ -4529,6 +4545,8 @@ class CostProducer:
                         "stage": stage,
                         "dominant_stage": stage,
                         "elapsed_seconds": elapsed,
+                        **slow_fields,
+                        "diagnostic_schema_version": 1,
                         "rank": self.manifest.rank,
                         "rank_id": self.manifest.rank,
                         "index": (

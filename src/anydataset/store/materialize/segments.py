@@ -1258,6 +1258,15 @@ class SegmentPublisher:
                         provenance=self.provenance,
                         payload_integrity_level=self.payload_integrity_level,
                         fragment_paths=fragment_paths,
+                        # Fragment stores are immutable once their writer has
+                        # reported completion.  Reuse their payload shards by
+                        # hardlink when the roots share a filesystem; the
+                        # commit helper falls back to a copy for cross-device
+                        # staging or explicit permission policies.  Manifests
+                        # are still rewritten so the segment keeps dense local
+                        # indexes and remains independently readable.
+                        copy_payloads=False,
+                        repack_payloads=False,
                     )
                 entry = SegmentEntry(revision, start, count, relative)
                 committed = SegmentCatalog(

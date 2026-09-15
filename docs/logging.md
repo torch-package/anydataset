@@ -59,6 +59,22 @@ counts, skew, and collective time. Every paired span record includes
 operation id, execution scope, and `blocks_train_loop`; unpaired lifecycle and
 failure markers carry the applicable subset.
 
+Worker-side reads intentionally leave `step_hint` unset because DataLoader
+prefetch can execute ahead of the training step that eventually consumes a
+sample. Join those records to the foreground `batch_fetch_done`/batch-report
+record using the stable `sample_ids` (and the read operation identifiers), then
+attach the consumer's step.
+
+`dataset_read_done`/`error` records also expose `timing_schema_version=1` with
+`identity_latency_ms` (sample/global-index bookkeeping), `reader_latency_ms`
+(the wrapped dataset operation), and `overhead_latency_ms`. For normal
+operation, a native `__getitems__` implementation is measured as one
+authoritative batch span. Callers that need exact scalar child timings can pass
+`getitems_breakdown=True` to `AuditedDataLoader`/`audit_dataset`; this explicit
+debugging mode bypasses native `__getitems__` and emits
+linked scalar `dataset_read_*` child spans with `parent_operation_id` and
+`item_position` (and may change reader batching).
+
 If a `batch_report` or wait recorder fails after a batch was produced, the
 corresponding collate/fetch span closes with `stage=batch_report` or
 `stage=wait_recorder` before the exception is re-raised. A reporting bug
@@ -72,6 +88,25 @@ rather than a slow batch fetch. `planner_iterator_opened` and
 `planner_iterator_closed` are lifecycle metadata; the blocking spans are the
 paired `planner_batch_start` and `planner_batch_done`/`error` records, which
 close before the batch is yielded to the consumer.
+
+`planner_batch_done`/`error` records split their latency into
+`planner_wait_ms`, `planner_sync_ms`, `planner_cost_row_ms`,
+`planner_cost_fn_ms`, and residual `planner_compute_ms`, and name the largest
+component in `dominant_stage`. The terminal `planner_iterator_closed` record
+carries all five aggregate totals and fractions, ready/error counts, and
+p50/p95/max latency. `planner_sync_ms` matches the count-collective time
+exposed by `plan_sync_*`; setup and batch packing remain part of the residual
+planner work. Percentiles are computed over at most the most recent 4,096 ready
+operations; totals remain exact. This lets downstream consumers distinguish
+cost callbacks, cost-readiness wait, DDP synchronization, and planner work
+without replaying every span.
+
+Legacy synchronous callable costs also emit paired `cost_row_*` and
+`cost_fn_*` foreground spans with index and latency. Explicit background
+`CostProducer` runs retain their lower-overhead cumulative `stage_metrics`;
+every threshold-triggered `cost_producer_slow` stage warning now includes that
+complete snapshot, so consumers do not need to wait for producer completion to
+compare `cost_row`, `cost_fn`, publish, and scheduling time.
 
 `plan_sync_start` is emitted after rank-local planning and immediately before
 the count collective. Its `planning_ms` field reports the preceding local work;

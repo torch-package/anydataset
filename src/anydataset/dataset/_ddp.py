@@ -1135,6 +1135,7 @@ def synchronized_plans(
     rebatch: Callable[[Sequence[_T], int], Sequence[_T]] | None = None,
     plan_count_out: list[int] | None = None,
     process_group: object | None = None,
+    _timing_out: dict[str, float] | None = None,
 ) -> Iterator[_T]:
     """Yield rank-balanced plans after synchronizing fallible preflight work.
 
@@ -1337,6 +1338,7 @@ def synchronized_plans(
             before_yield=before_yield,
             plan_count_out=plan_count_out,
             process_group=process_group,
+            timing_out=_timing_out,
         )
         return
     if sync_mode == "window":
@@ -1354,6 +1356,7 @@ def synchronized_plans(
             rebatch=synchronized_rebatch,
             plan_count_out=plan_count_out,
             process_group=process_group,
+            timing_out=_timing_out,
         )
         return
     raise AssertionError(f"unreachable distributed plan sync mode: {sync_mode}")
@@ -1421,6 +1424,7 @@ def _synchronized_epoch(
     before_yield: Callable[[_T], None] | None = None,
     plan_count_out: list[int] | None = None,
     process_group: object | None = None,
+    timing_out: dict[str, float] | None = None,
 ) -> Iterator[_T]:
     """Run epoch synchronization with bounded process-local plan retention."""
 
@@ -1460,6 +1464,7 @@ def _synchronized_epoch(
             process_group=process_group,
             spool=spool,
             spool_error=spool_error,
+            timing_out=timing_out,
         )
     finally:
         _close_ddp_resources(
@@ -1491,6 +1496,7 @@ def _synchronized_epoch_impl(
     process_group: object | None = None,
     spool: _EpochPlanSpool[_T] | None = None,
     spool_error: BaseException | None = None,
+    timing_out: dict[str, float] | None = None,
 ) -> Iterator[_T]:
     world_size = _validate_world_size(world_size)
     _validate_plan_count_out(plan_count_out)
@@ -1656,6 +1662,7 @@ def _synchronized_epoch_impl(
         counts = tuple(_call_plan_counts(local_count, world_size, process_group))
     except BaseException as error:
         sync_elapsed = perf_counter() - sync_started
+        _record_plan_sync_timing(timing_out, sync_elapsed)
         _try_emit_plan_sync_error(
             error=error,
             stage="count_collective",
@@ -1677,6 +1684,7 @@ def _synchronized_epoch_impl(
         )
         raise
     sync_elapsed = perf_counter() - sync_started
+    _record_plan_sync_timing(timing_out, sync_elapsed)
     failure: tuple[_PlanFailureStage, BaseException] | None = None
     kept_count = 0
     if local_error is not None:
@@ -1961,6 +1969,7 @@ def _synchronized_windows(
     rebatch: Callable[[Sequence[_T], int], Sequence[_T]] | None = None,
     plan_count_out: list[int] | None = None,
     process_group: object | None = None,
+    timing_out: dict[str, float] | None = None,
 ) -> Iterator[_T]:
     """Synchronize bounded rank-local planner windows on the planner group."""
     world_size = _validate_world_size(world_size)
@@ -2013,6 +2022,7 @@ def _synchronized_windows(
             counts = tuple(_call_plan_counts(local_count, world_size, process_group))
         except BaseException as error:
             sync_elapsed = perf_counter() - sync_started
+            _record_plan_sync_timing(timing_out, sync_elapsed)
             _try_emit_plan_sync_error(
                 error=error,
                 stage="count_collective",
@@ -2034,6 +2044,7 @@ def _synchronized_windows(
             )
             raise
         sync_elapsed = perf_counter() - sync_started
+        _record_plan_sync_timing(timing_out, sync_elapsed)
         failure: tuple[_PlanFailureStage, BaseException] | None = None
         kept = 0
         if local_error is not None:
@@ -2426,6 +2437,16 @@ def _plan_operation_id(base: str | None, chunk: int) -> str:
         maximum=_MAX_INT64,
     )
     return f"{prefix}:chunk:{resolved_chunk}"
+
+
+def _record_plan_sync_timing(
+    timing_out: dict[str, float] | None,
+    elapsed: float,
+) -> None:
+    """Accumulate count-collective time for the enclosing planner span."""
+
+    if timing_out is not None:
+        timing_out["seconds"] = timing_out.get("seconds", 0.0) + max(0.0, elapsed)
 
 
 def _emit_plan_event(
