@@ -37,12 +37,11 @@
   dataset, while intermediate merge runs retain an indeterminate total. A partial
   fragment range is repacked and retains the same selected-row count semantics
   ([result, lines 78-95](results/003_reused_staging_publication.md#L78-L95)).
-- Fragment publication must copy instead of hardlinking staging payloads because
-  hardlinks change source inode ctime; this was required by the historical
-  fingerprint cache and remains a sound publication rule. Earlier optimized
-  captures using hardlinks are superseded. The current v3 fragment-local
-  certificate is written inside each atomically published immutable fragment, so
-  warm publication reads the certificate instead of scanning the complete file
-  set; missing, corrupt, or unsupported certificates trigger one full payload
-  validation, while mutation audits remain explicit
+- Fragment publication copied instead of hardlinking staging payloads under the
+  historical complete-file fingerprint cache because link-count changes altered
+  inode ctime. The current v3 fragment-local certificate is written inside each
+  atomically published immutable fragment, so complete-fragment publication may
+  safely hardlink payload tar/index files; partial ranges still repack. Missing,
+  corrupt, or unsupported certificates trigger one full payload validation,
+  while mutation audits remain explicit
   ([result, lines 43-51](results/003_reused_staging_publication.md#L43-L51)).

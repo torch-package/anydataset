@@ -11,7 +11,7 @@ from dataclasses import dataclass, replace
 from heapq import heappop, heappush
 from itertools import chain
 from pathlib import Path
-from tempfile import TemporaryDirectory, mkdtemp
+from tempfile import mkdtemp
 from typing import TypeVar, cast
 
 from ..._io.atomic import cleanup_dir, replace_dir
@@ -29,12 +29,11 @@ from ..._runtime.resume import (
 )
 from ..._runtime.sharding import validate_shard
 from ..._validation import optional_positive_int, positive_int
-from ...types.item import Modality, Role, Sample, View
+from ...types.item import Modality, Role, View
 from .._refs import validate_entry_ref, view_path
 from ..config import DEFAULT_MAX_SHARD_SAMPLES
 from ..payload.integrity import IntegrityLevel, validate_store_payloads
 from .._discovery import read_store_manifest, read_store_views
-from ..reader import read_store_dataset
 from ..payload.groups import write_payload_groups
 from ._fragments import (
     fragment_metadata,
@@ -46,7 +45,6 @@ from .writer import (
     DatasetPartWriter,
     fragment_json_path,
     part_json_path as _part_json_path,
-    write_sample_records,
 )
 from .sample_write import UniqueSampleIds
 from ..jsonio import read_json, write_json
@@ -116,6 +114,15 @@ class _FragmentInfo:
 class _PartInfo:
     path: Path
     metadata: Mapping[str, object]
+
+
+@dataclass(frozen=True)
+class StoreSlice:
+    """One immutable store mapped into a merged sample-index coordinate space."""
+
+    path: Path
+    sample_index_offset: int = 0
+    shard_prefix: str = ""
 
 
 def _common_provenance(
@@ -212,9 +219,11 @@ def commit_store_roots(
 ) -> Path:
     """Commit existing canonical roots into one new store.
 
-    This internal primitive is used by maintenance packers.  The input roots
-    are read-only; the output is atomically replaced after manifests and
-    payloads have been validated and repacked.
+    This internal primitive is used by maintenance packers. The input roots are
+    read-only; the output is atomically replaced after manifests and payloads
+    have been validated. Supplying shard limits raw-repacks payload bytes;
+    otherwise existing shards are copied or linked according to
+    ``copy_payloads``.
     """
 
     roots = tuple(Path(path).expanduser() for path in stores)
@@ -228,6 +237,7 @@ def commit_store_roots(
         split=split,
         provenance=commit_provenance,
         progress=progress,
+        copy_payloads=copy_payloads,
     ) as bounded:
         return replace_dir(
             output_dir,
@@ -249,6 +259,86 @@ def commit_store_roots(
         )
 
 
+def commit_store_slices(
+    output_dir: str | Path,
+    slices: Sequence[StoreSlice],
+    *,
+    dataset_id: str,
+    split: str | None = None,
+    provenance: Mapping[str, str] | None = None,
+    dense: bool = True,
+    expected_sample_count: int | None = None,
+    sample_start: int = 0,
+    max_shard_samples: int | None = None,
+    max_shard_bytes: int | None = None,
+    copy_payloads: bool = True,
+    progress: CommitProgress | None = None,
+) -> Path:
+    """Commit canonical roots after applying explicit index/shard transforms.
+
+    This is the raw-store counterpart of decoding rows and writing them again.
+    Sample and view indexes are translated by ``sample_index_offset``.  When
+    payloads are reused, ``shard_prefix`` prevents the common per-store shard
+    names from colliding in the merged view directory.
+    """
+
+    normalized: list[StoreSlice] = []
+    for item in slices:
+        if not isinstance(item, StoreSlice):
+            raise TypeError("slices must contain StoreSlice values.")
+        if type(item.sample_index_offset) is not int:
+            raise TypeError("StoreSlice sample_index_offset must be an integer.")
+        if item.sample_index_offset < 0:
+            raise ValueError("StoreSlice sample_index_offset must be non-negative.")
+        if not isinstance(item.shard_prefix, str):
+            raise TypeError("StoreSlice shard_prefix must be a string.")
+        if "/" in item.shard_prefix or "\\" in item.shard_prefix:
+            raise ValueError(
+                "StoreSlice shard_prefix must not contain a path separator."
+            )
+        normalized.append(
+            StoreSlice(
+                Path(item.path).expanduser(),
+                item.sample_index_offset,
+                item.shard_prefix,
+            )
+        )
+    if not normalized:
+        raise ValueError("At least one store slice is required.")
+    commit_provenance = normalize_provenance(provenance)
+    with _bounded_store_slices(
+        output_dir,
+        tuple(normalized),
+        dataset_id=dataset_id,
+        split=split,
+        provenance=commit_provenance,
+        progress=progress,
+        copy_payloads=copy_payloads,
+    ) as bounded:
+        stores = tuple(item.path for item in bounded)
+        return replace_dir(
+            output_dir,
+            lambda tmp: _commit_roots_to_tmp(
+                tmp,
+                stores,
+                dataset_id=dataset_id,
+                split=split,
+                provenance=commit_provenance,
+                expected_sample_count=expected_sample_count,
+                sample_start=sample_start,
+                dense=dense,
+                repack_max_shard_samples=max_shard_samples,
+                repack_max_shard_bytes=max_shard_bytes,
+                progress=progress,
+                copy_payloads=copy_payloads,
+                sample_index_offsets=tuple(
+                    item.sample_index_offset for item in bounded
+                ),
+                shard_prefixes=tuple(item.shard_prefix for item in bounded),
+            ),
+        )
+
+
 def commit_store_fragments(
     output_dir: str | Path,
     fragments_dir: str | Path,
@@ -263,13 +353,28 @@ def commit_store_fragments(
     payload_integrity_level: IntegrityLevel = "full",
     validate_manifests: bool = False,
     fragment_paths: Sequence[str | Path] | None = None,
+    copy_payloads: bool = True,
+    repack_payloads: bool | None = None,
     progress: CommitProgress | None = None,
 ) -> Path:
+    """Commit immutable materialization fragments into one canonical store.
+
+    ``copy_payloads=False`` links unchanged payload shards when possible,
+    falling back to a regular copy across filesystems or under an explicit
+    permission policy.  ``repack_payloads=False`` additionally skips payload
+    rewriting for complete fragments; callers must ensure those fragments
+    already satisfy the requested shard limits.  Partial ranges always
+    repack so payloads outside the committed range cannot leak into a shard.
+    """
     if payload_integrity_level not in {"fast", "normal", "full"}:
         raise ValueError(
             "payload_integrity_level must be 'fast', 'normal', or 'full', "
             f"got {payload_integrity_level!r}."
         )
+    if type(copy_payloads) is not bool:
+        raise TypeError("copy_payloads must be a boolean.")
+    if repack_payloads is not None and type(repack_payloads) is not bool:
+        raise TypeError("repack_payloads must be a boolean or None.")
     if isinstance(sample_start, bool) or not isinstance(sample_start, int):
         raise TypeError("sample_start must be an integer.")
     if sample_start < 0:
@@ -340,6 +445,22 @@ def commit_store_fragments(
         kind="Fragment",
     )
     commit_provenance = _commit_provenance(input_provenance, provenance)
+    # A producer can opt into immutable shard reuse when its staging fragments
+    # already obey the configured shard limits.  Complete fragments then only
+    # require manifest/index writes; partial fragments still force a repack so
+    # the output cannot retain payloads outside the committed range.
+    if repack_payloads is False and not partial_fragments:
+        repack_max_shard_samples = None
+        repack_max_shard_bytes = None
+    else:
+        repack_max_shard_samples = max_shard_samples
+        repack_max_shard_bytes = max_shard_bytes
+        if (
+            partial_fragments
+            and repack_max_shard_samples is None
+            and repack_max_shard_bytes is None
+        ):
+            repack_max_shard_samples = DEFAULT_MAX_SHARD_SAMPLES
     fixed_layout = read_fragment_layout(fragments_root)
     if fixed_layout is not None:
         return replace_dir(
@@ -351,13 +472,50 @@ def commit_store_fragments(
                 split=split,
                 expected_sample_count=expected_sample_count,
                 sample_start=sample_start,
-                max_shard_samples=max_shard_samples,
-                max_shard_bytes=max_shard_bytes,
+                repack_max_shard_samples=repack_max_shard_samples,
+                repack_max_shard_bytes=repack_max_shard_bytes,
                 provenance=commit_provenance,
                 progress=progress,
+                copy_payloads=copy_payloads,
             ),
         )
     views = _store_views(fragments)
+    if repack_payloads is False and not partial_fragments:
+        slices = tuple(
+            StoreSlice(path, shard_prefix=f"fragment-{ordinal:08d}-")
+            for ordinal, path in enumerate(fragments)
+        )
+        with _bounded_store_slices(
+            output_dir,
+            slices,
+            dataset_id=dataset_id,
+            split=split,
+            provenance=commit_provenance,
+            progress=progress,
+            copy_payloads=copy_payloads,
+        ) as bounded:
+            roots = tuple(item.path for item in bounded)
+            return replace_dir(
+                output_dir,
+                lambda tmp: _commit_roots_to_tmp(
+                    tmp,
+                    roots,
+                    dataset_id=dataset_id,
+                    split=split,
+                    expected_sample_count=expected_sample_count,
+                    sample_start=sample_start,
+                    views=views,
+                    repack_max_shard_samples=None,
+                    repack_max_shard_bytes=None,
+                    provenance=commit_provenance,
+                    progress=progress,
+                    copy_payloads=copy_payloads,
+                    sample_index_offsets=tuple(
+                        item.sample_index_offset for item in bounded
+                    ),
+                    shard_prefixes=tuple(item.shard_prefix for item in bounded),
+                ),
+            )
     with _bounded_store_roots(
         output_dir,
         fragments,
@@ -365,6 +523,7 @@ def commit_store_fragments(
         split=split,
         provenance=commit_provenance,
         progress=progress,
+        copy_payloads=copy_payloads,
     ) as roots:
         return replace_dir(
             output_dir,
@@ -376,18 +535,12 @@ def commit_store_fragments(
                 expected_sample_count=expected_sample_count,
                 sample_start=sample_start,
                 views=views,
-                repack_max_shard_samples=(
-                    DEFAULT_MAX_SHARD_SAMPLES
-                    if partial_fragments
-                    and max_shard_samples is None
-                    and max_shard_bytes is None
-                    else max_shard_samples
-                ),
-                repack_max_shard_bytes=max_shard_bytes,
+                repack_max_shard_samples=repack_max_shard_samples,
+                repack_max_shard_bytes=repack_max_shard_bytes,
                 shard_prefix="part-00000-",
                 provenance=commit_provenance,
                 progress=progress,
-                copy_payloads=True,
+                copy_payloads=copy_payloads,
             ),
         )
 
@@ -451,6 +604,7 @@ def commit_fragment_part(
         split=split,
         provenance=commit_provenance,
         progress=progress,
+        copy_payloads=True,
     ) as merged:
 
         def write(root: Path) -> Path:
@@ -759,6 +913,7 @@ def _bounded_store_roots(
     split: str | None,
     provenance: Mapping[str, str],
     progress: CommitProgress | None,
+    copy_payloads: bool = True,
 ) -> Iterator[tuple[Path, ...]]:
     if len(stores) <= _MERGE_FAN_IN:
         yield stores
@@ -782,6 +937,11 @@ def _bounded_store_roots(
                 path = tmpdir / f"level-{level:03d}-run-{run:06d}"
 
                 def write(root: Path, batch: tuple[Path, ...] = batch) -> Path:
+                    # Intermediate roots may keep their input shards instead of
+                    # repacking them. Namespace every input by this merge run so
+                    # two roots that both contain ``000000.tar`` cannot collide
+                    # when the next merge level consumes the result.
+                    namespace = f"level-{level:03d}-run-{run:06d}-"
                     return _commit_roots_to_tmp(
                         root,
                         batch,
@@ -791,7 +951,14 @@ def _bounded_store_roots(
                         dense=False,
                         provenance=provenance,
                         progress=_merge_run_progress(progress),
-                        copy_payloads=True,
+                        # Intermediate roots are private and immutable. Link
+                        # their payloads when possible; the final publish still
+                        # honors ``copy_payloads`` and active permissions.
+                        copy_payloads=False,
+                        shard_prefixes=tuple(
+                            f"{namespace}source-{index:08d}-"
+                            for index in range(len(batch))
+                        ),
                     )
 
                 merged.append(replace_dir(path, write))
@@ -806,6 +973,85 @@ def _bounded_store_roots(
                 "store",
                 "merge temporary directory cleanup failed; leaving it in place: "
                 f"path={tmpdir!s} error={exc!r}",
+                event="merge_cleanup_failed",
+                fields={"path": tmpdir, "error": repr(exc)},
+            )
+
+
+@contextmanager
+def _bounded_store_slices(
+    output_dir: str | Path,
+    slices: tuple[StoreSlice, ...],
+    *,
+    dataset_id: str,
+    split: str | None,
+    provenance: Mapping[str, str],
+    progress: CommitProgress | None,
+    copy_payloads: bool,
+) -> Iterator[tuple[StoreSlice, ...]]:
+    if len(slices) <= _MERGE_FAN_IN:
+        yield slices
+        return
+
+    output = Path(output_dir)
+    make_directory(output.parent, parents=True, exist_ok=True)
+    tmpdir = Path(
+        mkdtemp(
+            prefix=f".{output.name}-slice-merge-",
+            dir=str(output.parent),
+        )
+    )
+    try:
+        current = slices
+        level = 0
+        while len(current) > _MERGE_FAN_IN:
+            merged: list[StoreSlice] = []
+            for run, start in enumerate(range(0, len(current), _MERGE_FAN_IN)):
+                batch = current[start : start + _MERGE_FAN_IN]
+                path = tmpdir / f"level-{level:03d}-run-{run:06d}"
+
+                def write(
+                    root: Path,
+                    batch: tuple[StoreSlice, ...] = batch,
+                ) -> Path:
+                    stores = tuple(item.path for item in batch)
+                    namespace = f"level-{level:03d}-run-{run:06d}-"
+                    return _commit_roots_to_tmp(
+                        root,
+                        stores,
+                        dataset_id=dataset_id,
+                        split=split,
+                        views=_store_views(stores),
+                        dense=False,
+                        provenance=provenance,
+                        progress=_merge_run_progress(progress),
+                        # These payloads are still private merge inputs; the
+                        # final output controls copy/link behavior.
+                        copy_payloads=False,
+                        sample_index_offsets=tuple(
+                            item.sample_index_offset for item in batch
+                        ),
+                        shard_prefixes=tuple(
+                            namespace + item.shard_prefix for item in batch
+                        ),
+                    )
+
+                merged.append(
+                    StoreSlice(
+                        replace_dir(path, write),
+                    )
+                )
+            current = tuple(merged)
+            level += 1
+        yield current
+    finally:
+        try:
+            cleanup_dir(tmpdir)
+        except OSError as exc:
+            write_warning(
+                "store",
+                "slice merge temporary directory cleanup failed; leaving it in "
+                f"place: path={tmpdir!s} error={exc!r}",
                 event="merge_cleanup_failed",
                 fields={"path": tmpdir, "error": repr(exc)},
             )
@@ -827,7 +1073,13 @@ def _commit_roots_to_tmp(
     shard_prefix: str = "",
     progress: CommitProgress | None = None,
     copy_payloads: bool = False,
+    sample_index_offsets: tuple[int, ...] | None = None,
+    shard_prefixes: tuple[str, ...] | None = None,
 ) -> Path:
+    offsets = sample_index_offsets or (0,) * len(stores)
+    prefixes = shard_prefixes or ("",) * len(stores)
+    if len(offsets) != len(stores) or len(prefixes) != len(stores):
+        raise ValueError("Store transforms must align with the input roots.")
     selected_views = views if views is not None else _store_views(stores)
     sample_count = _write_ordered_samples_manifest(
         root,
@@ -836,6 +1088,7 @@ def _commit_roots_to_tmp(
         sample_start=sample_start,
         dense=dense,
         progress=progress,
+        sample_index_offsets=offsets,
     )
     _write_committed_view_manifests(
         root,
@@ -848,6 +1101,8 @@ def _commit_roots_to_tmp(
         sample_stop=(sample_start + sample_count if dense else None),
         progress=progress,
         copy_payloads=copy_payloads,
+        sample_index_offsets=offsets,
+        shard_prefixes=prefixes,
     )
     if dense:
         write_payload_groups(root, selected_views, sample_count)
@@ -870,30 +1125,42 @@ def _commit_fixed_layout_fragments_to_tmp(
     split: str | None,
     expected_sample_count: int | None,
     sample_start: int,
-    max_shard_samples: int | None,
-    max_shard_bytes: int | None,
+    repack_max_shard_samples: int | None,
+    repack_max_shard_bytes: int | None,
     provenance: Mapping[str, str],
     progress: CommitProgress | None,
+    copy_payloads: bool,
 ) -> Path:
-    """Commit fixed-layout fragments by translating global ranges to local rows.
+    """Commit fixed local roots and variable global deltas without decoding."""
 
-    A fixed fragment's canonical store is dense in its own root (its manifest
-    indexes start at zero), while ``fragment.json`` carries the global
-    ``sample_start``.  The normal root merger intentionally does not infer that
-    coordinate transform, so fixed layouts use this explicit streaming path.
-    It touches only the selected fragments and never expands the packed prefix
-    into an in-memory index table.
-    """
-
-    fixed_infos = tuple(
-        info
-        for info in fragment_infos
-        if "sample_start" in fragment_metadata(info.path)
-    )
-    if not fixed_infos:
+    slices: list[StoreSlice] = []
+    for ordinal, info in enumerate(fragment_infos):
+        metadata = fragment_metadata(info.path)
+        offset_value = metadata.get("sample_start", 0)
+        if type(offset_value) is not int or offset_value < 0:
+            raise ValueError(
+                f"Fixed fragment {info.path} sample_start must be non-negative."
+            )
+        slices.append(
+            StoreSlice(
+                info.path,
+                sample_index_offset=offset_value,
+                shard_prefix=f"fragment-{ordinal:08d}-",
+            )
+        )
+    with _bounded_store_slices(
+        root,
+        tuple(slices),
+        dataset_id=dataset_id,
+        split=split,
+        provenance=provenance,
+        progress=progress,
+        copy_payloads=copy_payloads,
+    ) as bounded:
+        stores = tuple(item.path for item in bounded)
         return _commit_roots_to_tmp(
             root,
-            tuple(info.path for info in fragment_infos),
+            stores,
             dataset_id=dataset_id,
             split=split,
             provenance=provenance,
@@ -901,106 +1168,15 @@ def _commit_fixed_layout_fragments_to_tmp(
             sample_start=sample_start,
             views=None,
             dense=True,
-            repack_max_shard_samples=(max_shard_samples or DEFAULT_MAX_SHARD_SAMPLES),
-            repack_max_shard_bytes=max_shard_bytes,
+            repack_max_shard_samples=repack_max_shard_samples,
+            repack_max_shard_bytes=repack_max_shard_bytes,
             progress=progress,
-            copy_payloads=True,
+            copy_payloads=copy_payloads,
+            sample_index_offsets=tuple(
+                item.sample_index_offset for item in bounded
+            ),
+            shard_prefixes=tuple(item.shard_prefix for item in bounded),
         )
-
-    # Convert only fixed stores to global-index temporary roots. Variable
-    # staging fragments already carry global indexes and can be merged directly.
-    with TemporaryDirectory(
-        prefix=f".{root.name}-normalize-",
-        dir=str(root.parent),
-    ) as temporary:
-        normalized: list[Path] = []
-        fixed_paths = frozenset(info.path for info in fixed_infos)
-        for ordinal, info in enumerate(fragment_infos):
-            if info.path not in fixed_paths:
-                normalized.append(info.path)
-                continue
-            metadata = fragment_metadata(info.path)
-            offset_value = metadata.get("sample_start")
-            if type(offset_value) is not int or offset_value < 0:
-                raise ValueError(
-                    f"Fixed fragment {info.path} sample_start must be non-negative."
-                )
-            offset = offset_value
-            indexes = read_fragment_indexes(
-                info.path,
-                dataset_id=dataset_id,
-                split=split,
-            )
-            target = Path(temporary) / f"fixed-{ordinal:08d}"
-            with read_store_dataset(info.path, legacy_policy="reject") as dataset:
-                if len(dataset) != len(indexes):
-                    raise ValueError(
-                        f"Fragment {info.path} sample count does not match metadata."
-                    )
-
-                def records() -> Iterator[tuple[int, str, Sample]]:
-                    for local, global_index in enumerate(indexes):
-                        actual_index = dataset.cost_row(local).sample_index
-                        expected_local = global_index - offset
-                        if actual_index != expected_local:
-                            raise ValueError(
-                                f"Fragment {info.path} manifest index does not "
-                                f"match metadata at row {local}: expected "
-                                f"{expected_local}, got {actual_index}."
-                            )
-                        yield (
-                            global_index,
-                            dataset.sample_id(local),
-                            dataset[local],
-                        )
-
-                count, _views = write_sample_records(
-                    target,
-                    records(),
-                    dataset_id=dataset_id,
-                    split=split,
-                    views=None,
-                    max_shard_samples=(max_shard_samples or DEFAULT_MAX_SHARD_SAMPLES),
-                    max_shard_bytes=max_shard_bytes,
-                    provenance=provenance,
-                )
-                del count, _views
-                # The temporary root is passed through the normal store
-                # discovery/merge helpers, which require the same readiness
-                # marker as a published root.  Its manifest remains global
-                # (non-dense) by design; the final commit writes the dense
-                # payload-group sidecar.
-                touch(dataset_ready_path(target))
-            normalized.append(target)
-
-        # Normalized fixed roots are still a potentially large fan-in.  Route
-        # them through the same bounded merge tree as ordinary roots instead
-        # of handing every temporary store to one Parquet merge at once.
-        with _bounded_store_roots(
-            root,
-            tuple(normalized),
-            dataset_id=dataset_id,
-            split=split,
-            provenance=provenance,
-            progress=progress,
-        ) as bounded:
-            return _commit_roots_to_tmp(
-                root,
-                bounded,
-                dataset_id=dataset_id,
-                split=split,
-                provenance=provenance,
-                expected_sample_count=expected_sample_count,
-                sample_start=sample_start,
-                views=None,
-                dense=True,
-                repack_max_shard_samples=(
-                    max_shard_samples or DEFAULT_MAX_SHARD_SAMPLES
-                ),
-                repack_max_shard_bytes=max_shard_bytes,
-                progress=progress,
-                copy_payloads=True,
-            )
 
 
 def _write_committed_view_manifests(
@@ -1015,6 +1191,8 @@ def _write_committed_view_manifests(
     sample_stop: int | None,
     progress: CommitProgress | None,
     copy_payloads: bool,
+    sample_index_offsets: tuple[int, ...],
+    shard_prefixes: tuple[str, ...],
 ) -> None:
     selected_views = views if views is not None else _store_views(stores)
     if not selected_views:
@@ -1043,6 +1221,7 @@ def _write_committed_view_manifests(
                     sample_start=sample_start,
                     sample_stop=sample_stop,
                     progress=progress,
+                    sample_index_offsets=sample_index_offsets,
                 )
                 shards: Mapping[str, int] = {}
             else:
@@ -1055,6 +1234,8 @@ def _write_committed_view_manifests(
                     sample_start=sample_start,
                     sample_stop=sample_stop,
                     progress=progress,
+                    sample_index_offsets=sample_index_offsets,
+                    shard_prefixes=shard_prefixes,
                 )
             if view_count != expected_view_count:
                 raise ValueError(
@@ -1062,7 +1243,7 @@ def _write_committed_view_manifests(
                     f"does not match item count {expected_view_count}."
                 )
             if not repack:
-                for store in stores:
+                for store, prefix in zip(stores, shard_prefixes, strict=True):
                     _copy_view_shards(
                         store,
                         root,
@@ -1070,6 +1251,7 @@ def _write_committed_view_manifests(
                         shards=shards,
                         progress=progress,
                         copy_payloads=copy_payloads,
+                        shard_prefix=prefix,
                     )
                 _validate_copied_view_shards(root, view, shards)
             touch(view_ready_path(root, view))
@@ -1107,6 +1289,7 @@ def _write_ordered_samples_manifest(
     sample_start: int = 0,
     dense: bool = True,
     progress: CommitProgress | None = None,
+    sample_index_offsets: tuple[int, ...] | None = None,
 ) -> int:
     writer = sample_manifest_writer(root)
     previous_index: int | None = None
@@ -1123,6 +1306,7 @@ def _write_ordered_samples_manifest(
             stores,
             start_index=sample_start,
             stop_index=source_stop,
+            sample_index_offsets=sample_index_offsets,
         ):
             if previous_index is not None:
                 if entry.sample_index == previous_index:
@@ -1192,6 +1376,8 @@ def _write_ordered_view_manifest(
     sample_start: int,
     sample_stop: int | None,
     progress: CommitProgress | None,
+    sample_index_offsets: tuple[int, ...] | None = None,
+    shard_prefixes: tuple[str, ...] | None = None,
 ) -> tuple[int, int, Mapping[str, int]]:
     writer = view_manifest_writer(root, view)
     entries = iter(
@@ -1201,6 +1387,8 @@ def _write_ordered_view_manifest(
                 view,
                 start_index=sample_start,
                 stop_index=sample_stop,
+                sample_index_offsets=sample_index_offsets,
+                shard_prefixes=shard_prefixes,
             )
         )
     )
@@ -1268,6 +1456,7 @@ def _write_repacked_view_manifest(
     shard_prefix: str,
     progress: CommitProgress | None,
     sample_stop: int | None,
+    sample_index_offsets: tuple[int, ...] | None = None,
 ) -> tuple[int, int]:
     indexes = iter(sample_indexes)
     try:
@@ -1282,6 +1471,7 @@ def _write_repacked_view_manifest(
                 view,
                 start_index=sample_start,
                 stop_index=sample_stop,
+                sample_index_offsets=sample_index_offsets,
             )
         )
     )
@@ -1310,6 +1500,9 @@ def _write_repacked_view_manifest(
         max_shard_bytes=max_shard_bytes,
         shard_prefix=shard_prefix,
     )
+    canonicalize_payload_keys = any(
+        offset != 0 for offset in (sample_index_offsets or ())
+    )
     payloads = PayloadCache()
     count = 0
     expected_count = 0
@@ -1332,7 +1525,11 @@ def _write_repacked_view_manifest(
             writer.write_payload(
                 sample_index,
                 Payload(
-                    entry.key,
+                    _repacked_payload_key(
+                        sample_index,
+                        entry.key,
+                        canonicalize=canonicalize_payload_keys,
+                    ),
                     read_payload_bytes(source, view, entry, cache=payloads),
                 ),
             )
@@ -1358,6 +1555,29 @@ def _write_repacked_view_manifest(
         payloads.close()
         _close_commit_iterator(entries)
     return count, expected_count
+
+
+def _repacked_payload_key(
+    sample_index: int,
+    source_key: str,
+    *,
+    canonicalize: bool,
+) -> str:
+    """Choose a collision-free key while retaining the historical suffix.
+
+    Segment/fixed packing translates local source indexes into a new dense
+    coordinate space.  Canonical stores historically named payloads from that
+    local index (``000000000000.ext``); rebuilding the same form keeps old
+    consumers and physical-layout comparisons working.  Variable fragments
+    already use global indexes, so their source key is retained.
+    """
+
+    if not canonicalize:
+        return source_key
+    prefix = f"{sample_index:012d}"
+    if len(source_key) >= 12 and source_key[:12].isdigit():
+        return prefix + source_key[12:]
+    return f"{prefix}-{source_key}"
 
 
 def _sample_indexes_for_ref(
@@ -1402,19 +1622,25 @@ def _merged_sample_entries(
     *,
     start_index: int = 0,
     stop_index: int | None = None,
+    sample_index_offsets: tuple[int, ...] | None = None,
 ) -> Iterator[SampleManifestEntry]:
+    offsets = sample_index_offsets or (0,) * len(stores)
+    if len(offsets) != len(stores):
+        raise ValueError("Sample-index offsets must align with the input roots.")
     cache = ManifestParquetCache(max_open_files=max(1, len(stores)))
     try:
         readers = (
-            read_samples_manifest(store, cache=cache)
-            if start_index == 0 and stop_index is None
-            else read_samples_manifest_range(
-                store,
-                start_index,
-                stop_index,
-                cache=cache,
+            _offset_sample_entries(
+                _read_sample_entries_for_global_range(
+                    store,
+                    offset=offset,
+                    start_index=start_index,
+                    stop_index=stop_index,
+                    cache=cache,
+                ),
+                offset,
             )
-            for store in stores
+            for store, offset in zip(stores, offsets, strict=True)
         )
         yield from _merged_iterators(
             readers,
@@ -1430,26 +1656,37 @@ def _merged_view_entries(
     *,
     start_index: int = 0,
     stop_index: int | None = None,
+    sample_index_offsets: tuple[int, ...] | None = None,
+    shard_prefixes: tuple[str, ...] | None = None,
 ) -> Iterator[ViewManifestEntry]:
-    selected = tuple(store for store in stores if view_ready_path(store, view).exists())
+    offsets = sample_index_offsets or (0,) * len(stores)
+    prefixes = shard_prefixes or ("",) * len(stores)
+    if len(offsets) != len(stores) or len(prefixes) != len(stores):
+        raise ValueError("View transforms must align with the input roots.")
+    selected = tuple(
+        (store, offset, prefix)
+        for store, offset, prefix in zip(stores, offsets, prefixes, strict=True)
+        if view_ready_path(store, view).exists()
+    )
     cache = ManifestParquetCache(max_open_files=max(1, len(selected)))
     try:
         entries = (
-            _validated_view_entries(
-                (
-                    read_view_manifest(store, view, cache=cache)
-                    if start_index == 0 and stop_index is None
-                    else read_view_manifest_range(
+            _offset_view_entries(
+                _validated_view_entries(
+                    _read_view_entries_for_global_range(
                         store,
                         view,
-                        start_index,
-                        stop_index,
+                        offset=offset,
+                        start_index=start_index,
+                        stop_index=stop_index,
                         cache=cache,
-                    )
+                    ),
+                    view,
                 ),
-                view,
+                offset=offset,
+                shard_prefix=prefix,
             )
-            for store in selected
+            for store, offset, prefix in selected
         )
         yield from _merged_iterators(entries, _view_entry_key)
     finally:
@@ -1462,29 +1699,37 @@ def _merged_sourced_view_entries(
     *,
     start_index: int = 0,
     stop_index: int | None = None,
+    sample_index_offsets: tuple[int, ...] | None = None,
 ) -> Iterator[tuple[Path, ViewManifestEntry]]:
-    selected = tuple(store for store in stores if view_ready_path(store, view).exists())
+    offsets = sample_index_offsets or (0,) * len(stores)
+    if len(offsets) != len(stores):
+        raise ValueError("Sample-index offsets must align with the input roots.")
+    selected = tuple(
+        (store, offset)
+        for store, offset in zip(stores, offsets, strict=True)
+        if view_ready_path(store, view).exists()
+    )
     cache = ManifestParquetCache(max_open_files=max(1, len(selected)))
     try:
         entries = (
             _sourced_view_entries(
                 store,
-                _validated_view_entries(
-                    (
-                        read_view_manifest(store, view, cache=cache)
-                        if start_index == 0 and stop_index is None
-                        else read_view_manifest_range(
+                _offset_view_entries(
+                    _validated_view_entries(
+                        _read_view_entries_for_global_range(
                             store,
                             view,
-                            start_index,
-                            stop_index,
+                            offset=offset,
+                            start_index=start_index,
+                            stop_index=stop_index,
                             cache=cache,
-                        )
+                        ),
+                        view,
                     ),
-                    view,
+                    offset=offset,
                 ),
             )
-            for store in selected
+            for store, offset in selected
         )
         yield from _merged_iterators(
             entries,
@@ -1492,6 +1737,77 @@ def _merged_sourced_view_entries(
         )
     finally:
         cache.close()
+
+
+def _read_sample_entries_for_global_range(
+    store: Path,
+    *,
+    offset: int,
+    start_index: int,
+    stop_index: int | None,
+    cache: ManifestParquetCache,
+) -> Iterable[SampleManifestEntry]:
+    local_start = max(0, start_index - offset)
+    local_stop = None if stop_index is None else max(0, stop_index - offset)
+    if local_stop is not None and local_stop <= local_start:
+        return ()
+    if local_start == 0 and local_stop is None:
+        return read_samples_manifest(store, cache=cache)
+    return read_samples_manifest_range(store, local_start, local_stop, cache=cache)
+
+
+def _read_view_entries_for_global_range(
+    store: Path,
+    view: tuple[Role, Modality, View],
+    *,
+    offset: int,
+    start_index: int,
+    stop_index: int | None,
+    cache: ManifestParquetCache,
+) -> Iterable[ViewManifestEntry]:
+    local_start = max(0, start_index - offset)
+    local_stop = None if stop_index is None else max(0, stop_index - offset)
+    if local_stop is not None and local_stop <= local_start:
+        return ()
+    if local_start == 0 and local_stop is None:
+        return read_view_manifest(store, view, cache=cache)
+    return read_view_manifest_range(
+        store,
+        view,
+        local_start,
+        local_stop,
+        cache=cache,
+    )
+
+
+def _offset_sample_entries(
+    entries: Iterable[SampleManifestEntry],
+    offset: int,
+) -> Iterator[SampleManifestEntry]:
+    for entry in entries:
+        yield SampleManifestEntry(
+            sample_id=entry.sample_id,
+            sample_index=entry.sample_index + offset,
+            items=entry.items,
+        )
+
+
+def _offset_view_entries(
+    entries: Iterable[ViewManifestEntry],
+    *,
+    offset: int,
+    shard_prefix: str = "",
+) -> Iterator[ViewManifestEntry]:
+    for entry in entries:
+        sample_index = entry.sample_index + offset
+        yield ViewManifestEntry(
+            role=entry.role,
+            modality=entry.modality,
+            view=entry.view,
+            sample_index=sample_index,
+            shard=f"{shard_prefix}{entry.shard}",
+            key=entry.key,
+        )
 
 
 def _sourced_view_entries(
@@ -2311,18 +2627,24 @@ def _copy_view_shards(
     shards: Mapping[str, int],
     progress: CommitProgress | None,
     copy_payloads: bool,
+    shard_prefix: str = "",
 ) -> None:
     source_dir = view_shards_dir(source_root, view)
     if not source_dir.is_dir():
         return
     sources = sorted(
-        (path for path in source_dir.iterdir() if path.name in shards),
+        (
+            path
+            for path in source_dir.iterdir()
+            if f"{shard_prefix}{path.name}" in shards
+        ),
         key=lambda path: path.name,
     )
     for source in sources:
         if not source.is_file():
             continue
-        shard = source.name
+        source_shard = source.name
+        shard = f"{shard_prefix}{source_shard}"
         target = view_shard_path(target_root, view, shard)
         if target.exists():
             raise ValueError(f"Duplicate view shard {shard!r} for {view_path(view)}.")
@@ -2333,7 +2655,7 @@ def _copy_view_shards(
             _link_or_copy(source, target)
         if not target.is_file():
             raise FileNotFoundError(target)
-        source_index = view_shard_index_path(source_root, view, shard)
+        source_index = view_shard_index_path(source_root, view, source_shard)
         target_index = view_shard_index_path(target_root, view, shard)
         if source_index.is_file():
             if copy_payloads:

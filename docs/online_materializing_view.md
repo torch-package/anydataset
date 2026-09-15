@@ -52,6 +52,15 @@ The repository provides an explicit pack operation:
 
 ```bash
 python scripts/pack_materialization.py segments OLD_ROOT NEW_ROOT --group-size 8
+# Bound output by source fan-in and a soft sample-count target:
+python scripts/pack_materialization.py segments OLD_ROOT NEW_ROOT \
+  --group-size 8 --target-segment-samples 50000
+# Keep immutable payload tar/index files instead of physically re-sharding:
+python scripts/pack_materialization.py segments OLD_ROOT NEW_ROOT \
+  --group-size 8 --payload-mode reuse
+# Extend an earlier packed root while OLD_ROOT still contains the full raw history:
+python scripts/pack_materialization.py segments OLD_ROOT NEW_ROOT \
+  --base PREVIOUS_PACKED_ROOT --group-size 8
 python scripts/pack_materialization.py fragments OLD_FRAGMENTS NEW_FRAGMENTS --group-size 8
 # Fixed fragment layout (the source is validated as a dense prefix):
 python scripts/pack_materialization.py fragments OLD_FRAGMENTS NEW_FRAGMENTS \
@@ -60,14 +69,29 @@ python scripts/pack_materialization.py fragments OLD_FRAGMENTS NEW_FRAGMENTS \
 python scripts/pack_materialization.py segments OLD_ROOT NEW_ROOT --group-size 8 --cleanup-source
 ```
 
-`--group-size K` merges at most K consecutive entries and writes a new immutable
-root in the legacy variable layout. Fragment packing also accepts
+`--group-size K` merges at most K consecutive source units;
+`--target-segment-samples N` adds a stable soft sample-count cap for segment
+output. The default `--payload-mode repack` re-shards raw payload bytes without
+deserializing `Sample`, tensor, image, or audio values. `--payload-mode reuse`
+rewrites only manifests and hardlinks immutable payload tar/index files when the
+source and output share a filesystem (with copy fallback); shard-count limits
+therefore apply only to `repack`. Variable fragment packing supports the same
+payload modes. Fragment packing also accepts
 `--layout fixed --fragment-samples K`: it validates a dense prefix, records
 `layout.json`, and keeps complete fixed fragments immutable when a later pack
 adds a variable delta. A different fixed size triggers a full repartition and
-emits a `RuntimeWarning` performance signal. Segment packing takes the existing
-producer lock for its entire source snapshot, so it works for both sealed and
-growing catalogs; the new catalog inherits the source `sealed` state. Fragment
+emits a `RuntimeWarning` performance signal. The fixed layout also records its
+payload shard policy; changing that policy repartitions the prefix. Old fixed
+layouts without the optional policy field remain readable and retain the old
+no-override behavior.
+
+Segment packing takes the existing producer lock only while capturing an
+append-only catalog snapshot, so normal packing no longer blocks payload work
+in a concurrent producer. A separate pack lock serializes pack/cleanup jobs so
+one job cannot delete a snapshot another is still reading;
+`cleanup_source=True` retains the producer lock through pack and cleanup.
+Packing works for both sealed and growing catalogs, and the new
+catalog inherits the source `sealed` state. Fragment
 packing preserves the resume metadata and requires a quiescent staging directory
 because a fragments path alone cannot identify the producer lock that owns it.
 Neither command modifies source catalog entries, segments, fragments, or
@@ -88,6 +112,16 @@ diverging catalogs. On the first producer resume of a packed segment root, its
 packed prefix is checked against physical manifest row counts before appending;
 packed staging fragments receive the same length check when materialization
 resume selects new work.
+
+New segment packs write an internal `pack-state.json`. If more segments are
+materialized into that unsealed packed root, the next pack hardlinks every
+closed prefix group and combines only the previous open tail with newly
+appended segments. A policy change deliberately performs a full regroup. Packed
+roots created by older versions have no sidecar; the historical bare-shard
+prefix is detected and reused when new producer segments are appended, so a
+large legacy prefix is not rebuilt. When the old packed root and the complete
+raw source are separate roots, pass it as `base=...` to reuse the same
+watermark explicitly. Both paths write a sidecar for later incremental packs.
 
 Segmentation is a dataset property, not a filter feature. Other
 one-to-one operations may consume the same fixed segment sequence, while a
@@ -287,6 +321,13 @@ catalog write. That publisher serializes commits and coalesces newer watermarks
 while the provider continues computing. It writes each newly readable range as
 one immutable segment and atomically advances the catalog watermark.
 Out-of-order durable rows beyond a gap remain private until the gap is filled.
+For a complete fragment range, publication rewrites the segment manifests and
+links the immutable payload tar/index files into the segment when the staging
+and output roots share a filesystem. This avoids a second payload-byte copy;
+cross-device links, explicit permission policies, and fragments crossing the
+published range safely fall back to copy/repack. Online fragment writers
+already enforce the configured shard limits, so this fast path preserves the
+requested layout while keeping the segment's sample indexes dense and local.
 One call computes at most `max_new_samples` missing rows, and every catalog
 publication becomes visible to growing readers immediately. Catalog writes are
 atomic, so consumers see either the previous catalog or the next complete

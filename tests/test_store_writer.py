@@ -1364,6 +1364,8 @@ class DatasetWriterTest(unittest.TestCase):
                 dataset_id="toy-audio",
                 sample_start=1,
                 expected_sample_count=1,
+                copy_payloads=False,
+                repack_payloads=False,
                 progress=progress,
             )
 
@@ -1372,6 +1374,13 @@ class DatasetWriterTest(unittest.TestCase):
                 [entry.sample_index for entry in read_samples_manifest(output)],
                 [0],
             )
+            output_entry = next(
+                read_view_manifest(
+                    output,
+                    (Role.DEFAULT, Modality.AUDIO, AudioView.WAVEFORM),
+                )
+            )
+            self.assertEqual(output_entry.shard, "part-00000-000000.tar")
             self.assertEqual(counts["merge-samples"], 1)
             self.assertEqual(counts["merge-views"], 1)
             self.assertEqual(counts["publish-payloads"], 1)
@@ -2223,6 +2232,69 @@ class DatasetWriterTest(unittest.TestCase):
                 store_parts._link_or_copy(source, target)
 
             self.assertEqual(target.read_bytes(), b"payload")
+
+    def test_fragment_commit_reuses_payload_shards_when_requested(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            fragments = root / "fragments"
+            fragment = fragments / "fragment-0"
+            DatasetFragmentWriter(
+                fragment,
+                dataset_id="toy-audio",
+                fragment_id=fragment.name,
+            ).write(
+                [
+                    (
+                        0,
+                        audio_sample(
+                            waveform=torch.tensor([[1.0]]),
+                            sample_rate=4,
+                        ),
+                    )
+                ]
+            )
+
+            source_entry = next(
+                read_view_manifest(
+                    fragment,
+                    (Role.DEFAULT, Modality.AUDIO, AudioView.WAVEFORM),
+                )
+            )
+            source_shard = view_shard_path(
+                fragment,
+                (Role.DEFAULT, Modality.AUDIO, AudioView.WAVEFORM),
+                source_entry.shard,
+            )
+            output = root / "output"
+            commit_store_fragments(
+                output,
+                fragments,
+                dataset_id="toy-audio",
+                expected_sample_count=1,
+                copy_payloads=False,
+            )
+
+            output_entry = next(
+                read_view_manifest(
+                    output,
+                    (Role.DEFAULT, Modality.AUDIO, AudioView.WAVEFORM),
+                )
+            )
+            target_shard = view_shard_path(
+                output,
+                (Role.DEFAULT, Modality.AUDIO, AudioView.WAVEFORM),
+                output_entry.shard,
+            )
+            self.assertEqual(source_shard.stat().st_ino, target_shard.stat().st_ino)
+
+    def test_fragment_commit_copy_payloads_requires_boolean(self):
+        with self.assertRaisesRegex(TypeError, "copy_payloads must be a boolean"):
+            commit_store_fragments(
+                Path("unused-output"),
+                Path("unused-fragments"),
+                dataset_id="toy-audio",
+                copy_payloads=1,
+            )
 
     def test_copy_view_shards_scans_only_the_source_shards(self):
         with tempfile.TemporaryDirectory() as tmpdir:

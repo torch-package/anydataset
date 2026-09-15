@@ -46,9 +46,10 @@ the source inode ctime and therefore invalidated the staging fingerprint as a si
 effect of publication; copying kept the immutable staging tree unchanged across
 reopens. A range commit that selected only part of a fragment repacked that
 fragment so the published shard could not retain payloads outside the final
-manifest. The current certificate implementation keeps the same copy and partial
-range rules, but its warm validation no longer depends on a complete file-set
-fingerprint.
+manifest. The current certificate implementation no longer depends on that
+complete file-set fingerprint: complete immutable fragments may now hardlink
+payload shards and indexes, while a partial range still repacks so the published
+shard cannot retain payloads outside its manifest.
 
 ## Measurements
 

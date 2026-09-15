@@ -50,6 +50,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     pack.add_argument("source")
     pack.add_argument("output")
     pack.add_argument(
+        "--base",
+        default=None,
+        help=(
+            "earlier packed segment root to reuse; only source entries after "
+            "its watermark are packed"
+        ),
+    )
+    pack.add_argument(
         "--cleanup-source",
         action="store_true",
         help=(
@@ -63,6 +71,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         type=_positive_int,
         default=8,
         help="maximum consecutive source entries merged into one output (default: 8)",
+    )
+    pack.add_argument(
+        "--target-segment-samples",
+        type=_positive_int,
+        default=None,
+        help="soft sample-count cap for each packed segment",
+    )
+    pack.add_argument(
+        "--payload-mode",
+        choices=("repack", "reuse"),
+        default="repack",
+        help="re-shard raw payload bytes or reuse immutable shards (default: repack)",
     )
     pack.add_argument(
         "--layout",
@@ -108,6 +128,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         permissions = _permissions(parser, args)
         cache_permissions = _cache_permissions(parser, args)
         if args.kind == "fragments":
+            if args.target_segment_samples is not None:
+                parser.error("--target-segment-samples applies only to segment packing")
+            if args.base is not None:
+                parser.error("--base applies only to segment packing")
             output = pack_materializer_fragments(
                 args.source,
                 args.output,
@@ -116,6 +140,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 fragment_samples=args.fragment_samples,
                 max_shard_samples=args.max_shard_samples,
                 max_shard_bytes=args.max_shard_bytes,
+                payload_mode=args.payload_mode,
                 permissions=permissions,
                 cache_permissions=cache_permissions,
                 cleanup_source=args.cleanup_source,
@@ -125,15 +150,22 @@ def main(argv: Sequence[str] | None = None) -> int:
                 parser.error(
                     "--layout and --fragment-samples apply only to fragment packing"
                 )
+            pack_kwargs = {
+                "group_size": args.group_size,
+                "target_segment_samples": args.target_segment_samples,
+                "max_shard_samples": args.max_shard_samples,
+                "max_shard_bytes": args.max_shard_bytes,
+                "payload_mode": args.payload_mode,
+                "permissions": permissions,
+                "cache_permissions": cache_permissions,
+                "cleanup_source": args.cleanup_source,
+            }
+            if args.base is not None:
+                pack_kwargs["base"] = args.base
             output = pack_materialization_segments(
                 args.source,
                 args.output,
-                group_size=args.group_size,
-                max_shard_samples=args.max_shard_samples,
-                max_shard_bytes=args.max_shard_bytes,
-                permissions=permissions,
-                cache_permissions=cache_permissions,
-                cleanup_source=args.cleanup_source,
+                **pack_kwargs,
             )
         print(output)
         return 0

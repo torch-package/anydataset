@@ -10,6 +10,7 @@ import pytest
 
 from anydataset.store.materialize import segments as segment_module
 from anydataset.store.materialize import pack as pack_module
+from anydataset.store.part import commit as commit_module
 from anydataset._io.atomic import replace_dir
 from anydataset._io.locking import FileLock, FileLockError
 from anydataset._io.permissions import touch
@@ -74,6 +75,43 @@ def _write_store(path: Path, sample_id: str, value: str) -> None:
     replace_dir(path, write)
 
 
+def _append_catalog_segment(root: Path, index: int, *, sealed: bool = False) -> None:
+    raw = read_json(root / "catalog.json")
+    assert isinstance(raw, dict)
+    entries = [
+        SegmentEntry(
+            entry["revision"],
+            entry["start"],
+            entry["sample_count"],
+            entry["store_path"],
+        )
+        for entry in raw["entries"]
+    ]
+    revision = len(entries)
+    relative = f"segments/{revision:08d}-{index:012d}-{index + 1:012d}"
+    def write(segment_root: Path) -> Path:
+        write_sample_records(
+            segment_root,
+            [(0, f"sample-{index}", _sample(f"value-{index}"))],
+            dataset_id="pack-test",
+            split="train",
+            views=None,
+            max_shard_samples=100_000,
+            max_shard_bytes=None,
+            provenance={},
+            shard_prefix="fragment-",
+        )
+        touch(segment_root / ".ready")
+        return segment_root
+
+    replace_dir(root / relative, write)
+    entries.append(SegmentEntry(revision, index, 1, relative))
+    write_catalog(
+        root,
+        SegmentCatalog("pack-test", "train", {}, tuple(entries), sealed=sealed),
+    )
+
+
 def test_pack_materialization_segments_merges_consecutive_segments(tmp_path: Path):
     source = tmp_path / "source"
     segments = source / "segments"
@@ -105,6 +143,391 @@ def test_pack_materialization_segments_merges_consecutive_segments(tmp_path: Pat
     assert len(catalog["entries"]) == 2
     assert catalog["sealed"] is True
     assert source.is_dir()
+
+
+def test_segment_pack_repack_moves_raw_payloads_without_decoding_samples(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    source = tmp_path / "source"
+    (source / "segments").mkdir(parents=True)
+    entries = []
+    for index in range(2):
+        relative = f"segments/{index:08d}-{index:012d}-{index + 1:012d}"
+        _write_store(source / relative, f"sample-{index}", f"value-{index}")
+        entries.append(SegmentEntry(index, index, 1, relative))
+    write_catalog(
+        source,
+        SegmentCatalog("pack-test", "train", {}, tuple(entries), sealed=True),
+    )
+    source_inodes = {path.stat().st_ino for path in source.rglob("*.tar")}
+
+    from anydataset.store.reader import StoreDataset
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(
+            StoreDataset,
+            "__getitem__",
+            lambda *_args: (_ for _ in ()).throw(AssertionError("decoded sample")),
+        )
+        packed = pack_materialization_segments(
+            source,
+            tmp_path / "packed",
+            group_size=2,
+        )
+
+    packed_tars = list(packed.rglob("*.tar"))
+    assert len(packed_tars) == 1
+    assert packed_tars[0].stat().st_ino not in source_inodes
+    with read_store_dataset(
+        packed / read_json(packed / "catalog.json")["entries"][0]["store_path"]
+    ) as dataset:
+        assert dataset.sample_ids([0, 1]) == ("sample-0", "sample-1")
+        assert (
+            dataset[1][(Role.DEFAULT, Modality.TEXT)].views[TextView.TEXT] == "value-1"
+        )
+
+
+def test_segment_pack_reuse_hardlinks_payload_shards(tmp_path: Path):
+    source = tmp_path / "source"
+    (source / "segments").mkdir(parents=True)
+    entries = []
+    for index in range(2):
+        relative = f"segments/{index:08d}-{index:012d}-{index + 1:012d}"
+        _write_store(source / relative, f"sample-{index}", f"value-{index}")
+        entries.append(SegmentEntry(index, index, 1, relative))
+    write_catalog(
+        source,
+        SegmentCatalog("pack-test", "train", {}, tuple(entries), sealed=True),
+    )
+    source_inodes = {path.stat().st_ino for path in source.rglob("*.tar")}
+
+    packed = pack_materialization_segments(
+        source,
+        tmp_path / "packed",
+        group_size=2,
+        payload_mode="reuse",
+    )
+
+    packed_tars = list(packed.rglob("*.tar"))
+    assert len(packed_tars) == 2
+    assert {path.stat().st_ino for path in packed_tars} == source_inodes
+    entry = read_json(packed / "catalog.json")["entries"][0]
+    with read_store_dataset(packed / entry["store_path"]) as dataset:
+        assert dataset.sample_ids([0, 1]) == ("sample-0", "sample-1")
+
+
+def test_segment_pack_slice_merge_bounds_fan_in_without_shard_collisions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    source = tmp_path / "source"
+    (source / "segments").mkdir(parents=True)
+    entries = []
+    for index in range(5):
+        relative = f"segments/{index:08d}-{index:012d}-{index + 1:012d}"
+        _write_store(source / relative, f"sample-{index}", f"value-{index}")
+        entries.append(SegmentEntry(index, index, 1, relative))
+    write_catalog(
+        source,
+        SegmentCatalog("pack-test", "train", {}, tuple(entries), sealed=True),
+    )
+    monkeypatch.setattr(commit_module, "_MERGE_FAN_IN", 2)
+
+    packed = pack_materialization_segments(
+        source,
+        tmp_path / "packed",
+        group_size=5,
+        payload_mode="reuse",
+    )
+
+    catalog = read_json(packed / "catalog.json")
+    assert len(list(packed.rglob("*.tar"))) == 5
+    with read_store_dataset(packed / catalog["entries"][0]["store_path"]) as dataset:
+        assert dataset.sample_ids(range(5)) == tuple(
+            f"sample-{index}" for index in range(5)
+        )
+
+
+def test_segment_pack_reuses_stable_prefix_and_extends_open_tail(tmp_path: Path):
+    source = tmp_path / "source"
+    (source / "segments").mkdir(parents=True)
+    entries = []
+    for index in range(3):
+        relative = f"segments/{index:08d}-{index:012d}-{index + 1:012d}"
+        _write_store(source / relative, f"sample-{index}", f"value-{index}")
+        entries.append(SegmentEntry(index, index, 1, relative))
+    write_catalog(
+        source,
+        SegmentCatalog("pack-test", "train", {}, tuple(entries), sealed=False),
+    )
+    packed = pack_materialization_segments(source, tmp_path / "packed", group_size=2)
+    first_catalog = read_json(packed / "catalog.json")
+    first_path = packed / first_catalog["entries"][0]["store_path"] / "dataset.json"
+    first_inode = first_path.stat().st_ino
+    assert read_json(packed / "pack-state.json")["open_tail"] is True
+
+    _append_catalog_segment(packed, 3)
+    repacked = pack_materialization_segments(
+        packed,
+        tmp_path / "repacked",
+        group_size=2,
+    )
+
+    catalog = read_json(repacked / "catalog.json")
+    assert [entry["sample_count"] for entry in catalog["entries"]] == [2, 2]
+    assert (
+        repacked / catalog["entries"][0]["store_path"] / "dataset.json"
+    ).stat().st_ino == first_inode
+    state = read_json(repacked / "pack-state.json")
+    assert state["open_tail"] is False
+    assert [entry["source_entries"] for entry in state["entries"]] == [2, 2]
+
+
+def test_segment_pack_accepts_legacy_packed_catalog_without_state(tmp_path: Path):
+    source = tmp_path / "source"
+    (source / "segments").mkdir(parents=True)
+    entries = []
+    for index in range(2):
+        relative = f"segments/{index:08d}-{index:012d}-{index + 1:012d}"
+        _write_store(source / relative, f"sample-{index}", f"value-{index}")
+        entries.append(SegmentEntry(index, index, 1, relative))
+    write_catalog(
+        source,
+        SegmentCatalog("pack-test", "train", {}, tuple(entries), sealed=False),
+    )
+    packed = pack_materialization_segments(source, tmp_path / "packed", group_size=2)
+    (packed / "pack-state.json").unlink()
+    _append_catalog_segment(packed, 2)
+
+    repacked = pack_materialization_segments(
+        packed, tmp_path / "repacked", group_size=2
+    )
+
+    assert (repacked / "pack-state.json").is_file()
+    catalog = read_json(repacked / "catalog.json")
+    assert sum(entry["sample_count"] for entry in catalog["entries"]) == 3
+
+
+def test_segment_pack_extends_explicit_legacy_base_without_repacking_raw_prefix(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    base_source = tmp_path / "base-source"
+    (base_source / "segments").mkdir(parents=True)
+    base_entries = []
+    for index in range(4):
+        relative = f"segments/{index:08d}-{index:012d}-{index + 1:012d}"
+        _write_store(base_source / relative, f"sample-{index}", f"value-{index}")
+        base_entries.append(SegmentEntry(index, index, 1, relative))
+    write_catalog(
+        base_source,
+        SegmentCatalog("pack-test", "train", {}, tuple(base_entries), sealed=True),
+    )
+    base = pack_materialization_segments(
+        base_source,
+        tmp_path / "base",
+        group_size=2,
+    )
+    (base / "pack-state.json").unlink()
+    base_catalog = read_json(base / "catalog.json")
+    base_manifest = base / base_catalog["entries"][0]["store_path"] / "dataset.json"
+    base_inode = base_manifest.stat().st_ino
+
+    source = tmp_path / "source-with-suffix"
+    (source / "segments").mkdir(parents=True)
+    source_entries = []
+    for index in range(6):
+        relative = f"segments/{index:08d}-{index:012d}-{index + 1:012d}"
+        _write_store(source / relative, f"sample-{index}", f"value-{index}")
+        source_entries.append(SegmentEntry(index, index, 1, relative))
+    write_catalog(
+        source,
+        SegmentCatalog("pack-test", "train", {}, tuple(source_entries), sealed=False),
+    )
+
+    from anydataset.store.reader import StoreDataset
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(
+            StoreDataset,
+            "__getitem__",
+            lambda *_args: (_ for _ in ()).throw(AssertionError("decoded sample")),
+        )
+        extended = pack_materialization_segments(
+            source,
+            tmp_path / "extended",
+            base=base,
+            group_size=2,
+        )
+
+    catalog = read_json(extended / "catalog.json")
+    assert [entry["sample_count"] for entry in catalog["entries"]] == [2, 2, 2]
+    assert (
+        extended / catalog["entries"][0]["store_path"] / "dataset.json"
+    ).stat().st_ino == base_inode
+    assert read_json(extended / "pack-state.json")["entries"][-1]["start"] == 4
+
+
+def test_segment_pack_extends_legacy_packed_prefix_in_place(
+    tmp_path: Path,
+):
+    source = tmp_path / "source"
+    (source / "segments").mkdir(parents=True)
+    entries = []
+    for index in range(4):
+        relative = f"segments/{index:08d}-{index:012d}-{index + 1:012d}"
+        _write_store(source / relative, f"sample-{index}", f"value-{index}")
+        entries.append(SegmentEntry(index, index, 1, relative))
+    write_catalog(
+        source,
+        SegmentCatalog("pack-test", "train", {}, tuple(entries), sealed=False),
+    )
+    packed = pack_materialization_segments(source, tmp_path / "packed", group_size=2)
+    (packed / "pack-state.json").unlink()
+    old_catalog = read_json(packed / "catalog.json")
+    old_manifest = packed / old_catalog["entries"][0]["store_path"] / "dataset.json"
+    old_inode = old_manifest.stat().st_ino
+    _append_catalog_segment(packed, 4)
+
+    extended = pack_materialization_segments(
+        packed,
+        tmp_path / "extended",
+        group_size=2,
+    )
+    catalog = read_json(extended / "catalog.json")
+    assert [entry["sample_count"] for entry in catalog["entries"]] == [2, 2, 1]
+    assert (
+        extended / catalog["entries"][0]["store_path"] / "dataset.json"
+    ).stat().st_ino == old_inode
+
+
+def test_segment_pack_extends_legacy_large_prefix_without_scanning_old_groups(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A legacy packed prefix is copied while only the appended suffix is read."""
+
+    source = tmp_path / "source"
+    (source / "segments").mkdir(parents=True)
+    entries = []
+    for index in range(12):
+        relative = f"segments/{index:08d}-{index:012d}-{index + 1:012d}"
+        _write_store(source / relative, f"sample-{index}", f"value-{index}")
+        entries.append(SegmentEntry(index, index, 1, relative))
+    write_catalog(
+        source,
+        SegmentCatalog("pack-test", "train", {}, tuple(entries), sealed=False),
+    )
+
+    # Simulate the historical layout: several immutable groups, but no
+    # incremental sidecar.  Appended producer segments use a namespaced shard
+    # prefix and therefore delimit the reusable legacy prefix.
+    packed = pack_materialization_segments(source, tmp_path / "packed", group_size=3)
+    old_catalog = read_json(packed / "catalog.json")
+    old_paths = tuple(entry["store_path"] for entry in old_catalog["entries"])
+    old_inodes = tuple(
+        (packed / path / "dataset.json").stat().st_ino for path in old_paths
+    )
+    (packed / "pack-state.json").unlink()
+    for index in range(12, 15):
+        _append_catalog_segment(packed, index)
+
+    validated_starts: list[int] = []
+    original_validate = pack_module._validate_segment_entries
+
+    def track_validation(
+        root: Path,
+        catalog: SegmentCatalog,
+        suffix: tuple[SegmentEntry, ...],
+    ) -> None:
+        validated_starts.extend(entry.start for entry in suffix)
+        original_validate(root, catalog, suffix)
+
+    monkeypatch.setattr(pack_module, "_validate_segment_entries", track_validation)
+    extended = pack_materialization_segments(
+        packed,
+        tmp_path / "extended",
+        group_size=3,
+    )
+
+    assert validated_starts == [12, 13, 14]
+    catalog = read_json(extended / "catalog.json")
+    assert [entry["sample_count"] for entry in catalog["entries"]] == [3] * 5
+    assert tuple(
+        (extended / path / "dataset.json").stat().st_ino
+        for path in old_paths
+    ) == old_inodes
+
+
+def test_segment_pack_target_sample_count_bounds_groups(tmp_path: Path):
+    source = tmp_path / "source"
+    (source / "segments").mkdir(parents=True)
+    entries = []
+    for index in range(3):
+        relative = f"segments/{index:08d}-{index:012d}-{index + 1:012d}"
+        _write_store(source / relative, f"sample-{index}", f"value-{index}")
+        entries.append(SegmentEntry(index, index, 1, relative))
+    write_catalog(
+        source,
+        SegmentCatalog("pack-test", "train", {}, tuple(entries), sealed=True),
+    )
+
+    packed = pack_materialization_segments(
+        source,
+        tmp_path / "packed",
+        group_size=8,
+        target_segment_samples=1,
+    )
+
+    catalog = read_json(packed / "catalog.json")
+    assert [entry["sample_count"] for entry in catalog["entries"]] == [1, 1, 1]
+
+
+def test_segment_pack_policy_change_rewrites_previous_groups(tmp_path: Path):
+    source = tmp_path / "source"
+    (source / "segments").mkdir(parents=True)
+    entries = []
+    for index in range(2):
+        relative = f"segments/{index:08d}-{index:012d}-{index + 1:012d}"
+        _write_store(source / relative, f"sample-{index}", f"value-{index}")
+        entries.append(SegmentEntry(index, index, 1, relative))
+    write_catalog(
+        source,
+        SegmentCatalog("pack-test", "train", {}, tuple(entries), sealed=True),
+    )
+    packed = pack_materialization_segments(source, tmp_path / "packed", group_size=2)
+    old_catalog = read_json(packed / "catalog.json")
+    old_manifest = packed / old_catalog["entries"][0]["store_path"] / "dataset.json"
+
+    repacked = pack_materialization_segments(
+        packed,
+        tmp_path / "repacked",
+        group_size=1,
+    )
+
+    catalog = read_json(repacked / "catalog.json")
+    assert len(catalog["entries"]) == 1
+    new_manifest = repacked / catalog["entries"][0]["store_path"] / "dataset.json"
+    assert new_manifest.stat().st_ino != old_manifest.stat().st_ino
+
+
+def test_segment_pack_rejects_malformed_pack_state(tmp_path: Path):
+    source = tmp_path / "source"
+    (source / "segments").mkdir(parents=True)
+    relative = "segments/00000000-000000000000-000000000001"
+    _write_store(source / relative, "sample-0", "value-0")
+    write_catalog(
+        source,
+        SegmentCatalog(
+            "pack-test", "train", {}, (SegmentEntry(0, 0, 1, relative),), True
+        ),
+    )
+    packed = pack_materialization_segments(source, tmp_path / "packed")
+    write_json(packed / "pack-state.json", {"schema_version": 999})
+
+    with pytest.raises(ValueError, match="pack state schema version"):
+        pack_materialization_segments(packed, tmp_path / "repacked")
 
 
 def test_pack_materialization_segments_cleanup_source_after_publish(
@@ -234,6 +657,33 @@ def test_pack_materialization_segments_requires_free_producer_lock(tmp_path: Pat
     with FileLock(producer_lock_path(source)):
         with pytest.raises(FileLockError, match="already held"):
             pack_materialization_segments(source, tmp_path / "packed")
+
+
+def test_segment_pack_releases_producer_lock_during_payload_work(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    source = tmp_path / "source"
+    (source / "segments").mkdir(parents=True)
+    relative = "segments/00000000-000000000000-000000000001"
+    _write_store(source / relative, "sample-0", "value-0")
+    write_catalog(
+        source,
+        SegmentCatalog(
+            "pack-test", "train", {}, (SegmentEntry(0, 0, 1, relative),), True
+        ),
+    )
+    original = pack_module._pack_segments_to
+
+    def assert_producer_is_free(*args: object, **kwargs: object) -> Path:
+        with FileLock(producer_lock_path(source)):
+            return original(*args, **kwargs)
+
+    monkeypatch.setattr(pack_module, "_pack_segments_to", assert_producer_is_free)
+
+    packed = pack_materialization_segments(source, tmp_path / "packed")
+
+    assert packed.is_dir()
 
 
 def test_packed_unsealed_catalog_can_resume_publication(
@@ -433,6 +883,71 @@ def test_pack_materializer_fragments_merges_indexes_and_keeps_resume(tmp_path: P
     )
     assert tuple(completed) == tuple(range(8))
     assert source.is_dir()
+
+
+def test_variable_fragment_pack_reuse_hardlinks_payload_shards(tmp_path: Path):
+    source = tmp_path / "fragments"
+    for index in range(2):
+        fragment_id = index_batch_id((index,))
+        DatasetFragmentWriter(
+            source / fragment_id,
+            dataset_id="pack-test",
+            split="train",
+            fragment_id=fragment_id,
+            provenance={},
+        ).write([(index, f"sample-{index}", _sample(f"value-{index}"))])
+    source_inodes = {path.stat().st_ino for path in source.rglob("*.tar")}
+
+    packed = pack_materializer_fragments(
+        source,
+        tmp_path / "packed",
+        group_size=2,
+        payload_mode="reuse",
+    )
+
+    packed_tars = list(packed.rglob("*.tar"))
+    assert len(packed_tars) == 2
+    assert {path.stat().st_ino for path in packed_tars} == source_inodes
+    completed = compact_completed_fragment_indexes(
+        packed,
+        dataset_id="pack-test",
+        split="train",
+        expected=2,
+    )
+    assert tuple(completed) == (0, 1)
+
+
+def test_fragment_commit_reuse_namespaces_shards_from_multiple_fragments(
+    tmp_path: Path,
+):
+    source = tmp_path / "fragments"
+    for index in range(2):
+        fragment_id = index_batch_id((index,))
+        DatasetFragmentWriter(
+            source / fragment_id,
+            dataset_id="pack-test",
+            split="train",
+            fragment_id=fragment_id,
+            provenance={},
+        ).write([(index, f"sample-{index}", _sample(f"value-{index}"))])
+    source_inodes = {path.stat().st_ino for path in source.rglob("*.tar")}
+
+    committed = tmp_path / "committed"
+    commit_store_fragments(
+        committed,
+        source,
+        dataset_id="pack-test",
+        split="train",
+        expected_sample_count=2,
+        copy_payloads=False,
+        repack_payloads=False,
+    )
+
+    target_tars = list(committed.rglob("*.tar"))
+    assert len(target_tars) == 2
+    assert {path.stat().st_ino for path in target_tars} == source_inodes
+    with read_store_dataset(committed) as dataset:
+        assert dataset.sample_ids([0, 1]) == ("sample-0", "sample-1")
 
 
 def test_pack_materializer_fragments_bounds_group_size_before_source_scan(
@@ -723,6 +1238,115 @@ def test_pack_materializer_fragments_fixed_repartition_warns(tmp_path: Path):
         "fixed-000000000000-000000000003",
         "fixed-000000000003-000000000005",
     ]
+
+
+def test_fixed_pack_accepts_legacy_layout_without_shard_policy(tmp_path: Path):
+    source = tmp_path / "fragments"
+    fragment_id = index_batch_id(tuple(range(2)))
+    DatasetFragmentWriter(
+        source / fragment_id,
+        dataset_id="pack-test",
+        split="train",
+        fragment_id=fragment_id,
+        provenance={},
+    ).write(
+        [(index, f"sample-{index}", _sample(f"value-{index}")) for index in range(2)]
+    )
+    packed = pack_materializer_fragments(
+        source,
+        tmp_path / "packed",
+        layout="fixed",
+        fragment_samples=2,
+    )
+    layout = read_json(packed / "layout.json")
+    layout.pop("pack_policy")
+    write_json(packed / "layout.json", layout)
+    source_manifest = packed / layout["fixed_fragments"][0] / "dataset.json"
+
+    repacked = pack_materializer_fragments(
+        packed,
+        tmp_path / "repacked",
+        layout="fixed",
+        fragment_samples=2,
+    )
+
+    new_layout = read_json(repacked / "layout.json")
+    assert new_layout["pack_policy"]["max_shard_samples"] == 100_000
+    target_manifest = repacked / new_layout["fixed_fragments"][0] / "dataset.json"
+    assert target_manifest.stat().st_ino == source_manifest.stat().st_ino
+
+
+def test_fixed_pack_shard_policy_change_repartitions_prefix(tmp_path: Path):
+    source = tmp_path / "fragments"
+    fragment_id = index_batch_id(tuple(range(2)))
+    DatasetFragmentWriter(
+        source / fragment_id,
+        dataset_id="pack-test",
+        split="train",
+        fragment_id=fragment_id,
+        provenance={},
+    ).write(
+        [(index, f"sample-{index}", _sample(f"value-{index}")) for index in range(2)]
+    )
+    packed = pack_materializer_fragments(
+        source,
+        tmp_path / "packed",
+        layout="fixed",
+        fragment_samples=2,
+    )
+    layout = read_json(packed / "layout.json")
+    source_manifest = packed / layout["fixed_fragments"][0] / "dataset.json"
+
+    with pytest.warns(RuntimeWarning, match="different payload shard policy"):
+        repacked = pack_materializer_fragments(
+            packed,
+            tmp_path / "repacked",
+            layout="fixed",
+            fragment_samples=2,
+            max_shard_samples=1,
+        )
+
+    new_layout = read_json(repacked / "layout.json")
+    assert new_layout["pack_policy"]["max_shard_samples"] == 1
+    target_manifest = repacked / new_layout["fixed_fragments"][0] / "dataset.json"
+    assert target_manifest.stat().st_ino != source_manifest.stat().st_ino
+
+
+def test_fixed_pack_reuses_recorded_shard_policy_when_override_is_omitted(
+    tmp_path: Path,
+):
+    source = tmp_path / "fragments"
+    fragment_id = index_batch_id(tuple(range(2)))
+    DatasetFragmentWriter(
+        source / fragment_id,
+        dataset_id="pack-test",
+        split="train",
+        fragment_id=fragment_id,
+        provenance={},
+    ).write(
+        [(index, f"sample-{index}", _sample(f"value-{index}")) for index in range(2)]
+    )
+    packed = pack_materializer_fragments(
+        source,
+        tmp_path / "packed",
+        layout="fixed",
+        fragment_samples=1,
+        max_shard_samples=1,
+    )
+    layout = read_json(packed / "layout.json")
+    source_manifest = packed / layout["fixed_fragments"][0] / "dataset.json"
+
+    repacked = pack_materializer_fragments(
+        packed,
+        tmp_path / "repacked",
+        layout="fixed",
+        fragment_samples=1,
+    )
+
+    new_layout = read_json(repacked / "layout.json")
+    assert new_layout["pack_policy"]["max_shard_samples"] == 1
+    target_manifest = repacked / new_layout["fixed_fragments"][0] / "dataset.json"
+    assert target_manifest.stat().st_ino == source_manifest.stat().st_ino
 
 
 def test_fixed_repack_explicit_permissions_copies_prefix_files(

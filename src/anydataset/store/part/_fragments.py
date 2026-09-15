@@ -143,11 +143,6 @@ def read_fragment_layout(root: str | Path) -> Mapping[str, object] | None:
         raise ValueError(
             "Fragment layout fixed_fragments count does not match sample_count."
         )
-    expected_fragment_count = (sample_count + fragment_samples - 1) // fragment_samples
-    if len(fixed_fragments) != expected_fragment_count:
-        raise ValueError(
-            "Fragment layout fixed_fragments count does not match sample_count."
-        )
     for ordinal, name in enumerate(fixed_fragments):
         start = ordinal * fragment_samples
         expected_name = (
