@@ -1,5 +1,12 @@
 # Cost Producer Design
 
+Batch execution update: sorting, candidate selection and packing for explicit
+costs are now mandatory subprocess work; metadata joins remain read-side.
+[Process planning](process_planning.md) supersedes this document's historical
+in-process bucket placement and pending cross-process runtime statements.
+The separate cost-producer ownership and durable manifest contracts below
+remain unchanged.
+
 > Status: implemented core contract. `CostProducer` now advances a complete
 > rank-local scope independently of the planner, and `CostReader`/bucketing
 > only wait for and read published rows. The shipped producer is a

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Require bounded subprocess sorting and batch selection for every explicit-cost
+  loader, including precomputed duration sequences. Preserve lazy first-window
+  delivery and reuse workers across epochs; keep DDP/accepted-plan callbacks in
+  the owning rank. See `docs/process_planning.md` for lifecycle and timings.
+
 - Cache fully decoded store manifest row groups instead of their intermediate
   Parquet dictionaries, so repeated cost-row reads reuse parsed `items` JSON.
 - Serialize all shared cost-manifest SQLite mutations through a manifest-wide

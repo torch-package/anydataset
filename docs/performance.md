@@ -37,6 +37,10 @@
 
 ## Cost producer 与分桶边界
 
+预计算 cost 不再触发训练主进程中的排序/候选搜索：显式 cost loader 强制使用
+有界 CPU 子进程，冷启动、跨 epoch 复用和计时口径见
+[process planning](process_planning.md)。元数据读取线程不做 batch 选择。
+
 这是 cost-aware batching 的运行时约束，独立于具体的 DataLoader worker
 配置：
 

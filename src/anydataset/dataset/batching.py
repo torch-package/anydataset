@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import json
 import logging
-import random
 import sqlite3
 import sys
 import tempfile
@@ -18,7 +17,6 @@ import time
 import traceback
 import warnings
 import weakref
-from bisect import bisect_left
 from collections import OrderedDict, deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
@@ -27,7 +25,7 @@ from dataclasses import dataclass
 from itertools import islice
 from math import isfinite
 from pathlib import Path
-from threading import Event, RLock
+from threading import Event, RLock, current_thread, main_thread
 from typing import (
     Any,
     Literal,
@@ -53,6 +51,12 @@ from ._ddp import (
     synchronized_plans,
 )
 from ._map_style import _BatchDataset
+from ._planner_process import Planner
+from ._planning import (
+    _Record,
+    _Plan,
+    _plans as _cpu_plans,
+)
 from ._batching_config import (
     CostAggregation,
     CostBatching,
@@ -804,7 +808,7 @@ class _CallableCosts(Sequence[int]):
         index: int,
         operation: Callable[[], Any],
     ) -> Any:
-        """Time a synchronous cost-row/cost-fn callback for foreground audit."""
+        """Time cost callbacks in their actual calling execution scope."""
 
         if not audit_enabled():
             return operation()
@@ -814,8 +818,10 @@ class _CallableCosts(Sequence[int]):
             "stage": stage,
             "index": index,
             "operation_id": operation_id,
-            "execution_scope": "foreground",
-            "blocks_train_loop": True,
+            "execution_scope": (
+                "foreground" if current_thread() is main_thread() else "background"
+            ),
+            "blocks_train_loop": current_thread() is main_thread(),
             "timing_schema_version": 1,
         }
         _safe_audit_event(f"{stage}_start", **fields)
@@ -1895,24 +1901,6 @@ class _IterableCosts(Sequence[int]):
         return source
 
 
-@dataclass(frozen=True)
-class _Record:
-    index: int
-    cost: int
-
-
-@dataclass(frozen=True)
-class _PendingRecord:
-    arrival: int
-    record: _Record
-
-
-@dataclass(frozen=True)
-class _Plan:
-    records: tuple[_Record, ...]
-    cost: int
-
-
 class PlanShortfall(RuntimeError):
     """Raised when an epoch yields a different number of plans than accepted.
 
@@ -1963,23 +1951,6 @@ class PlanShortfall(RuntimeError):
         super().__init__(
             "dataloader planner epoch plan shortfall: " + ", ".join(details)
         )
-
-
-@dataclass(frozen=True)
-class _Candidate:
-    records: tuple[_PendingRecord, ...]
-    cost: int
-    padding_ratio: float
-    arrival: int
-
-
-@dataclass(frozen=True)
-class _CandidateRange:
-    start: int
-    stop: int
-    cost: int
-    padding_ratio: float
-    arrival: int
 
 
 class _DatasetSampler(Sampler[int]):
@@ -2636,6 +2607,7 @@ class _BatchSampler(Sampler[list[int]]):
         self.audit_name = audit_name
         self.audit_sink = audit_sink
         self._audit_iteration = 0
+        self._planner = Planner()
         self.sampler: Sampler[int] = (
             sampler if sampler is not None else _DatasetSampler(self)
         )
@@ -2804,10 +2776,14 @@ class _BatchSampler(Sampler[list[int]]):
                 "planner_dominant_stage": dominant_stage,
                 "dominant_stage": dominant_stage,
                 "planner_wait_fraction": (
-                    0.0 if planner_total_ms <= 0.0 else planner_wait_ms / planner_total_ms
+                    0.0
+                    if planner_total_ms <= 0.0
+                    else planner_wait_ms / planner_total_ms
                 ),
                 "planner_sync_fraction": (
-                    0.0 if planner_total_ms <= 0.0 else planner_sync_ms / planner_total_ms
+                    0.0
+                    if planner_total_ms <= 0.0
+                    else planner_sync_ms / planner_total_ms
                 ),
                 "planner_cost_row_fraction": (
                     0.0
@@ -2867,6 +2843,7 @@ class _BatchSampler(Sampler[list[int]]):
                 "planner_dominant_stage": dominant_stage,
                 "dominant_stage": dominant_stage,
             }
+
         # ``synchronized_plans`` fills this before its first DDP yield.  A
         # local path fills it when exhausted, so the same iterator contract is
         # available without a process group.
@@ -3031,12 +3008,17 @@ class _BatchSampler(Sampler[list[int]]):
                         with _use_audit_sink(self.audit_sink):
                             plan = _next_planner_item(
                                 synchronized,
-                                wait_source=self.costs,
+                                # Reader totals may now include waits which
+                                # overlapped earlier GPU steps. Do not label
+                                # their completion delta as foreground stall.
+                                wait_source=None,
                                 sync_timing=plan_sync_timing,
                                 timing_out=batch_timing,
                             )
                     except StopIteration:
-                        elapsed_ms = (time.perf_counter_ns() - planner_started) / 1_000_000.0
+                        elapsed_ms = (
+                            time.perf_counter_ns() - planner_started
+                        ) / 1_000_000.0
                         expected_count = (
                             plan_count_box[0] if len(plan_count_box) == 1 else None
                         )
@@ -3110,7 +3092,9 @@ class _BatchSampler(Sampler[list[int]]):
                     batch = list(indexes)
                     planned_batches += 1
                     planned_samples += len(batch)
-                    elapsed_ms = (time.perf_counter_ns() - planner_started) / 1_000_000.0
+                    elapsed_ms = (
+                        time.perf_counter_ns() - planner_started
+                    ) / 1_000_000.0
                     record_planner_operation(
                         elapsed_ms,
                         batch_timing.get("wait_ms", 0.0),
@@ -3136,7 +3120,9 @@ class _BatchSampler(Sampler[list[int]]):
                         **common,
                     )
                 except BaseException as error:
-                    elapsed_ms = (time.perf_counter_ns() - planner_started) / 1_000_000.0
+                    elapsed_ms = (
+                        time.perf_counter_ns() - planner_started
+                    ) / 1_000_000.0
                     record_planner_operation(
                         elapsed_ms,
                         batch_timing.get("wait_ms", 0.0),
@@ -3222,6 +3208,7 @@ class _BatchSampler(Sampler[list[int]]):
     def close(self) -> None:
         """Release planner-owned cost resources after the loader is retired."""
 
+        self._planner.close()
         costs = self.costs
         close = getattr(costs, "close", None)
         if not callable(close):
@@ -3302,11 +3289,18 @@ class _BatchSampler(Sampler[list[int]]):
                 indexes,
                 self.locality_window,
             ):
+                cancel_event = Event()
                 if self.length_bucket is None:
                     records = _records(
                         costs,
                         local_indexes,
                         planning_window=record_window,
+                        cancel_event=(
+                            cancel_event
+                            if not isinstance(costs, _CallableCosts)
+                            or costs.cancelable_reader_supported
+                            else None
+                        ),
                     )
                 else:
                     records = _length_bucket_records(
@@ -3319,10 +3313,23 @@ class _BatchSampler(Sampler[list[int]]):
                         stream_number=bucket_stream_number,
                         consumer_id=self._length_bucket_consumer_id,
                         telemetry=self.length_bucket_telemetry,
+                        cancel_event=cancel_event,
                     )
                     bucket_stream_number += 1
-                yield from _plans(
-                    records,
+
+                # Unit-cost fixed batches need no cost search. Every explicit
+                # cost path, including caller sequences, is process-isolated.
+                def metadata_records() -> Iterator[_Record]:
+                    token = _planner_wait_seconds.set(None)
+                    try:
+                        yield from records
+                    finally:
+                        _planner_wait_seconds.reset(token)
+
+                plan_records = _plans if costs is None else self._planner.plans
+                yield from plan_records(
+                    metadata_records() if costs is not None else records,
+                    **({"cancel_event": cancel_event} if costs is not None else {}),
                     max_batch_memory=self.max_batch_memory,
                     cost_aggregation=self.cost_aggregation,
                     planning_window=self.planning_window,
@@ -3433,6 +3440,7 @@ def _records(
     indexes: Iterable[int],
     *,
     planning_window: int,
+    cancel_event: Event | None = None,
 ) -> Iterator[_Record]:
     # ``0`` is an internal sentinel used by the bucket join to request one
     # already-materialized pool.  All external windows still have the shared
@@ -3460,7 +3468,7 @@ def _records(
                     )
                 )
                 if group:
-                    published = costs.wait_for(group)
+                    published = costs.wait_for(group, cancel_event=cancel_event)
                     if published is None:
                         yield from (_record(costs, index) for index in group)
                     else:
@@ -3477,7 +3485,7 @@ def _records(
                 )
                 if not group:
                     return
-                published = costs.wait_for(group)
+                published = costs.wait_for(group, cancel_event=cancel_event)
                 if published is None:
                     yield from (_record(costs, index) for index in group)
                 else:
@@ -3524,6 +3532,7 @@ def _length_bucket_records(
     stream_number: int = 0,
     consumer_id: str | None = None,
     telemetry: LengthBucketTelemetry | None = None,
+    cancel_event: Event | None = None,
 ) -> Iterator[_Record]:
     # These metadata values are interpolated into pool identities and audit
     # records.  Bound them at this private entry point too, since integrations
@@ -3568,7 +3577,8 @@ def _length_bucket_records(
     records: tuple[_Record, ...] = ()
     pool_number = 0
     bucket_consumer_id = uuid4().hex if consumer_id is None else consumer_id
-    cancel_event = Event()
+    cancel_event = Event() if cancel_event is None else cancel_event
+    sort_worker = Planner()
 
     def submit_next() -> bool:
         nonlocal pool_number
@@ -3604,6 +3614,7 @@ def _length_bucket_records(
                     pool_id=pool_id,
                     cancel_event=cancel_event,
                     telemetry=bucket_telemetry,
+                    sort_worker=sort_worker,
                 ),
             )
         )
@@ -3686,6 +3697,7 @@ def _length_bucket_records(
         try:
             executor.shutdown(wait=True, cancel_futures=True)
         finally:
+            sort_worker.close()
             # Consume every sibling outcome explicitly. ``Future.result`` is
             # idempotent for already-consumed futures and prevents an
             # exception from a concurrently started pool from remaining
@@ -3975,6 +3987,7 @@ def _sort_length_bucket(
     pool_id: str,
     cancel_event: Event | None = None,
     telemetry: LengthBucketTelemetry | None = None,
+    sort_worker: Planner | None = None,
 ) -> tuple[_Record, ...]:
     seed = _bounded_cost_integer(seed, name="seed")
     epoch = _bounded_cost_integer(epoch, name="epoch")
@@ -4082,10 +4095,18 @@ def _sort_length_bucket(
     result: tuple[_Record, ...] = ()
     sort_failure: CostBucketError | None = None
     try:
-        if shuffle_ties:
-            random.Random(f"{seed}:{epoch}:{pool_number}:{indexes[0]}").shuffle(records)
-        records.sort(key=lambda record: record.cost, reverse=True)
-        result = tuple(records)
+        worker = Planner() if sort_worker is None else sort_worker
+        try:
+            result = worker.sort(
+                records,
+                shuffle_ties=shuffle_ties,
+                seed=seed,
+                epoch=epoch,
+                pool_number=pool_number,
+            )
+        finally:
+            if sort_worker is None:
+                worker.close()
     except CostProducerCancelled:
         # Do not turn producer cancellation into a misleading sort failure.
         if telemetry is not None:
@@ -4274,353 +4295,27 @@ def _plans(
         raise TypeError("ordered must be a bool.")
     if not isinstance(drop_oversized, bool):
         raise TypeError("drop_oversized must be a bool.")
-    source = iter(records)
-    pending: list[_PendingRecord] = []
-    next_arrival = 0
-    source_exhausted = False
-    window = 1 if max_batch_samples == 1 else planning_window
-    try:
-        while True:
-            while len(pending) < window and not source_exhausted:
-                try:
-                    record = next(source)
-                except StopIteration:
-                    source_exhausted = True
-                    break
-                # ``_plans`` is also exercised as a private standalone helper in
-                # downstream code/tests, so do not assume every caller came
-                # through ``_sample_cost``.  Normalize before the first budget
-                # comparison or prefix-sum operation; this also prevents an
-                # oversized integer from being interpolated into an error string.
-                record = _Record(
-                    index=_bounded_cost_integer(record.index, name="cost index"),
-                    cost=_bounded_cost_integer(record.cost, name="sample cost"),
+
+    def checked_records() -> Iterator[_Record]:
+        source = iter(records)
+        try:
+            for record in source:
+                yield _Record(
+                    _bounded_cost_integer(record.index, name="cost index"),
+                    _bounded_cost_integer(record.cost, name="sample cost"),
                 )
-                pending.append(_PendingRecord(arrival=next_arrival, record=record))
-                next_arrival += 1
-            if not pending:
-                return
-            oldest = min(pending, key=lambda item: item.arrival)
-            if oldest.record.cost > max_batch_memory:
-                if drop_oversized:
-                    warnings.warn(
-                        "Dropped oversized sample: "
-                        f"index={oldest.record.index} memory={oldest.record.cost} "
-                        f"budget={max_batch_memory}.",
-                        RuntimeWarning,
-                        stacklevel=3,
-                    )
-                    pending = [
-                        item for item in pending if item.arrival != oldest.arrival
-                    ]
-                    continue
-                raise ValueError(
-                    "A sample exceeds max_batch_memory: "
-                    f"index={oldest.record.index} memory={oldest.record.cost} "
-                    f"budget={max_batch_memory}."
-                )
-            if ordered:
-                # Contiguous arrival-order prefix: maximize effective cost under
-                # budget. Materializers use this for dense prefix progress.
-                candidate = _select_ordered_prefix(
-                    pending,
-                    max_batch_memory=max_batch_memory,
-                    cost_aggregation=cost_aggregation,
-                    max_batch_samples=max_batch_samples,
-                    max_padding_ratio=max_padding_ratio,
-                )
-            else:
-                # Free packing over the whole window; early samples may wait.
-                candidate = _select_candidate(
-                    pending,
-                    max_batch_memory=max_batch_memory,
-                    cost_aggregation=cost_aggregation,
-                    max_batch_samples=max_batch_samples,
-                    max_padding_ratio=max_padding_ratio,
-                )
-            selected_arrivals = {item.arrival for item in candidate.records}
-            pending = [
-                item for item in pending if item.arrival not in selected_arrivals
-            ]
-            selected = tuple(
-                item.record
-                for item in sorted(candidate.records, key=lambda item: item.arrival)
-            )
-            yield _Plan(records=selected, cost=candidate.cost)
-    finally:
-        # ``_plans`` is also used directly by integrations.  Close a caller
-        # generator when the plan stream is cancelled/closed before exhaustion;
-        # otherwise its suspended frame can retain the dataset/cost graph until
-        # cyclic GC.  Cleanup is diagnostic-only and never replaces a planning
-        # exception.
-        close_error = _close_iterable_cost_source(source)
-        if close_error is not None:
-            _write_iterable_cost_diagnostic(
-                write_warning,
-                "cost plan source iterator could not be closed cleanly",
-                event="cost_plan_iterator_release_error",
-                fields={
-                    "retention_bounded": True,
-                    "memory_retention_bounded": True,
-                    "disk_retention_bounded": True,
-                    "error_type": _bounded_type_name(close_error),
-                    "error": _iterable_cost_error_text(close_error),
-                    "process_max_rss_bytes": _iterable_cost_rss(),
-                },
-            )
-        close_error = None
-        pending.clear()
-        source = iter(())
-        records = ()
+        finally:
+            _close_iterable_cost_source(source)
 
-
-def _select_ordered_prefix(
-    pending: Sequence[_PendingRecord],
-    *,
-    max_batch_memory: int,
-    cost_aggregation: CostAggregation,
-    max_batch_samples: int | None,
-    max_padding_ratio: float,
-) -> _Candidate:
-    """Pick a contiguous arrival-order prefix that maximizes effective cost."""
-
-    ordered_pending = sorted(pending, key=lambda item: item.arrival)
-    best_threshold: _Candidate | None = None
-    best_fallback: _Candidate | None = None
-    singleton: _Candidate | None = None
-    total_cost = 0
-    max_cost = 0
-    for stop, item in enumerate(ordered_pending):
-        count = stop + 1
-        if max_batch_samples is not None and count > max_batch_samples:
-            break
-        total_cost += item.record.cost
-        max_cost = max(max_cost, item.record.cost)
-        memory = total_cost if cost_aggregation == "sum" else max_cost * count
-        if memory > max_batch_memory:
-            break
-        padding_ratio = _padding_ratio(total_cost, max_cost, count)
-        candidate = _Candidate(
-            records=tuple(ordered_pending[:count]),
-            cost=total_cost,
-            padding_ratio=padding_ratio,
-            arrival=ordered_pending[0].arrival,
-        )
-        if count == 1:
-            singleton = candidate
-            continue
-        if padding_ratio <= max_padding_ratio:
-            if best_threshold is None or (
-                candidate.cost,
-                -candidate.padding_ratio,
-            ) > (
-                best_threshold.cost,
-                -best_threshold.padding_ratio,
-            ):
-                best_threshold = candidate
-        elif best_fallback is None or (
-            -candidate.padding_ratio,
-            candidate.cost,
-        ) > (
-            -best_fallback.padding_ratio,
-            best_fallback.cost,
-        ):
-            best_fallback = candidate
-    if best_threshold is not None:
-        return best_threshold
-    if best_fallback is not None:
-        return best_fallback
-    if singleton is not None:
-        return singleton
-    oldest = ordered_pending[0]
-    raise ValueError(
-        "A sample exceeds max_batch_memory: "
-        f"index={oldest.record.index} memory={oldest.record.cost} "
-        f"budget={max_batch_memory}."
-    )
-
-
-def _select_candidate(
-    pending: Sequence[_PendingRecord],
-    *,
-    max_batch_memory: int,
-    cost_aggregation: CostAggregation,
-    max_batch_samples: int | None,
-    max_padding_ratio: float,
-) -> _Candidate:
-    sorted_pending = sorted(
-        pending,
-        key=lambda item: (item.record.cost, item.arrival),
-    )
-    prefix_costs = [0]
-    for item in sorted_pending:
-        prefix_costs.append(prefix_costs[-1] + item.record.cost)
-
-    tree_size = 1 << (len(sorted_pending) - 1).bit_length()
-    arrival_sentinel = max(item.arrival for item in sorted_pending) + 1
-    arrival_tree = [arrival_sentinel] * (tree_size * 2)
-    for offset, item in enumerate(sorted_pending):
-        arrival_tree[tree_size + offset] = item.arrival
-    for offset in range(tree_size - 1, 0, -1):
-        arrival_tree[offset] = min(
-            arrival_tree[offset * 2], arrival_tree[offset * 2 + 1]
-        )
-
-    def minimum_arrival(start: int, stop: int) -> int:
-        left = tree_size + start
-        right = tree_size + stop + 1
-        result = arrival_sentinel
-        while left < right:
-            if left & 1:
-                result = min(result, arrival_tree[left])
-                left += 1
-            if right & 1:
-                right -= 1
-                result = min(result, arrival_tree[right])
-            left //= 2
-            right //= 2
-        return result
-
-    def first_start_with_padding_at_most(
-        start: int,
-        stop: int,
-        maximum: float,
-    ) -> int:
-        left = start
-        right = stop - 1
-        while left < right:
-            middle = (left + right) // 2
-            count = stop - middle + 1
-            cost = prefix_costs[stop + 1] - prefix_costs[middle]
-            if (
-                _padding_ratio(
-                    cost,
-                    sorted_pending[stop].record.cost,
-                    count,
-                )
-                <= maximum
-            ):
-                right = middle
-            else:
-                left = middle + 1
-        return left
-
-    def candidate_range(start: int, stop: int) -> _CandidateRange:
-        total_cost = prefix_costs[stop + 1] - prefix_costs[start]
-        count = stop - start + 1
-        max_cost = sorted_pending[stop].record.cost
-        return _CandidateRange(
-            start=start,
-            stop=stop,
-            cost=total_cost,
-            padding_ratio=_padding_ratio(
-                total_cost,
-                max_cost,
-                count,
-            ),
-            arrival=minimum_arrival(start, stop),
-        )
-
-    best_threshold: _CandidateRange | None = None
-    feasible_ranges: list[tuple[int, int, float]] = []
-    if max_batch_samples is None or max_batch_samples >= 2:
-        for stop in range(1, len(sorted_pending)):
-            # For a fixed maximum cost, both budget feasibility and padding
-            # improve monotonically as the range start moves right.
-            if cost_aggregation == "sum":
-                start = bisect_left(
-                    prefix_costs,
-                    prefix_costs[stop + 1] - max_batch_memory,
-                    0,
-                    stop,
-                )
-            else:
-                max_count = max_batch_memory // sorted_pending[stop].record.cost
-                start = max(0, stop - max_count + 1)
-            if max_batch_samples is not None:
-                start = max(start, stop - max_batch_samples + 1)
-            if start >= stop:
-                continue
-
-            pair_start = stop - 1
-            pair_cost = prefix_costs[stop + 1] - prefix_costs[pair_start]
-            pair_padding = _padding_ratio(
-                pair_cost,
-                sorted_pending[stop].record.cost,
-                2,
-            )
-            feasible_ranges.append((start, stop, pair_padding))
-            if pair_padding > max_padding_ratio:
-                continue
-            threshold_start = first_start_with_padding_at_most(
-                start,
-                stop,
-                max_padding_ratio,
-            )
-            threshold = candidate_range(threshold_start, stop)
-            if best_threshold is None or (
-                threshold.cost,
-                -threshold.padding_ratio,
-                -threshold.arrival,
-                -threshold.start,
-                -threshold.stop,
-            ) > (
-                best_threshold.cost,
-                -best_threshold.padding_ratio,
-                -best_threshold.arrival,
-                -best_threshold.start,
-                -best_threshold.stop,
-            ):
-                best_threshold = threshold
-
-    best_fallback: _CandidateRange | None = None
-    if best_threshold is None:
-        for start, stop, pair_padding in feasible_ranges:
-            # Preserve the largest cost on a rounded minimum-padding plateau.
-            fallback = candidate_range(
-                first_start_with_padding_at_most(
-                    start,
-                    stop,
-                    pair_padding,
-                ),
-                stop,
-            )
-            if best_fallback is None or (
-                -fallback.padding_ratio,
-                fallback.cost,
-                -fallback.arrival,
-                -fallback.start,
-                -fallback.stop,
-            ) > (
-                -best_fallback.padding_ratio,
-                best_fallback.cost,
-                -best_fallback.arrival,
-                -best_fallback.start,
-                -best_fallback.stop,
-            ):
-                best_fallback = fallback
-
-    selected = best_threshold if best_threshold is not None else best_fallback
-    if selected is not None:
-        return _Candidate(
-            records=tuple(sorted_pending[selected.start : selected.stop + 1]),
-            cost=selected.cost,
-            padding_ratio=selected.padding_ratio,
-            arrival=selected.arrival,
-        )
-
-    single = max(
-        (item for item in sorted_pending if item.record.cost <= max_batch_memory),
-        key=lambda item: (item.record.cost, -item.arrival),
-        default=None,
-    )
-    if single is not None:
-        return _single_candidate(single)
-    oldest = min(pending, key=lambda item: item.arrival)
-    raise ValueError(
-        "A sample exceeds max_batch_memory: "
-        f"index={oldest.record.index} memory={oldest.record.cost} "
-        f"budget={max_batch_memory}."
+    yield from _cpu_plans(
+        checked_records(),
+        max_batch_memory=max_batch_memory,
+        cost_aggregation=cost_aggregation,
+        planning_window=planning_window,
+        max_batch_samples=max_batch_samples,
+        max_padding_ratio=max_padding_ratio,
+        ordered=ordered,
+        drop_oversized=drop_oversized,
     )
 
 
@@ -4657,15 +4352,6 @@ def _padding_ratio(cost: int, max_cost: int, count: int) -> float:
     count = _bounded_cost_integer(count, name="batch count", require_non_negative=True)
     padded = max_cost * count
     return 0.0 if padded == 0 else (padded - cost) / padded
-
-
-def _single_candidate(record: _PendingRecord) -> _Candidate:
-    return _Candidate(
-        records=(record,),
-        cost=record.record.cost,
-        padding_ratio=0.0,
-        arrival=record.arrival,
-    )
 
 
 def _int(name: str, value: int) -> int:
@@ -4757,7 +4443,7 @@ def _costs(
         )
     if callable(costs):
         warnings.warn(
-            "callable costs execute synchronously in the DataLoader planner; "
+            "callable costs execute in a metadata transport thread; "
             "use an explicit rank-local CostProducer and CostReader for "
             "continuous asynchronous whole-shard production",
             RuntimeWarning,

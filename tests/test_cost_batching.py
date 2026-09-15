@@ -348,7 +348,8 @@ def test_locality_aware_keeps_callable_costs_bounded_by_default() -> None:
     )
 
     assert next(iter(loader.batch_sampler)) == [0]
-    assert dataset.cost_rows == [0]
+    assert dataset.cost_rows == list(range(len(dataset.cost_rows)))
+    assert 1 <= len(dataset.cost_rows) <= 4
 
 
 def test_loading_effective_config_records_preset_and_overrides() -> None:
@@ -1267,9 +1268,9 @@ def test_plain_iterable_costs_are_lazy_until_first_batch() -> None:
     iterator = iter(loader.batch_sampler)
     assert next(iterator) == [0]
     assert values.started is True
-    # max_batch_samples=1 keeps the planner lookahead at one record; in
-    # particular, it must not materialize the complete 10k-row source.
-    assert len(consumed) == 1
+    # One active singleton plus two queued and one in-flight plan. Mandatory
+    # asynchronous planning may prefetch, but never scans the full source.
+    assert 1 <= len(consumed) <= 4
     iterator.close()
 
 
@@ -1921,7 +1922,7 @@ def test_map_style_abc_can_build_loading_plan() -> None:
 def test_callable_costs_use_map_style_cost_row() -> None:
     dataset = _CostRowDataset([4, 1, 3, 2])
 
-    with pytest.warns(RuntimeWarning, match="execute synchronously"):
+    with pytest.warns(RuntimeWarning, match="metadata transport thread"):
         loader = (
             dataset.loading("cost_aware")
             .costs(lambda row: row["cost"], max_batch_memory=8)
@@ -3417,7 +3418,8 @@ def test_callable_costs_remain_lazy_with_bounded_planning() -> None:
     )
 
     assert next(iter(loader.batch_sampler)) == [0]
-    assert dataset.cost_rows == [0]
+    assert dataset.cost_rows == list(range(len(dataset.cost_rows)))
+    assert 1 <= len(dataset.cost_rows) <= 4
 
 
 def test_map_style_shuffle_keeps_rank_local_ownership_across_epochs() -> None:
@@ -3508,7 +3510,8 @@ def test_cost_planning_is_lazy() -> None:
     first = next(iter(loader))
 
     assert first == [1]
-    assert measured == [0]
+    assert measured == list(range(len(measured)))
+    assert 1 <= len(measured) <= 4
 
 
 def test_batch_sampler_close_closes_owned_synchronized_planner(
@@ -3697,7 +3700,8 @@ def test_length_bucket_sync_reads_only_the_first_pool_for_first_batch() -> None:
 
     iterator = iter(loader.batch_sampler)
     assert next(iterator) == [3]
-    assert measured == [0, 1, 2, 3]
+    assert measured == list(range(len(measured)))
+    assert 4 <= len(measured) <= 8
     assert dataset.cost_rows == []
     iterator.close()
 

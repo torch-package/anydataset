@@ -325,10 +325,11 @@ policy. Readers must never write, repair, or delete a session snapshot.
 
 Cost production and length bucketing share the same durable completion,
 bounded-wait, cancellation, and failure contracts, but they remain separate
-stages with separate result contracts. The current in-process bucket stage
-uses a bounded, single-thread read-side prefetch executor; it does not own or
-throttle the whole-shard cost producer. A dedicated cross-process bucket
-request runtime is not yet part of the public API:
+stages with separate result contracts. A bounded read-side transport thread
+joins metadata; bucket sorting and all explicit-cost batch selection run in
+required CPU subprocesses. They do not own or throttle the whole-shard cost
+producer. See [process planning](process_planning.md) for startup, lifecycle,
+prefetch bounds and measured overhead:
 
 ```text
 rank-local index
@@ -353,9 +354,8 @@ The planner waits for complete pools in batches and consumes the returned
 production. When a plan is handed to the DataLoader, it reports that exact
 index set, so shuffled and bucketed batches do not inflate coverage to
 `max(index) + 1`. Readers that only report a contiguous prefix receive an
-exclusive raw-index watermark fallback. A future
-cross-process bucket runtime can turn the same pool waits into explicit
-request/response messages without changing the cost manifest. DDP step counts,
+exclusive raw-index watermark fallback. The private subprocess transport
+does not change the cost manifest or expose a second public bucket API. DDP step counts,
 tail policy, and cross-rank shape agreement remain the orchestrator's
 responsibility. Bucket membership and sorting are rank-local and cannot cross
 the local-shard scope.
