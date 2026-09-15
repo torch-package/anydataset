@@ -146,6 +146,34 @@ def test_row_group_read_retries_transient_system_error(tmp_path: Path) -> None:
     assert calls == 2
 
 
+def test_sample_row_group_cache_reuses_json_decoding(tmp_path: Path) -> None:
+    import anydataset.store.manifest.io as manifest_io
+
+    root = tmp_path / "store"
+    write_samples_manifest(
+        root,
+        (
+            SampleManifestEntry(sample_id=f"sample-{index}", sample_index=index)
+            for index in range(3)
+        ),
+    )
+    cache = ManifestRowGroupCache(max_groups=1)
+    original = manifest_io.json.loads
+    calls = 0
+
+    def counting(value: str, *args: Any, **kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        return original(value, *args, **kwargs)
+
+    with mock.patch.object(manifest_io.json, "loads", counting):
+        first = read_samples_manifest_row_group(root, 0, row_group_cache=cache)
+        second = read_samples_manifest_row_group(root, 0, row_group_cache=cache)
+
+    assert second is first
+    assert calls == len(first)
+
+
 def test_row_group_read_reraises_persistent_system_error(tmp_path: Path) -> None:
     import anydataset.store.manifest.io as manifest_io
 

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Cache fully decoded store manifest row groups instead of their intermediate
+  Parquet dictionaries, so repeated cost-row reads reuse parsed `items` JSON.
 - Serialize all shared cost-manifest SQLite mutations through a manifest-wide
   writer gate, use `BEGIN IMMEDIATE` for append/replay/failure transactions,
   and add bounded contention/transaction diagnostics. JSONL remains the

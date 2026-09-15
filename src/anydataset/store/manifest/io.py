@@ -8,7 +8,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar, cast
 
 from ..._io.parquet import (
     ParquetRowWriter,
@@ -39,6 +39,7 @@ _ACTIVE_CACHE: ContextVar[ManifestParquetCache | None] = ContextVar(
     "anydataset_manifest_cache",
     default=None,
 )
+_EntryT = TypeVar("_EntryT")
 
 
 class ManifestParquetCache:
@@ -364,16 +365,16 @@ def read_samples_manifest_row_group(
     fingerprint: _StatFingerprint | None = None,
 ) -> tuple[SampleManifestEntry, ...]:
     path = samples_parquet_path(root)
-    rows = _read_manifest_row_group(
+    return _read_manifest_row_group(
         path,
         _SAMPLE_SCHEMA,
         kind="sample",
         row_group=row_group,
+        decode=_sample_entry,
         cache=cache,
         row_group_cache=row_group_cache,
         fingerprint=fingerprint,
     )
-    return tuple(_sample_entry(row) for row in rows)
 
 
 def read_sample_manifest_index(
@@ -514,15 +515,15 @@ def read_view_manifest_row_group(
     row_group_cache: ManifestRowGroupCache | None = None,
 ) -> tuple[ViewManifestEntry, ...]:
     path = view_manifest_parquet_path(root, view)
-    rows = _read_manifest_row_group(
+    return _read_manifest_row_group(
         path,
         _VIEW_SCHEMA,
         kind="view",
         row_group=row_group,
+        decode=_view_entry,
         cache=cache,
         row_group_cache=row_group_cache,
     )
-    return tuple(_view_entry(row) for row in rows)
 
 
 def read_view_manifest_indexes(
@@ -790,10 +791,11 @@ def _read_manifest_row_group(
     *,
     kind: str,
     row_group: int,
+    decode: Callable[[dict[str, Any]], _EntryT],
     cache: ManifestParquetCache | None = None,
     row_group_cache: ManifestRowGroupCache | None = None,
     fingerprint: _StatFingerprint | None = None,
-) -> tuple[dict[str, Any], ...]:
+) -> tuple[_EntryT, ...]:
     resolved = Path(path).expanduser().resolve()
     if fingerprint is None:
         fingerprint = _stat_fingerprint(resolved.stat())
@@ -804,7 +806,7 @@ def _read_manifest_row_group(
         fingerprint=fingerprint,
     )
     if cached is not None:
-        return cached
+        return cast(tuple[_EntryT, ...], cached)
     active_cache = _active_cache(cache)
     for attempt in range(_ROW_GROUP_READ_ATTEMPTS):
         try:
@@ -823,11 +825,14 @@ def _read_manifest_row_group(
             if attempt + 1 >= _ROW_GROUP_READ_ATTEMPTS:
                 raise
         else:
-            return decoded_cache.put(
-                resolved,
-                row_group,
-                rows,
-                fingerprint=fingerprint,
+            return cast(
+                tuple[_EntryT, ...],
+                decoded_cache.put(
+                    resolved,
+                    row_group,
+                    (decode(row) for row in rows),
+                    fingerprint=fingerprint,
+                ),
             )
     raise AssertionError("unreachable row-group retry state")
 
