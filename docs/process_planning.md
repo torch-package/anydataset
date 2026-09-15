@@ -73,6 +73,11 @@ Background reader waits are no longer credited as synchronous candidate work;
 the time blocked waiting for a plan is still part of DataLoader demand latency.
 Queue readiness is not proof of GPU saturation or zero data wait.
 
+Length-bucket demand/status counters now describe the metadata transport
+consumer. Its blocked pool can overlap earlier ready plans; this is not a
+training-loop stall. Audit events mark that scope as background. Only the
+owning rank's DataLoader/plan demand wall time measures actual training wait.
+
 Run `PYTHONPATH=src python scripts/benchmark_batch_planner.py` in the project
 Python environment for a payload-free production-path probe. Import/setup time
 before loader construction is excluded. The benchmark checks full coverage and
