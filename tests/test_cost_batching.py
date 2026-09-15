@@ -3126,6 +3126,10 @@ def test_length_bucket_pool_ids_are_unique_across_loader_iterations() -> None:
         if record["event"] == "bucket_pool_demand_done"
     ]
     assert len(pool_ids) == 4
+    for record in sink.records:
+        if record["event"] == "bucket_pool_demand_done":
+            assert record["execution_scope"] == "background"
+            assert record["blocks_train_loop"] is False
     assert len(set(pool_ids)) == len(pool_ids)
     assert any("/iteration=0/" in str(pool_id) for pool_id in pool_ids)
     assert any("/iteration=1/" in str(pool_id) for pool_id in pool_ids)

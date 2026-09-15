@@ -1363,8 +1363,10 @@ class _IterableCosts(Sequence[int]):
         )
         _safe_audit_event(
             "cost_iterable_cache_growth",
-            execution_scope="foreground",
-            blocks_train_loop=True,
+            execution_scope=(
+                "foreground" if current_thread() is main_thread() else "background"
+            ),
+            blocks_train_loop=current_thread() is main_thread(),
             **fields,
         )
 
@@ -3884,7 +3886,7 @@ def _report_bucket_demand_slow(
     pool_number: int,
     elapsed: float,
 ) -> None:
-    """Warn when the foreground planner waits for a bucket future."""
+    """Warn when the metadata consumer waits for a bucket future."""
 
     threshold = _bucket_warn_after(costs)
     if threshold <= 0.0 or elapsed < threshold:
@@ -3905,8 +3907,10 @@ def _report_bucket_demand_slow(
             "pool_number": pool_number,
             "elapsed_seconds": elapsed,
             "warn_after_seconds": threshold,
-            "execution_scope": "foreground",
-            "blocks_train_loop": True,
+            "execution_scope": (
+                "foreground" if current_thread() is main_thread() else "background"
+            ),
+            "blocks_train_loop": current_thread() is main_thread(),
             **_bucket_scope_fields(costs),
         },
     )
@@ -3923,7 +3927,7 @@ def _report_bucket_demand(
     failed: bool,
     cancelled: bool,
 ) -> None:
-    """Record the foreground bucket-delivery edge independently of reads."""
+    """Record bucket delivery in its actual consumer execution scope."""
 
     scope = _bucket_scope_fields(costs)
     ready_at_demand = future_done_at_demand and not failed and not cancelled
@@ -3941,12 +3945,12 @@ def _report_bucket_demand(
         cancelled_at_demand=cancelled,
         latency_ms=elapsed * 1000.0,
         status=status,
-        execution_scope="foreground",
-        # Only a successful future that was not ready at the demand boundary
-        # proves a foreground planner stall.  A failed or cancelled future can
-        # be observed after the caller has already unwound and must not be
-        # mislabeled as having blocked the training loop.
-        blocks_train_loop=blocked_at_demand,
+        execution_scope=(
+            "foreground" if current_thread() is main_thread() else "background"
+        ),
+        # A transport-thread bucket wait can overlap an already delivered plan.
+        # Only a successful main-thread demand proves a training-loop stall.
+        blocks_train_loop=blocked_at_demand and current_thread() is main_thread(),
         rank=scope.get("rank"),
         rank_id=scope.get("rank_id"),
         world_size=scope.get("world_size"),
@@ -4266,7 +4270,7 @@ class _DataLoader(AuditedDataLoader):
         self._batch_sampler.set_epoch(epoch)
 
     def length_bucket_status(self) -> LengthBucketStatus | None:
-        """Return rank-local foreground bucket wait counters, if enabled."""
+        """Return rank-local metadata-consumer bucket counters, if enabled."""
 
         return self._batch_sampler.length_bucket_status()
 
