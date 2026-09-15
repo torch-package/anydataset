@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Require bounded subprocess sorting and batch selection for every explicit-cost
+  loader, including precomputed duration sequences. Preserve lazy first-window
+  delivery and reuse workers across epochs; keep DDP/accepted-plan callbacks in
+  the owning rank. See `docs/process_planning.md` for lifecycle and timings.
+
 - Serialize all shared cost-manifest SQLite mutations through a manifest-wide
   writer gate, use `BEGIN IMMEDIATE` for append/replay/failure transactions,
   and add bounded contention/transaction diagnostics. JSONL remains the

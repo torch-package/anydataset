@@ -1,5 +1,10 @@
 # Cost Producer Design
 
+Batch execution update: sorting, candidate selection and packing for explicit
+costs are now mandatory subprocess work; metadata joins remain read-side.
+See [process planning](process_planning.md) for the private runtime. The
+standalone cost-producer and durable manifest contracts remain unchanged.
+
 > Status: implemented 4.0 contract. `CostProducer` advances a complete
 > rank-local scope only inside the standalone `anydataset-cost-producer` OS
 > process, while `CostReader`/bucketing only wait for and read published rows.

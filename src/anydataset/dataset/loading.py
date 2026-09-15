@@ -412,6 +412,10 @@ class LoadingPlan:
             ),
             "drop_distributed_tail": self.drop_distributed_tail,
             "plan_observer": _describe(self.plan_observer),
+            "planner_execution": (
+                "unit_cost_local" if self.cost_source is None else "subprocess"
+            ),
+            "planner_prefetch_batches": 0 if self.cost_source is None else 2,
             "loader_kwargs": {
                 key: _describe(value)
                 for key, value in sorted(self.loader_kwargs.items())
