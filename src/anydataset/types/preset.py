@@ -34,6 +34,7 @@ class Preset(_StrEnum):
     VOXPOPULI = auto()
     WENETSPEECH = auto()
     WENETSPEECH4TTS = auto()
+    YODAS = auto()
     WMT19 = auto()
 
     def spec(self, split: str | None = None, **load_options: Any) -> Spec:

@@ -53,7 +53,7 @@ and parser. Built-in presets are all map-style: `AISHELL_1`, `AISHELL_3`,
 `MNIST`, `CIFAR10`, `FSD50K`, `COMMON_VOICE`, `COVOST2`, `CVSS_T`, `EMILIA`,
 `FLEURS`, `GIGASPEECH`, `HIFITTS2`, `LIBRISPEECH_ASR`, `LIBRITTS`,
 `LJ_SPEECH`, `ESC50`, `NSYNTH`, `SEED_TTS`, `TEDLIUM`, `UNIST`, `VCTK`,
-`VOXPOPULI`, `WENETSPEECH`, `WENETSPEECH4TTS`, and `WMT19`.
+`VOXPOPULI`, `WENETSPEECH`, `WENETSPEECH4TTS`, `YODAS`, and `WMT19`.
 Built-in presets are not exposed on `IterableAnyDataset`; use it only for custom
 sources that are truly stream-only. Both constructors accept `transforms=...`
 for item-level transforms after parsing.
