@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from functools import partial
 from typing import Any, Literal
 from urllib.parse import quote
@@ -114,14 +114,34 @@ def create_spec(
 def _parse_yodas_row(row: Any, *, dataset: str) -> dict[tuple[Role, Modality], Any]:
     """Map a WebDataset row while retaining stable archive labels."""
 
+    if not isinstance(row, Mapping):
+        raise TypeError(f"{dataset} rows must be mappings.")
+    stable_row = dict(row)
+    if "__key__" in row:
+        stable_row["yodas_key"] = row["__key__"]
+    if "__url__" in row:
+        archive = _archive_label(row["__url__"])
+        if archive is not None:
+            stable_row["yodas_archive"] = archive
     audio = audio_item(
-        row,
+        stable_row,
         dataset=dataset,
         audio_fields=("wav", "audio"),
         file_fields=("wav_path", "audio_path"),
-        label_fields=("__key__", "__url__"),
+        label_fields=("yodas_key", "yodas_archive"),
     )
     return {(Role.DEFAULT, Modality.AUDIO): audio}
+
+
+def _archive_label(value: Any) -> str | None:
+    if not isinstance(value, str) or not value:
+        return None
+    marker = "/data/"
+    if marker in value:
+        return f"data/{value.split(marker, 1)[1]}"
+    if value.startswith("data/"):
+        return value
+    return value.rsplit("/", 1)[-1]
 
 
 def _patterns(

@@ -84,8 +84,8 @@ def test_yodas_rows_are_audio_only_and_keep_archive_labels() -> None:
     assert audio.views == {AudioView.WAVEFORM: ([0.0, 0.25], 16_000)}
     assert audio.meta[AudioMeta.DURATION] == pytest.approx(2 / 16_000)
     assert audio.meta[AudioMeta.LABELS] == {
-        "__key__": "./00000000/utt-00000",
-        "__url__": "data/en000/audio/00000000.tar.gz",
+        "yodas_key": "./00000000/utt-00000",
+        "yodas_archive": "data/en000/audio/00000000.tar.gz",
     }
 
 
