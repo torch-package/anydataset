@@ -83,6 +83,8 @@ decides when a chunk is complete and when to rotate.
 
 Multiple training ranks may construct `VirtualDisk` handles for the same ring
 concurrently. Initialization waits up to 30 seconds for the short-lived state
-lock by default, while ordinary state operations and slot leases remain
-fail-fast. Passing `lock_wait_timeout=` explicitly applies the caller's bound
-to both initialization and runtime operations.
+lock by default. `status()` and both short state snapshots used by
+`acquire_active()` use the same bounded default so concurrent training readers
+do not race on `state.lock`; stage/rotate/metadata mutations and slot leases
+remain fail-fast. Passing `lock_wait_timeout=` explicitly applies the caller's
+bound to initialization and every runtime operation.

@@ -331,14 +331,14 @@ class VirtualDisk:
     def status(self) -> VirtualDiskStatus:
         """Return the current role and chunk snapshot without opening payloads."""
 
-        with self._state_lock() as state:
+        with self._state_lock(reading=True) as state:
             return self._status_from_state(state)
 
     def acquire_active(self) -> ActiveChunk:
         """Lease the committed active chunk for training I/O."""
 
         self._ensure_open()
-        with self._state_lock() as state:
+        with self._state_lock(reading=True) as state:
             active = self._slot_for_role(state, VirtualDiskRole.ACTIVE.value)
             if active["state"] != "active" or active["chunk_id"] is None:
                 raise VirtualDiskEmptyError("active slot has no committed chunk")
@@ -356,7 +356,7 @@ class VirtualDisk:
             lease.acquire()
         except (TimeoutError, FileLockError, OSError) as exc:
             raise VirtualDiskBusyError("active slot is being rotated") from exc
-        with self._state_lock() as state:
+        with self._state_lock(reading=True) as state:
             current = self._slot_for_role(state, VirtualDiskRole.ACTIVE.value)
             if (
                 current["slot_id"] != slot_id
@@ -718,10 +718,15 @@ class VirtualDisk:
             self._write_state(state)
 
     @contextmanager
-    def _state_lock(self, *, initializing: bool = False) -> Iterator[dict[str, Any]]:
+    def _state_lock(
+        self,
+        *,
+        initializing: bool = False,
+        reading: bool = False,
+    ) -> Iterator[dict[str, Any]]:
         self._ensure_open(allow_initializing=True)
         wait_timeout = self.lock_wait_timeout
-        if initializing and wait_timeout is None:
+        if (initializing or reading) and wait_timeout is None:
             wait_timeout = _DEFAULT_INITIALIZATION_LOCK_TIMEOUT
         with self._mutex:
             with FileLock(

@@ -95,6 +95,25 @@ def test_default_constructor_waits_for_concurrent_initializer(tmp_path: Path) ->
     disk.close()
 
 
+def test_default_active_reader_waits_for_short_state_lock(tmp_path: Path) -> None:
+    root = tmp_path / "disk"
+    disk = VirtualDisk(root, slot_bytes=64, poll_interval=0.001)
+    disk.stage_chunk("chunk-0", lambda path: _write(path, b"zero"))
+    disk.rotate()
+    lock = FileLock(root / "state.lock")
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        with lock:
+            future = executor.submit(disk.acquire_active)
+            time.sleep(0.02)
+            assert not future.done()
+        reader = future.result(timeout=1.0)
+
+    assert reader.chunk_id == "chunk-0"
+    reader.close()
+    disk.close()
+
+
 def test_warm_cost_reader_supports_random_and_batch_lookup(tmp_path: Path) -> None:
     disk = VirtualDisk(tmp_path / "disk", slot_bytes=64, metadata_bytes=100_000)
     disk.put_cost("sample-0", 123)
