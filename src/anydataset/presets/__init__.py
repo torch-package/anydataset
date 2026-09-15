@@ -29,7 +29,8 @@ if TYPE_CHECKING:
     from .voxpopuli import VoxPopuli as VoxPopuli
     from .wenetspeech import WenetSpeech as WenetSpeech
     from .wenetspeech4tts import WenetSpeech4TTS as WenetSpeech4TTS
-    from .yodas import YODAS as YODAS
+    from .yodas import YODAS as YODAS, YODASArchive as YODASArchive
+    from .yodas import YODASCatalog as YODASCatalog
     from .wmt19 import WMT19 as WMT19
 
 __all__ = [
@@ -58,6 +59,8 @@ __all__ = [
     "WenetSpeech",
     "WenetSpeech4TTS",
     "YODAS",
+    "YODASArchive",
+    "YODASCatalog",
     "WMT19",
 ]
 

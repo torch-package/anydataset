@@ -121,12 +121,36 @@ acoustic = YODAS(revision="<pinned revision>")
 # Select a language or explicit deterministic shard list.
 english = YODAS(language="en", caption="all")
 canary = YODAS(subset=("en000", "de000"), revision="<pinned revision>")
+
+# Metadata-only discovery: resolves the requested ref to an exact commit and
+# pairs every audio archive with its duration and optional text sidecar.
+catalog = YODAS.catalog(
+    revision="main",
+    expected_revision="<previously frozen 40-character commit SHA>",
+)
+ctc_archives = tuple(item for item in catalog.archives if item.text_path is not None)
 ```
 
 `caption="manual"` selects shard names whose first tier digit is `0` and
 `caption="automatic"` selects tier digit `1`. `subset="all"` (the default)
 selects every shard; no full waveform or token mirror is materialized by the
 preset, making it suitable for a VirtualDisk active/prefetch ring.
+
+`YODAS.catalog(...)` calls the lightweight Hub repository-info endpoint and
+does not download audio archives or sidecars. It returns immutable
+`YODASCatalog` / `YODASArchive` values sorted by stable `archive_id`. The
+catalog records both the requested ref and its resolved exact commit SHA,
+requires audio and duration paths to be one-to-one, and represents the 22
+currently missing text sidecars as `text_path=None`; acoustic and CTC callers
+therefore retain separate, explicit coverage. Duplicate files, malformed
+archive paths, orphan duration/text sidecars, an empty selection, missing
+license/revision metadata, and an `expected_revision` mismatch all fail
+closed. `HF_ENDPOINT` is honored for Hub mirrors.
+
+Repository enumeration is intentionally not a training-startup hot path. A
+production inventory should serialize the resolved catalog to an atomic,
+content-addressed snapshot and resume duration-sidecar downloads from that
+snapshot instead of resolving a mutable Hub ref for every run.
 
 ## UniST
 

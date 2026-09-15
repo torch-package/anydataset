@@ -234,6 +234,8 @@ def test_presets_public_api_boundary() -> None:
             "WenetSpeech",
             "WenetSpeech4TTS",
             "YODAS",
+            "YODASArchive",
+            "YODASCatalog",
             "WMT19",
         ],
     )
