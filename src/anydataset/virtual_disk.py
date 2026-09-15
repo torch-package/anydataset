@@ -42,6 +42,7 @@ if TYPE_CHECKING:
 
 _STATE_VERSION = 1
 _DEFAULT_SLOT_BYTES = 100 * 1024**3
+_DEFAULT_INITIALIZATION_LOCK_TIMEOUT = 30.0
 _DATA_DIR = "data"
 _METADATA_CHUNK = "__metadata__"
 _SLOT_ROLES = frozenset({"active", "prefetch", "metadata"})
@@ -712,17 +713,20 @@ class VirtualDisk:
         self.root.mkdir(parents=True, exist_ok=True)
         for slot_id in range(3):
             (self._slot_path(slot_id) / _DATA_DIR).mkdir(parents=True, exist_ok=True)
-        with self._state_lock() as state:
+        with self._state_lock(initializing=True) as state:
             self._recover_state(state)
             self._write_state(state)
 
     @contextmanager
-    def _state_lock(self) -> Iterator[dict[str, Any]]:
+    def _state_lock(self, *, initializing: bool = False) -> Iterator[dict[str, Any]]:
         self._ensure_open(allow_initializing=True)
+        wait_timeout = self.lock_wait_timeout
+        if initializing and wait_timeout is None:
+            wait_timeout = _DEFAULT_INITIALIZATION_LOCK_TIMEOUT
         with self._mutex:
             with FileLock(
                 self._lock_path,
-                wait_timeout=self.lock_wait_timeout,
+                wait_timeout=wait_timeout,
                 poll_interval=self.poll_interval,
             ):
                 state = self._read_state()

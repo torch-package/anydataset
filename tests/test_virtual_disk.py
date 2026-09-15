@@ -2,10 +2,13 @@ from __future__ import annotations
 
 import json
 import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
 
+from anydataset._io.locking import FileLock
 from anydataset.dataset.cost.types import CostIdentity
 from anydataset.virtual_disk import (
     VirtualDisk,
@@ -72,6 +75,24 @@ def test_metadata_and_costs_survive_reopen(tmp_path: Path) -> None:
     state = json.loads((root / "state.json").read_text(encoding="utf-8"))
     assert state["slots"][2]["role"] == "metadata"
     assert state["slots"][2]["chunk_id"] == "__metadata__"
+
+
+def test_default_constructor_waits_for_concurrent_initializer(tmp_path: Path) -> None:
+    root = tmp_path / "disk"
+    lock = FileLock(root / "state.lock")
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        with lock:
+            future = executor.submit(
+                VirtualDisk,
+                root,
+                slot_bytes=64,
+                poll_interval=0.001,
+            )
+            time.sleep(0.02)
+            assert not future.done()
+        disk = future.result(timeout=1.0)
+    assert disk.status().generation == 0
+    disk.close()
 
 
 def test_warm_cost_reader_supports_random_and_batch_lookup(tmp_path: Path) -> None:

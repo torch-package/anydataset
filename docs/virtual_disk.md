@@ -80,3 +80,9 @@ not infer chunk order from a dataset sampler, start a downloader implicitly,
 or silently evict an active reader. A source adapter can use
 `status().active_path` as its `Source.STORE` path, while the orchestration layer
 decides when a chunk is complete and when to rotate.
+
+Multiple training ranks may construct `VirtualDisk` handles for the same ring
+concurrently. Initialization waits up to 30 seconds for the short-lived state
+lock by default, while ordinary state operations and slot leases remain
+fail-fast. Passing `lock_wait_timeout=` explicitly applies the caller's bound
+to both initialization and runtime operations.
