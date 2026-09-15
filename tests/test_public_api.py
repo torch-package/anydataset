@@ -233,6 +233,7 @@ def test_presets_public_api_boundary() -> None:
             "VoxPopuli",
             "WenetSpeech",
             "WenetSpeech4TTS",
+            "YODAS",
             "WMT19",
         ],
     )

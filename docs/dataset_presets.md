@@ -102,6 +102,32 @@ german = Emilia(language="de", subset="emilia")
 german_stream = german.streaming()
 ```
 
+## YODAS
+
+`YODAS` maps the public `espnet/yodas` WebDataset audio shards to canonical
+audio-only samples. The repository contains about 369,510 hours across 149
+languages and is split into bounded `<language><shard>` archives. The preset
+uses the generic `webdataset` builder, so it does not depend on the deprecated
+dataset loading script and remains compatible with pinned `hf://` shard URLs.
+It does not fabricate transcript fields: YODAS text sidecars should be joined
+by an explicit inventory when a CTC stage needs them.
+
+```python
+from anydataset.presets import YODAS
+
+# All languages and both manual/automatic caption tiers.
+acoustic = YODAS(revision="<pinned revision>")
+
+# Select a language or explicit deterministic shard list.
+english = YODAS(language="en", caption="all")
+canary = YODAS(subset=("en000", "de000"), revision="<pinned revision>")
+```
+
+`caption="manual"` selects shard names whose first tier digit is `0` and
+`caption="automatic"` selects tier digit `1`. `subset="all"` (the default)
+selects every shard; no full waveform or token mirror is materialized by the
+preset, making it suitable for a VirtualDisk active/prefetch ring.
+
 ## UniST
 
 `UniST` is a codec-token dataset rather than a waveform dataset. Its samples
