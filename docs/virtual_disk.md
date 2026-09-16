@@ -81,6 +81,87 @@ or silently evict an active reader. A source adapter can use
 `status().active_path` as its `Source.STORE` path, while the orchestration layer
 decides when a chunk is complete and when to rotate.
 
+## Leased physical-source preparation
+
+Use `staging()` when a producer also needs disposable raw-source and Arrow
+caches. It is the same exclusive prefetch lease/state path used by
+`stage_chunk()`, not a second ring or GC manager:
+
+```python
+from anydataset.presets import YODAS
+
+with disk.staging("archive-000") as stage:
+    source = stage.prepare(YODAS(
+        archive="aa000/00000000",
+        revision="52c5a1b9730a136bfd7c4513d4962c70d4e50530",
+    ))
+    # Consume canonical rows and write independent output below stage.path.
+    # A workspace importer must join native member keys to its frozen metadata
+    # and supply stable IDs to DatasetWriter; positional fallback IDs are not OK.
+    produce_output(source, stage.path)
+    stage.check_capacity()  # optional checkpoint during a long producer
+disk.rotate()
+```
+
+`stage.prepare()` accepts a fresh map-style `AnyDataset`. It holds the
+`dataset.prepared(cache_dir, max_bytes=...)` context until staging exits. Raw
+input and Arrow/extraction caches stay in `stage.path/.sources/<spec-id>`.
+Sources close in reverse order; then aggregate output **plus scratch** is
+measured, scratch is removed, and only the remaining output is published under
+the still-held lease. `peak_observed_bytes` is the maximum at those checkpoints,
+**not** a continuously sampled or physical-allocation peak. Current accounting
+uses apparent file sizes, like the rest of VirtualDisk.
+
+Preparation, quota, body and close failures never publish ready state. A caught
+preparation/quota error still poisons that scope. Close failures retain scratch
+for the next leased retry instead of deleting files beneath a possibly open
+reader. SIGKILL recovery uses the existing staging-state/prefetch-lease rule;
+opening another disk handle cannot reclaim a live producer. Active-reader
+protection is unchanged. Scoped datasets/rows cannot pickle, reopen after close,
+or be used from a forked process; a forked context cannot abort its parent's
+stage. Neither dataset handles, raw Arrow objects nor staged paths may escape
+the producer lifetime. Producers remain responsible for durable output writes.
+
+The source must opt into `ScopedDatasetSource.prepare_scoped`. Initial HF
+support is deliberately narrow: the packaged `webdataset` builder over an
+explicit nonempty file list, with exact-commit `hf://datasets/...@<sha>/...`
+URLs or existing absolute local files. Glob patterns, arbitrary Hub builders,
+other splits, `streaming=True`, `storage_options` and `download_config` overrides
+are rejected before download. Ordinary unscoped preparation remains unchanged.
+
+HF Hub files are read through `HfFileSystem`'s bounded HTTP byte reader into
+scratch (1 MiB copy buffer), without the persistent Hub/XET download path.
+Only local staged filenames go to the HF Arrow builder, with explicit local
+Arrow/extraction cache directories. A source-owned row facade restores original
+`__url__` metadata **after** building and drops Arrow references on close.
+Archive URLs, parse functions and Spec identities are unchanged; operational
+scratch paths do not become physical dataset identity. This is not HF dataset
+streaming. Source cache routing does not mutate global environment variables;
+ordinary Python/codec runtime initialization and diagnostic logs are separate
+from the dataset payload-cache ownership contract.
+
+Before downloading, declared compressed bytes must fit the remaining logical
+budget. Copy size must match; available Hub LFS SHA-256 is verified. Download
+logs include Spec, file index, bytes and digest. Cleanup logs include stage path
+and observed bytes. There is **no persistent cross-slot raw cache**: revisiting
+an archive redownloads it. This is an explicit disk/transfer tradeoff, not a
+warm-download cache claim. Reuse the same prepared reader within one scope;
+do not prepare the same Spec twice in that scope.
+
+These controls close ownership and unbounded cross-archive cache accumulation,
+not write-time disk reservation. Compressed size does not bound decompression;
+one backend operation can exceed the logical budget before the next checkpoint.
+Production deployment still needs measured headroom or an OS/filesystem quota
+for a strict physical limit. No new workspace cache manager is required.
+
+CPU/network canary (fresh output root; audit only, not a training store):
+
+```bash
+python scripts/experiment_scoped_yodas.py --root /scratch/fresh-yodas-probe \
+  --archive aa000/00000000 \
+  --revision 52c5a1b9730a136bfd7c4513d4962c70d4e50530 --rounds 2
+```
+
 Multiple training ranks may construct `VirtualDisk` handles for the same ring
 concurrently. Initialization waits up to 30 seconds for the short-lived state
 lock by default. `status()` and both short state snapshots used by

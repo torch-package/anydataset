@@ -53,7 +53,12 @@ Use these paths for application code:
   and cleanup. A selected input may return a `SelectionView` projected onto the
   committed prefix rather than the bare concatenated segment dataset.
 - `anydataset.virtual_disk`: the explicit two-data-slot ring and fixed metadata
-  slot for oversized training datasets. `VirtualDisk` publishes complete
+  slot for oversized training datasets. `VirtualDisk.staging()` yields a
+  `StagingChunk`; `stage.prepare(dataset)` contains opt-in physical-source caches
+  under the same lease, closes sources and reclaims scratch before publication.
+  `AnyDataset.prepared(cache_dir, max_bytes=...)` is the lower-level caller-owned
+  context; it closes rows but does not delete directories or impose a hard quota.
+  Scoped datasets are process-local and cannot reopen after close. `VirtualDisk` publishes complete
   prefetched chunks, leases active readers, rotates roles atomically, and
   persists reusable metadata/cost values. Import it from this focused module
   rather than from the top-level facade.

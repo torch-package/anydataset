@@ -80,8 +80,11 @@ catalog enumeration. `archive` is mutually exclusive with language/subset/captio
 selectors; malformed IDs and mutable revisions fail at construction. Well-formed
 unknown IDs fail on source preparation. The constructor stays lazy and does not
 download captions or duration sidecars. This bounds file selection, **not cache
-bytes**: HF download/Arrow preparation caches are outside VirtualDisk's slot
-quota, and VirtualDisk checks its staged tree at commit, not during preparation.
+bytes**: ordinary HF download/Arrow caches are outside VirtualDisk's slot quota.
+For disposable preparation, use [VirtualDisk staging](docs/virtual_disk.md#leased-physical-source-preparation)
+and `stage.prepare(dataset)` to contain download/Arrow caches in the existing
+prefetch lease and reclaim them before publication. Its phase-boundary checks
+remain logical quotas, not a write-time filesystem limit.
 
 A quick dataflow example: define a schema, plan cost-aware dynamic batches, and
 collate them into a `SchemaBatch`:

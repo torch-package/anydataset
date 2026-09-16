@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import shutil
 import sqlite3
@@ -24,7 +25,7 @@ import threading
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -36,6 +37,7 @@ from ._io.locking import FileLease, FileLock, FileLockError
 from ._validation import optional_positive_float, positive_float, positive_int
 
 if TYPE_CHECKING:
+    from .dataset.abc import AnyDataset
     from .dataset.cost.backend import DurableCostBackend
     from .dataset.cost.types import CostIdentity
 
@@ -47,6 +49,7 @@ _DATA_DIR = "data"
 _METADATA_CHUNK = "__metadata__"
 _SLOT_ROLES = frozenset({"active", "prefetch", "metadata"})
 _SLOT_STATES = frozenset({"empty", "staging", "active", "ready", "stale"})
+_LOG = logging.getLogger(__name__)
 
 
 class VirtualDiskError(RuntimeError):
@@ -139,6 +142,104 @@ class ActiveChunk:
             self.close()
         except Exception:
             pass
+
+
+class StagingChunk:
+    """Process-local producer scope held by the existing prefetch lease.
+
+    Prepared sources live below ``path/.sources`` until this scope exits. Phase
+    checks include sources AND output; they are not filesystem hard quotas.
+    Never retain a prepared source, Arrow row or raw handle past this scope.
+    """
+
+    def __init__(self, path: Path, slot_bytes: int) -> None:
+        self.path = path
+        self._slot_bytes = slot_bytes
+        self._pid = os.getpid()
+        self._resources = ExitStack()
+        self._source_root = path / ".sources"
+        self._closed = False
+        self._failed = False
+        self._owns_sources = False
+        self._status: VirtualDiskStatus | None = None
+        self.peak_observed_bytes = 0
+
+    def prepare(self, dataset: AnyDataset) -> AnyDataset:
+        """Prepare a fresh dataset without touching its persistent cache."""
+        self._ensure_open()
+        try:
+            remaining = self._slot_bytes - self.check_capacity()
+            if remaining <= 0:
+                raise VirtualDiskCapacityError("no space remains for source preparation")
+            if not self._owns_sources:
+                self._source_root.mkdir()
+                self._owns_sources = True
+            result = self._resources.enter_context(
+                dataset.prepared(self._source_root, max_bytes=remaining)
+            )
+            self.check_capacity()
+            return result
+        except BaseException:
+            self._failed = True
+            raise
+
+    def check_capacity(self) -> int:
+        """Check current aggregate bytes; return the observed size, not peak I/O."""
+        self._ensure_open()
+        return self._measure()
+
+    def _measure(self) -> int:
+        if self.path.is_symlink() or not self.path.is_dir():
+            self._failed = True
+            raise VirtualDiskError("staging directory was replaced")
+        try:
+            size = _tree_bytes(self.path)
+            self.peak_observed_bytes = max(self.peak_observed_bytes, size)
+            if size > self._slot_bytes:
+                raise VirtualDiskCapacityError(
+                    f"staging uses {size} bytes, exceeding slot quota {self._slot_bytes}"
+                )
+            return size
+        except BaseException:
+            self._failed = True
+            raise
+
+    def _ensure_open(self) -> None:
+        if os.getpid() != self._pid:
+            raise RuntimeError("staging scope cannot cross process boundaries")
+        if self._closed:
+            raise RuntimeError("staging scope is closed")
+        if self._failed:
+            raise VirtualDiskError("staging scope has failed")
+
+    def _close(self) -> None:
+        if os.getpid() != self._pid:
+            raise RuntimeError("staging scope cannot cross process boundaries")
+        if self._closed:
+            return
+        self._closed = True
+        # Close every registered source BEFORE deleting its files. If closing
+        # fails, leave residue for the ordinary failed-stage recovery path.
+        self._resources.close()
+        try:
+            # A backend may flush more bytes at close; never hide those writes
+            # by deleting scratch before accounting for it.
+            self._measure()
+        finally:
+            if self._owns_sources:
+                if self.path.is_symlink() or not self.path.is_dir():
+                    raise VirtualDiskError("staging directory was replaced before cleanup")
+                if self._source_root.is_symlink():
+                    self._source_root.unlink()
+                elif self._source_root.exists():
+                    shutil.rmtree(self._source_root)
+                _LOG.info(
+                    "staging sources released: path=%s peak_observed_bytes=%d",
+                    self.path, self.peak_observed_bytes,
+                )
+
+    def __getstate__(self) -> dict[str, Any]:
+        raise TypeError("staging scope cannot be pickled or sent to workers")
 
 
 class VirtualDiskCostReader:
@@ -386,10 +487,24 @@ class VirtualDisk:
         producer cannot make the quota or cleanup operation escape the cache.
         """
 
-        self._ensure_open()
-        _validate_chunk_id(chunk_id)
         if not callable(producer):
             raise TypeError("producer must be callable.")
+        with self.staging(chunk_id) as staged:
+            producer(staged.path)
+        if staged._status is None:
+            raise VirtualDiskError("staging did not publish a status")
+        return staged._status
+
+    @contextmanager
+    def staging(self, chunk_id: str) -> Iterator[StagingChunk]:
+        """Lease a producer scope; publish only after all scoped sources close.
+
+        Interrupted stages use the same recovery and active-reader protection
+        as ``stage_chunk``. No fourth payload area or global cache is created.
+        """
+
+        self._ensure_open()
+        _validate_chunk_id(chunk_id)
         with self._state_lock() as state:
             prefetch = self._slot_for_role(state, VirtualDiskRole.PREFETCH.value)
             if prefetch["state"] not in {"empty", "stale"}:
@@ -409,6 +524,7 @@ class VirtualDisk:
         except (TimeoutError, FileLockError, OSError) as exc:
             raise VirtualDiskBusyError("prefetch slot is in use") from exc
         slot_data = prefetch_path / _DATA_DIR
+        staged = StagingChunk(slot_data, self.slot_bytes)
         try:
             with self._state_lock() as state:
                 prefetch = self._slot_for_role(state, VirtualDiskRole.PREFETCH.value)
@@ -426,7 +542,11 @@ class VirtualDisk:
             # separate incoming tree would temporarily require a fourth
             # payload slot at the moment a stale chunk is still retained.
             _clear_directory(slot_data)
-            producer(slot_data)
+            try:
+                yield staged
+                staged._ensure_open()
+            finally:
+                staged._close()
             if slot_data.is_symlink() or not slot_data.is_dir():
                 raise VirtualDiskError("prefetch producer must leave a directory")
             _reject_symlinks(slot_data)
@@ -445,8 +565,11 @@ class VirtualDisk:
                 prefetch["state"] = "ready"
                 prefetch["bytes_used"] = size
                 self._write_state(state)
-                return self._status_from_state(state)
+                staged._status = self._status_from_state(state)
         except BaseException:
+            if os.getpid() != staged._pid:
+                # An inherited generator must never abort its parent's stage.
+                raise
             with self._state_lock() as state:
                 prefetch = self._slot_for_role(state, VirtualDiskRole.PREFETCH.value)
                 if prefetch["state"] == "staging" and prefetch["chunk_id"] == chunk_id:
@@ -949,6 +1072,7 @@ def _clear_directory(path: Path) -> None:
 
 __all__ = [
     "ActiveChunk",
+    "StagingChunk",
     "VirtualDisk",
     "VirtualDiskCapacityError",
     "VirtualDiskBusyError",

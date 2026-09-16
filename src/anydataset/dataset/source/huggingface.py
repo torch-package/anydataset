@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+import os
+import hashlib
+import logging
+import re
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -7,11 +11,15 @@ from typing import Any, cast
 
 from ..._runtime.sharding import iter_map_style_shard
 from ...types import Spec
+from ..._validation import positive_int
 
 
 class HuggingFaceSource:
     def prepare(self, spec: Spec, cache_path: Path) -> Any:
         return _prepare_hf(spec, cache_path)
+
+    def prepare_scoped(self, spec: Spec, cache_path: Path, *, max_bytes: int | None) -> Any:
+        return _prepare_scoped(spec, cache_path, max_bytes=max_bytes)
 
     def iter_shard(
         self,
@@ -124,6 +132,161 @@ def _normalize_data_files(value: Any) -> Any:
     if isinstance(value, (tuple, list)):
         return [_normalize_data_files(child) for child in value]
     return value
+
+
+_PINNED_HUB_FILE = re.compile(
+    r"^hf://datasets/[\w.-]+/[\w.-]+@[0-9a-f]{40}/[\w./-]+$"
+)
+
+
+def _scoped_files(spec: Spec) -> tuple[str, ...]:
+    # Only packaged WebDataset over explicit files has a verified no-external-
+    # writes contract here. Hub builders and caller DownloadConfig/storage
+    # overrides could write to caches outside the lease.
+    if spec.path != "webdataset" or spec.split is None:
+        raise ValueError("scoped HF preparation requires webdataset and an explicit split")
+    allowed = {"data_files", "revision", "streaming", "writer_batch_size"}
+    extra = set(spec.load_options) - allowed
+    if extra:
+        raise ValueError(f"unsupported scoped HF option: {min(extra)}")
+    if spec.load_options.get("streaming", False) is not False:
+        raise ValueError("scoped HF preparation requires map-style data, not streaming")
+    selected = spec.load_options.get("data_files")
+    if isinstance(selected, Mapping):
+        if set(selected) != {spec.split}:
+            raise ValueError("scoped HF data_files must contain only the selected split")
+        selected = selected[spec.split]
+    if isinstance(selected, str):
+        selected = (selected,)
+    if not isinstance(selected, (list, tuple)) or not selected:
+        raise ValueError("scoped HF requires a nonempty explicit data_files list")
+    files: list[str] = []
+    for value in selected:
+        if not isinstance(value, str) or any(char in value for char in "*?[]"):
+            raise ValueError("scoped HF data_files must be exact files, not patterns")
+        if value.startswith("hf://"):
+            if not _PINNED_HUB_FILE.fullmatch(value) or ".." in value.split("/"):
+                raise ValueError("scoped HF files require an exact pinned Hub URL")
+        elif "://" in value or not Path(value).is_absolute() or not Path(value).is_file():
+            raise ValueError("scoped HF files must be pinned Hub URLs or existing absolute files")
+        if value in files:
+            raise ValueError("scoped HF data_files must not contain duplicate files")
+        files.append(value)
+    return tuple(files)
+
+
+def _prepare_scoped(
+    spec: Spec, cache_path: Path, *, max_bytes: int | None
+) -> _ScopedHuggingFaceRows:
+    files = _scoped_files(spec)
+    from datasets import DownloadConfig, load_dataset
+    from huggingface_hub import HfFileSystem
+
+    filesystem = None
+    sizes: list[int] = []
+    hashes: list[str | None] = []
+    for original in files:
+        if original.startswith("hf://"):
+            if filesystem is None:
+                filesystem = HfFileSystem(skip_instance_cache=True)
+            info = filesystem.info(original)
+            sizes.append(positive_int("Hub file size", info["size"]))
+            lfs = info.get("lfs")
+            hashes.append(lfs.get("sha256") if isinstance(lfs, Mapping) else None)
+        else:
+            sizes.append(positive_int("file size", Path(original).stat().st_size))
+            hashes.append(None)
+    if max_bytes is not None and sum(sizes) > max_bytes:
+        raise ValueError("scoped downloads exceed preparation budget before decoding")
+
+    cache_path.mkdir(parents=True, exist_ok=False)
+    originals: dict[str, str] = {}
+    for index, (original, size, expected_hash) in enumerate(zip(files, sizes, hashes, strict=True)):
+        target = cache_path / "inputs" / str(index) / Path(original).name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if original.startswith("hf://"):
+            assert filesystem is not None
+            # This is a byte download, not an iterable dataset. The official
+            # HTTP stream uses no persistent Hub/XET cache and owns retries.
+            with filesystem.open(original, "rb", block_size=0, cache_type="none") as source:
+                with target.open("xb") as output:
+                    digest = _copy_scoped(source, output, size)
+        else:
+            with Path(original).open("rb") as source, target.open("xb") as output:
+                digest = _copy_scoped(source, output, size)
+        if expected_hash is not None and digest != expected_hash:
+            raise ValueError("scoped Hub download content hash differs from LFS metadata")
+        logging.getLogger(__name__).info(
+            "scoped HF download ready: spec=%s file=%d bytes=%d sha256=%s",
+            spec.id, index, size, digest,
+        )
+        originals[str(target)] = original
+
+    options = {
+        key: _plain_value(spec.load_options[key])
+        for key in ("writer_batch_size",)
+        if key in spec.load_options
+    }
+    selected_split = cast(str, spec.split)
+    rows = load_dataset(
+        "webdataset",
+        split=selected_split,
+        data_files={selected_split: list(originals)},
+        cache_dir=str(cache_path / "arrow"),
+        download_config=DownloadConfig(cache_dir=str(cache_path / "downloads")),
+        **options,
+    )
+    return _ScopedHuggingFaceRows(rows, originals)
+
+
+def _copy_scoped(source: Any, output: Any, expected_size: int) -> str:
+    digest = hashlib.sha256()
+    copied = 0
+    while block := source.read(1024 * 1024):
+        copied += len(block)
+        if copied > expected_size:
+            raise ValueError("scoped download exceeds its declared size")
+        output.write(block)
+        digest.update(block)
+    if copied != expected_size:
+        raise ValueError("scoped download is truncated")
+    return digest.hexdigest()
+
+
+class _ScopedHuggingFaceRows:
+    """Release Arrow ownership and preserve URL provenance after local staging."""
+
+    def __init__(self, rows: Any, originals: Mapping[str, str]) -> None:
+        self._rows = rows
+        self._originals = originals
+        self._pid = os.getpid()
+
+    def _open_rows(self) -> Any:
+        if self._pid != os.getpid():
+            raise RuntimeError("scoped rows cannot cross process boundaries")
+        if self._rows is None:
+            raise RuntimeError("scoped rows are closed")
+        return self._rows
+
+    def __len__(self) -> int:
+        return len(self._open_rows())
+
+    def __getitem__(self, index: int) -> Any:
+        row = dict(self._open_rows()[index])
+        row["__url__"] = self._originals[row["__url__"]]
+        return row
+
+    def __iter__(self) -> Iterator[Any]:
+        for index in range(len(self)):
+            yield self[index]
+
+    def close(self) -> None:
+        if self._pid != os.getpid():
+            raise RuntimeError("scoped rows cannot cross process boundaries")
+        self._rows = None
+
+    def __getstate__(self) -> dict[str, Any]:
+        raise TypeError("scoped rows cannot be pickled or sent to workers")
 
 
 def _prepare_hf_disk(spec: Spec) -> Any:

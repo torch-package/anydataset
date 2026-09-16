@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import operator
+import os
 from importlib import import_module
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from types import TracebackType
@@ -24,6 +26,7 @@ from .._runtime.sharding import (
     validated_range_rows,
 )
 from ..permissions import WritePermissions
+from .._validation import positive_int
 from ..resolver import resolve_spec, split_name_and_split
 from ..types import Preset, Source, Spec, source_key
 from ..types._sample import select as select_sample
@@ -126,6 +129,10 @@ class _Base(_DatasetOperations, ABC):
         self.spec = resolve_spec(spec)
         self._cache_manager = None
         self._dataset = None
+        self._scoped_pid: int | None = None
+        self._scoped_cache: Path | None = None
+        self._scoped_closed = False
+        self._scoped_max_bytes: int | None = None
         self._source: DatasetSource | DirectDatasetSource | None = None
         self.cache_permissions = validate_permissions(cache_permissions)
         if parse_fn is not None and not callable(parse_fn):
@@ -134,6 +141,11 @@ class _Base(_DatasetOperations, ABC):
         self.transforms = None if transforms is None else dict(transforms)
 
     def prepare(self) -> Any:
+        if self._scoped_pid is not None:
+            if self._scoped_pid != os.getpid():
+                raise RuntimeError("scoped datasets cannot cross process boundaries")
+            if self._scoped_closed:
+                raise RuntimeError("scoped dataset is closed")
         if self._dataset is not None:
             return self._dataset
 
@@ -156,9 +168,15 @@ class _Base(_DatasetOperations, ABC):
             # terminal prepare_error record just like cache/open failures.
             source = self.source
             with use_permissions(self.cache_permissions):
-                from .source.protocol import DirectDatasetSource
+                from .source.protocol import DirectDatasetSource, ScopedDatasetSource
 
-                if isinstance(source, DirectDatasetSource):
+                if self._scoped_cache is not None:
+                    if not isinstance(source, ScopedDatasetSource):
+                        raise TypeError("source does not support scoped preparation")
+                    self._dataset = source.prepare_scoped(
+                        self.spec, self._scoped_cache, max_bytes=self._scoped_max_bytes
+                    )
+                elif isinstance(source, DirectDatasetSource):
                     self._dataset = source.open(self.spec)
                 else:
                     cache = self.cache_manager.prepare(self.spec)
@@ -208,6 +226,8 @@ class _Base(_DatasetOperations, ABC):
         return self._source
 
     def __getstate__(self) -> dict[str, Any]:
+        if self._scoped_pid is not None:
+            raise TypeError("scoped datasets cannot be pickled or sent to workers")
         state = dict(self.__dict__)
         state["_cache_manager"] = None
         # Physical datasets are reopened in the process that unpickles this
@@ -226,6 +246,10 @@ class _Base(_DatasetOperations, ABC):
         self.cache_permissions = validate_permissions(state.get("cache_permissions"))
         self._cache_manager = None
         self._dataset = None
+        self._scoped_pid = None
+        self._scoped_cache = None
+        self._scoped_closed = False
+        self._scoped_max_bytes = None
         prepared_before_pickle = state.get("_prepared_before_pickle", False)
         if type(prepared_before_pickle) is not bool:
             raise TypeError("_prepared_before_pickle must be a boolean when provided.")
@@ -601,6 +625,35 @@ class LiveMapStyleABC(AppendOnlyMapStyleABC, ABC):
 
 
 class AnyDataset(_Base, MapStyleABC):
+    @contextmanager
+    def prepared(
+        self, cache_dir: str | Path, *, max_bytes: int | None = None
+    ) -> Iterator[AnyDataset]:
+        """Open fresh, process-local rows in caller-owned temporary storage.
+
+        The cache stays partitioned by physical Spec identity. This context
+        closes rows, but never deletes the caller's files or imposes a quota.
+        VirtualDisk staging owns both when used through ``stage.prepare``.
+        Rows/raw handles must not escape the context. The dataset cannot be
+        reopened (including implicitly in workers) after leaving this scope.
+        """
+        from .source.protocol import ScopedDatasetSource
+
+        if self._dataset is not None or self._scoped_pid is not None:
+            raise RuntimeError("scoped preparation requires a fresh dataset")
+        if not isinstance(self.source, ScopedDatasetSource):
+            raise TypeError("source does not support scoped preparation")
+        self._scoped_max_bytes = (
+            None if max_bytes is None else positive_int("max_bytes", max_bytes)
+        )
+        self._scoped_cache = Path(cache_dir).expanduser().resolve() / self.spec.cache_relpath
+        self._scoped_pid = os.getpid()
+        try:
+            self.prepare()
+            yield self
+        finally:
+            self.close()
+
     @property
     def sample_identity_stable(self) -> bool:
         # The positional ``spec:<id>:<position>`` fallback changes silently
@@ -624,10 +677,17 @@ class AnyDataset(_Base, MapStyleABC):
     def close(self) -> None:
         """Release resources held by the prepared physical dataset, if any."""
 
+        if self._scoped_pid is not None and self._scoped_pid != os.getpid():
+            raise RuntimeError("scoped datasets cannot cross process boundaries")
         dataset = self._dataset
-        close = getattr(dataset, "close", None)
-        if callable(close):
-            close()
+        try:
+            close = getattr(dataset, "close", None)
+            if callable(close):
+                close()
+        finally:
+            if self._scoped_pid is not None:
+                self._dataset = None
+                self._scoped_closed = True
 
     def __enter__(self) -> AnyDataset:
         self.prepare()

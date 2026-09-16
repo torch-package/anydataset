@@ -32,6 +32,19 @@ class DirectDatasetSource(Protocol):
 
 
 @runtime_checkable
+class ScopedDatasetSource(Protocol):
+    """Opt-in preparation whose disk writes stay below the supplied directory.
+
+    The caller owns that directory's lease and deletion. Returned rows must
+    release their resources on close; no background writers may outlive them.
+    Unsupported configurations must fail before downloading anything.
+    """
+
+    def prepare_scoped(self, spec: Spec, cache_path: Path, *, max_bytes: int | None) -> Any:
+        raise NotImplementedError
+
+
+@runtime_checkable
 class ShardingSource(DatasetSource, Protocol):
     """Source that selects the dense global modulo shard of prepared rows.
 
