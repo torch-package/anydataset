@@ -201,6 +201,16 @@ def test_yodas_is_map_style_and_registered() -> None:
     assert isinstance(dataset, AnyDataset)
 
 
+def test_decoder_failure_reports_archive_and_member_without_skipping() -> None:
+    dataset = YODAS()
+    dataset._dataset = [{"wav": _waveform(), "__key__": "member", "__url__": "data/en000/audio/00000000.tar.gz"}]
+    failure = RuntimeError("No audio frames were decoded")
+    with mock.patch("anydataset.presets.yodas.audio_item", side_effect=failure):
+        with pytest.raises(RuntimeError, match="archive=.*en000.*key='member'") as caught:
+            dataset[0]
+    assert caught.value.__cause__ is failure
+
+
 @pytest.mark.parametrize(
     "kwargs",
     [

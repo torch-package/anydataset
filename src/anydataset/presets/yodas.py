@@ -197,13 +197,20 @@ def _parse_yodas_row(row: Any, *, dataset: str) -> dict[tuple[Role, Modality], A
         archive = _archive_label(row["__url__"])
         if archive is not None:
             stable_row["yodas_archive"] = archive
-    audio = audio_item(
-        stable_row,
-        dataset=dataset,
-        audio_fields=("wav", "audio"),
-        file_fields=("wav_path", "audio_path"),
-        label_fields=("yodas_key", "yodas_archive"),
-    )
+    try:
+        audio = audio_item(
+            stable_row,
+            dataset=dataset,
+            audio_fields=("wav", "audio"),
+            file_fields=("wav_path", "audio_path"),
+            label_fields=("yodas_key", "yodas_archive"),
+        )
+    except RuntimeError as error:
+        raise RuntimeError(
+            f"{dataset} audio decode failed: "
+            f"archive={stable_row.get('yodas_archive')!r} "
+            f"key={stable_row.get('yodas_key')!r}: {error}"
+        ) from error
     return {(Role.DEFAULT, Modality.AUDIO): audio}
 
 
