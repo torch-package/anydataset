@@ -74,6 +74,15 @@ Canonical waveform row mappings also set `AudioMeta.DURATION` from the decoded
 time dimension and sample rate. Empty or otherwise non-positive waveform
 durations fail at the row-mapping boundary.
 
+For bounded YODAS source selection, `YODAS(archive="en000/00000000",
+revision="<exact 40-character commit SHA>")` selects one audio archive without
+catalog enumeration. `archive` is mutually exclusive with language/subset/caption
+selectors; malformed IDs and mutable revisions fail at construction. Well-formed
+unknown IDs fail on source preparation. The constructor stays lazy and does not
+download captions or duration sidecars. This bounds file selection, **not cache
+bytes**: HF download/Arrow preparation caches are outside VirtualDisk's slot
+quota, and VirtualDisk checks its staged tree at commit, not during preparation.
+
 A quick dataflow example: define a schema, plan cost-aware dynamic batches, and
 collate them into a `SchemaBatch`:
 

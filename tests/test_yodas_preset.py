@@ -65,6 +65,79 @@ def test_default_spec_selects_all_yodas_audio_shards() -> None:
     }
 
 
+def test_exact_archive_is_lazy_and_selects_only_one_immutable_audio_file() -> None:
+    with mock.patch("anydataset.presets.yodas._repo_info") as discovery:
+        dataset = YODAS(archive="ar000/00000000", revision=_REVISION)
+        spec = Preset.YODAS.spec(archive="ar000/00000000", revision=_REVISION)
+    discovery.assert_not_called()
+    assert dataset.spec == spec
+    assert spec.load_options["data_files"] == {
+        "train": (
+            f"hf://datasets/espnet/yodas@{_REVISION}/data/ar000/audio/00000000.tar.gz",
+        )
+    }
+    assert spec.id != Preset.YODAS.spec(archive="ar000/00000001", revision=_REVISION).id
+    assert spec.id != Preset.YODAS.spec(archive="ar000/00000000", revision="b" * 40).id
+
+
+def test_exact_archive_prepare_passes_only_selected_audio_to_hf(tmp_path: Any) -> None:
+    from anydataset.dataset.source.huggingface import HuggingFaceSource
+
+    dataset = YODAS(archive="en000/00000000", revision=_REVISION)
+    fake_hf = types.ModuleType("datasets")
+    load_dataset = mock.Mock(return_value=[])
+    fake_hf.load_dataset = load_dataset  # type: ignore[attr-defined]
+    with mock.patch.dict(sys.modules, {"datasets": fake_hf}):
+        HuggingFaceSource().prepare(dataset.spec, tmp_path)
+    load_dataset.assert_called_once_with(
+        "webdataset",
+        split="train",
+        data_files={"train": [f"hf://datasets/espnet/yodas@{_REVISION}/data/en000/audio/00000000.tar.gz"]},
+        revision=_REVISION,
+        cache_dir=str(tmp_path),
+    )
+
+
+@pytest.mark.parametrize(
+    "archive",
+    [
+        "",
+        "../00000000",
+        "en200/00000000",
+        "en000/*",
+        "en000/1",
+        "en000/00000000.tar.gz",
+        "/en000/00000000",
+        "en000/00000000/extra",
+        1,
+    ],
+)
+def test_invalid_archive_is_rejected(archive: Any) -> None:
+    with pytest.raises(ValueError, match="archive must"):
+        Preset.YODAS.spec(archive=archive, revision=_REVISION)
+
+
+@pytest.mark.parametrize("revision", [None, "main", "v1", "a" * 39, "A" * 40])
+def test_exact_archive_requires_immutable_revision(revision: str | None) -> None:
+    with pytest.raises(ValueError, match="exact 40-character"):
+        Preset.YODAS.spec(archive="en000/00000000", revision=revision)
+
+
+@pytest.mark.parametrize(
+    "selection",
+    [
+        {"language": "en"},
+        {"languages": ()},
+        {"languages": ("en",)},
+        {"subset": "en000"},
+        {"caption": "manual"},
+    ],
+)
+def test_archive_rejects_other_selectors(selection: dict[str, Any]) -> None:
+    with pytest.raises(ValueError, match="cannot be combined"):
+        Preset.YODAS.spec(archive="en000/00000000", revision=_REVISION, **selection)
+
+
 @pytest.mark.parametrize(
     ("kwargs", "expected"),
     [

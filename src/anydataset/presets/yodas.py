@@ -29,6 +29,7 @@ _CAPTIONS = frozenset({"all", "manual", "automatic"})
 _LANGUAGE_PATTERN = re.compile(r"^[a-z]{2,3}$")
 _SHARD_PATTERN = re.compile(r"^[a-z]{2,3}[0-9]{3}$")
 _COMMIT_PATTERN = re.compile(r"^[0-9a-f]{40}$")
+_ARCHIVE_PATTERN = re.compile(r"^[a-z]{2,3}[01][0-9]{2}/[0-9]{8}$")
 _ARCHIVE_FILE_PATTERN = re.compile(
     r"^data/(?P<subset>[a-z]{2,3}[01][0-9]{2})/"
     r"(?P<kind>audio|duration|text)/(?P<name>[0-9]{8})"
@@ -78,6 +79,12 @@ class YODAS(AnyDataset):
     shard such as ``"en000"``, or a sequence of explicit shard names.  Use
     ``language``/``languages`` with ``caption`` to select all matching shards
     without enumerating the inventory in application code.
+
+    ``archive="en000/00000000"`` selects exactly one file at an immutable
+    40-character commit, without catalog discovery. It cannot be combined with
+    other selectors. Existence is checked by the physical source on prepare,
+    not by this lazy constructor. HF preparation caches remain source-owned;
+    selecting one archive does not impose a byte quota on those caches.
     """
 
     def __init__(
@@ -88,6 +95,7 @@ class YODAS(AnyDataset):
         languages: Sequence[str] | None = None,
         subset: Subset = "all",
         caption: Caption = "all",
+        archive: str | None = None,
         repository: str = _DEFAULT_REPOSITORY,
         revision: str | None = None,
         transforms: Transforms | None = None,
@@ -101,6 +109,7 @@ class YODAS(AnyDataset):
                 languages=languages,
                 subset=subset,
                 caption=caption,
+                archive=archive,
                 repository=repository,
                 revision=revision,
                 **load_options,
@@ -147,6 +156,7 @@ def create_spec(
     languages: Sequence[str] | None = None,
     subset: Subset = "all",
     caption: Caption = "all",
+    archive: str | None = None,
     repository: str = _DEFAULT_REPOSITORY,
     revision: str | None = None,
     **load_options: Any,
@@ -162,6 +172,7 @@ def create_spec(
         languages=languages,
         subset=subset,
         caption=resolved_caption,
+        archive=archive,
     )
     options["data_files"] = {resolved_split: patterns}
     if revision is not None:
@@ -215,7 +226,32 @@ def _patterns(
     languages: Sequence[str] | None,
     subset: Subset,
     caption: Caption,
+    archive: str | None,
 ) -> tuple[str, ...]:
+    root = f"hf://datasets/{quote(repository, safe='/')}"
+    if revision is not None:
+        root += f"@{quote(revision, safe='')}"
+    if archive is not None:
+        if not isinstance(archive, str) or not _ARCHIVE_PATTERN.fullmatch(archive):
+            raise ValueError(
+                "YODAS archive must be a subset/eight-digit ID, e.g. en000/00000000."
+            )
+        if (
+            language is not None
+            or languages is not None
+            or subset != "all"
+            or caption != "all"
+        ):
+            raise ValueError(
+                "YODAS archive cannot be combined with language, languages, subset or caption."
+            )
+        if revision is None or not _COMMIT_PATTERN.fullmatch(revision):
+            raise ValueError(
+                "YODAS archive requires an exact 40-character commit revision."
+            )
+        archive_subset, name = archive.split("/")
+        return (f"{root}/data/{archive_subset}/audio/{name}.tar.gz",)
+
     selected_languages, explicit_subsets, resolved_caption = _selection(
         language=language,
         languages=languages,
@@ -231,9 +267,6 @@ def _patterns(
         else:
             selectors = (suffix if suffix == "*" else f"*{suffix}",)
 
-    root = f"hf://datasets/{quote(repository, safe='/')}"
-    if revision is not None:
-        root += f"@{quote(revision, safe='')}"
     return tuple(f"{root}/data/{selector}/audio/*.tar.gz" for selector in selectors)
 
 
