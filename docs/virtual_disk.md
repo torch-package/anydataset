@@ -129,6 +129,17 @@ URLs or existing absolute local files. Glob patterns, arbitrary Hub builders,
 other splits, `streaming=True`, `storage_options` and `download_config` overrides
 are rejected before download. Ordinary unscoped preparation remains unchanged.
 
+`Source.HF` optionally accepts `decode_audio=False` for top-level typed Audio
+columns, using the HF feature schema rather than field-name guessing. The
+default stays `True`. YODAS explicitly owns this option so its parser receives
+embedded bytes before a decoder is constructed. It validates RIFF/PCM bounds;
+only structurally proven empty PCM raises `anydataset.presets.yodas.EmptyAudio`
+with archive/key/SHA-256/format evidence. This is not automatic filtering:
+ordinary canonical reads still raise, and the producer must explicitly audit
+the exception before excluding that member. Nonempty audio uses TorchCodec;
+unknown formats/errors, truncated data and path-only encoded members never
+become empty-member evidence. Sample/canonical contracts are unchanged.
+
 HF Hub files are read through `HfFileSystem`'s bounded HTTP byte reader into
 scratch (1 MiB copy buffer), without the persistent Hub/XET download path.
 Only local staged filenames go to the HF Arrow builder, with explicit local

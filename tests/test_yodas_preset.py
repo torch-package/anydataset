@@ -56,6 +56,7 @@ def test_default_spec_selects_all_yodas_audio_shards() -> None:
     assert spec.path == "webdataset"
     assert spec.split == "train"
     assert spec.load_options == {
+        "decode_audio": False,
         "data_files": {
             "train": (
                 "hf://datasets/espnet/yodas@revision-1/data/*/audio/*.tar.gz",
@@ -85,7 +86,9 @@ def test_exact_archive_prepare_passes_only_selected_audio_to_hf(tmp_path: Any) -
 
     dataset = YODAS(archive="en000/00000000", revision=_REVISION)
     fake_hf = types.ModuleType("datasets")
-    load_dataset = mock.Mock(return_value=[])
+    load_dataset = mock.Mock(return_value=SimpleNamespace(features={}))
+    from datasets import Audio
+    fake_hf.Audio = Audio
     fake_hf.load_dataset = load_dataset  # type: ignore[attr-defined]
     with mock.patch.dict(sys.modules, {"datasets": fake_hf}):
         HuggingFaceSource().prepare(dataset.spec, tmp_path)

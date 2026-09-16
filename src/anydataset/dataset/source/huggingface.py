@@ -5,7 +5,7 @@ import hashlib
 import logging
 import re
 from collections.abc import Iterable, Iterator, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, cast
 
@@ -66,6 +66,9 @@ def _prepare_hf(spec: Spec, cache_path: Path) -> Any:
     # distinguishes a plain dict from other Mapping implementations when it
     # sanitizes ``data_files``; thaw the options before crossing that boundary.
     load_kwargs = _load_kwargs(spec.load_options)
+    decode_audio = load_kwargs.pop("decode_audio", True)
+    if type(decode_audio) is not bool:
+        raise TypeError("decode_audio must be a boolean")
     if "data_files" in load_kwargs:
         load_kwargs["data_files"] = _normalize_data_files(load_kwargs["data_files"])
     streaming = load_kwargs.pop("streaming", False)
@@ -84,8 +87,22 @@ def _prepare_hf(spec: Spec, cache_path: Path) -> Any:
     dataset_kwargs["cache_dir"] = str(cache_path)
     if streaming:
         dataset_kwargs["streaming"] = True
-        return _StreamingHuggingFaceDataset(load_dataset(spec.path, **dataset_kwargs))
-    return load_dataset(spec.path, **dataset_kwargs)
+        return _StreamingHuggingFaceDataset(
+            _audio_decoding(load_dataset(spec.path, **dataset_kwargs), decode_audio)
+        )
+    return _audio_decoding(load_dataset(spec.path, **dataset_kwargs), decode_audio)
+
+
+def _audio_decoding(rows: Any, enabled: bool) -> Any:
+    if enabled:
+        return rows
+    from datasets import Audio
+
+    # Physical formatting only: the preset owns field interpretation and decode.
+    for name, feature in rows.features.items():
+        if isinstance(feature, Audio):
+            rows = rows.cast_column(name, replace(feature, decode=False))
+    return rows
 
 
 @dataclass
@@ -145,12 +162,14 @@ def _scoped_files(spec: Spec) -> tuple[str, ...]:
     # overrides could write to caches outside the lease.
     if spec.path != "webdataset" or spec.split is None:
         raise ValueError("scoped HF preparation requires webdataset and an explicit split")
-    allowed = {"data_files", "revision", "streaming", "writer_batch_size"}
+    allowed = {"data_files", "revision", "streaming", "writer_batch_size", "decode_audio"}
     extra = set(spec.load_options) - allowed
     if extra:
         raise ValueError(f"unsupported scoped HF option: {min(extra)}")
     if spec.load_options.get("streaming", False) is not False:
         raise ValueError("scoped HF preparation requires map-style data, not streaming")
+    if type(spec.load_options.get("decode_audio", True)) is not bool:
+        raise TypeError("decode_audio must be a boolean")
     revision = spec.load_options.get("revision")
     if revision is not None and (
         not isinstance(revision, str) or re.fullmatch(r"[0-9a-f]{40}", revision) is None
@@ -243,7 +262,9 @@ def _prepare_scoped(
         download_config=DownloadConfig(cache_dir=str(cache_path / "downloads")),
         **options,
     )
-    return _ScopedHuggingFaceRows(rows, originals)
+    return _ScopedHuggingFaceRows(
+        _audio_decoding(rows, spec.load_options.get("decode_audio", True)), originals
+    )
 
 
 def _copy_scoped(source: Any, output: Any, expected_size: int) -> str:

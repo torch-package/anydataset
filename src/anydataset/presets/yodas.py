@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import re
 import os
+import hashlib
+import struct
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
@@ -63,6 +65,22 @@ class YODASCatalog:
     resolved_revision: str
     license: str
     archives: tuple[YODASArchive, ...]
+
+
+class EmptyAudio(ValueError):
+    """Proven zero-data PCM member; policy/audit remain the consumer's responsibility.
+
+    All other decode/container failures use their normal exceptions. Catch this
+    type explicitly, never infer emptiness from a decoder error message.
+    """
+
+    reason = "empty_pcm_v1"
+
+    def __init__(self, *, archive: str, key: str, sha256: str,
+                 evidence: dict[str, int]) -> None:
+        self.archive, self.key, self.sha256 = archive, key, sha256
+        self.evidence = evidence
+        super().__init__(f"YODAS empty PCM: archive={archive!r} key={key!r}")
 
 
 class YODAS(AnyDataset):
@@ -162,7 +180,8 @@ def create_spec(
     **load_options: Any,
 ) -> Spec:
     options = dict(load_options)
-    reject_options(options, {"config_name", "name", "data_files"}, _DATASET)
+    reject_options(options, {"config_name", "name", "data_files", "decode_audio"}, _DATASET)
+    options["decode_audio"] = False
     resolved_split = _split(split, default="train", dataset=_DATASET, valid=_SPLITS)
     resolved_caption = _caption(caption)
     patterns = _patterns(
@@ -197,13 +216,43 @@ def _parse_yodas_row(row: Any, *, dataset: str) -> dict[tuple[Role, Modality], A
         archive = _archive_label(row["__url__"])
         if archive is not None:
             stable_row["yodas_archive"] = archive
+    value = stable_row.get("wav")
+    if isinstance(value, Mapping) and "bytes" in value and not isinstance(value["bytes"], bytes):
+        raise ValueError("YODAS encoded WAV requires embedded bytes, not a path-only value")
+    if isinstance(value, Mapping) and isinstance(value.get("bytes"), bytes):
+        payload = value["bytes"]
+        info = _pcm_info(payload)
+        digest = hashlib.sha256(payload).hexdigest()
+        stable_row["yodas_sha256"] = digest
+        if info is not None and info["frames"] == 0:
+            archive, key = stable_row.get("yodas_archive"), stable_row.get("yodas_key")
+            if not isinstance(archive, str) or not isinstance(key, str):
+                raise ValueError("empty YODAS member requires archive and native key")
+            raise EmptyAudio(archive=archive, key=key, sha256=digest, evidence=info)
+        # Required decoder; no fallback and no metadata-derived crop/pad.
+        from torchcodec.decoders import AudioDecoder  # pyright: ignore[reportPrivateImportUsage]
+
+        try:
+            samples = AudioDecoder(payload).get_all_samples()
+        except RuntimeError as error:
+            raise RuntimeError(
+                f"YODAS audio decode failed: archive={stable_row.get('yodas_archive')!r} "
+                f"key={stable_row.get('yodas_key')!r}: {error}"
+            ) from error
+        if info is not None and (
+            samples.data.shape[-1] != info["frames"]
+            or samples.sample_rate != info["sample_rate"]
+            or samples.data.shape[0] != info["channels"]
+        ):
+            raise ValueError("decoded PCM shape differs from validated container")
+        stable_row["wav"] = {"array": samples.data, "sampling_rate": samples.sample_rate}
     try:
         audio = audio_item(
             stable_row,
             dataset=dataset,
             audio_fields=("wav", "audio"),
             file_fields=("wav_path", "audio_path"),
-            label_fields=("yodas_key", "yodas_archive"),
+            label_fields=("yodas_key", "yodas_archive", "yodas_sha256"),
         )
     except RuntimeError as error:
         raise RuntimeError(
@@ -212,6 +261,51 @@ def _parse_yodas_row(row: Any, *, dataset: str) -> dict[tuple[Role, Modality], A
             f"key={stable_row.get('yodas_key')!r}: {error}"
         ) from error
     return {(Role.DEFAULT, Modality.AUDIO): audio}
+
+
+def _pcm_info(payload: bytes) -> dict[str, int] | None:
+    """Validate RIFF boundaries; recognize only classic PCM for empty evidence."""
+    if payload[:4] != b"RIFF":
+        return None
+    if (len(payload) < 12 or payload[8:12] != b"WAVE"
+            or struct.unpack_from("<I", payload, 4)[0] + 8 != len(payload)):
+        raise ValueError("invalid WAV RIFF length/header")
+    offset = 12
+    chunks = 0
+    fmt: bytes | None = None
+    data_bytes: int | None = None
+    while offset < len(payload):
+        chunks += 1
+        if offset + 8 > len(payload):
+            raise ValueError("truncated WAV chunk header")
+        kind = payload[offset:offset + 4]
+        size = struct.unpack_from("<I", payload, offset + 4)[0]
+        start = offset + 8
+        offset = start + size + size % 2
+        if offset > len(payload):
+            raise ValueError("truncated WAV chunk payload")
+        if kind == b"fmt ":
+            if fmt is not None:
+                raise ValueError("duplicate WAV format chunk")
+            fmt = payload[start:start + size]
+        elif kind == b"data":
+            if data_bytes is not None:
+                raise ValueError("duplicate WAV data chunk")
+            data_bytes = size
+    if fmt is None or len(fmt) < 16 or data_bytes is None:
+        raise ValueError("WAV requires format and data chunks")
+    tag, channels, rate, byte_rate, align, bits = struct.unpack_from("<HHIIHH", fmt)
+    if tag != 1:
+        return None
+    if (channels <= 0 or rate <= 0 or bits not in {8, 16, 24, 32}
+            or align != channels * (bits // 8) or byte_rate != rate * align
+            or data_bytes % align or (len(fmt) != 16 and fmt[16:] != b"\0\0")):
+        raise ValueError("invalid PCM format or partial frame")
+    if data_bytes == 0 and chunks != 2:
+        raise ValueError("zero-data PCM with extra chunks is not proven empty")
+    return {"frames": data_bytes // align, "data_bytes": data_bytes,
+            "channels": channels, "sample_rate": rate, "bits_per_sample": bits,
+            "file_bytes": len(payload)}
 
 
 def _archive_label(value: Any) -> str | None:
