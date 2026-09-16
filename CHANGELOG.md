@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Make `ManifestCostSource.ready()` read committed index coverage without
+  taking shared writer locks or replaying recovery logs. Invalidate cached
+  coverage after other connections publish or rebuild the index; keep recovery
+  in producer reconciliation and explicit manifest maintenance.
+
 - Require bounded subprocess sorting and batch selection for every explicit-cost
   loader, including precomputed duration sequences. Preserve lazy first-window
   delivery and reuse workers across epochs; keep DDP/accepted-plan callbacks in

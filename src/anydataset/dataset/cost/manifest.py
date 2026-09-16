@@ -1544,7 +1544,18 @@ class CostManifest:
             self._refresh_unlocked(blocking=True)
 
     def __len__(self) -> int:
-        return self._count()
+        # Preserve the historical maintenance API; consumers use _count()
+        # directly so a readiness probe never imports recovery logs.
+        with self._local_lock():
+            self._refresh_unlocked(blocking=True)
+            return self._count()
+
+    def _read_index_revision(self) -> tuple[int, int]:
+        """Read a cache token for local changes and other connections' commits."""
+
+        with self._local_lock():
+            row = self._index.execute("PRAGMA main.data_version").fetchone()
+            return self._revision, int(row[0])
 
     def _count(
         self,
@@ -1552,10 +1563,10 @@ class CostManifest:
         local: bool = False,
         shard: Path | str | None = None,
     ) -> int:
-        """Return the number of indexed rows in one manifest namespace.
+        """Count committed index rows without refreshing recovery logs.
 
         ``len(manifest)`` is intentionally manifest-wide for historical
-        maintenance callers.  Scoped producer/reader code can request the
+        maintenance callers. Scoped reader code can request the
         rank-local count explicitly so a row from another shard never acts as
         a readiness signal.
         """
@@ -1574,21 +1585,12 @@ class CostManifest:
             raise TypeError("cost shard must be a non-empty path or string.")
         with self._local_lock():
             if shard_name is None:
-                self._refresh_unlocked(blocking=True)
                 # Preserve the historical manifest-wide distinct-sample
                 # count (a sample may be present in several rank shards).
                 row = self._index.execute(
                     "SELECT cost_count FROM manifest_stats WHERE singleton = 1"
                 ).fetchone()
             else:
-                if shard_name == self._shard_path.name:
-                    with self._index_write_lock(blocking=True):
-                        with self._shard_lock(blocking=True):
-                            self._refresh_owned_shard_for_append(blocking=True)
-                else:
-                    # Explicit foreign-shard probes are maintenance-only and
-                    # retain the manifest-wide reconciliation semantics.
-                    self._refresh_unlocked(blocking=True)
                 row = self._index.execute(
                     "SELECT COUNT(*) FROM cost_rows WHERE shard = ?",
                     (shard_name,),
@@ -1785,7 +1787,10 @@ class CostManifest:
         shard: Path | str | None = None,
         max_entries: int | None = None,
     ) -> int:
-        """Return the contiguous prefix present in the durable index.
+        """Read the committed index's contiguous prefix without log recovery.
+
+        Duplicate tracking writes only connection-local temporary tables;
+        persistent index maintenance belongs to producers and refresh().
 
         The historical readiness check searched the manifest-wide namespace.
         A scoped reader must instead verify rows in its own rank shard: an
@@ -1845,12 +1850,6 @@ class CostManifest:
         try:
             source = iter(sample_ids)
             with self._local_lock():
-                if shard_name == self._shard_path.name:
-                    with self._index_write_lock(blocking=True):
-                        with self._shard_lock(blocking=True):
-                            self._refresh_owned_shard_for_append(blocking=True)
-                else:
-                    self._refresh_unlocked(blocking=True)
                 # Duplicate detection used to retain a Python set for the
                 # entire readiness stream. Keep the exact check, but spill the
                 # seen IDs to a connection-local SQLite temp table so a large
@@ -2687,6 +2686,9 @@ class CostManifest:
         )
 
     def _delete_shard_index(self, shard: Path) -> None:
+        # Invalidate readiness cached on this handle even when reconciliation
+        # deletes a shard without subsequently appending a replacement row.
+        self._revision += 1
         row = self._index.execute(
             """
             SELECT COUNT(*)

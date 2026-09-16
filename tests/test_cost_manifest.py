@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import pickle
+import sqlite3
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -850,6 +851,105 @@ def test_manifest_cost_source_ready_requires_dense_prefix_and_reopens(
     assert reopened.ready(2)
 
 
+@pytest.mark.parametrize("scoped", (False, True))
+def test_manifest_cost_source_ready_reads_while_writer_locks_are_held(
+    tmp_path: Path,
+    scoped: bool,
+) -> None:
+    path = tmp_path / "costs"
+    scope = LocalShardScope((0, 1), rank_id=0, world_size=2)
+    with (
+        CostManifest(path, CostContext("v1"), rank=0) as writer,
+        CostManifest(path, CostContext("v1"), rank=0, lock_wait_timeout=0.05) as reader,
+    ):
+        writer._ensure_identity(_identity_for_scope(scope))
+        writer._publish_local_many((("sample-0", 11), ("sample-1", 13)))
+        source = ManifestCostSource(
+            reader,
+            lambda index: f"sample-{index}",
+            scope=scope if scoped else None,
+        )
+
+        # Forbid persistent mutations while allowing connection-local duplicate
+        # tracking. Independent SQLite connections model rank handles.
+        mutations: list[tuple[int, str | None]] = []
+
+        def authorize(action, table, _column, database, _trigger):
+            if database == "main" and action in (
+                sqlite3.SQLITE_INSERT,
+                sqlite3.SQLITE_UPDATE,
+                sqlite3.SQLITE_DELETE,
+                sqlite3.SQLITE_CREATE_TABLE,
+                sqlite3.SQLITE_DROP_TABLE,
+            ):
+                mutations.append((action, table))
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        reader._index.set_authorizer(authorize)
+        try:
+            with (
+                writer._manifest_lock(),
+                writer._index_write_lock(),
+                writer._shard_lock(),
+            ):
+                writer._index.execute("BEGIN IMMEDIATE")
+                try:
+                    assert source.ready(2)
+                    assert source.ready(2)
+                    assert source.ready(3) is scoped
+                finally:
+                    writer._index.rollback()
+            assert not mutations
+        finally:
+            reader._index.set_authorizer(None)
+            source.close()
+
+
+@pytest.mark.parametrize("scoped", (False, True))
+def test_manifest_cost_source_ready_does_not_replay_unindexed_suffix(
+    tmp_path: Path,
+    scoped: bool,
+) -> None:
+    scope = LocalShardScope((0, 1), rank_id=0, world_size=1)
+    with CostManifest(tmp_path / "costs", CostContext("v1"), rank=0) as manifest:
+        manifest._ensure_identity(_identity_for_scope(scope))
+        # Keep the count at the requested size to exercise the prefix check.
+        manifest._publish_local_many((("sample-0", 11), ("stale", 13)))
+        source = ManifestCostSource(
+            manifest,
+            lambda index: f"sample-{index}",
+            scope=scope if scoped else None,
+        )
+        with manifest.shard_path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps({"sample_id": "sample-1", "cost": 17}) + "\n")
+        assert not source.ready(2)
+        assert manifest._lookup_local("sample-1", blocking=True) is None
+        manifest.refresh()
+        assert source.ready(2)
+        source.close()
+
+
+def test_scoped_ready_observes_external_publication_in_its_own_shard(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "costs"
+    scope = LocalShardScope((0, 1), rank_id=0, world_size=2)
+    with (
+        CostManifest(path, CostContext("v1"), rank=0) as writer,
+        CostManifest(path, CostContext("v1"), rank=1) as foreign,
+        CostManifest(path, CostContext("v1"), rank=0) as reader,
+    ):
+        writer._ensure_identity(_identity_for_scope(scope))
+        writer._publish_local_many((("sample-0", 11), ("stale", 13)))
+        foreign.put("sample-1", 17)
+        source = ManifestCostSource(reader, lambda i: f"sample-{i}", scope=scope)
+        assert not source.ready(2)
+        writer._publish_local("sample-1", 17)
+        assert source.ready(2)
+        source.close()
+
+
 def test_manifest_covered_prefix_spills_duplicate_tracking_to_sqlite(
     tmp_path: Path,
 ) -> None:
@@ -956,16 +1056,23 @@ def test_reader_wait_for_rejects_oversized_and_infinite_iterables(
         manifest.close()
 
 
-def test_manifest_cost_source_ready_invalidates_frontier_after_shard_replacement(
+@pytest.mark.parametrize("external", (False, True))
+@pytest.mark.parametrize("scoped", (False, True))
+def test_manifest_cost_source_ready_invalidates_frontier_after_index_rebuild(
     tmp_path: Path,
+    external: bool,
+    scoped: bool,
 ) -> None:
     path = tmp_path / "costs"
     manifest = CostManifest(path, CostContext("v1"), rank=0)
+    scope = LocalShardScope((0, 1), rank_id=0, world_size=1)
+    manifest._ensure_identity(_identity_for_scope(scope))
     manifest.put("sample-0", 11)
     manifest.put("sample-1", 13)
     source = ManifestCostSource(
         manifest,
         lambda index: f"sample-{index}",
+        scope=scope if scoped else None,
     )
     assert source.ready(2)
 
@@ -978,7 +1085,24 @@ def test_manifest_cost_source_ready_invalidates_frontier_after_shard_replacement
         encoding="utf-8",
     )
     os.replace(replacement, manifest.shard_path)
+    # Recovery logs do not change read-side coverage until maintenance commits
+    # the rebuilt index. Neither cached nor fresh probes may perform recovery.
+    assert source.ready(2)
+    fresh = ManifestCostSource(
+        manifest,
+        lambda index: f"sample-{index}",
+        scope=scope if scoped else None,
+    )
+    assert fresh.ready(2)
+    fresh.close()
+    if external:
+        with CostManifest(path, CostContext("v1"), rank=0) as maintenance:
+            maintenance.refresh()
+    else:
+        manifest.refresh()
     assert not source.ready(2)
+    source.close()
+    manifest.close()
 
 
 def test_scoped_manifest_cost_source_ready_checks_sparse_local_scope(
@@ -3083,8 +3207,7 @@ def test_shared_index_writer_gate_covers_failure_and_refresh_writes(
             )
         )
         assert_gated(lambda: manifest.clear_failure("local-failure", local=True))
-        assert_gated(lambda: manifest._count(local=True))
-        assert_gated(lambda: manifest._covered_prefix(("missing",), local=True))
+        assert_gated(manifest.refresh)
         assert_gated(lambda: manifest._missing_local_coverage(("missing",)))
     finally:
         manifest.close()

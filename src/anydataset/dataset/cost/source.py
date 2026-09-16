@@ -78,7 +78,7 @@ class ManifestCostSource:
         self._reader: CostReader | None = None
         self._ready_lock = threading.Lock()
         self._ready_frontier = 0
-        self._ready_manifest_revision: int | None = None
+        self._ready_manifest_revision: tuple[int, int] | None = None
 
     def reader(self) -> CostReader:
         """Return the source's single consumer-only reader view."""
@@ -195,7 +195,12 @@ class ManifestCostSource:
         return self.reader().status()
 
     def ready(self, sample_count: int) -> bool:
-        """Return whether the durable manifest covers the declared read scope."""
+        """Check declared-scope coverage in the committed index, without recovery.
+
+        Unindexed JSONL rows remain unavailable until a producer or explicit
+        maintenance refresh publishes them. This probe never takes shared
+        writer locks or mutates the persistent index.
+        """
 
         expected = _non_negative_int(sample_count, "sample_count")
         declared_scope, declared_identity = self._sync_reader_declaration()
@@ -215,14 +220,10 @@ class ManifestCostSource:
         )
         with self._ready_lock:
             while True:
-                actual = (
-                    len(self.manifest)
-                    if scope_indexes is None
-                    else self.manifest._count(local=True)
-                )
+                revision = self.manifest._read_index_revision()
+                actual = self.manifest._count(local=declared_scope is not None)
                 if actual < target_count:
                     return False
-                revision = self.manifest._revision
                 if self._ready_manifest_revision != revision:
                     self._ready_frontier = 0
                     self._ready_manifest_revision = revision
@@ -248,7 +249,7 @@ class ManifestCostSource:
                     max_entries=target_count - start,
                 )
                 self._ready_frontier += covered
-                if self.manifest._revision != revision:
+                if self.manifest._read_index_revision() != revision:
                     self._ready_frontier = 0
                     continue
                 return self._ready_frontier == target_count

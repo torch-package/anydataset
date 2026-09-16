@@ -79,9 +79,17 @@ writer has an unindexed suffix, normal opens still succeed and leave that
 suffix for a later maintenance refresh; a consumer miss waits for indexed
 publication and eventually times out instead of recomputing the value. Later
 opens reuse the index. Appends import only the suffix after the durable cursor.
-Replacing or
-truncating a cost shard invalidates that shard's rows and rebuilds only that
-shard from offset zero.
+Producer reconciliation or explicit `refresh()` invalidates and rebuilds a
+replaced or truncated cost shard from offset zero.
+
+`ManifestCostSource.ready(sample_count)` checks only committed index coverage
+for the declared scope (or the manifest-wide prefix when no scope is declared).
+It never takes the manifest/index/shard writer locks, replays JSONL, or modifies
+the persistent index. Unindexed suffixes cannot make it ready; changes to the
+recovery logs become visible only after producer or maintenance publication.
+Cached coverage is invalidated by local index changes and commits from other
+SQLite connections. Exact duplicate detection uses a connection-local temporary
+table with bounded Python memory; it does not write to the shared sidecar.
 
 Metadata and SQLite schema creation takes an OS-level `flock` on
 `.manifest.lock`. A constructor first validates an already committed schema
@@ -101,8 +109,9 @@ index gate -> shard` (with the manifest/local prefixes omitted when they are
 not needed), and write transactions start with `BEGIN IMMEDIATE` to avoid a
 deferred read-to-write upgrade. File-lock polling defaults to 10ms and can be
 overridden with `lock_poll_interval=` or `ANYDATASET_COST_LOCK_POLL_SECONDS`;
-the generic `FileLock` default remains independent. A reader may refresh more
-than its own shard, but it takes the corresponding shard lock for each one.
+the generic `FileLock` default remains independent. Explicit manifest maintenance
+(`refresh()`, `len(manifest)`, and legacy `lookup()`) may refresh more than its
+own shard, taking the corresponding shard lock for each one.
 Stable indexed lookups do not acquire a process lock when their cursors are
 current. SQLite transactions use their own bounded busy timeout, and
 slow/failed append transactions emit structured
