@@ -345,7 +345,21 @@ def _select_candidate(
     best_threshold: _CandidateRange | None = None
     feasible_ranges: list[tuple[int, int, float]] = []
     if max_batch_samples is None or max_batch_samples >= 2:
-        for stop in range(1, len(sorted_pending)):
+        for stop in range(len(sorted_pending) - 1, 0, -1):
+            # Visit high-cost ranges first. Even before budget/padding checks,
+            # the last cap records bound every candidate ending here or earlier.
+            # Strict inequality preserves equal-cost padding/arrival tie breaks.
+            upper_start = (
+                0
+                if max_batch_samples is None
+                else max(0, stop - max_batch_samples + 1)
+            )
+            if (
+                best_threshold is not None
+                and prefix_costs[stop + 1] - prefix_costs[upper_start]
+                < best_threshold.cost
+            ):
+                break
             # For a fixed maximum cost, both budget feasibility and padding
             # improve monotonically as the range start moves right.
             if cost_aggregation == "sum":

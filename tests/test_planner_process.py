@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import os
+import json
 import random
+import sys
 import threading
 import time
 from collections.abc import Sequence
@@ -209,3 +211,92 @@ def test_bucket_sort_is_process_isolated_and_seed_stable():
         assert worker.pid != os.getpid()
     finally:
         worker.close()
+
+
+def test_selector_prunes_only_strictly_dominated_cost_ranges(monkeypatch):
+    records = [core._PendingRecord(i, _Record(i, i + 1)) for i in range(4096)]
+    calls = []
+    padding = core._padding_ratio
+
+    def counted(*args):
+        calls.append(1)
+        return padding(*args)
+
+    monkeypatch.setattr(core, "_padding_ratio", counted)
+    selected = core._select_candidate(
+        records,
+        max_batch_memory=1000000,
+        cost_aggregation="padded_max",
+        max_batch_samples=16,
+        max_padding_ratio=0.2,
+    )
+    assert [r.record.index for r in selected.records] == list(range(4080, 4096))
+    assert len(calls) < 20  # structural bound, not a flaky wall-clock assertion
+
+
+def test_selector_keeps_equal_cost_arrival_ties():
+    records = [core._PendingRecord(i, _Record(i, 10)) for i in range(100)]
+    selected = core._select_candidate(
+        records,
+        max_batch_memory=1000,
+        cost_aggregation="padded_max",
+        max_batch_samples=16,
+        max_padding_ratio=0.0,
+    )
+    assert [r.record.index for r in selected.records] == list(range(16))
+
+
+def test_benchmark_coverage_and_pacing(monkeypatch, capsys):
+    from scripts.benchmark_batch_planner import main
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "benchmark",
+            "--samples",
+            "48",
+            "--epochs",
+            "2",
+            "--window",
+            "8",
+            "--cap",
+            "4",
+            "--budget",
+            "10688",
+            "--consumer-ms",
+            "1",
+        ],
+    )
+    main()
+    records = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert len(records) == 2
+    assert records[0]["plan_sha256"] == records[1]["plan_sha256"]
+    for record in records:
+        assert record["samples"] == record["cost_reads"] == 48
+        assert 8 <= record["first_batch_cost_reads"] <= 5 * 8
+        assert record["valid_cost_units"] == sum(1 + i * 73 % 167 for i in range(48))
+        assert record["padded_cost_units"] >= record["valid_cost_units"]
+        assert 0 <= record["post_first_demand_s"] < record["elapsed_s"]
+        assert record["synthetic_consumer_ms"] == 1
+
+
+def test_benchmark_cost_delay_is_per_point_read(monkeypatch):
+    from scripts.benchmark_batch_planner import DurationCosts
+
+    sleeps = []
+    monkeypatch.setattr(time, "sleep", sleeps.append)
+    costs = DurationCosts(8, delay=0.003)
+    assert len(costs) == 8 and costs.reads == 0
+    assert costs[0] == 1 and costs[1] == 74
+    assert costs.reads == 2 and sleeps == [0.003, 0.003]
+
+
+@pytest.mark.parametrize("value", ["nan", "inf", "-1"])
+def test_benchmark_rejects_invalid_delay(monkeypatch, value):
+    from scripts.benchmark_batch_planner import main
+
+    monkeypatch.setattr(sys, "argv", ["benchmark", "--consumer-ms", value])
+    with pytest.raises(SystemExit) as error:
+        main()
+    assert error.value.code == 2

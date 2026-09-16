@@ -85,6 +85,25 @@ reports first-batch reads, cold/warm latency and samples/s. It does not measure
 audio hours, effective codec tokens, GPU utilization or MFU; those belong to a
 matched-data downstream training run.
 
+`--consumer-ms` adds explicitly synthetic consumer pacing, and `--cost-read-ms`
+injects a delay per metadata point read as a slow-source negative control.
+Post-first demand is the wall time inside foreground `next()` calls, including
+IPC and parent bookkeeping, not selector CPU time or a count of queue misses.
+Elapsed time includes consumer sleeps. Ordered plan SHA, complete unique index
+coverage, valid/padded cost totals and cost-read counts keep comparisons honest.
+Both delay arguments must be finite and nonnegative. Setup imports remain out
+of scope, and a delayed metadata source can still stall when prefetch runs out.
+
+The selector visits larger-cost candidates first. The largest at-most-cap
+records ending at a position provide an upper bound for every earlier range.
+Once that bound is strictly below an existing padding-valid winner, searching
+earlier positions cannot change the result. Equal-cost bounds are not pruned:
+padding, arrival and position tie breaks remain identical. No pruning is done
+without a threshold-valid winner, so the fallback policy is unchanged. This
+reduces work on heterogeneous windows without changing the window, batch cap,
+budget, selected indexes or order; it is not a better worst-case complexity
+claim for equal-cost or fallback-heavy inputs.
+
 ## Local acceptance (2026-09-16)
 
 macOS 26.6.2 arm64, Python 3.12.13, 8,192 rows, padded-max budget 10,688,
