@@ -6,7 +6,6 @@ import random
 import sys
 import threading
 import time
-from collections.abc import Sequence
 
 import pytest
 
@@ -45,7 +44,7 @@ class Dataset(MapStyleABC):
         raise AssertionError("dataset must not be pickled to the planner")
 
 
-class Costs(Sequence):
+class Costs:
     def __init__(self, size):
         self.size = size
         self.reads = []
@@ -53,7 +52,7 @@ class Costs(Sequence):
     def __len__(self):
         return self.size
 
-    def __getitem__(self, index):
+    def get(self, index, *, timeout=None):
         assert isinstance(index, int)
         if not 0 <= index < self.size:
             raise IndexError(index)
@@ -288,7 +287,7 @@ def test_benchmark_cost_delay_is_per_point_read(monkeypatch):
     monkeypatch.setattr(time, "sleep", sleeps.append)
     costs = DurationCosts(8, delay=0.003)
     assert len(costs) == 8 and costs.reads == 0
-    assert costs[0] == 1 and costs[1] == 74
+    assert costs.get(0) == 1 and costs.get(1) == 74
     assert costs.reads == 2 and sleeps == [0.003, 0.003]
 
 

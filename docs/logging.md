@@ -90,20 +90,20 @@ paired `planner_batch_start` and `planner_batch_done`/`error` records, which
 close before the batch is yielded to the consumer.
 
 `planner_batch_done`/`error` records split their latency into
-`planner_wait_ms`, `planner_sync_ms`, `planner_cost_row_ms`,
-`planner_cost_fn_ms`, and residual `planner_compute_ms`, and name the largest
-component in `dominant_stage`. The terminal `planner_iterator_closed` record
-carries all five aggregate totals and fractions, ready/error counts, and
-p50/p95/max latency. `planner_sync_ms` matches the count-collective time
+`planner_wait_ms`, `planner_sync_ms`, and residual `planner_compute_ms`, and
+name the largest component in `dominant_stage`. The terminal `planner_iterator_closed` record
+uses `planner_summary_schema_version=2` and carries all three aggregate totals
+and fractions, ready/error counts, and p50/p95/max latency. `planner_sync_ms` matches the count-collective time
 exposed by `plan_sync_*`; setup and batch packing remain part of the residual
 planner work. Percentiles are computed over at most the most recent 4,096 ready
 operations; totals remain exact. This lets downstream consumers distinguish
-cost callbacks, cost-readiness wait, DDP synchronization, and planner work
+cost-readiness wait, DDP synchronization, and planner work
 without replaying every span.
 
-Legacy synchronous callable costs also emit paired `cost_row_*` and
-`cost_fn_*` foreground spans with index and latency. Explicit background
-`CostProducer` runs retain their lower-overhead cumulative `stage_metrics`;
+Training-side callable costs are rejected; the former `planner_cost_row_*`
+and `planner_cost_fn_*` fields are removed. Background reader waits are
+reported by the reader and are not credited as foreground cost work.
+Standalone `CostProducer` runs retain their cumulative `stage_metrics`;
 every threshold-triggered `cost_producer_slow` stage warning now includes that
 complete snapshot, so consumers do not need to wait for producer completion to
 compare `cost_row`, `cost_fn`, publish, and scheduling time.

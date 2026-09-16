@@ -948,7 +948,8 @@ class AnyDataset(_Base, MapStyleABC):
         dataset = self.dataset
         batch = getattr(dataset, "cost_rows", None)
         if callable(batch):
-            return tuple(batch(indexes))
+            read_rows = cast(Callable[[Sequence[int]], Iterable[Any]], batch)
+            return tuple(read_rows(indexes))
         return tuple(self.cost_row(index) for index in indexes)
 
     def refresh(self) -> DatasetGrowth | None:

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from cost_helpers import CostValues
+
 import os
 import stat
 import time
@@ -126,27 +128,6 @@ class _Backend:
 
 
 @dataclass(frozen=True)
-class _RoleCost:
-    key: str
-
-    def __call__(self, row: Any) -> int:
-        if not isinstance(row, Mapping):
-            raise TypeError("cost row must be a mapping.")
-        value = row[self.key]
-        if not isinstance(value, int):
-            raise TypeError("cost value must be an integer.")
-        return value
-
-
-@dataclass(frozen=True)
-class _IntegerCost:
-    def __call__(self, row: Any) -> int:
-        if not isinstance(row, int):
-            raise TypeError("cost row must be an integer.")
-        return row
-
-
-@dataclass(frozen=True)
 class _TargetTextLength:
     def __call__(self, sample: Sample) -> int:
         return len(_text(sample, Role.TARGET))
@@ -213,7 +194,7 @@ def test_source_projects_wmt_roles_and_runs_languages_concurrently(
         into=Role.TARGET,
         branch_id="zh-en",
         selection_factory=_SelectedFactory(wmt, ("accept", "reject")),
-        costs=_RoleCost("zh"),
+        costs=CostValues((1, 2)),
         max_batch_memory=8,
     )
     source.lang(
@@ -222,7 +203,7 @@ def test_source_projects_wmt_roles_and_runs_languages_concurrently(
         into=Role.SOURCE,
         branch_id="en-zh",
         selection_factory=_SelectedFactory(wmt, ("reject", "accept")),
-        costs=_RoleCost("en"),
+        costs=CostValues((2, 5)),
         max_batch_memory=16,
     )
 
@@ -498,7 +479,7 @@ def test_source_uses_cost_aware_provider_batches(tmp_path: Path) -> None:
     )
     source.lang(
         Lang.EN,
-        costs=_IntegerCost(),
+        costs=CostValues((3, 3, 3)),
         max_batch_memory=6,
     )
 
@@ -529,7 +510,7 @@ def test_branch_passes_named_cost_and_work_metrics_to_binding_options(
     )
     source.lang(
         Lang.EN,
-        costs=_IntegerCost(),
+        costs=CostValues((2,)),
         cost_name="prompt_tokens",
         max_batch_memory=8,
         work_metrics={"target_text_units": _TargetTextLength()},

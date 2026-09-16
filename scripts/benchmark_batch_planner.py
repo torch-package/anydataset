@@ -8,8 +8,7 @@ import json
 import math
 import platform
 import time
-from collections.abc import Sequence
-from typing import cast, overload
+from typing import cast
 
 from anydataset.dataset import MapStyleABC
 from anydataset.dataset.batching import _BatchSampler
@@ -30,30 +29,23 @@ class IndexDataset(MapStyleABC):
         raise AssertionError("precomputed costs must never invoke cost_row")
 
 
-class DurationCosts(Sequence[int]):
+class DurationCosts:
     def __init__(self, size: int, delay: float = 0.0) -> None:
         self.size = size
         self.reads = 0
         self.delay = delay
+        self.values = tuple(1 + (index * 73 % 167) for index in range(size))
 
     def __len__(self) -> int:
         return self.size
 
-    @overload
-    def __getitem__(self, index: int) -> int: ...
-
-    @overload
-    def __getitem__(self, index: slice) -> Sequence[int]: ...
-
-    def __getitem__(self, index: int | slice) -> int | Sequence[int]:
-        if not isinstance(index, int):
-            raise TypeError("benchmark costs only support point reads")
+    def get(self, index: int, *, timeout: float | None = None) -> int:
         if not 0 <= index < self.size:
             raise IndexError(index)
         self.reads += 1
         if self.delay:
             time.sleep(self.delay)
-        return 1 + (index * 73 % 167)
+        return self.values[index]
 
 
 def main() -> None:

@@ -359,11 +359,12 @@ The implicit `cost_row -> __getitem__` fallback is not part of this protocol.
 Cost domains are declared explicitly:
 
 ```python
-CostSpec.from_row(row_cost_fn)       # requires CostRowProvider
+CostSpec.from_row(row_cost_fn)       # producer-only lightweight row access
 CostSpec.from_sample(sample_cost_fn) # producer-only payload access
 ```
 
-`from_row` is intended for cheap metadata and is validated during bind/build. A
+`from_row` is intended for cheap metadata and is validated by the producer.
+Both domains are rejected by the loader; it accepts only read-only cost sources. A
 composition or view may forward it only when it preserves the cost-relevant
 row semantics. A transforming wrapper must declare how it recomputes the cost
 capability. Missing capability names the offending wrapper in the startup

@@ -11,10 +11,11 @@ from itertools import islice
 from pathlib import Path
 from threading import Lock, Thread
 from types import TracebackType
-from typing import Any, Literal, Optional, cast
+from typing import TYPE_CHECKING, Any, Literal, Optional, cast
 
 from torch.utils.data import DataLoader
 
+from ...dataset.cost.source import validate_cost_source
 from ..._runtime.devices import Devices, resolve_devices
 from ..._runtime.logging import run_logs_dir, write_info, write_report, write_warning
 from ..._runtime.parallel import (
@@ -144,6 +145,10 @@ from ..part.commit import (
 from ..part.sample_write import inherited_sample_id, sample_id, sample_id_prefix
 from ..payload.integrity import IntegrityLevel
 from ..writer import DatasetWriter
+
+if TYPE_CHECKING:
+    from ...dataset.cost.source import CostSource
+
 
 DatasetFactory = Callable[[], Any]
 ProviderFactory = Callable[[str], MaterializerProvider]
@@ -278,7 +283,7 @@ class ViewMaterializer:
     max_shard_samples: int = DEFAULT_MAX_SHARD_SAMPLES
     max_shard_bytes: int | None = DEFAULT_MAX_SHARD_BYTES
     batch_size: int = 1
-    costs: Sequence[int] | Callable[[Any], int] | None = None
+    costs: CostSource | None = None
     cost_name: str = "cost"
     max_batch_memory: int | None = None
     cost_batching: CostBatching = field(
@@ -311,6 +316,7 @@ class ViewMaterializer:
     payload_integrity_level: IntegrityLevel = "full"
 
     def __post_init__(self) -> None:
+        validate_cost_source(self.costs)
         self.max_shard_samples = positive_int(
             "max_shard_samples",
             self.max_shard_samples,
@@ -322,21 +328,6 @@ class ViewMaterializer:
         self.batch_size = positive_int("batch_size", self.batch_size)
         if not isinstance(self.cost_name, str) or not self.cost_name.strip():
             raise ValueError("cost_name must be a non-empty string.")
-        if self.costs is not None and not callable(self.costs):
-            if isinstance(self.costs, (str, bytes, bytearray)) or not isinstance(
-                self.costs,
-                Sequence,
-            ):
-                raise TypeError("costs must be a sequence, callable, or None.")
-            # Keep the caller's indexed sequence lazy.  Materializers resolve
-            # the source length at write time and the cost-aware loader then
-            # validates the sequence length before reading any values.  An
-            # eager tuple snapshot here would expand compact inputs such as
-            # ``range`` (or invoke a custom Sequence iterator) before that
-            # bounded validation, doubling resident memory or hanging on a
-            # hostile sequence.  The public contract already requires a
-            # Sequence, so indexed reads remain deterministic at the planner
-            # boundary without retaining a second full copy.
         self.max_batch_memory = optional_positive_int(
             "max_batch_memory",
             self.max_batch_memory,

@@ -110,8 +110,11 @@ Use these paths for application code:
 - `anydataset.quality`: quality rule-building utilities for text,
   translation, and speech filters.
 
-Cost-aware loading may use a persistent manifest and an optional dedicated
-cache root:
+Cost-aware loading accepts only read-only `CostSource.get(index)` readers
+(or `None` for unit costs). Callbacks, `CostSpec`, sequences and iterables are
+rejected at configuration time, including materialization and translation
+options. Both `CostSpec` domains are producer-only. Use a persistent manifest
+and an optional dedicated cache root:
 
 ```python
 from anydataset import CostContext, CostManifest, ManifestCostSource
@@ -180,7 +183,7 @@ costs. Callers that intentionally accept sparse coverage must pass
 `allow_degraded=True` and inspect `status.degraded`; readers still surface the
 typed failure for each affected index.
 
-`cost_for()` is a consumer-only point lookup: on a miss it waits up to
+`get()` is a consumer-only point lookup: on a miss it waits up to
 `wait_timeout` for a durable producer publication and never computes in the
 planner or worker process. Producer session state is a bounded durable
 rank-local startup/terminal snapshot; cost rows remain the reusable data plane.

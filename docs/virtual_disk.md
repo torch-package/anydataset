@@ -69,7 +69,7 @@ maintenance: it rewrites the logs from the derived index and resets cursors
 only after the replacement logs are durable. A backend identity mismatch,
 finite `scope_digest`, or provisional `pos:`/`index:` ID is rejected.
 
-The generic finite `ManifestCostSource.cost_for(index, row)` remains a
+The finite `ManifestCostSource.get(index)` remains a
 read-only whole-shard lookup and ignores scheduling priority. Priority is a
 streaming demand concern: `StreamingCostAdapter.get()`/`wait_for()` and
 `StreamingMapWindow.get()` accept `priority`, and the adapter applies aging so

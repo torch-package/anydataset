@@ -1166,9 +1166,8 @@ class CostSpec(Immutable):
     """Explicit declaration of the input domain of a cost callback.
 
     A row-domain callback consumes the lightweight metadata returned by
-    ``cost_row`` and may be used by a planner-compatible source.  A
-    sample-domain callback consumes a decoded payload and is producer-only;
-    passing it to a DataLoader planner is rejected by ``_costs``.  Keeping the
+    ``cost_row``. A sample-domain callback consumes a decoded payload. Both
+    domains are producer-only; loaders accept read-only cost sources.  Keeping the
     domain on the capability prevents a wrapper from silently substituting
     ``__getitem__`` when a row accessor is unavailable.
 
@@ -1289,30 +1288,6 @@ class CostSpec(Immutable):
             metadata={} if metadata is None else metadata,
             dependencies=dependencies,
         )
-
-    @property
-    def kind(self) -> Literal["row", "sample"]:
-        """Alias for callers that use ``kind`` rather than ``domain``."""
-
-        return self.domain
-
-    @property
-    def fn(self) -> Callable[[Any], int]:
-        """Alias for the declared provider callback."""
-
-        return self.provider
-
-    @property
-    def producer_only(self) -> bool:
-        return self.domain == "sample"
-
-    def __call__(self, value: Any) -> int:
-        if self.producer_only:
-            raise TypeError(
-                "sample-domain CostSpec is producer-only; it cannot be evaluated "
-                "by a DataLoader cost planner"
-            )
-        return self.provider(value)
 
     def to_dict(self) -> dict[str, object]:
         return {

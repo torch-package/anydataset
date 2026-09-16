@@ -1,12 +1,13 @@
 from __future__ import annotations
 
-import gc
+from cost_helpers import CostValues
+
 import inspect
 import json
 import random
+import sqlite3
 import threading
 import time
-import weakref
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
@@ -37,12 +38,8 @@ from anydataset.dataset import (
 )
 from anydataset.dataset._ddp import _local_plans, plan_counts, synchronized_plans
 from anydataset.dataset.batching import (
-    _MAX_CALLABLE_COST_CACHE,
     _MAX_BUCKET_INDEX_PREVIEW,
-    _MAX_COST_SLICE_ENTRIES,
-    _MAX_ITERABLE_COST_CATCH_UP,
-    _CallableCosts,
-    _IterableCosts,
+    _ReaderCosts,
     _length_bucket_records,
     _Plan,
     _plans,
@@ -244,7 +241,7 @@ def test_loading_cost_aware_plan_matches_dataloader() -> None:
     dataloader = (
         _dataset([4, 1, 3, 2])
         .loading("cost_aware")
-        .costs([4, 1, 3, 2], max_batch_memory=8)
+        .costs(CostValues([4, 1, 3, 2]), max_batch_memory=8)
         .batching(planning_window=4)
         .runtime(collate_fn=list)
         .build()
@@ -262,7 +259,7 @@ def test_cost_aware_plan_observer_reports_budget_cost() -> None:
     plan = (
         _dataset([0, 1])
         .loading("cost_aware")
-        .costs([6, 4], max_batch_memory=12)
+        .costs(CostValues([6, 4]), max_batch_memory=12)
         .batching(
             cost_aggregation="padded_max",
             max_padding_ratio=1.0,
@@ -338,25 +335,24 @@ def test_locality_aware_requires_costs() -> None:
         _dataset([1]).loading("locality_aware").batching(max_batch_memory=1).build()
 
 
-def test_locality_aware_keeps_callable_costs_bounded_by_default() -> None:
+def test_locality_aware_keeps_reader_lookups_bounded_by_default() -> None:
     dataset = _CostRowDataset([1] * 100)
     loader = (
         dataset.loading("locality_aware")
-        .costs(lambda row: row["cost"], max_batch_memory=1)
+        .costs(CostValues([1] * len(dataset)), max_batch_memory=1)
         .batching(max_batch_samples=1, planning_window=4)
         .build()
     )
 
     assert next(iter(loader.batch_sampler)) == [0]
-    assert dataset.cost_rows == list(range(len(dataset.cost_rows)))
-    assert 1 <= len(dataset.cost_rows) <= 4
+    assert dataset.cost_rows == []
 
 
 def test_loading_effective_config_records_preset_and_overrides() -> None:
     plan = (
         _dataset([1])
         .loading("locality_aware")
-        .costs([1], max_batch_memory=4)
+        .costs(CostValues([1]), max_batch_memory=4)
         .batching(
             cost_aggregation="padded_max",
             planning_window=512,
@@ -393,7 +389,7 @@ def test_locality_window_bounds_cost_planner_reordering() -> None:
     dataloader = (
         _dataset([0, 1, 2, 3])
         .loading("cost_aware")
-        .costs([1, 100, 1, 100], max_batch_memory=101)
+        .costs(CostValues([1, 100, 1, 100]), max_batch_memory=101)
         .batching(
             planning_window=4,
             locality_window=2,
@@ -477,7 +473,6 @@ def test_requires_positive_locality_window() -> None:
 def test_cost_does_not_parse_sample() -> None:
     rows = [4, 1, 3, 2]
     parsed: list[int] = []
-    measured: list[int] = []
 
     def parse(row: int) -> int:
         parsed.append(row)
@@ -497,7 +492,7 @@ def test_cost_does_not_parse_sample() -> None:
 
     loader = (
         dataset.loading("cost_aware")
-        .costs(lambda row: measured.append(row) or row, max_batch_memory=8)
+        .costs(CostValues(rows), max_batch_memory=8)
         .batching(planning_window=4)
         .runtime(collate_fn=list)
         .build()
@@ -507,7 +502,6 @@ def test_cost_does_not_parse_sample() -> None:
     assert parsed == []
     batches = list(iterator)
 
-    assert measured == [4, 1, 3, 2]
     assert parsed == [4, 3, 1, 2]
     assert batches == [[40, 30], [10, 20]]
 
@@ -575,7 +569,7 @@ def test_explicit_producer_advances_the_complete_scope_without_loader_requests(
         wait_timeout=1.0,
         poll_interval=0.001,
     ).start()
-    costs = _CallableCosts(dataset, producer.reader())
+    costs = _ReaderCosts(dataset, producer.reader())
 
     records = _records(costs, range(100), planning_window=2)
 
@@ -1077,37 +1071,6 @@ def test_manifest_shuffle_does_not_depend_on_warmup_logging(
         producer.close(drain=False)
 
 
-def test_fixed_costs_reject_append_only_dataset_growth() -> None:
-    class GrowingDataset(AppendOnlyMapStyleABC):
-        def __init__(self) -> None:
-            self.rows = [1]
-            self.refreshes = 0
-
-        def _refresh_impl(self) -> None:
-            self.refreshes += 1
-            if self.refreshes == 2:
-                self.rows.append(2)
-
-        def __len__(self) -> int:
-            return len(self.rows)
-
-        def __getitem__(self, index: int) -> int:
-            return self.rows[index]
-
-    loader = (
-        GrowingDataset()
-        .loading("cost_aware")
-        .costs((1,), max_batch_memory=1)
-        .runtime(collate_fn=list)
-        .build()
-    )
-
-    assert list(loader) == [[1]]
-    loader.set_epoch(1)
-    with pytest.raises(ValueError, match="fixed costs cannot follow"):
-        list(loader)
-
-
 def test_append_only_planning_uses_shortest_rank_visible_prefix(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1155,536 +1118,11 @@ def test_live_planning_broadcasts_source_rank_prefix(
     assert calls == [(0, 0)]
 
 
-def test_callable_cost_cache_is_bounded_and_reuses_small_epochs() -> None:
-    class ExplicitRows:
-        def __init__(self, values: Sequence[int]) -> None:
-            self.values = tuple(values)
-
-        def __len__(self) -> int:
-            return len(self.values)
-
-        def __getitem__(self, index: int) -> int:
-            return self.values[index]
-
-        def cost_row(self, index: int) -> int:
-            return self.values[index]
-
-    small_calls: list[int] = []
-    small = _CallableCosts(
-        ExplicitRows(range(8)),
-        lambda row: small_calls.append(row) or row + 1,
-    )
-    assert tuple(small) == tuple(range(1, 9))
-    assert tuple(small) == tuple(range(1, 9))
-    assert small_calls == list(range(8))
-
-    sample_count = _MAX_CALLABLE_COST_CACHE + 1
-    large_calls: list[int] = []
-    large = _CallableCosts(
-        ExplicitRows(range(sample_count)),
-        lambda row: large_calls.append(row) or row + 1,
-    )
-    for index in range(sample_count):
-        assert large[index] == index + 1
-
-    assert len(large._cache) == _MAX_CALLABLE_COST_CACHE
-    assert large[sample_count - 1] == sample_count
-    assert len(large_calls) == sample_count
-    assert large[0] == 1
-    assert len(large_calls) == sample_count + 1
-
-
-def test_cost_sequence_slices_are_bounded() -> None:
-    class ExplicitRows:
-        def __init__(self, values: Sequence[int]) -> None:
-            self.values = tuple(values)
-
-        def __len__(self) -> int:
-            return len(self.values)
-
-        def __getitem__(self, index: int) -> int:
-            return self.values[index]
-
-        def cost_row(self, index: int) -> int:
-            return self.values[index]
-
-    callable_costs = _CallableCosts(
-        ExplicitRows(range(_MAX_COST_SLICE_ENTRIES + 1)),
-        lambda row: row + 1,
-    )
-    with pytest.raises(ValueError, match="bounded materialization limit"):
-        callable_costs[:]
-    assert callable_costs[:3] == (1, 2, 3)
-
-    iterable_costs = _IterableCosts(
-        iter(range(_MAX_COST_SLICE_ENTRIES + 1)),
-        sample_count=_MAX_COST_SLICE_ENTRIES + 1,
-    )
-    with pytest.raises(ValueError, match="bounded materialization limit"):
-        iterable_costs[:]
-    assert iterable_costs[:3] == (0, 1, 2)
-    iterable_costs.close()
-
-
-def test_accepts_plain_iterable_costs() -> None:
-    loader = (
-        _dataset([4, 1, 3, 2])
-        .loading("cost_aware")
-        .costs((cost for cost in [4, 1, 3, 2]), max_batch_memory=8)
-        .batching(planning_window=4)
-        .runtime(collate_fn=list)
-        .build()
-    )
-
-    assert list(loader) == [[4, 3], [1, 2]]
-
-
-def test_plain_iterable_costs_are_lazy_until_first_batch() -> None:
-    consumed: list[int] = []
-
-    class Values:
-        started = False
-
-        def __iter__(self):
-            self.started = True
-            for index in range(10_000):
-                consumed.append(index)
-                yield 1
-
-    values = Values()
-
-    plan = (
-        _dataset([1] * 10_000)
-        .loading("cost_aware")
-        .costs(values, max_batch_memory=1)
-        .batching(max_batch_samples=1, planning_window=64)
-    )
-
-    # Constructing a loader must not drain a one-pass cost source.
-    loader = plan.build()
-    assert values.started is False
-    assert consumed == []
-
-    iterator = iter(loader.batch_sampler)
-    assert next(iterator) == [0]
-    assert values.started is True
-    # One active singleton plus two queued and one in-flight plan. Mandatory
-    # asynchronous planning may prefetch, but never scans the full source.
-    assert 1 <= len(consumed) <= 4
-    iterator.close()
-
-
-def test_plain_iterable_costs_validate_length_after_epoch() -> None:
-    def values():
-        yield from (1, 2, 3)
-
-    costs = _IterableCosts(values(), sample_count=3)
-    assert costs.consumed == 0
-    assert costs[0] == 1
-    assert costs.consumed == 1
-    assert costs[2] == 3
-    costs.validate_complete()
-    assert costs.consumed == 3
-
-    with pytest.raises(ValueError, match="costs and dataset must have equal length"):
-        _IterableCosts(iter((1, 2)), sample_count=3)[2]
-
-
-def test_plain_iterable_cost_retention_growth_is_diagnosed(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    diagnostics: list[dict[str, object]] = []
-
-    def capture(_writer, _message, *, event, fields) -> None:
-        diagnostics.append({"event": event, **dict(fields)})
-
-    monkeypatch.setattr(batching_module, "_write_cost_diagnostic", capture)
-    costs = _IterableCosts(iter([1] * 4096), sample_count=4096)
-
-    assert costs[0] == 1
-    assert costs[1023] == 1
-    assert costs[4095] == 1
-    costs.validate_complete()
-
-    enabled = [
-        record
-        for record in diagnostics
-        if record["event"] == "cost_iterable_cache_enabled"
-    ]
-    growth = [
-        record
-        for record in diagnostics
-        if record["event"] == "cost_iterable_cache_growth"
-    ]
-    assert len(enabled) == 1
-    assert [record["retained_cost_count"] for record in growth] == [
-        1,
-        1024,
-        4096,
-        4096,
-    ]
-    assert all(record["retention_bounded"] is True for record in growth)
-    assert all(record["disk_retention_bounded"] is False for record in growth)
-    assert all(record["memory_retention_bounded"] is True for record in growth)
-    assert growth[-1]["validated"] is True
-
-
-def test_plain_iterable_costs_use_random_access_disk_spool_and_cleanup() -> None:
-    huge = 2**10_000 + 123
-    costs = _IterableCosts(iter((huge, 7, 11)), sample_count=3)
-
-    assert costs[0] == huge
-    assert costs[2] == 11
-    assert not hasattr(costs, "_values")
-    assert costs._spool_directory is not None
-    spool_path = Path(costs._spool_directory.name)
-    assert spool_path.is_dir()
-
-    costs.close()
-    assert not spool_path.exists()
-    costs.close()
-    with pytest.raises(RuntimeError, match="iterable costs are closed"):
-        costs[0]
-
-
-def test_plain_iterable_cost_spool_gc_removes_directory() -> None:
-    costs = _IterableCosts(iter((1, 2)), sample_count=2)
-    costs[0]
-    assert costs._spool_directory is not None
-    spool_path = Path(costs._spool_directory.name)
-    reference = weakref.ref(costs)
-    del costs
-    gc.collect()
-
-    assert reference() is None
-    assert not spool_path.exists()
-
-
-def test_plain_iterable_cost_spool_gc_closes_source() -> None:
-    class Values:
-        closed = 0
-
-        def __iter__(self):
-            return iter((1,))
-
-        def close(self):
-            self.closed += 1
-
-    values = Values()
-    costs = _IterableCosts(values, sample_count=1)
-    costs[0]
-    reference = weakref.ref(costs)
-    del costs
-    gc.collect()
-
-    assert reference() is None
-    assert values.closed == 1
-
-
-def test_plain_iterable_cost_close_releases_unstarted_iterator() -> None:
-    class Values:
-        closed = False
-
-        def __iter__(self):
-            return iter((1,))
-
-        def close(self):
-            self.closed = True
-
-    values = Values()
-    costs = _IterableCosts(values, sample_count=1)
-    costs.close()
-    assert values.closed is True
-
-
-def test_batch_sampler_close_releases_iterable_cost_spool() -> None:
-    source = iter((1, 2))
-    sampler = batching_module._BatchSampler(
-        _dataset([0, 1]),
-        costs=source,
-        max_batch_memory=2,
-        sampler=None,
-        shuffle=False,
-        seed=0,
-        epoch=0,
-    )
-    costs = sampler.costs
-    assert isinstance(costs, _IterableCosts)
-    costs[0]
-    spool_path = Path(costs._spool_directory.name)  # type: ignore[union-attr]
-
-    sampler.close()
-
-    assert not spool_path.exists()
-    with pytest.raises(RuntimeError, match="iterable costs are closed"):
-        costs[0]
-
-
-def test_plain_iterable_cost_spool_is_thread_safe() -> None:
-    costs = _IterableCosts(iter(range(256)), sample_count=256)
-    with ThreadPoolExecutor(max_workers=8) as executor:
-        values = list(executor.map(costs.__getitem__, range(256)))
-    assert values == list(range(256))
-    costs.close()
-
-
-def test_plain_iterable_cost_spool_failure_is_logged(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    diagnostics: list[dict[str, object]] = []
-
-    def capture(_writer, _message, *, event, fields) -> None:
-        diagnostics.append({"event": event, **dict(fields)})
-
-    def fail_connect(*_args, **_kwargs):
-        raise OSError("temporary directory unavailable")
-
-    monkeypatch.setattr(batching_module, "_write_cost_diagnostic", capture)
-    monkeypatch.setattr(batching_module.sqlite3, "connect", fail_connect)
-    costs = _IterableCosts(iter((1,)), sample_count=1)
-
-    with pytest.raises(OSError, match="temporary directory unavailable"):
-        costs[0]
-
-    failures = [
-        record
-        for record in diagnostics
-        if record["event"] == "cost_iterable_cache_error"
-    ]
-    assert failures
-    assert failures[-1]["error_type"] == "OSError"
-
-
-def test_plain_iterable_cost_encoding_failure_is_terminal_and_releases_source(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    diagnostics: list[dict[str, object]] = []
-
-    def capture(_writer, _message, *, event, fields) -> None:
-        diagnostics.append({"event": event, **dict(fields)})
-
-    class Values:
-        next_count = 0
-        close_count = 0
-
-        def __iter__(self):
-            return self
-
-        def __next__(self):
-            self.next_count += 1
-            return object() if self.next_count == 1 else 7
-
-        def close(self) -> None:
-            self.close_count += 1
-
-    monkeypatch.setattr(batching_module, "_write_cost_diagnostic", capture)
-    values = Values()
-    costs = _IterableCosts(values, sample_count=2)
-
-    with pytest.raises(TypeError) as first:
-        costs[0]
-    assert values.next_count == 1
-    assert values.close_count == 1
-    assert costs._spool_connection is None
-    assert costs._spool_directory is None
-
-    with pytest.raises(RuntimeError, match="terminal failure state") as repeated:
-        costs[0]
-    assert str(first.value) in str(repeated.value)
-    assert values.next_count == 1
-    assert values.close_count == 1
-    costs.close()
-
-    terminal = [
-        record
-        for record in diagnostics
-        if record["event"] == "cost_iterable_source_terminal_failure"
-    ]
-    assert len(terminal) == 1
-    assert terminal[0]["source_position"] == 0
-    assert terminal[0]["operation"] == "spool_append"
-    assert terminal[0]["error_type"] == "TypeError"
-    assert terminal[0]["resources_released"] is True
-    assert terminal[0]["terminal"] is True
-
-
-def test_plain_iterable_cost_short_source_is_terminal_and_releases_spool() -> None:
-    class Values:
-        close_count = 0
-
-        def __init__(self) -> None:
-            self._values = iter((1,))
-
-        def __iter__(self):
-            return self
-
-        def __next__(self):
-            return next(self._values)
-
-        def close(self) -> None:
-            self.close_count += 1
-
-    source = Values()
-    costs = _IterableCosts(source, sample_count=2)
-    assert costs[0] == 1
-    assert costs._spool_directory is not None
-    spool_path = Path(costs._spool_directory.name)
-
-    with pytest.raises(ValueError, match="costs and dataset must have equal length"):
-        costs[1]
-
-    assert source.close_count == 1
-    assert costs._spool_connection is None
-    assert costs._spool_directory is None
-    assert not spool_path.exists()
-    with pytest.raises(RuntimeError, match="terminal failure state"):
-        costs[0]
-    assert source.close_count == 1
-
-
-@pytest.mark.parametrize("failure", ["read", "decode", "commit"])
-def test_plain_iterable_cost_spool_failures_are_terminal_and_release_resources(
-    monkeypatch: pytest.MonkeyPatch,
-    failure: str,
-) -> None:
-    real_connect = batching_module.sqlite3.connect
-    diagnostics: list[dict[str, object]] = []
-
-    def capture(_writer, _message, *, event, fields) -> None:
-        diagnostics.append({"event": event, **dict(fields)})
-
-    class Connection:
-        def __init__(self, *args, **kwargs) -> None:
-            self.connection = real_connect(*args, **kwargs)
-            self.fail_read = False
-            self.fail_commit = False
-
-        def execute(self, statement, parameters=()):
-            if self.fail_read and statement.startswith("SELECT"):
-                raise OSError("forced spool read failure")
-            return self.connection.execute(statement, parameters)
-
-        def commit(self) -> None:
-            if self.fail_commit:
-                raise OSError("forced spool commit failure")
-            self.connection.commit()
-
-        def close(self) -> None:
-            self.connection.close()
-
-    connections: list[Connection] = []
-
-    def connect(*args, **kwargs):
-        connection = Connection(*args, **kwargs)
-        connections.append(connection)
-        return connection
-
-    class Values:
-        close_count = 0
-
-        def __init__(self) -> None:
-            self._values = iter((7,))
-
-        def __iter__(self):
-            return self
-
-        def __next__(self):
-            return next(self._values)
-
-        def close(self) -> None:
-            self.close_count += 1
-
-    monkeypatch.setattr(batching_module, "_write_cost_diagnostic", capture)
-    monkeypatch.setattr(batching_module.sqlite3, "connect", connect)
-    source = Values()
-    costs = _IterableCosts(source, sample_count=1)
-    assert costs[0] == 7
-    assert len(connections) == 1
-    connection = connections[0]
-    assert costs._spool_directory is not None
-    spool_path = Path(costs._spool_directory.name)
-
-    def read_cost() -> int:
-        return costs[0]
-
-    if failure == "read":
-        connection.fail_read = True
-        operation = read_cost
-    elif failure == "decode":
-        connection.execute("UPDATE costs SET value = ?", (b"",))
-        operation = read_cost
-    else:
-        connection.fail_commit = True
-        operation = costs.validate_complete
-
-    with pytest.raises((OSError, RuntimeError), match="spool|invalid value"):
-        operation()
-
-    assert source.close_count == 1
-    assert costs._spool_connection is None
-    assert costs._spool_directory is None
-    assert not spool_path.exists()
-    with pytest.raises(RuntimeError, match="terminal failure state"):
-        costs[0]
-    assert source.close_count == 1
-    terminal = [
-        record
-        for record in diagnostics
-        if record["event"] == "cost_iterable_source_terminal_failure"
-    ]
-    assert len(terminal) == 1
-    assert (
-        terminal[0]["operation"]
-        == {
-            "read": "spool_read",
-            "decode": "spool_decode",
-            "commit": "spool_commit",
-        }[failure]
-    )
-    assert terminal[0]["resources_released"] is True
-    assert terminal[0]["memory_retention_bounded"] is True
-
-
-def test_plain_iterable_costs_bound_far_away_lookup() -> None:
-    consumed: list[int] = []
-
-    def values():
-        for index in range(100_000):
-            consumed.append(index)
-            yield 1
-
-    costs = _IterableCosts(values(), sample_count=100_000)
-    with pytest.raises(RuntimeError, match="far-away index lookup"):
-        costs[_MAX_ITERABLE_COST_CATCH_UP]
-    assert consumed == []
-
-
-def test_empty_dataset_does_not_probe_plain_iterable_costs() -> None:
-    consumed: list[int] = []
-
-    class Values:
-        closed = False
-
-        def __iter__(self):
-            consumed.append(0)
-            yield 1
-
-        def close(self) -> None:
-            self.closed = True
-
-    values = Values()
-    costs = _IterableCosts(values, sample_count=0)
-    costs.validate_complete()
-    assert consumed == []
-    assert values.closed is True
-    assert costs._source_input == ()
-
-
 def test_padded_max_enforces_padded_batch_cost() -> None:
     summed = (
         _dataset([60, 40])
         .loading("cost_aware")
-        .costs([60, 40], max_batch_memory=100)
+        .costs(CostValues([60, 40]), max_batch_memory=100)
         .batching(planning_window=2)
         .runtime(collate_fn=list)
         .build()
@@ -1692,7 +1130,7 @@ def test_padded_max_enforces_padded_batch_cost() -> None:
     padded = (
         _dataset([60, 40])
         .loading("cost_aware")
-        .costs([60, 40], max_batch_memory=100)
+        .costs(CostValues([60, 40]), max_batch_memory=100)
         .batching(cost_aggregation="padded_max", planning_window=2)
         .runtime(collate_fn=list)
         .build()
@@ -1706,7 +1144,7 @@ def test_padded_max_fallback_never_exceeds_budget() -> None:
     loader = (
         _dataset([100, 1])
         .loading("cost_aware")
-        .costs([100, 1], max_batch_memory=101)
+        .costs(CostValues([100, 1]), max_batch_memory=101)
         .batching(
             cost_aggregation="padded_max",
             planning_window=2,
@@ -1741,7 +1179,7 @@ def test_requires_supported_cost_aggregation(cost_aggregation: object) -> None:
         (
             _dataset([1])
             .loading("cost_aware")
-            .costs([1], max_batch_memory=1)
+            .costs(CostValues([1]), max_batch_memory=1)
             .batching(
                 cost_aggregation=cost_aggregation,  # type: ignore[arg-type]
             )
@@ -1752,17 +1190,12 @@ def test_requires_supported_cost_aggregation(cost_aggregation: object) -> None:
 def test_requires_supported_costs() -> None:
     dataset = _dataset([1])
 
-    with pytest.raises(TypeError, match="costs must be None"):
+    with pytest.raises(TypeError, match="read-only CostSource"):
         (
             dataset.loading("cost_aware")
             .costs(object(), max_batch_memory=1)  # type: ignore[arg-type]
             .build()
         )
-
-
-def test_requires_costs_to_match_dataset_length() -> None:
-    with pytest.raises(ValueError, match="costs and dataset must have equal length"):
-        (_dataset([1]).loading("cost_aware").costs([1, 1], max_batch_memory=1).build())
 
 
 def test_none_costs_use_unit_cost() -> None:
@@ -1778,7 +1211,7 @@ def test_none_costs_use_unit_cost() -> None:
 
 
 def test_rejects_integer_costs() -> None:
-    with pytest.raises(TypeError, match="costs must be None"):
+    with pytest.raises(TypeError, match="read-only CostSource"):
         (
             _dataset([1])
             .loading("cost_aware")
@@ -1788,7 +1221,7 @@ def test_rejects_integer_costs() -> None:
 
 
 def test_rejects_oversized_sample() -> None:
-    loader = _dataset([9]).loading("cost_aware").costs([9], max_batch_memory=8).build()
+    loader = _dataset([9]).loading("cost_aware").costs(CostValues([9]), max_batch_memory=8).build()
 
     with pytest.raises(ValueError, match="index=0 memory=9 budget=8"):
         list(loader)
@@ -1798,7 +1231,7 @@ def test_drop_oversized_sample_warns_and_continues() -> None:
     loader = (
         _dataset([9, 2, 1])
         .loading("cost_aware")
-        .costs([9, 2, 1], max_batch_memory=8)
+        .costs(CostValues([9, 2, 1]), max_batch_memory=8)
         .batching(planning_window=3, drop_oversized=True)
         .runtime(collate_fn=list)
         .build()
@@ -1812,7 +1245,7 @@ def test_drop_oversized_sample_handles_non_oldest_pending_record() -> None:
     loader = (
         _dataset([1, 9, 2])
         .loading("cost_aware")
-        .costs([1, 9, 2], max_batch_memory=3)
+        .costs(CostValues([1, 9, 2]), max_batch_memory=3)
         .batching(planning_window=3, drop_oversized=True)
         .runtime(collate_fn=list)
         .build()
@@ -1823,14 +1256,14 @@ def test_drop_oversized_sample_handles_non_oldest_pending_record() -> None:
 
 
 def test_rejects_non_positive_sample_cost() -> None:
-    loader = _dataset([0]).loading("cost_aware").costs([0], max_batch_memory=1).build()
+    loader = _dataset([0]).loading("cost_aware").costs(CostValues([0]), max_batch_memory=1).build()
 
     with pytest.raises(ValueError, match="sample cost must be a positive integer"):
         list(loader)
 
 
 def test_batch_count_is_explicitly_unavailable() -> None:
-    loader = _dataset([1]).loading("cost_aware").costs([1], max_batch_memory=1).build()
+    loader = _dataset([1]).loading("cost_aware").costs(CostValues([1]), max_batch_memory=1).build()
 
     with pytest.raises(TypeError, match="unavailable before planning"):
         len(loader)
@@ -1850,7 +1283,7 @@ def test_set_epoch_forwards_to_custom_sampler() -> None:
     loader = (
         _dataset([1])
         .loading("cost_aware")
-        .costs([1], max_batch_memory=1)
+        .costs(CostValues([1]), max_batch_memory=1)
         .batching(sampler=sampler)
         .build()
     )
@@ -1910,29 +1343,13 @@ def test_map_style_abc_can_build_loading_plan() -> None:
 
     loader = (
         dataset.loading("cost_aware")
-        .costs(dataset.rows, max_batch_memory=8)
+        .costs(CostValues(dataset.rows), max_batch_memory=8)
         .batching(planning_window=4)
         .runtime(collate_fn=list)
         .build()
     )
 
     assert list(loader) == [[40, 30], [10, 20]]
-
-
-def test_callable_costs_use_map_style_cost_row() -> None:
-    dataset = _CostRowDataset([4, 1, 3, 2])
-
-    with pytest.warns(RuntimeWarning, match="metadata transport thread"):
-        loader = (
-            dataset.loading("cost_aware")
-            .costs(lambda row: row["cost"], max_batch_memory=8)
-            .batching(planning_window=4)
-            .runtime(collate_fn=list)
-            .build()
-        )
-
-    assert list(loader) == [[40, 30], [10, 20]]
-    assert dataset.cost_rows == [0, 1, 2, 3]
 
 
 def test_reader_costs_wait_in_batches_without_binding_or_prefetching() -> None:
@@ -2034,7 +1451,7 @@ def test_reader_cost_consumption_reports_are_forwarded_in_bounded_chunks() -> No
             yield index
 
     reader = Reader()
-    costs = _CallableCosts(_CostRowDataset([]), reader)
+    costs = _ReaderCosts(_CostRowDataset([]), reader)
     costs.report_consumed_indexes(indexes())
 
     assert [len(chunk) for chunk in reader.chunks] == [batch_size, batch_size, 1]
@@ -2077,7 +1494,7 @@ def test_reader_cost_consumption_rejects_infinite_duplicate_source_and_closes(
     monkeypatch.setattr(batching_module, "_write_cost_diagnostic", capture)
     monkeypatch.setattr(batching_module, "_CONSUMED_INDEX_REPORT_BATCH_SIZE", 8)
     monkeypatch.setattr(batching_module, "_MAX_CONSUMER_REPORT_NO_PROGRESS_CHUNKS", 2)
-    costs = _CallableCosts(_CostRowDataset([]), Reader())
+    costs = _ReaderCosts(_CostRowDataset([]), Reader())
 
     with pytest.raises(ValueError, match="no coverage progress"):
         costs.report_consumed_indexes(indexes())
@@ -2105,7 +1522,7 @@ def test_reader_costs_wait_for_planning_window_once() -> None:
             return index + 1
 
     reader = Reader()
-    costs = _CallableCosts(_CostRowDataset([1, 1, 1, 1, 1]), reader)
+    costs = _ReaderCosts(_CostRowDataset([1, 1, 1, 1, 1]), reader)
     assert [
         record.index for record in _records(costs, range(5), planning_window=3)
     ] == [
@@ -2136,7 +1553,7 @@ def test_reader_wait_result_reuses_costs_without_point_lookups() -> None:
             raise AssertionError("wait_for result must avoid a second point lookup")
 
     reader = Reader()
-    costs = _CallableCosts(_CostRowDataset([1, 1, 1, 1, 1]), reader)
+    costs = _ReaderCosts(_CostRowDataset([1, 1, 1, 1, 1]), reader)
 
     assert [
         (record.index, record.cost)
@@ -2171,7 +1588,7 @@ def test_reader_wait_result_mapping_is_bounded_and_diagnosed(
         diagnostics.append({"event": event, **dict(fields)})
 
     monkeypatch.setattr(batching_module, "_write_cost_diagnostic", capture)
-    costs = _CallableCosts(_CostRowDataset([1]), Reader())
+    costs = _ReaderCosts(_CostRowDataset([1]), Reader())
 
     with pytest.raises(ValueError, match="maximum batch size"):
         costs.wait_for((0,))
@@ -2206,7 +1623,7 @@ def test_length_bucket_reuses_reader_wait_result_without_point_lookups() -> None
             raise AssertionError("bucket join must reuse its batch wait result")
 
     records = _sort_length_bucket(
-        _CallableCosts(_CostRowDataset([1, 1, 1]), Reader()),
+        _ReaderCosts(_CostRowDataset([1, 1, 1]), Reader()),
         (0, 1, 2),
         shuffle_ties=False,
         seed=0,
@@ -2235,7 +1652,7 @@ def test_reader_wait_result_rejects_non_positive_cost() -> None:
             del index, timeout
             raise AssertionError("wait_for returned a value")
 
-    costs = _CallableCosts(_CostRowDataset([1]), Reader())
+    costs = _ReaderCosts(_CostRowDataset([1]), Reader())
 
     with pytest.raises(ValueError, match="positive integer: index=0"):
         list(_records(costs, (0,), planning_window=1))
@@ -2259,7 +1676,7 @@ def test_reader_costs_do_not_reuse_planner_cache_after_a_new_read() -> None:
             return self.value
 
     reader = Reader()
-    costs = _CallableCosts(_CostRowDataset([object()]), reader)
+    costs = _ReaderCosts(_CostRowDataset([object()]), reader)
 
     assert costs[0] == 3
     reader.value = 7
@@ -2323,7 +1740,7 @@ def test_length_bucket_error_keeps_pool_context_and_cause() -> None:
             del index, timeout
             raise AssertionError("get should not run after wait_for fails")
 
-    costs = _CallableCosts(_CostRowDataset([1, 1]), Reader())
+    costs = _ReaderCosts(_CostRowDataset([1, 1]), Reader())
     with pytest.raises(CostBucketError) as raised:
         _sort_length_bucket(
             costs,
@@ -2399,7 +1816,7 @@ def test_length_bucket_producer_cancellation_is_not_wrapped() -> None:
             del index, timeout
             raise AssertionError("get should not run after cancellation")
 
-    costs = _CallableCosts(_CostRowDataset([1, 1]), Reader())
+    costs = _ReaderCosts(_CostRowDataset([1, 1]), Reader())
     with pytest.raises(CostProducerCancelled, match="producer session cancelled"):
         _sort_length_bucket(
             costs,
@@ -2413,7 +1830,7 @@ def test_length_bucket_producer_cancellation_is_not_wrapped() -> None:
 
 
 def test_length_bucket_rejects_duplicate_indexes() -> None:
-    costs = _CallableCosts(_CostRowDataset([1, 1]), [1, 2])
+    costs = _ReaderCosts(_CostRowDataset([1, 1]), CostValues([1, 2]))
 
     with pytest.raises(ValueError, match="pool indexes must be unique"):
         _sort_length_bucket(
@@ -2453,9 +1870,9 @@ def test_length_bucket_validates_each_pool_once(
         "_validate_bucket_indexes",
         count_validation,
     )
-    costs = _CallableCosts(
+    costs = _ReaderCosts(
         _CostRowDataset([1, 2, 3, 4]),
-        lambda row: row["cost"],
+        CostValues([1, 2, 3, 4]),
     )
     records = list(
         _length_bucket_records(
@@ -2477,7 +1894,7 @@ def test_length_bucket_large_pool_uniqueness_does_not_open_sqlite(
     def reject_sqlite(*_args: Any, **_kwargs: Any) -> None:
         raise AssertionError("pool-bounded uniqueness must not open SQLite")
 
-    monkeypatch.setattr(batching_module.sqlite3, "connect", reject_sqlite)
+    monkeypatch.setattr(sqlite3, "connect", reject_sqlite)
     indexes = tuple(range(_MAX_BUCKET_INDEX_PREVIEW + 1))
     batching_module._validate_bucket_indexes(indexes)
 
@@ -2502,7 +1919,7 @@ def test_length_bucket_generator_close_shuts_down_executor() -> None:
             del timeout
             return index + 1
 
-    costs = _CallableCosts(_CostRowDataset(list(range(8))), Reader())
+    costs = _ReaderCosts(_CostRowDataset(list(range(8))), Reader())
     records = _length_bucket_records(
         costs,
         range(8),
@@ -2558,7 +1975,7 @@ def test_length_bucket_background_wait_hidden_by_prefetch_is_not_a_consumer_bloc
 
     telemetry = LengthBucketTelemetry()
     records = _length_bucket_records(
-        _CallableCosts(_CostRowDataset([0, 1, 2, 3]), Reader()),
+        _ReaderCosts(_CostRowDataset([0, 1, 2, 3]), Reader()),
         range(4),
         order=LengthBucketOrder(pool_size=2, prefetch_pools=1),
         seed=7,
@@ -2618,7 +2035,7 @@ def test_length_bucket_records_consumer_visible_pool_wait() -> None:
 
     telemetry = LengthBucketTelemetry()
     records = _length_bucket_records(
-        _CallableCosts(_CostRowDataset([0, 1, 2, 3]), Reader()),
+        _ReaderCosts(_CostRowDataset([0, 1, 2, 3]), Reader()),
         range(4),
         order=LengthBucketOrder(pool_size=2, prefetch_pools=1),
         seed=7,
@@ -2683,7 +2100,7 @@ def test_length_bucket_failed_future_counts_one_failed_demand_and_join() -> None
 
     telemetry = LengthBucketTelemetry()
     records = _length_bucket_records(
-        _CallableCosts(_CostRowDataset([0, 1, 2, 3]), Reader()),
+        _ReaderCosts(_CostRowDataset([0, 1, 2, 3]), Reader()),
         range(4),
         order=LengthBucketOrder(pool_size=2, prefetch_pools=1),
         seed=7,
@@ -2797,7 +2214,7 @@ def test_length_bucket_audit_failure_preserves_original_bucket_error() -> None:
     sink = RaisingSink()
     telemetry = LengthBucketTelemetry()
     records = _length_bucket_records(
-        _CallableCosts(_CostRowDataset([0, 1]), Reader()),
+        _ReaderCosts(_CostRowDataset([0, 1]), Reader()),
         range(2),
         order=LengthBucketOrder(pool_size=2),
         seed=7,
@@ -2846,7 +2263,7 @@ def test_length_bucket_cancelled_future_has_distinct_demand_outcome() -> None:
     sink = _RecordingAuditSink()
     telemetry = LengthBucketTelemetry()
     records = _length_bucket_records(
-        _CallableCosts(_CostRowDataset([0, 1]), Reader()),
+        _ReaderCosts(_CostRowDataset([0, 1]), Reader()),
         range(2),
         order=LengthBucketOrder(pool_size=2),
         seed=7,
@@ -2910,7 +2327,7 @@ def test_length_bucket_error_and_demand_audit_share_pool_id(
     )
     sink = _RecordingAuditSink()
     records = _length_bucket_records(
-        _CallableCosts(_CostRowDataset([0, 1]), Reader()),
+        _ReaderCosts(_CostRowDataset([0, 1]), Reader()),
         range(2),
         order=LengthBucketOrder(pool_size=2),
         seed=7,
@@ -2967,7 +2384,7 @@ def test_length_bucket_slow_warnings_are_throttled_and_scoped(
         "_write_cost_diagnostic",
         record_diagnostic,
     )
-    costs = _CallableCosts(_CostRowDataset([]), Source())
+    costs = _ReaderCosts(_CostRowDataset([]), Source())
     telemetry = LengthBucketTelemetry()
     for _ in range(2):
         batching_module._report_bucket_stage_slow(
@@ -3037,7 +2454,7 @@ def test_length_bucket_diagnostics_bound_large_index_preview(
     class Source:
         warn_after = 0.01
 
-    costs = _CallableCosts(_CostRowDataset([]), Source())
+    costs = _ReaderCosts(_CostRowDataset([]), Source())
     indexes = tuple(range(_MAX_BUCKET_INDEX_PREVIEW * 4))
     batching_module._report_bucket_stage_slow(
         costs,
@@ -3103,7 +2520,7 @@ def test_length_bucket_pool_ids_are_unique_across_loader_iterations() -> None:
     loader = (
         _dataset([0, 1, 2, 3])
         .loading("cost_aware")
-        .costs([1, 2, 3, 4], max_batch_memory=10)
+        .costs(CostValues([1, 2, 3, 4]), max_batch_memory=10)
         .batching(
             planning_window=1,
             max_batch_samples=1,
@@ -3143,7 +2560,7 @@ def test_length_bucket_pool_ids_are_unique_across_sibling_loaders() -> None:
         return (
             _dataset([0, 1, 2, 3])
             .loading("cost_aware")
-            .costs([1, 2, 3, 4], max_batch_memory=10)
+            .costs(CostValues([1, 2, 3, 4]), max_batch_memory=10)
             .batching(
                 planning_window=1,
                 max_batch_samples=1,
@@ -3176,14 +2593,14 @@ def test_length_bucket_telemetry_is_loader_local_and_public() -> None:
     first_plan = (
         _dataset([0, 1, 2, 3])
         .loading("cost_aware")
-        .costs([1, 2, 3, 4], max_batch_memory=10)
+        .costs(CostValues([1, 2, 3, 4]), max_batch_memory=10)
         .batching(length_bucket=order)
     )
     first_loader = first_plan.build()
     second_loader = (
         _dataset([0, 1, 2, 3])
         .loading("cost_aware")
-        .costs([1, 2, 3, 4], max_batch_memory=10)
+        .costs(CostValues([1, 2, 3, 4]), max_batch_memory=10)
         .batching(length_bucket=order)
         .build()
     )
@@ -3204,7 +2621,7 @@ def test_injected_length_bucket_telemetry_matches_loader_status() -> None:
     plan = (
         _dataset([0, 1])
         .loading("cost_aware")
-        .costs([1, 2], max_batch_memory=10)
+        .costs(CostValues([1, 2]), max_batch_memory=10)
         .batching(
             length_bucket=LengthBucketOrder(pool_size=2),
             length_bucket_telemetry=telemetry,
@@ -3223,7 +2640,7 @@ def test_length_bucket_telemetry_requires_bucket_order() -> None:
         (
             _dataset([0])
             .loading("cost_aware")
-            .costs([1], max_batch_memory=1)
+            .costs(CostValues([1]), max_batch_memory=1)
             .batching(length_bucket_telemetry=LengthBucketTelemetry())
         )
 
@@ -3382,7 +2799,7 @@ def test_length_bucket_close_cancels_pool_without_closing_shared_producer(
         poll_interval=5.0,
     ).start()
     reader = producer.reader()
-    costs = _CallableCosts(_CostRowDataset([0, 1, 2, 3]), reader)
+    costs = _ReaderCosts(_CostRowDataset([0, 1, 2, 3]), reader)
     records = _length_bucket_records(
         costs,
         range(4),
@@ -3412,18 +2829,17 @@ def test_length_bucket_close_cancels_pool_without_closing_shared_producer(
         manifest.close()
 
 
-def test_callable_costs_remain_lazy_with_bounded_planning() -> None:
+def test_reader_costs_remain_lazy_with_bounded_planning() -> None:
     dataset = _CostRowDataset([1] * 100)
     loader = (
         dataset.loading("cost_aware")
-        .costs(lambda row: row["cost"], max_batch_memory=1)
+        .costs(CostValues([1] * len(dataset)), max_batch_memory=1)
         .batching(max_batch_samples=1)
         .build()
     )
 
     assert next(iter(loader.batch_sampler)) == [0]
-    assert dataset.cost_rows == list(range(len(dataset.cost_rows)))
-    assert 1 <= len(dataset.cost_rows) <= 4
+    assert dataset.cost_rows == []
 
 
 def test_map_style_shuffle_keeps_rank_local_ownership_across_epochs() -> None:
@@ -3505,7 +2921,7 @@ def test_cost_planning_is_lazy() -> None:
     loader = (
         _dataset([1] * 100)
         .loading("cost_aware")
-        .costs(costs, max_batch_memory=1)
+        .costs(CostValues(costs), max_batch_memory=1)
         .batching(max_batch_samples=1, planning_window=4)
         .runtime(collate_fn=list)
         .build()
@@ -3637,7 +3053,7 @@ def test_bucket_planner_selects_sorted_length_window() -> None:
     loader = (
         _dataset([100, 1, 100, 1, 100, 1])
         .loading("cost_aware")
-        .costs([100, 1, 100, 1, 100, 1], max_batch_memory=201)
+        .costs(CostValues([100, 1, 100, 1, 100, 1]), max_batch_memory=201)
         .batching(planning_window=6)
         .runtime(collate_fn=list)
         .build()
@@ -3651,7 +3067,7 @@ def test_length_bucket_reorders_a_bounded_pool_before_planning() -> None:
     baseline = (
         _dataset(list(range(len(costs))))
         .loading("cost_aware")
-        .costs(costs, max_batch_memory=200)
+        .costs(CostValues(costs), max_batch_memory=200)
         .batching(
             cost_aggregation="padded_max",
             planning_window=4,
@@ -3663,7 +3079,7 @@ def test_length_bucket_reorders_a_bounded_pool_before_planning() -> None:
     loader = (
         _dataset(list(range(len(costs))))
         .loading("cost_aware")
-        .costs(costs, max_batch_memory=200)
+        .costs(CostValues(costs), max_batch_memory=200)
         .batching(
             cost_aggregation="padded_max",
             planning_window=4,
@@ -3690,7 +3106,7 @@ def test_length_bucket_sync_reads_only_the_first_pool_for_first_batch() -> None:
     costs = _MeasuredCosts(dataset.rows, measured)
     loader = (
         dataset.loading("cost_aware")
-        .costs(costs, max_batch_memory=100)
+        .costs(CostValues(costs), max_batch_memory=100)
         .batching(
             planning_window=1,
             max_batch_samples=1,
@@ -3897,7 +3313,7 @@ def test_length_bucket_prefetch_stays_bounded() -> None:
     costs = _MeasuredCosts(dataset.rows, measured)
     plan = (
         dataset.loading("cost_aware")
-        .costs(costs, max_batch_memory=100)
+        .costs(CostValues(costs), max_batch_memory=100)
         .batching(
             planning_window=1,
             max_batch_samples=1,
@@ -3935,7 +3351,7 @@ def test_length_bucket_is_always_asynchronous_and_deterministic() -> None:
     batches = list(
         _dataset(list(range(len(costs))))
         .loading("cost_aware")
-        .costs(costs, max_batch_memory=20)
+        .costs(CostValues(costs), max_batch_memory=20)
         .batching(
             planning_window=3,
             max_batch_samples=2,
@@ -3956,7 +3372,7 @@ def test_length_bucket_then_ordered_packing_reuses_one_cost_stream() -> None:
     batches = list(
         _dataset(list(range(len(costs))))
         .loading("cost_aware")
-        .costs(costs, max_batch_memory=5)
+        .costs(CostValues(costs), max_batch_memory=5)
         .batching(
             planning_window=3,
             max_batch_samples=2,
@@ -3982,7 +3398,7 @@ def test_length_bucket_preserves_dataset_index_group_boundaries() -> None:
     loader = (
         _GroupedDataset()
         .loading("cost_aware")
-        .costs([1, 100, 1, 100], max_batch_memory=150)
+        .costs(CostValues([1, 100, 1, 100]), max_batch_memory=150)
         .batching(
             cost_aggregation="padded_max",
             planning_window=4,
@@ -5745,7 +5161,7 @@ def test_batch_sampler_only_balances_padded_max_by_padded_cost(
     ]
     sampler = _BatchSampler(
         _dataset([0, 1, 2]),
-        costs=[6, 4, 11],
+        costs=CostValues([6, 4, 11]),
         max_batch_memory=12,
         cost_aggregation=cost_aggregation,  # type: ignore[arg-type]
         sampler=None,

@@ -566,7 +566,9 @@ device 或批量参数——这正是隔离的意义：读取进程不持有模�
 （或由生产 job 脚本固定），生产
 循环由生产方显式控制（可以每轮只发布一个窗口、按预算停止）；`start()` 返回
 `ProducerHandle`，支持 `status()`、`wait(timeout=...)`、`cancel()` 和 `close()`，
-但不自动编排多个业务阶段。启用 `costs` / `max_batch_memory` 时，可用 `cost_name` 给这个不透明
+但不自动编排多个业务阶段。`costs` 只接受与物化输入 index 对齐的只读
+`CostSource`；callback、CostSpec、序列和 iterable 均拒绝，cost 由独立 producer 发布。
+启用 `costs` / `max_batch_memory` 时，可用 `cost_name` 给这个不透明
 planner 单位命名，并通过 `CostBatching` 配置 aggregation、planning window、padding bound
 和最老样本策略；materializer 仍拥有 sampler、collate、distributed tail 和 index resume
 不变量。物化报告会记录实际 plan 的成本、配置和预算利用率，但不会把任务特有的

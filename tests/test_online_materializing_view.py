@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from cost_helpers import CostValues
+
 import json
 import os
 import stat
@@ -607,7 +609,7 @@ def test_producer_logs_cost_aware_plan_performance(
     materializer = _materializer(
         tmp_path / "output",
         tmp_path / "staging",
-        costs=(2, 3, 1),
+        costs=CostValues((2, 3, 1)),
         cost_name="input_tokens",
         max_batch_memory=4,
         cost_batching=CostBatching(

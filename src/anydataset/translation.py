@@ -7,7 +7,9 @@ import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from typing import TYPE_CHECKING
 
+from .dataset.cost.source import validate_cost_source
 from ._io.permissions import validate_permissions
 from ._runtime.devices import Devices
 from ._translation.catalog import (
@@ -18,7 +20,6 @@ from ._translation.catalog import (
 )
 from ._translation.dataset import (
     BranchConfig,
-    Costs,
     DatasetFactory,
     QualifiedDataset,
     SourceConfig,
@@ -54,6 +55,10 @@ from .types import (
     TextView,
     remap_lang,
 )
+
+
+if TYPE_CHECKING:
+    from .dataset.cost import CostSource
 
 
 @dataclass(frozen=True)
@@ -282,7 +287,7 @@ class TranslationSource:
         into: Role = Role.TARGET,
         branch_id: str | None = None,
         selection_factory: DatasetFactory | None = None,
-        costs: Costs = None,
+        costs: CostSource | None = None,
         cost_name: str = "cost",
         max_batch_memory: int | None = None,
         work_metrics: Mapping[str, WorkMetric] | None = None,
@@ -301,14 +306,7 @@ class TranslationSource:
         if from_role is into:
             raise ValueError("translation source and target roles must differ.")
         name = target.value if branch_id is None else branch_id
-        if (
-            costs is not None
-            and not callable(costs)
-            and not isinstance(costs, Sequence)
-        ):
-            raise TypeError("costs must be a sequence, callable, or None.")
-        if isinstance(costs, (str, bytes, bytearray)):
-            raise TypeError("costs must not be a string-like sequence.")
+        validate_cost_source(costs)
         if not isinstance(cost_name, str) or not cost_name.strip():
             raise ValueError("cost_name must be a non-empty string.")
         if work_metrics is not None and not isinstance(work_metrics, Mapping):

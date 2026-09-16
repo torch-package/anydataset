@@ -7,7 +7,7 @@ only public loader entrance for map-style datasets.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from math import isfinite
 from typing import TYPE_CHECKING, Any, Literal, cast
@@ -19,22 +19,17 @@ from .batching import (
     LengthBucketOrder,
     LengthBucketTelemetry,
 )
-from .cost import (
-    CostReader,
-    CostSource,
-    CostSpec,
-    _MAX_COST_CONFIG_ENTRIES,
-)
+from .cost import _MAX_COST_CONFIG_ENTRIES
 from ._guards import require_prepared
+from .cost.source import validate_cost_source
 
 if TYPE_CHECKING:
+    from .cost import CostSource
     from torch.utils.data import DataLoader, Sampler
 
 
 LoadingPreset = Literal["sequential", "cost_aware", "locality_aware"]
 DistributedPlanSync = Literal["epoch", "window"]
-CostFn = Callable[[Any], int] | CostSpec
-IndexedCostSource = CostSource | CostReader
 PlanObserver = Callable[[Sequence[int], Sequence[int], int, int], None]
 
 
@@ -56,7 +51,7 @@ class LoadingPlan:
 
     dataset: _BatchDataset
     preset: LoadingPreset
-    cost_source: None | Iterable[int] | CostFn | IndexedCostSource = None
+    cost_source: CostSource | None = None
     max_batch_memory: int | None = None
     cost_batching: CostBatching = field(default_factory=CostBatching)
     shuffle: bool = False
@@ -82,6 +77,7 @@ class LoadingPlan:
     loader_kwargs: Mapping[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
+        validate_cost_source(self.cost_source)
         # ``LoadingPlan`` is public and can be instantiated directly, bypassing
         # ``batching()``. Validate every count here as well as at the concrete
         # sampler boundary so a huge configuration cannot reach materialization.
@@ -131,11 +127,11 @@ class LoadingPlan:
 
     def costs(
         self,
-        costs: Iterable[int] | CostFn | IndexedCostSource,
+        costs: CostSource,
         *,
         max_batch_memory: int | None = None,
     ) -> LoadingPlan:
-        """Set explicit sample costs used by cost-aware planning."""
+        """Use a read-only source of independently produced sample costs."""
 
         return replace(
             self,
@@ -363,14 +359,7 @@ class LoadingPlan:
     def effective_config(self) -> dict[str, Any]:
         """Return a serializable summary of the effective loading configuration."""
 
-        if self.cost_source is None:
-            cost_source = None
-        elif isinstance(self.cost_source, (CostSource, CostReader)):
-            cost_source = "indexed_cost_source"
-        elif callable(self.cost_source):
-            cost_source = "callable"
-        else:
-            cost_source = type(self.cost_source).__name__
+        cost_source = None if self.cost_source is None else "read_only_cost_source"
         return {
             "preset": self.preset,
             "cost_source": cost_source,
@@ -442,9 +431,9 @@ class LoadingPlan:
         if self.length_bucket is not None:
             notes.append("bounded asynchronous length bucket ordering")
         if self.length_bucket is not None:
-            notes.append("callable costs stay lazy within bounded length bucket pools")
+            notes.append("cost reader lookups stay within bounded length bucket pools")
         else:
-            notes.append("callable costs stay lazy within the planning window")
+            notes.append("cost reader lookups stay bounded within the planning window")
         if self.distributed_plan_sync == "epoch":
             notes.append("DDP consumes the full rank-local plan before first batch")
         else:

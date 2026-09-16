@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import operator
 from bisect import bisect_right
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from types import TracebackType
@@ -481,7 +481,8 @@ def _batch_segment_cost_rows(
         local_indexes = tuple(local for _output, local in selected)
         batch = getattr(dataset, "cost_rows", None)
         if callable(batch):
-            values = tuple(batch(local_indexes))
+            read_rows = cast(Callable[[Sequence[int]], Iterable[Any]], batch)
+            values = tuple(read_rows(local_indexes))
         else:
             values = tuple(dataset.cost_row(local) for local in local_indexes)
         for (output_index, _local), value in zip(selected, values, strict=True):

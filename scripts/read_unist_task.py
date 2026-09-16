@@ -20,7 +20,7 @@ for key, item in sample.items():
         key,
         type(item).__name__,
         list(item.views.keys()),
-        dict(item.meta),
+        {key: value for key, value in item.meta.items()},
         flush=True,
     )
     for view, value in item.views.items():

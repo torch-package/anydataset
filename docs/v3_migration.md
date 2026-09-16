@@ -33,3 +33,28 @@ Built-in speech corpus presets (`AISHELL_1`, `AISHELL_3`, `GIGASPEECH`,
 `WENETSPEECH4TTS`), the standalone cost-producer process, shared decoded
 manifest row-group caches, and
 bounded translation branch production with explicit timeouts.
+
+## Reader-only cost inputs
+
+`LoadingPlan.costs()`, direct loader construction, materialization options and
+translation branches now accept only read-only `CostSource` readers (or `None`
+for unit-cost loading). The protocol is `get(index, *, timeout=None) -> int`;
+`CostReader` and `ManifestCostSource` are the standard implementations. Custom
+readers must use bounded waits and must never compute costs or load payloads.
+
+Remove callable/row-CostSpec inputs, sequences and cost generators from loader
+configuration. Move calculation into `anydataset-cost-producer`, publish to a
+versioned manifest, then pass a detached reader. There is no warning-and-run
+fallback, callable LRU, or temporary SQLite cost spool. `CostSpec` is now a
+producer declaration, not a callable adapter; use its `domain` and `provider`
+fields instead of `kind`/`fn` aliases. The disabled private subprocess handle
+has been deleted. `ManifestCostSource.cost_for()` is removed; use `get()`.
+
+Planner summaries now use schema version 2: `planner_cost_row_*` and
+`planner_cost_fn_*` are removed because the planner cannot run cost callbacks.
+Producer `stage_metrics` remain the calculation timing source.
+
+The manifest format and independent streaming adapter are unchanged. Streaming
+`cost_for(..., priority=...)` belongs to that adapter's own streaming protocol.
+A cost_for-only object cannot be passed to the DataLoader planner; lookup must
+use the read-only `get` contract.

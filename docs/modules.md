@@ -80,6 +80,7 @@ pairs = WMT19(split="train", source_lang="zh", target_lang="en")
 from anydataset.dataset import OrderedIndexView, speech_collate
 
 subset = OrderedIndexView(dataset, [4, 1, 9])
+# costs 是与 subset index 对齐的只读 CostSource，由独立 producer 发布。
 loader = (
     subset.loading("cost_aware")
     .costs(costs, max_batch_memory=64_000)

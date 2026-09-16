@@ -2,8 +2,7 @@
 
 ## Contract
 
-All explicit-cost `LoadingPlan` loaders (precomputed sequences, lazy cost
-iterables, and readers) perform sorting, candidate selection and batch packing
+All explicit-cost `LoadingPlan` loaders (read-only cost readers) perform sorting, candidate selection and batch packing
 in a required CPU subprocess. There is no in-process planning switch or error
 fallback. Unit-cost fixed batching remains local because it performs no
 duration-dependent cost search.
@@ -61,8 +60,8 @@ independent; use spawn/forkserver when other parent threads are already live.
 
 Cost production remains a separate lifecycle. This change does not add
 request-on-read production, scan source payloads, or require a new cost manifest.
-Legacy callable costs now run in the metadata transport thread, not a dedicated
-cost producer; they are not recommended for expensive cost work.
+Callable costs, `CostSpec`, sequences and iterables are rejected before any
+reader I/O. There is no training-side callback or temporary iterable spool.
 
 ## Timing boundaries
 

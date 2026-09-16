@@ -7,8 +7,9 @@ from dataclasses import dataclass, field
 from enum import auto
 from functools import partial
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar
 
+from ..dataset.cost.source import validate_cost_source
 from .._runtime.producer import start_producer
 from .._io.locking import FileLease
 from .._io.permissions import validate_permissions
@@ -28,6 +29,10 @@ from .materialize.materializer import (
     ViewMaterializer,
 )
 from .payload.integrity import IntegrityLevel
+
+
+if TYPE_CHECKING:
+    from ..dataset.cost.source import CostSource
 
 
 _MaterializerT = TypeVar("_MaterializerT", bound=ViewMaterializer)
@@ -51,7 +56,7 @@ class ViewMaterializationOptions:
     max_shard_samples: int = DEFAULT_MAX_SHARD_SAMPLES
     max_shard_bytes: int | None = DEFAULT_MAX_SHARD_BYTES
     batch_size: int = 1
-    costs: Sequence[int] | Callable[[Any], int] | None = None
+    costs: CostSource | None = None
     cost_name: str = "cost"
     max_batch_memory: int | None = None
     cost_batching: CostBatching = field(
@@ -71,6 +76,9 @@ class ViewMaterializationOptions:
     shuffle: bool = False
     seed: int = 0
     payload_integrity_level: IntegrityLevel = "full"
+
+    def __post_init__(self) -> None:
+        validate_cost_source(self.costs)
 
 
 @dataclass(frozen=True)

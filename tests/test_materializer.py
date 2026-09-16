@@ -1,3 +1,4 @@
+from cost_helpers import CostValues
 import io
 import json
 import multiprocessing
@@ -91,12 +92,12 @@ class ViewMaterializerTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "drop_oversized=False"):
             ViewMaterializer(
                 "unused",
-                costs=(1,),
+                costs=CostValues((1,)),
                 max_batch_memory=1,
                 cost_batching=CostBatching(drop_oversized=True),
             )
 
-    def test_materializer_keeps_cost_sequence_lazy(self):
+    def test_materializer_keeps_reader_lazy(self):
         class _NoIterationSequence(Sequence[int]):
             def __len__(self) -> int:
                 return 1
@@ -109,7 +110,7 @@ class ViewMaterializerTest(unittest.TestCase):
             def __iter__(self):
                 raise AssertionError("materializer must not snapshot costs")
 
-        costs = _NoIterationSequence()
+        costs = CostValues(_NoIterationSequence())
         materializer = ViewMaterializer(
             "unused",
             costs=costs,

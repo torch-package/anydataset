@@ -56,7 +56,8 @@ The `materialize_callable_costs` loading option is also removed. Callable costs
 are produced by the standalone rank-local cost process and consumed through a
 detached `ManifestCostSource` reader for asynchronous precomputation and
 cross-epoch reuse.
-`cost_for(index, row)` is now a consumer-only operation: it performs bounded
+`ManifestCostSource.cost_for(index, row)` is removed; use `get(index)`,
+a consumer-only operation: it performs bounded
 point-lookup polling until the standalone rank-local whole-shard process
 durably publishes the cost, and it never invokes `cost_row` or `cost_fn` as a
 foreground fallback. The producer process is independent of `DataLoader`

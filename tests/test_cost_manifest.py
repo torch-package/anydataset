@@ -1427,7 +1427,7 @@ def test_manifest_cost_source_unbound_miss_requires_a_producer(
     source = ManifestCostSource(manifest, lambda _index: "sample")
 
     with pytest.raises(RuntimeError, match="miss has no producer"):
-        source.cost_for(0, object())
+        source.get(0)
 
     assert manifest.lookup("sample") is None
 

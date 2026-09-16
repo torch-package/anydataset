@@ -2,7 +2,7 @@
 
 本模块覆盖 `anydataset` 的基础数据模型：物理来源（`Spec`/`Source`）、canonical
 `Sample` 结构、字段选择（`Schema`/`View`/`Meta`）、universe/selection 语义，以及
-cost-aware 动态 batch 的 dataloader（planner、DDP 同步、callable cost、locality）。
+cost-aware 动态 batch 的 dataloader（planner、DDP 同步、只读 cost、locality）。
 
 相关模块文档：
 
@@ -14,6 +14,7 @@ cost-aware 动态 batch 的 dataloader（planner、DDP 同步、callable cost、
 把物理数据来源、数据集字段映射和训练时字段选择分开。数据集读取阶段尽量保留事实，
 训练阶段再由用户用 schema 明确声明需求。
 
+# ``cost_reader`` reads a manifest populated by the standalone producer.
 # ``planner_group`` is created by the training orchestrator before any loader
 # iterator is entered; it contains the same ranks as the model process group.
 ```python
@@ -220,16 +221,17 @@ AnyDataset 不会把不同 `Spec` 的 source 下载混入全局 datasets cache�
 ## Cost-aware dataloader
 
 Map-style `AnyDataset` 可以从轻量 index-level cost 规划动态 batch，不需要解析完整训练
-样本。cost 有四种来源：
+样本。cost 输入只有两种：
 
 - `None`：单位 cost，固定大小 batch。
-- 稳定整数 iterable：与全局 dataset index 对齐，惰性读取。
-- callable：把 `parse_fn` 使用的轻量 row 映射成整数 cost（标量 int 不接受，因为常量
-  cost 不携带额外信息）。
-- `ManifestCostSource`：按稳定 sample ID 把昂贵 callable cost 持久化为可随机访问的
-  manifest；planner 只消费已发布值，显式启动的 rank-local `CostProducer` 在独立运行时
-  连续计算整个 local shard。producer 不以当前 epoch 的 sampler 子集为 scope，也不因请求队列
-  暂时为空而停止；已发布的 cost 可在 identity 不变时跨 epoch、loader 和训练运行复用。
+- 只读 `CostSource.get(index)`：通常使用 detached `CostReader` 或
+  `ManifestCostSource`，读取独立 producer 已发布的结果。缺失时有界等待或报错。
+
+loader、materialization 和 translation 均拒绝 callable、`CostSpec`、整数序列、
+一次性 iterable 和仅有 `cost_for()` 的对象。cost callback 只属于独立运行的
+`anydataset-cost-producer`，按完整 rank-local scope 计算并持久化；不由 loader 启动，
+也不根据 reader 请求现场补算。`CostSpec.from_row()` 和 `from_sample()` 都是 producer
+声明。已发布 cost 在 identity 不变时可跨 epoch、loader 和训练运行复用。
 
 cost 的 identity 至少包含 dataset revision、稳定 sample identity、cost 函数/row schema
 版本、会影响结果的 tokenizer/codec/model/runtime 版本，以及 `rank_id`、`world_size` 和
@@ -238,13 +240,14 @@ cost 的 identity 至少包含 dataset revision、稳定 sample identity、cost 
 是 cost 函数本身不依赖它们。
 
 ```python
+# ``cost_reader`` reads a manifest populated by the standalone producer.
 # ``planner_group`` is created by the training orchestrator before any loader
 # iterator is entered; it contains the same ranks as the model process group.
 dataset = AnyDataset(spec, parse_fn=parse)
 dataloader = (
     dataset.loading("cost_aware")
     .costs(
-        lambda row: row["frames"],
+        cost_reader,
         max_batch_memory=64_000,
     )
     .batching(
@@ -259,8 +262,8 @@ dataloader = (
 )
 ```
 
-对 store-backed dataset，callable cost 收到的是 manifest row 而不是物化后的 payload
-sample，因此可以在不加载音频 tensor 的情况下读取长度元数据。
+对 store-backed dataset，独立 producer 的 row-domain callback 收到 manifest row，
+因此可以在不加载音频 tensor 的情况下读取长度元数据。loader 只读取发布后的整数 cost。
 
 物化内部可通过 `.batching(plan_observer=...)` 给同一 planner 传入观测函数；它只在 plan
 真正交给 DataLoader 时接收 index、sample costs、按当前 aggregation 计算的 batch cost 和
@@ -275,7 +278,7 @@ source-local window 内：
 ```python
 plan = (
     dataset.loading(preset="locality_aware")
-    .costs(lambda row: row["frames"], max_batch_memory=64_000)
+    .costs(cost_reader, max_batch_memory=64_000)
     .batching(shuffle=True, planner_process_group=planner_group)
     .runtime(collate_fn=collate, num_workers=4)
 )
@@ -305,7 +308,7 @@ producer 默认将 256 个已计算 cost 合并为一次 JSONL/SQLite durable tr
 producer 与 reader 的等待、超时、重启和调度状态写入
 `$ANYDATASET_HOME/logs/<run>/` 的持久运行日志，不混入 manifest。
 
-`ManifestCostSource.cost_for()` 是 consumer-only：cache miss 时等待 producer 发布，等待受
+`ManifestCostSource.get()` 是 consumer-only：cache miss 时等待 producer 发布，等待受
 `wait_timeout` 限制，绝不在 planner 或 DataLoader worker 中调用 `cost_row`、`cost_fn`，也不
 隐式启动 producer。请求尚未发布的 index 时，reader 报告 index、producer state、published
 frontier、请求 watermark 和等待阶段；超时、producer 失败或 manifest publish 失败都显式
@@ -372,7 +375,7 @@ from anydataset.dataset import LengthBucketOrder
 
 loader = (
     dataset.loading("cost_aware")
-    .costs(lambda row: row["frames"], max_batch_memory=64_000)
+    .costs(cost_reader, max_batch_memory=64_000)
     .batching(
         cost_aggregation="padded_max",
         length_bucket=LengthBucketOrder(
@@ -386,7 +389,7 @@ loader = (
 
 分桶不再拥有独立的 cost producer。rank-local `CostProducer` 持续向前计算整个 local
 shard；当前 bucket stage 复用同一个 `CostReader`，并在 planner 持有的有界单线程 executor
-中等待 pool、完成 keyed join/sort，再把有序记录交给 planner。专用的跨进程 bucket request
+中等待 pool、完成 keyed join，排序与最终组 batch 分别交给 CPU 子进程。专用的跨进程 bucket request
 runtime/API 尚未提供。`prefetch_pools` 只限制派生 pool future 的有界队列和内存，不限制
 whole-shard cost 计算，也不触发重复的 `cost_row` / `cost_fn`。首个 pool 的 cost 必须先可用，
 因此首步仍可能等待；之后 producer、bucket stage 和 DataLoader 可以并行推进。

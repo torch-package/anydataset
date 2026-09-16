@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Container, Mapping, Sequence
 from enum import StrEnum, auto
 from typing import TYPE_CHECKING, Any, Union, cast
 
@@ -232,7 +232,7 @@ def _audio_refs(batch: SchemaBatch) -> tuple[tuple[Role, Modality], ...]:
     return tuple(refs)
 
 
-def _require_waveform_view(views: Mapping[AudioView, Any]) -> None:
+def _require_waveform_view(views: Container[AudioView]) -> None:
     if AudioView.WAVEFORM in views:
         return
     if AudioView.FILE in views:

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from cost_helpers import CostValues
+
 import json
 import multiprocessing
 import os
@@ -804,65 +806,6 @@ def test_cost_row_prefers_wrapped_cost_row(tmp_path: Path) -> None:
     sink.discard()
 
 
-def test_callable_cost_stages_are_audited(tmp_path: Path) -> None:
-    class CostRows(_PlanDataset):
-        def cost_row(self, index: int) -> int:
-            return self.rows[index]
-
-    def slow_cost(row: int) -> int:
-        time.sleep(0.005)
-        return row + 1
-
-    sink = JsonlAuditSink(tmp_path, flush_interval=0)
-    with pytest.warns(RuntimeWarning, match="execute synchronously"):
-        sampler = _BatchSampler(
-            CostRows([1, 2]),
-            costs=slow_cost,
-            max_batch_memory=5,
-            sampler=None,
-            shuffle=False,
-            seed=0,
-            epoch=0,
-            audit_name="cost-stage-loader",
-            audit_sink=sink,
-        )
-        assert list(sampler) == [[0, 1]]
-
-    stage_events = [
-        record
-        for record in sink._records
-        if record["event"] in {
-            "cost_row_start",
-            "cost_row_done",
-            "cost_fn_start",
-            "cost_fn_done",
-        }
-    ]
-    assert [record["event"] for record in stage_events] == [
-        "cost_row_start",
-        "cost_row_done",
-        "cost_fn_start",
-        "cost_fn_done",
-        "cost_row_start",
-        "cost_row_done",
-        "cost_fn_start",
-        "cost_fn_done",
-    ]
-    assert all(record["timing_schema_version"] == 1 for record in stage_events)
-    for start, done in zip(stage_events[::2], stage_events[1::2]):
-        assert start["operation_id"] == done["operation_id"]
-        assert done["latency_ms"] >= 0.0
-    closed = next(
-        record
-        for record in sink._records
-        if record["event"] == "planner_iterator_closed"
-    )
-    assert closed["planner_cost_row_ms"] > 0.0
-    assert closed["planner_cost_fn_ms"] >= 0.01
-    assert closed["dominant_stage"] == "cost_fn"
-    sink.discard()
-
-
 def test_dataset_read_error_reports_reader_latency(tmp_path: Path) -> None:
     class RaisingRows(_Rows):
         def __getitem__(self, index: int) -> int:
@@ -1194,14 +1137,14 @@ def test_cost_planner_records_closed_batch_spans(tmp_path: Path) -> None:
     assert closed["reason"] == "source_exhausted"
     assert closed["planned_batches"] == 2
     assert closed["planned_samples"] == 3
-    assert closed["planner_summary_schema_version"] == 1
+    assert closed["planner_summary_schema_version"] == 2
     assert closed["planner_ready_operations"] == 2
     assert closed["planner_total_ms"] >= closed["planner_compute_ms"]
     assert 0.0 <= closed["planner_wait_fraction"] <= 1.0
     assert 0.0 <= closed["planner_compute_fraction"] <= 1.0
 
 
-def test_cost_planner_audits_unbounded_iterable_cost_retention() -> None:
+def test_cost_planner_audits_reader_without_cost_retention() -> None:
     class Sink(audit_module.AuditSink):
         def __init__(self) -> None:
             self.records: list[dict[str, object]] = []
@@ -1212,7 +1155,7 @@ def test_cost_planner_audits_unbounded_iterable_cost_retention() -> None:
     sink = Sink()
     sampler = _BatchSampler(
         _PlanDataset([1, 2]),
-        costs=iter((1, 1)),
+        costs=CostValues((1, 1)),
         max_batch_memory=1,
         sampler=None,
         shuffle=False,
@@ -1228,11 +1171,9 @@ def test_cost_planner_audits_unbounded_iterable_cost_retention() -> None:
         for record in sink.records
         if record["event"] == "planner_iterator_opened"
     )
-    assert opened["cost_cache_kind"] == "one_pass_iterable"
+    assert opened["cost_cache_kind"] == "durable_reader"
     assert opened["cost_cache_retention_bounded"] is True
-    assert opened["disk_retention_bounded"] is False
-    assert opened["memory_retention_bounded"] is True
-    assert opened["retained_cost_limit"] == 2
+    assert opened["retained_cost_limit"] == 0
 
 
 def test_cost_planner_iteration_ids_are_unique_for_same_epoch(tmp_path: Path) -> None:
@@ -1309,7 +1250,7 @@ def test_cost_planner_closes_batch_span_before_consumer_runs(tmp_path: Path) -> 
     sink.discard()
 
 
-def test_cost_planner_reports_wait_and_compute_split(tmp_path: Path) -> None:
+def test_cost_planner_keeps_background_reader_wait_out_of_foreground_timing(tmp_path: Path) -> None:
     class Reader:
         def wait_for(self, indexes, *, timeout=None):
             del timeout
@@ -1345,15 +1286,16 @@ def test_cost_planner_reports_wait_and_compute_split(tmp_path: Path) -> None:
         if record["event"] == "planner_batch_done"
         and record["status"] == "ready"
     )
-    assert ready["planner_wait_ms"] > 0.0
+    assert ready["planner_wait_ms"] == 0.0
     assert ready["planner_sync_ms"] == 0.0
     assert ready["planner_compute_ms"] >= 0.0
-    assert closed["planner_wait_ms"] > 0.0
+    assert closed["planner_wait_ms"] == 0.0
     assert closed["planner_sync_ms"] == 0.0
     assert closed["planner_compute_ms"] >= 0.0
-    assert closed["planner_wait_fraction"] > 0.0
+    assert closed["planner_wait_fraction"] == 0.0
     assert closed["planner_sync_fraction"] == 0.0
-    assert closed["dominant_stage"] == "cost_wait"
+    assert sampler.costs.wait_seconds_total > 0.0
+    assert closed["dominant_stage"] == "planner"
     sink.discard()
 
 

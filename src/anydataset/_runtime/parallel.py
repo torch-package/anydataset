@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 from itertools import islice
 from pathlib import Path
 from threading import RLock
-from typing import Any, Literal, Union, cast, overload
+from typing import TYPE_CHECKING, Any, Literal, Union, cast, overload
 
 from multiprocessing.context import (
     ForkContext,
@@ -52,6 +52,10 @@ from .sharding import (
     validate_shard,
     validated_shard_rows,
 )
+
+if TYPE_CHECKING:
+    from ..dataset.cost.source import CostSource
+
 
 DatasetFactory = Callable[[], Any]
 StartMethod = Literal["fork", "spawn", "forkserver"]
@@ -1143,7 +1147,7 @@ def sample_index_loader(
 def cost_aware_sample_index_loader(
     dataset_factory: DatasetFactory,
     *,
-    costs: None | Iterable[int] | Callable[[Any], int],
+    costs: CostSource | None,
     max_batch_memory: int,
     max_batch_samples: int | None,
     cost_batching: CostBatching | None = None,

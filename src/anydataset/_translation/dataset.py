@@ -5,7 +5,7 @@ from __future__ import annotations
 import operator
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from ..dataset import DatasetUniverse, SelectionView
 from ..dataset._guards import require_prepared
@@ -15,8 +15,11 @@ from ..dataset.universe import SampleIdentity
 from ..provider import translation_request
 from ..types import Lang, Modality, Role, Sample, TextItem, TextMeta, TextView
 
+if TYPE_CHECKING:
+    from ..dataset.cost.source import CostSource
+
+
 DatasetFactory = Callable[[], Any]
-Costs = Sequence[int] | Callable[[Any], int] | None
 WorkMetric = Callable[[Any], int | float]
 
 
@@ -226,7 +229,7 @@ class BranchConfig:
     target_role: Role
     target_language: Lang
     selection_factory: DatasetFactory | None = field(default=None, repr=False)
-    costs: Costs = field(default=None, repr=False)
+    costs: CostSource | None = field(default=None, repr=False)
     cost_name: str = "cost"
     max_batch_memory: int | None = None
     work_metrics: Mapping[str, WorkMetric] = field(default_factory=dict, repr=False)
@@ -327,7 +330,6 @@ def _position(index: int, length: int) -> int:
 
 __all__ = [
     "BranchConfig",
-    "Costs",
     "DatasetFactory",
     "QualifiedDataset",
     "SourceConfig",

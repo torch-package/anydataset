@@ -80,7 +80,7 @@ wmt.lang(
     from_role=Role.SOURCE,
     into=Role.TARGET,
     selection_factory=zh_selection_factory,
-    costs=zh_token_cost,
+    costs=zh_cost_reader,
     cost_name="prompt_tokens",
     max_batch_memory=16_384,
     work_metrics={"target_tokens": target_token_counter},
@@ -90,7 +90,7 @@ wmt.lang(
     from_role=Role.TARGET,
     into=Role.SOURCE,
     selection_factory=en_selection_factory,
-    costs=en_token_cost,
+    costs=en_cost_reader,
     max_batch_memory=16_384,
 )
 
@@ -133,7 +133,7 @@ Inputs do not need a source/target role pair. The defaults read
 web = translations.add_source("web-zh-v4", web_zh_factory)
 web.lang(
     Lang.EN,
-    costs=text_token_cost,
+    costs=text_cost_reader,
     max_batch_memory=16_384,
 )
 ```
@@ -173,8 +173,11 @@ selections remain preferable when languages use different rules or translation
 generation should stay complete.
 
 Role projection delegates source `sample_id`, `global_index`, `cost_row`, and
-dataset-owned shuffle ordering. `costs` receives the lightweight
-`cost_row(index)` value. `max_batch_memory` controls the cost budget and the
+dataset-owned shuffle ordering. `costs` accepts a read-only `CostSource`
+(such as `CostReader`/`ManifestCostSource`) aligned to the branch materializer
+input indexes. Cost callbacks run in the standalone cost producer; callbacks,
+sequences and iterables are rejected by branch configuration.
+`max_batch_memory` controls the cost budget and the
 collection's `batch_size` remains the maximum number of samples per provider
 call. Oversized samples are rejected by default; an ordinary DataLoader may
 opt into `CostBatching(drop_oversized=True)` to warn and skip them, but
@@ -198,7 +201,9 @@ devices to one branch additionally enables materializer index sharding.
 Language assignment keys are accepted only when exactly one branch in the
 source generates that language. Use an explicit `branch_id` when a source has
 several branches for the same target language. Dataset, backend, provider, and
-cost factories must be picklable for process-backed execution.
+cost reader configurations must be picklable for process-backed execution.
+Live `CostReader`/manifest handles cannot cross a process boundary; custom
+readers must reopen their read handles in the owning process.
 
 `permissions=` applies to the collection catalog and each branch's staging,
 fragments, locks, segment catalogs, and published stores. `cache_permissions=`

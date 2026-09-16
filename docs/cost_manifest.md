@@ -38,9 +38,8 @@ is torn. `compact()` is explicit and rebuilds the logs from SQLite.
 
 Scheduling priority belongs only to streaming demand. `StreamingCostAdapter`
 and `StreamingMapWindow` accept it on `get()`/`wait_for()` and age pending rows
-to prevent starvation. The finite `ManifestCostSource.cost_for(index, row)`
-surface remains a read-only whole-shard lookup; its compatibility `priority`
-keyword has no scheduling effect.
+to prevent starvation. Finite `ManifestCostSource` exposes read-only `get`/`wait_for`; it has no
+priority argument or `cost_for` compatibility alias.
 
 Cost state has three distinct lifetimes:
 
@@ -145,7 +144,7 @@ publication count, rows per publication, producer/consumer rates, and the
 configured ceilings, so first-visible latency can be compared with training
 consumption without waiting for the full scan.
 
-`cost_for(index, row)` never claims a miss, invokes `cost_row`, invokes
+`get(index)` never claims a miss, invokes `cost_row`, invokes
 `cost_fn`, or starts a producer. It polls the persistent point index without
 holding a manifest lock between probes, and `wait_timeout` bounds the complete
 consumer wait. Successful waits and timeout failures record elapsed wait time
@@ -184,24 +183,18 @@ silently losing computed rows. `queue_depth` reports this unpublished buffer;
 it is not a reader-demand queue. Multiple detached readers can use the same
 identity. Stopping the producer is an external process-supervisor action.
 
-Several retention structures are intentionally visible in diagnostics. A
-one-pass iterable supplied to the cost-aware planner writes every consumed
-prefix value to a temporary SQLite spool so later epochs can perform indexed
-lookups without retaining the prefix in the Python heap. Its in-process
-retention is bounded by the SQLite page cache, while durable disk retention is
-bounded only by the dataset length, not by the planning window;
-`retention_bounded=true`, `disk_retention_bounded=false`, and
-`memory_retention_bounded=true` identify those separate bounds,
-and the temporary spool is removed when the adapter closes or is collected.
-`cost_iterable_cache_error` reports spool allocation, read, or write failures
-before the original exception is re-raised.
+The planner accepts only read-only cost readers, with no callable LRU or
+one-pass iterable spool. Callbacks and both CostSpec domains belong to the
+standalone producer; precomputed sequences and iterables must be published
+before loading. The loader does not silently convert them into a manifest.
+
 Failure details use a bounded policy: `CostProducerStatus.errors` retains only
 a recent preview (128 entries by default, configurable with
 `failure_detail_limit`). The complete failure record remains authoritative in
 SQLite and is looked up by sample ID when a preview entry has been evicted.
 `failed_count`, `retained_error_count`, and `errors_truncated` distinguish
-total failures from the in-memory preview. `cost_iterable_cache_*`,
-`cost_producer_failure_retention_growth`, and
+total failures from the in-memory preview.
+`cost_producer_failure_retention_growth` and
 `cost_producer_failure_retention_truncated` report these counts and peak RSS at
 geometric milestones. They are diagnostics about memory policy, not a claim
 that the durable manifest is incomplete.

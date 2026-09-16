@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import threading
-from collections.abc import Callable, Iterable
-from typing import Any, Protocol, runtime_checkable
+from collections.abc import Callable, Iterable, Mapping
+from typing import Protocol, runtime_checkable
 
 from ..._validation import positive_float
 from ._core import (
@@ -22,9 +22,27 @@ from .manifest import CostManifest
 
 @runtime_checkable
 class CostSource(Protocol):
-    """Planner protocol for cost sources needing the sample index."""
+    """Read-only lookup of independently produced, positive integer costs.
 
-    def cost_for(self, index: int, row: Any, *, priority: int = 0) -> int: ...
+    A miss must wait with a finite deadline or raise; readers must never
+    compute a cost, load a sample, or start a producer. Optional batch reads
+    and lifecycle telemetry are provided by CostReader/ManifestCostSource.
+    """
+
+    def get(self, index: int, *, timeout: float | None = None) -> int: ...
+
+
+def validate_cost_source(source: object) -> None:
+    """Validate the shared loader/materialization boundary without reading costs."""
+
+    if source is not None and (
+        isinstance(source, Mapping) or not callable(getattr(source, "get", None))
+    ):
+        raise TypeError(
+            "costs must be a read-only CostSource exposing get(index), or None; "
+            "run anydataset-cost-producer separately and pass CostReader or "
+            "ManifestCostSource. Callbacks, sequences and iterables are not accepted."
+        )
 
 
 class ManifestCostSource:
@@ -234,18 +252,6 @@ class ManifestCostSource:
                     self._ready_frontier = 0
                     continue
                 return self._ready_frontier == target_count
-
-    def cost_for(
-        self,
-        index: int,
-        row: Any = None,
-        *,
-        priority: int = 0,
-    ) -> int:
-        """Wait for and return an explicitly produced durable cost."""
-
-        del row, priority
-        return self.get(index)
 
     def close(self) -> None:
         """Close the consumer view without stopping its external producer."""
