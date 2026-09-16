@@ -25,7 +25,6 @@ from anydataset.dataset import (
     CostIdentity,
     CostManifest,
     CostManifestMismatch,
-    CostProducer,
     CostProducerCancelled,
     CostProducerError,
     CostProducerPhase,
@@ -37,6 +36,7 @@ from anydataset.dataset import (
     LocalShardScope,
     ManifestCostSource,
 )
+from anydataset.dataset.cost._core import CostProducer
 
 
 def _open_manifest_worker(
@@ -998,7 +998,6 @@ def test_scoped_manifest_cost_source_ready_checks_sparse_local_scope(
     source = ManifestCostSource(
         manifest,
         lambda index: f"sample-{index}",
-        producer=producer,
         scope=scope,
     )
 
@@ -2336,56 +2335,19 @@ def test_manifest_identity_rank_must_match_selected_shard(tmp_path: Path) -> Non
         CostManifest(tmp_path / "costs", identity, rank=0)
 
 
-def test_attach_producer_rejects_scope_mismatch(tmp_path: Path) -> None:
-    path = tmp_path / "costs"
-    manifest = CostManifest(path, CostContext("v1"), rank=0)
-    producer_scope = LocalShardScope((0, 1), rank_id=0, world_size=1)
-    other_scope = LocalShardScope((0, 2), rank_id=0, world_size=1)
-    producer = CostProducer(
-        manifest,
-        lambda row: int(row),
-        lambda index: f"sample-{index}",
-        lambda index: index,
-        scope=producer_scope,
-    )
-    source = ManifestCostSource(
-        manifest,
-        lambda index: f"sample-{index}",
-    )
-    with pytest.raises(CostScopeError, match="scope_digest"):
-        source.attach_producer(producer, scope=other_scope)
-
-
-def test_attach_producer_reuses_reader_created_before_attachment(
-    tmp_path: Path,
-) -> None:
-    """Attaching a producer binds the source's existing reader in place."""
-
+def test_manifest_cost_source_is_detached_only(tmp_path: Path) -> None:
     manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
-    scope = LocalShardScope((0,), rank_id=0, world_size=1)
-    source = ManifestCostSource(
-        manifest,
-        lambda index: f"sample-{index}",
-    )
-    early = source.reader()
-    producer = CostProducer(
-        manifest,
-        lambda row: int(row),
-        lambda index: f"sample-{index}",
-        lambda index: index + 7,
-        scope=scope,
-    )
-
-    attached = source.attach_producer(producer, scope=scope)
-
-    assert attached is early
-    assert early.producer is producer
-    assert early.scope == scope
-    source.close()
-    # Closing the source only closes its consumer view; the explicitly-owned
-    # whole-shard producer remains independent and can still be started.
-    producer.start()
-    assert producer.wait(timeout=2.0).phase is CostProducerPhase.COMPLETED
+    source = ManifestCostSource(manifest, lambda index: f"sample-{index}")
+    try:
+        assert not hasattr(source, "attach_producer")
+        assert not hasattr(source, "spawn_producer")
+        assert not hasattr(source, "producer")
+        with pytest.raises(TypeError, match="unexpected keyword argument 'producer'"):
+            ManifestCostSource(
+                manifest, lambda index: f"sample-{index}", producer=object()
+            )  # type: ignore[call-arg]
+    finally:
+        source.close()
 
 
 def test_producer_retries_publication_without_recomputing(
@@ -3334,33 +3296,6 @@ def test_reader_created_before_start_adopts_started_scope(tmp_path: Path) -> Non
         producer.close(drain=False)
 
 
-def test_source_attach_then_deferred_start_synchronizes_local_scope(
-    tmp_path: Path,
-) -> None:
-    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
-    source = ManifestCostSource(manifest, lambda index: f"sample-{index}")
-    early = source.reader()
-    producer = CostProducer(
-        manifest,
-        lambda row: row,
-        lambda index: f"sample-{index}",
-        lambda _index: 5,
-    )
-    scope = LocalShardScope((0,), rank_id=0, world_size=1)
-
-    attached = source.attach_producer(producer)
-    assert attached is early
-    assert attached.scope is None
-
-    producer.start(scope)
-    try:
-        assert source.scope == scope
-        assert source.reader() is early
-        assert source.get(0, timeout=2.0) == 5
-    finally:
-        producer.close(drain=False)
-
-
 def test_producer_start_rejects_identity_mismatch_with_early_reader(
     tmp_path: Path,
 ) -> None:
@@ -3514,40 +3449,6 @@ def test_unscoped_producer_reader_refuses_manifest_wide_lookup(
         rank_zero.close()
 
 
-def test_attach_producer_failure_does_not_half_update_source(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
-    scope = LocalShardScope((0,), rank_id=0, world_size=1)
-    source = ManifestCostSource(
-        manifest,
-        lambda index: f"sample-{index}",
-    )
-    reader = source.reader()
-    producer = CostProducer(
-        manifest,
-        lambda _row: 1,
-        lambda index: f"sample-{index}",
-        lambda _index: object(),
-        scope=scope,
-    )
-
-    def fail_bind(*_args: Any, **_kwargs: Any) -> None:
-        raise RuntimeError("simulated reader bind conflict")
-
-    monkeypatch.setattr(reader, "_bind_producer", fail_bind)
-    with pytest.raises(RuntimeError, match="simulated reader bind conflict"):
-        source.attach_producer(producer, scope=scope)
-
-    assert source.producer is None
-    assert source._scope is None
-    assert source._identity is None
-    assert source.reader() is reader
-    assert reader.producer is None
-    assert reader.scope is None
-
-
 def test_idle_producer_close_closes_early_reader_without_starting_work(
     tmp_path: Path,
 ) -> None:
@@ -3685,24 +3586,6 @@ def test_cancelled_callback_does_not_publish_a_sticky_failure(
         manifest.close()
 
 
-def test_source_close_rejects_late_producer_attachment(tmp_path: Path) -> None:
-    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
-    scope = LocalShardScope((0,), rank_id=0, world_size=1)
-    source = ManifestCostSource(manifest, lambda index: f"sample-{index}")
-    producer = CostProducer(
-        manifest,
-        lambda row: int(row),
-        lambda index: f"sample-{index}",
-        lambda index: index,
-        scope=scope,
-    )
-
-    source.close()
-
-    with pytest.raises(RuntimeError, match="closed"):
-        source.attach_producer(producer, scope=scope)
-
-
 def test_source_reader_rejects_reopen_after_close(tmp_path: Path) -> None:
     manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
     source = ManifestCostSource(manifest, lambda index: f"sample-{index}")
@@ -3712,29 +3595,6 @@ def test_source_reader_rejects_reopen_after_close(tmp_path: Path) -> None:
 
     with pytest.raises(RuntimeError, match="closed"):
         source.reader()
-
-
-def test_attach_producer_replaces_closed_reader_with_scoped_view(
-    tmp_path: Path,
-) -> None:
-    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
-    scope = LocalShardScope((4,), rank_id=0, world_size=1)
-    source = ManifestCostSource(manifest, lambda index: f"sample-{index}")
-    closed = source.reader()
-    closed.close()
-    producer = CostProducer(
-        manifest,
-        lambda row: int(row),
-        lambda index: f"sample-{index}",
-        lambda index: index + 1,
-        scope=scope,
-    )
-
-    attached = source.attach_producer(producer, scope=scope)
-
-    assert attached is not closed
-    assert attached.scope == scope
-    assert attached.producer is producer
 
 
 def test_cancel_requested_wakes_reader_without_waiting_for_callback(

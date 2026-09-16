@@ -14,8 +14,8 @@ from typing import Any as _Any
 from . import _core as _core
 from . import _cost_limits as _cost_limits
 from . import manifest as _manifest
-from . import producer_process as _producer_process
 from . import source as _source
+from . import streaming as _streaming
 from . import types as _types
 
 # Keep the private control-plane names that sibling planner modules import from
@@ -42,7 +42,6 @@ CostBucketError = _core.CostBucketError
 CostContext = _core.CostContext
 CostFailure = _core.CostFailure
 CostIdentity = _core.CostIdentity
-CostProducer = _core.CostProducer
 CostProducerCancelled = _core.CostProducerCancelled
 CostProducerError = _core.CostProducerError
 CostProducerPhase = _core.CostProducerPhase
@@ -59,8 +58,13 @@ CostManifest = _manifest.CostManifest
 CostSource = _source.CostSource
 ManifestCostSource = _source.ManifestCostSource
 CostManifestMismatch = _types.CostManifestMismatch
-SubprocessCostProducer = _producer_process.SubprocessCostProducer
-run_cost_producer = _producer_process.run_cost_producer
+StreamingCostAdapter = _streaming.StreamingCostAdapter
+StreamingCostError = _streaming.StreamingCostError
+StreamingCostFailure = _streaming.StreamingCostFailure
+StreamingCostStatus = _streaming.StreamingCostStatus
+StreamingMapWindow = _streaming.StreamingMapWindow
+StreamingQueueFull = _streaming.StreamingQueueFull
+StreamingSampleExpired = _streaming.StreamingSampleExpired
 
 __all__ = [
     "CostBucketError",
@@ -69,7 +73,6 @@ __all__ = [
     "CostIdentity",
     "CostManifest",
     "CostManifestMismatch",
-    "CostProducer",
     "CostProducerCancelled",
     "CostProducerError",
     "CostProducerPhase",
@@ -84,18 +87,25 @@ __all__ = [
     "CostStageStats",
     "LocalShardScope",
     "ManifestCostSource",
-    "SubprocessCostProducer",
-    "run_cost_producer",
+    "StreamingCostAdapter",
+    "StreamingCostError",
+    "StreamingCostFailure",
+    "StreamingCostStatus",
+    "StreamingMapWindow",
+    "StreamingQueueFull",
+    "StreamingSampleExpired",
 ]
 
-_IMPLEMENTATION_MODULES = (_core, _cost_limits, _manifest, _source, _types)
+_IMPLEMENTATION_MODULES = (_core, _cost_limits, _manifest, _source, _types, _streaming)
 
 # A few sibling modules and diagnostics use private implementation names through
 # this package. Keep those split-module reads available without widening the
 # public API in ``__all__`` above.
+_INTERNAL_ONLY_NAMES = {"CostProducer"}
+
 for _module in _IMPLEMENTATION_MODULES:
     for _name, _value in vars(_module).items():
-        if _name.startswith("__"):
+        if _name.startswith("__") or _name in _INTERNAL_ONLY_NAMES:
             continue
         globals().setdefault(_name, _value)
 

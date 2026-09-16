@@ -25,7 +25,6 @@ from anydataset.dataset import (
     CostContext,
     CostIdentity,
     CostManifest,
-    CostProducer,
     CostProducerPhase,
     CostReader,
     CostSpec,
@@ -35,6 +34,7 @@ from anydataset.dataset import (
     LocalShardScope,
     OrderedIndexView,
 )
+from anydataset.dataset.cost._core import CostProducer
 
 
 LOGGER = logging.getLogger(__name__)

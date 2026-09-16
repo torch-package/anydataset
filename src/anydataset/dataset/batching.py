@@ -725,7 +725,7 @@ class _IndexGroupSampler(Protocol):
 class _IndexedCostSource(Protocol):
     """Cost source that can use the stable dataset index for cache lookup."""
 
-    def cost_for(self, index: int, row: Any) -> int: ...
+    def cost_for(self, index: int, row: Any, *, priority: int = 0) -> int: ...
 
 
 _CostSource = _IndexedCostSource | CostReader
@@ -767,7 +767,7 @@ class _CallableCosts(Sequence[int]):
         self._wait_seconds_total = 0.0
         # A CostReader is deliberately not bound to the dataset.  Binding a
         # ``cost_row`` callback here used to create a loader-owned producer;
-        # the explicit CostProducer now owns that callback and may outlive any
+        # the standalone producer process owns that callback and may outlive any
         # number of loaders.  Keep all reader interaction on the read-only
         # methods below.
         self._consumed_watermark = -1
@@ -2998,6 +2998,12 @@ class _BatchSampler(Sampler[list[int]]):
                                     if self.plan_observer is not None
                                     else None
                                 ),
+                                rebatch=(
+                                    _rebatch_plans_for_equal_steps
+                                    if not self.drop_distributed_tail
+                                    and self.distributed_plan_sync == "window"
+                                    else None
+                                ),
                                 plan_count_out=plan_count_box,
                                 process_group=self.planner_process_group,
                                 _timing_out=plan_sync_timing,
@@ -4350,6 +4356,92 @@ def _padded_plan_cost(plan: _Plan) -> int:
     return count * max_cost
 
 
+def _rebatch_plans_for_equal_steps(
+    plans: Sequence[_Plan],
+    target_count: int,
+) -> tuple[_Plan, ...]:
+    """Split rank-local plans without changing their sample coverage.
+
+    Splitting is safe for both supported cost aggregations: every output plan
+    is a subset of one already accepted input plan, so neither the padded nor
+    summed memory bound can increase.  The planner never duplicates records or
+    moves them across rank ownership.
+    """
+
+    target_count = _bounded_positive_int("target plan count", target_count)
+    source = tuple(plans)
+    if target_count < len(source):
+        raise RuntimeError(
+            "dataloader tail rebatch cannot merge plans above the memory bound: "
+            f"local_count={len(source)} target_count={target_count}."
+        )
+    if not source:
+        raise RuntimeError(
+            "dataloader cannot preserve an uneven distributed tail because this "
+            "rank has no samples to split. Use larger chunks, fewer ranks, or an "
+            "orchestrator with explicit uneven-input support."
+        )
+    record_counts = [len(plan.records) for plan in source]
+    capacity = sum(record_counts)
+    if target_count > capacity:
+        raise RuntimeError(
+            "dataloader cannot preserve an uneven distributed tail within the "
+            "configured batch bound: "
+            f"local_plans={len(source)} local_samples={capacity} "
+            f"required_plans={target_count}. Use larger chunks, fewer ranks, or "
+            "an orchestrator with explicit uneven-input support."
+        )
+    part_counts = [1] * len(source)
+    remaining = target_count - len(source)
+    while remaining:
+        candidates = (
+            index
+            for index, (parts, records) in enumerate(
+                zip(part_counts, record_counts, strict=True)
+            )
+            if parts < records
+        )
+        selected = max(
+            candidates,
+            key=lambda index: (
+                (record_counts[index] + part_counts[index] - 1)
+                // part_counts[index],
+                source[index].cost // part_counts[index],
+                -index,
+            ),
+            default=None,
+        )
+        if selected is None:
+            raise RuntimeError(
+                "dataloader tail rebatch exhausted its local split capacity."
+            )
+        part_counts[selected] += 1
+        remaining -= 1
+
+    output: list[_Plan] = []
+    for plan, parts in zip(source, part_counts, strict=True):
+        width, larger = divmod(len(plan.records), parts)
+        start = 0
+        for part in range(parts):
+            stop = start + width + (1 if part < larger else 0)
+            records = plan.records[start:stop]
+            if not records:
+                raise RuntimeError("dataloader tail rebatch produced an empty plan.")
+            output.append(
+                _Plan(
+                    records=records,
+                    cost=sum(record.cost for record in records),
+                )
+            )
+            start = stop
+    if len(output) != target_count:
+        raise RuntimeError(
+            "dataloader tail rebatch produced an inconsistent plan count: "
+            f"expected={target_count} actual={len(output)}."
+        )
+    return tuple(output)
+
+
 def _padding_ratio(cost: int, max_cost: int, count: int) -> float:
     cost = _bounded_cost_integer(cost, name="batch cost")
     max_cost = _bounded_cost_integer(max_cost, name="sample cost")
@@ -4448,8 +4540,8 @@ def _costs(
     if callable(costs):
         warnings.warn(
             "callable costs execute in a metadata transport thread; "
-            "use an explicit rank-local CostProducer and CostReader for "
-            "continuous asynchronous whole-shard production",
+            "run anydataset-cost-producer separately and use a detached "
+            "CostReader for continuous asynchronous whole-shard production",
             RuntimeWarning,
             stacklevel=3,
         )

@@ -42,6 +42,7 @@ Repository = "https://github.com/rookiejune/anydataset"
 Issues = "https://github.com/rookiejune/anydataset/issues"
 
 [project.scripts]
+anydataset-cost-producer = "anydataset.dataset.cost.produce:main"
 anydataset-store = "anydataset.store.maintenance:main"
 
 [tool.setuptools.packages.find]

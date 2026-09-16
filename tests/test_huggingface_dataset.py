@@ -132,11 +132,51 @@ class HuggingFaceDatasetTest(unittest.TestCase):
         self.assertIs(type(data_files["train"]), list)
         self.assertIsInstance(spec.load_options["data_files"], MappingProxyType)
 
-    def test_prepare_rejects_streaming(self):
+    def test_prepare_accepts_explicit_streaming(self):
+        calls = []
+
+        fake_datasets = types.ModuleType("datasets")
+
+        class FakeStream:
+            def __iter__(self):
+                return iter(({"value": 1},))
+
+        def load_dataset(*args, **kwargs):
+            calls.append((args, kwargs))
+            return FakeStream()
+
+        fake_datasets.load_dataset = load_dataset
+        with tempfile.TemporaryDirectory():
+            dataset = IterableAnyDataset(
+                Spec(
+                    source=Source.HF,
+                    path="org/audio",
+                    split="train",
+                    load_options={"streaming": True},
+                ),
+                parse_fn=lambda row: row["value"],
+            )
+            with mock.patch.dict(sys.modules, {"datasets": fake_datasets}):
+                prepared = dataset.prepare()
+
+        assert list(prepared) == [{"value": 1}]
+        self.assertTrue(calls[0][1]["streaming"])
+
+    def test_streaming_is_operational_and_does_not_change_source_identity(self):
+        plain = Spec(source=Source.HF, path="org/audio", split="train")
+        streaming = Spec(
+            source=Source.HF,
+            path="org/audio",
+            split="train",
+            load_options={"streaming": True},
+        )
+
+        self.assertEqual(plain.id, streaming.id)
+
+    def test_prepare_rejects_non_boolean_streaming(self):
         fake_datasets = types.ModuleType("datasets")
         fake_datasets.load_dataset = lambda *args, **kwargs: []
-        cases = (True, 1, 0, "true", None)
-        for streaming in cases:
+        for streaming in (1, 0, "true", None):
             with self.subTest(streaming=streaming):
                 with tempfile.TemporaryDirectory():
                     dataset = AnyDataset(
@@ -149,10 +189,45 @@ class HuggingFaceDatasetTest(unittest.TestCase):
                     )
                     with mock.patch.dict(sys.modules, {"datasets": fake_datasets}):
                         with self.assertRaisesRegex(
-                            ValueError,
-                            "streaming is not supported",
+                            TypeError,
+                            "streaming must be a boolean",
                         ):
                             dataset.prepare()
+
+    def test_streaming_source_uses_modulo_native_shards(self):
+        fake_datasets = types.ModuleType("datasets")
+
+        class FakeStream:
+            def __iter__(self):
+                return iter({"value": index} for index in range(7))
+
+            def shard(self, num_shards, index, contiguous=False):
+                assert contiguous is False
+                return FakeStreamShard(num_shards, index)
+
+        class FakeStreamShard:
+            def __init__(self, num_shards, index):
+                self.num_shards = num_shards
+                self.index = index
+
+            def __iter__(self):
+                return iter(
+                    {"value": value} for value in range(self.index, 7, self.num_shards)
+                )
+
+        fake_datasets.load_dataset = lambda *args, **kwargs: FakeStream()
+        with tempfile.TemporaryDirectory():
+            dataset = IterableAnyDataset(
+                Spec(
+                    source=Source.HF,
+                    path="org/audio",
+                    split="train",
+                    load_options={"streaming": True},
+                ),
+                parse_fn=lambda row: row["value"],
+            )
+            with mock.patch.dict(sys.modules, {"datasets": fake_datasets}):
+                self.assertEqual(list(dataset.iter_shard(3, 1)), [(1, 1), (4, 4)])
 
     def test_prepare_accepts_explicit_streaming_false(self):
         calls = []

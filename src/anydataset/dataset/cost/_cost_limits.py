@@ -101,6 +101,10 @@ _PRODUCER_SESSION_SCHEMA_VERSION = 1
 _PRODUCER_QUEUE_POLL_SECONDS = 0.1
 _PRODUCER_BATCH_SIZE = 32
 _DEFAULT_PUBLISH_BATCH_SIZE = 256
+# Flush a partially filled batch within this wall-clock budget.  Count remains
+# the hard memory/transaction ceiling; the interval bounds first-result
+# visibility when callbacks are slower than a full batch.
+_DEFAULT_PUBLISH_INTERVAL_SECONDS = 0.25
 _CONSUMER_REPORT_BATCH_SIZE = 4096
 # A reader can be constructed before a producer starts.  If no scope was
 # declared yet, exact reports cannot be validated or mapped to the fixed

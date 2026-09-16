@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import re
+import os
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from functools import partial
-from typing import Any, Literal
+from importlib import import_module
+from typing import Any, Literal, cast
 from urllib.parse import quote
 
 from ..dataset.abc import AnyDataset
@@ -25,9 +28,40 @@ _SPLITS = frozenset({"train"})
 _CAPTIONS = frozenset({"all", "manual", "automatic"})
 _LANGUAGE_PATTERN = re.compile(r"^[a-z]{2,3}$")
 _SHARD_PATTERN = re.compile(r"^[a-z]{2,3}[0-9]{3}$")
+_COMMIT_PATTERN = re.compile(r"^[0-9a-f]{40}$")
+_ARCHIVE_FILE_PATTERN = re.compile(
+    r"^data/(?P<subset>[a-z]{2,3}[01][0-9]{2})/"
+    r"(?P<kind>audio|duration|text)/(?P<name>[0-9]{8})"
+    r"(?P<suffix>\.tar\.gz|\.txt)$"
+)
 
 Caption = Literal["all", "manual", "automatic"]
+ArchiveCaption = Literal["manual", "automatic"]
 Subset = str | Sequence[str]
+
+
+@dataclass(frozen=True)
+class YODASArchive:
+    """One immutable YODAS audio archive and its metadata sidecars."""
+
+    archive_id: str
+    subset: str
+    language: str
+    caption: ArchiveCaption
+    audio_path: str
+    duration_path: str
+    text_path: str | None
+
+
+@dataclass(frozen=True)
+class YODASCatalog:
+    """A repository snapshot resolved to one exact Hub commit."""
+
+    repository: str
+    requested_revision: str
+    resolved_revision: str
+    license: str
+    archives: tuple[YODASArchive, ...]
 
 
 class YODAS(AnyDataset):
@@ -74,6 +108,35 @@ class YODAS(AnyDataset):
             parse_fn=partial(_parse_yodas_row, dataset=_DATASET),
             transforms=transforms,
             cache_permissions=cache_permissions,
+        )
+
+    @staticmethod
+    def catalog(
+        *,
+        language: str | None = None,
+        languages: Sequence[str] | None = None,
+        subset: Subset = "all",
+        caption: Caption = "all",
+        repository: str = _DEFAULT_REPOSITORY,
+        revision: str | None = None,
+        expected_revision: str | None = None,
+    ) -> YODASCatalog:
+        """List archive/sidecar pairs without downloading audio payloads.
+
+        The returned ``resolved_revision`` is always an exact 40-character
+        commit SHA.  Passing ``expected_revision`` makes mutable Hub refs fail
+        closed if they no longer resolve to the expected snapshot.  Passing an
+        exact SHA as ``revision`` enables the same check automatically.
+        """
+
+        return _catalog(
+            language=language,
+            languages=languages,
+            subset=subset,
+            caption=caption,
+            repository=repository,
+            revision=revision,
+            expected_revision=expected_revision,
         )
 
 
@@ -153,21 +216,16 @@ def _patterns(
     subset: Subset,
     caption: Caption,
 ) -> tuple[str, ...]:
-    selected_languages = _languages(language, languages)
-    subset_mode = _subset_mode(subset)
-    if subset_mode != "all":
-        if caption != "all" and caption != subset_mode:
-            raise ValueError("YODAS subset and caption selections conflict.")
-        caption = subset_mode  # type: ignore[assignment]
-    explicit_subsets = _subsets(subset)
+    selected_languages, explicit_subsets, resolved_caption = _selection(
+        language=language,
+        languages=languages,
+        subset=subset,
+        caption=caption,
+    )
     if explicit_subsets is not None:
-        if selected_languages:
-            raise ValueError("YODAS subset selection conflicts with language(s).")
-        if caption != "all":
-            raise ValueError("YODAS explicit subset selection conflicts with caption.")
         selectors = explicit_subsets
     else:
-        suffix = _caption_glob(caption)
+        suffix = _caption_glob(resolved_caption)
         if selected_languages:
             selectors = tuple(f"{prefix}{suffix}" for prefix in selected_languages)
         else:
@@ -177,6 +235,230 @@ def _patterns(
     if revision is not None:
         root += f"@{quote(revision, safe='')}"
     return tuple(f"{root}/data/{selector}/audio/*.tar.gz" for selector in selectors)
+
+
+def _catalog(
+    *,
+    language: str | None,
+    languages: Sequence[str] | None,
+    subset: Subset,
+    caption: Caption,
+    repository: str,
+    revision: str | None,
+    expected_revision: str | None,
+) -> YODASCatalog:
+    selected_languages, explicit_subsets, resolved_caption = _selection(
+        language=language,
+        languages=languages,
+        subset=subset,
+        caption=caption,
+    )
+    resolved_repository = _repository(repository, dataset=_DATASET)
+    requested_revision = (
+        "main" if revision is None else _revision(revision, dataset=_DATASET)
+    )
+    expected = _expected_revision(expected_revision)
+    if expected is None and _COMMIT_PATTERN.fullmatch(requested_revision):
+        expected = requested_revision
+
+    info = _repo_info(resolved_repository, requested_revision)
+    resolved_revision = _resolved_revision(_attribute(info, "sha"))
+    if expected is not None and resolved_revision != expected:
+        raise RuntimeError(
+            "YODAS repository revision drifted: "
+            f"expected {expected}, resolved {resolved_revision}."
+        )
+    license_name = _license(_attribute(info, "card_data"))
+    paths = _sibling_paths(_attribute(info, "siblings"))
+    archives = tuple(
+        archive
+        for archive in _archives(paths)
+        if _selected(
+            archive,
+            languages=selected_languages,
+            subsets=explicit_subsets,
+            caption=resolved_caption,
+        )
+    )
+    if not archives:
+        raise ValueError("YODAS catalog selection matched no archives.")
+    return YODASCatalog(
+        repository=resolved_repository,
+        requested_revision=requested_revision,
+        resolved_revision=resolved_revision,
+        license=license_name,
+        archives=archives,
+    )
+
+
+def _selection(
+    *,
+    language: str | None,
+    languages: Sequence[str] | None,
+    subset: Subset,
+    caption: Caption,
+) -> tuple[tuple[str, ...], tuple[str, ...] | None, Caption]:
+    selected_languages = _languages(language, languages)
+    resolved_caption = _caption(caption)
+    subset_mode = _subset_mode(subset)
+    if subset_mode != "all":
+        if resolved_caption != "all" and resolved_caption != subset_mode:
+            raise ValueError("YODAS subset and caption selections conflict.")
+        resolved_caption = subset_mode
+    explicit_subsets = _subsets(subset)
+    if explicit_subsets is not None:
+        if selected_languages:
+            raise ValueError("YODAS subset selection conflicts with language(s).")
+        if resolved_caption != "all":
+            raise ValueError("YODAS explicit subset selection conflicts with caption.")
+    return selected_languages, explicit_subsets, resolved_caption
+
+
+def _repo_info(repository: str, revision: str) -> Any:
+    try:
+        hub = import_module("huggingface_hub")
+    except ImportError as exc:
+        raise ImportError(
+            "YODAS catalog discovery requires "
+            "'pip install anydataset[huggingface]'."
+        ) from exc
+    api_type = getattr(hub, "HfApi", None)
+    if api_type is None:
+        raise ImportError("huggingface_hub does not expose HfApi.")
+    endpoint = os.environ.get("HF_ENDPOINT")
+    api = api_type() if endpoint is None else api_type(endpoint=endpoint)
+    return api.dataset_info(
+        repo_id=repository,
+        revision=revision,
+        files_metadata=False,
+    )
+
+
+def _attribute(value: Any, name: str) -> Any:
+    if isinstance(value, Mapping):
+        return value.get(name)
+    return getattr(value, name, None)
+
+
+def _resolved_revision(value: Any) -> str:
+    if not isinstance(value, str) or _COMMIT_PATTERN.fullmatch(value) is None:
+        raise ValueError(
+            "YODAS Hub metadata must contain an exact 40-character commit SHA."
+        )
+    return value
+
+
+def _expected_revision(value: str | None) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or _COMMIT_PATTERN.fullmatch(value) is None:
+        raise ValueError(
+            "YODAS expected_revision must be an exact 40-character commit SHA."
+        )
+    return value
+
+
+def _license(card_data: Any) -> str:
+    value = _attribute(card_data, "license")
+    if not isinstance(value, str) or not value:
+        raise ValueError("YODAS Hub metadata must contain a non-empty license.")
+    return value
+
+
+def _sibling_paths(value: Any) -> tuple[str, ...]:
+    if not isinstance(value, Sequence) or isinstance(value, (str, bytes)):
+        raise ValueError("YODAS Hub metadata must contain a sibling sequence.")
+    paths: list[str] = []
+    for sibling in value:
+        path = _attribute(sibling, "rfilename")
+        if not isinstance(path, str) or not path:
+            raise ValueError("YODAS Hub siblings must contain non-empty filenames.")
+        paths.append(path)
+    if not paths:
+        raise ValueError("YODAS Hub siblings must not be empty.")
+    if len(set(paths)) != len(paths):
+        raise ValueError("YODAS Hub siblings must contain unique filenames.")
+    return tuple(paths)
+
+
+def _archives(paths: Sequence[str]) -> tuple[YODASArchive, ...]:
+    by_kind: dict[str, dict[tuple[str, str], str]] = {
+        "audio": {},
+        "duration": {},
+        "text": {},
+    }
+    for path in paths:
+        relevant = path.startswith("data/") and any(
+            f"/{kind}/" in path for kind in by_kind
+        )
+        match = _ARCHIVE_FILE_PATTERN.fullmatch(path)
+        if match is None:
+            if relevant:
+                raise ValueError(f"Unexpected YODAS archive-sidecar path: {path!r}.")
+            continue
+        kind = match.group("kind")
+        suffix = match.group("suffix")
+        expected_suffix = ".tar.gz" if kind == "audio" else ".txt"
+        if suffix != expected_suffix:
+            raise ValueError(f"Unexpected YODAS {kind} suffix: {path!r}.")
+        key = (match.group("subset"), match.group("name"))
+        if key in by_kind[kind]:
+            raise ValueError(f"Duplicate YODAS {kind} archive key: {key!r}.")
+        by_kind[kind][key] = path
+
+    audio_keys = set(by_kind["audio"])
+    duration_keys = set(by_kind["duration"])
+    if not audio_keys:
+        raise ValueError("YODAS catalog contains no audio archives.")
+    if audio_keys != duration_keys:
+        missing = sorted(audio_keys - duration_keys)
+        orphan = sorted(duration_keys - audio_keys)
+        raise ValueError(
+            "YODAS audio/duration sidecars are not one-to-one: "
+            f"missing_duration={missing[:1]!r}, orphan_duration={orphan[:1]!r}."
+        )
+    orphan_text = sorted(set(by_kind["text"]) - audio_keys)
+    if orphan_text:
+        raise ValueError(f"YODAS text sidecar has no audio archive: {orphan_text[0]!r}.")
+
+    archives = []
+    for subset_name, archive_name in sorted(audio_keys):
+        caption_name = _archive_caption(subset_name)
+        key = (subset_name, archive_name)
+        archives.append(
+            YODASArchive(
+                archive_id=f"{subset_name}/{archive_name}",
+                subset=subset_name,
+                language=subset_name[:-3],
+                caption=caption_name,
+                audio_path=by_kind["audio"][key],
+                duration_path=by_kind["duration"][key],
+                text_path=by_kind["text"].get(key),
+            )
+        )
+    return tuple(archives)
+
+
+def _archive_caption(subset: str) -> ArchiveCaption:
+    if subset[-3] == "0":
+        return "manual"
+    if subset[-3] == "1":
+        return "automatic"
+    raise ValueError(f"Unsupported YODAS caption tier: {subset!r}.")
+
+
+def _selected(
+    archive: YODASArchive,
+    *,
+    languages: tuple[str, ...],
+    subsets: tuple[str, ...] | None,
+    caption: Caption,
+) -> bool:
+    if subsets is not None:
+        return archive.subset in subsets
+    if languages and archive.language not in languages:
+        return False
+    return caption == "all" or archive.caption == cast(ArchiveCaption, caption)
 
 
 def _subset_mode(value: Subset) -> Caption:
@@ -253,4 +535,4 @@ def _caption_glob(caption: Caption) -> str:
     return "0??" if caption == "manual" else "1??"
 
 
-__all__ = ["YODAS"]
+__all__ = ["YODAS", "YODASArchive", "YODASCatalog"]

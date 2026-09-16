@@ -14,6 +14,37 @@
   and add bounded contention/transaction diagnostics. JSONL remains the
   crash-recovery source of truth; unsupported network-filesystem locking is
   documented explicitly.
+- Allow explicit Hugging Face `streaming=True` through a replayable native-
+  sharding facade, without changing source identity, and add
+  `Emilia(...).streaming()` while preserving the preset's map-style default.
+- Add `StreamingCostAdapter` and pinned `StreamingMapWindow` for unknown-length
+  iterable sources. Streaming costs use bounded retention, explicit
+  `StreamingQueueFull`/`StreamingSampleExpired` states, stable-ID metadata
+  reuse, and priority plus aging to prevent old rows from starvation.
+- Add the explicit `VirtualDisk` three-slot ring for datasets whose complete
+  payloads do not fit on the local/NAS volume. Two bounded data slots rotate
+  between leased `active` training I/O and background `prefetch`; a third
+  metadata slot is fixed across rotations and persists JSON metadata plus
+  reusable cost values. Chunk publication is quota-checked, symlink-safe, and
+  atomic; active leases prevent a swap from invalidating readers. See
+  [`docs/virtual_disk.md`](docs/virtual_disk.md). Repeated ID lookups can use
+  the warm `open_cost_reader()` handle and bounded batch reads.
+- Make streaming cost persistence durable and quota-aware: the independent
+  ID-keyed backend now uses checksummed A/B header generations, torn-pointer
+  recovery, explicit log compaction, sticky-failure rollback, and whole-
+  metadata-slot accounting when opened through `VirtualDisk`. Add explicit
+  streaming `demand()`/`demand_many()` aliases while keeping finite manifest
+  priority compatibility read-only.
+- Keep the 3.0 finite map-style cost path as the compatibility boundary;
+  4.0 streaming state uses only `DurableCostBackend` and never opens a finite
+  manifest as an iterable session.
+- Isolate finite cost production behind the standalone
+  `anydataset-cost-producer` process. Training-side `CostReader` and
+  `ManifestCostSource` are detached readers only; the producer-construction
+  symbols are no longer public. Add count- and time-based publication
+  controls (`publish_batch_size` and `publish_interval`) and record publication
+  count, rows/publication, producer/consumer rates, cache state, and wait
+  counters in diagnostics so partial scans are observable.
 - Cache validated sample-manifest row groups: `SampleManifestSequence` now
   retains the validated entry tuple per row group (bounded by
   `max_cached_groups`) instead of re-running `validate_sample_entry` over the
@@ -28,9 +59,8 @@
   `cost_row` when absent), and `AnyDataset.cost_rows` forwards to the physical
   source's batch accessor with the same per-row degradation.
 - Add optional batch identity resolution to the serial cost producer,
-  symmetric to `cost_rows`: `CostProducer`, `run_cost_producer()`,
-  `SubprocessCostProducer`, `ManifestCostSource.spawn_producer()`, and the
-  CLI (`--sample-ids`) accept a `sample_ids` callback
+  symmetric to `cost_rows`; the standalone CLI (`--sample-ids`) accepts a
+  `sample_ids` callback
   (`indexes -> ids`, in request order, `compute_workers=1` only) that
   resolves one lookup window's candidate identities in a single call
   instead of one `sample_id(index)` per index. Per-entry validation,
@@ -38,10 +68,8 @@
   error or malformed result degrades the window to per-index resolution
   with a diagnostic warning. Together with `cost_rows` this removes the
   per-index storage round-trips from the whole-shard production loop.
-- Add optional batch row fetching to the serial cost producer:
-  `CostProducer`, `run_cost_producer()`, `SubprocessCostProducer`,
-  `ManifestCostSource.spawn_producer()`, and the
-  `python -m anydataset.dataset.cost.produce` CLI accept a `cost_rows`
+- Add optional batch row fetching to the serial cost producer; the
+  `python -m anydataset.dataset.cost.produce` CLI accepts a `cost_rows`
   callback (`indexes -> rows`, in request order, `compute_workers=1` only)
   that fetches one row batch per lookup window for the window's misses
   instead of calling `cost_row` per index. A terminal batch failure or a

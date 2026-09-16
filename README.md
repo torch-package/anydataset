@@ -55,7 +55,8 @@ and parser. Built-in presets are all map-style: `AISHELL_1`, `AISHELL_3`,
 `LJ_SPEECH`, `ESC50`, `NSYNTH`, `SEED_TTS`, `TEDLIUM`, `UNIST`, `VCTK`,
 `VOXPOPULI`, `WENETSPEECH`, `WENETSPEECH4TTS`, `YODAS`, and `WMT19`.
 Built-in presets are not exposed on `IterableAnyDataset`; use it only for custom
-sources that are truly stream-only. Both constructors accept `transforms=...`
+sources that are truly stream-only. Emilia also provides the explicit typed
+`Emilia(...).streaming()` view while keeping `Emilia(...)` map-style. Both constructors accept `transforms=...`
 for item-level transforms after parsing.
 
 ```python
@@ -170,6 +171,7 @@ Additional focused documents:
 - [Performance notes](docs/performance.md) — performance boundaries and
   benchmark entry points.
 - [Logging](docs/logging.md) — source/materializer/filter run logs.
+- [Three-slot virtual disk](docs/virtual_disk.md) — rotate bounded active and prefetch payload slots while keeping cost metadata fixed.
 - [Quality notes](docs/speech_quality.md) and
   [translation quality](docs/translation_quality.md) — threshold semantics.
 - [Python compatibility](docs/python_compatibility.md) — supported Python

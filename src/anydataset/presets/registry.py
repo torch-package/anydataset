@@ -91,6 +91,9 @@ def _load(preset: Preset) -> tuple[_PresetRegistration, ModuleType]:
 
 
 def _load_export(name: str) -> Any:
+    if name in {"YODASArchive", "YODASCatalog"}:
+        module = import_module(".yodas", __package__)
+        return getattr(module, name)
     for registration in _PRESETS.values():
         if registration.dataset_type == name:
             module = import_module(f".{registration.module}", __package__)

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import timedelta
 from pathlib import Path
 from threading import Event, Thread
@@ -28,10 +29,10 @@ from anydataset.dataset.batching import _BatchSampler
 from anydataset.dataset.cost import (
     CostContext,
     CostManifest,
-    CostProducer,
     CostProducerError,
     LocalShardScope,
 )
+from anydataset.dataset.cost._core import CostProducer
 
 
 _BUCKET_SAMPLE_COUNT = 8
@@ -435,7 +436,10 @@ def test_ddp_length_bucket_telemetry_is_rank_local_with_asymmetric_readiness(
         )
         assert len(events) == status.demand_count
         assert all(event["rank_id"] == rank for event in events)
-        assert all(event["execution_scope"] == "foreground" for event in events)
+        # Pool demand happens in the plan-prefetch transport thread. Its wait
+        # is rank-local, but can overlap a plan already consumed by training.
+        assert all(event["execution_scope"] == "background" for event in events)
+        assert all(event["blocks_train_loop"] is False for event in events)
 
     rank_zero_status = by_rank[0][3]
     rank_one_status = by_rank[1][3]
@@ -747,6 +751,45 @@ def _window_rank_exhaustion_worker(
             result_queue.put((rank, type(error).__name__, str(error), tuple(yielded)))
         else:
             result_queue.put((rank, "ok", tuple(yielded)))
+    finally:
+        dist.destroy_process_group(planner_group)
+        dist.destroy_process_group()
+
+
+def _window_tail_rebatch_worker(
+    rank: int,
+    world_size: int,
+    init_method: str,
+    result_queue: Any,
+) -> None:
+    dist.init_process_group(
+        "gloo",
+        rank=rank,
+        world_size=world_size,
+        init_method=init_method,
+        timeout=timedelta(seconds=15),
+    )
+    planner_group = dist.new_group(backend="gloo")
+    plans = ((0, 1), (2, 3)) if rank == 0 else ((4, 5),)
+
+    def split(local: Sequence[tuple[int, ...]], target: int):
+        if len(local) == target:
+            return tuple(local)
+        return tuple((value,) for plan in local for value in plan)
+
+    try:
+        yielded = tuple(
+            synchronized_plans(
+                plans,
+                drop_tail=False,
+                mode="window",
+                plan_window=4,
+                plan_identity="window-tail-rebatch",
+                rebatch=split,
+                process_group=planner_group,
+            )
+        )
+        result_queue.put((rank, yielded))
     finally:
         dist.destroy_process_group(planner_group)
         dist.destroy_process_group()
@@ -1628,6 +1671,31 @@ def test_ddp_window_rank_exhaustion_after_first_chunk_fails_loudly(
     assert all("produced zero batches" in result[2] for result in results)
     assert all("chunk=1" in result[2] for result in results)
     assert all(result[3] == (0, 1) for result in results)
+
+
+@pytest.mark.skipif(
+    not dist.is_available() or not dist.is_gloo_available(),
+    reason="Gloo distributed backend is unavailable.",
+)
+def test_ddp_window_tail_rebatch_preserves_uneven_rank_coverage(
+    tmp_path: Path,
+) -> None:
+    context = mp.get_context("spawn")
+    result_queue = context.Queue()
+    init_method = f"file://{tmp_path / 'ddp-window-tail-rebatch-init'}"
+
+    mp.spawn(
+        _window_tail_rebatch_worker,
+        args=(2, init_method, result_queue),
+        nprocs=2,
+        join=True,
+    )
+
+    results = sorted(result_queue.get(timeout=2.0) for _ in range(2))
+    assert results == [
+        (0, ((0, 1), (2, 3))),
+        (1, ((4,), (5,))),
+    ]
 
 
 @pytest.mark.skipif(

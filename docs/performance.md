@@ -29,8 +29,8 @@
 - iterable source 只有显式实现全局 `iter_shard` 契约时才会走 source-native
   路径；契约要求返回原始全局 `sample_index`，并由入口校验已产出值的稠密 modulo
   序列。默认不启用会消费完整流的 modulo fallback；兼容旧 source 时必须显式传入
-  `allow_scan_fallback=True`。Hugging Face `streaming=True` 已拒绝；不要依赖
-  streaming 做训练吞吐。
+  `allow_scan_fallback=True`。Hugging Face `streaming=True` 是显式 opt-in，
+  通过 source-native shard 路径执行；默认 map-style 行为不变。
 - store 格式保持稳定；reader 侧可以只读 parquet metadata 和轻量 index 列，按 row group
   懒加载 sample/view manifest 的完整行。`preload=True` 仍表示显式加载并校验所有 view
   manifest。
@@ -97,8 +97,8 @@
 - dataset 层 `iter_shard` 是 index-preserving 的 dense global modulo 分区。原生加速
   只通过 source 的 `ShardingSource` opt-in，不调用 raw dataset 的 `shard()` 或局部
   分片方法。内建 `hf-disk`、`hf-files`、`store`、`tsv` 和 `sharded_csv` 通过随机访问
-  实现该路径。`Source.HF` 拒绝 `streaming=True`；Hub 文件树使用
-  `Source.HF_FILES`。
+  实现该路径。`Source.HF` 在显式 `streaming=True` 时使用 HF 原生 iterable
+  shard；Hub 文件树使用 `Source.HF_FILES`。
 - reader/writer worker 的 `auto` 始终使用 spawn，避免静默继承 torch/CUDA/provider
   状态。独立 server 拓扑若已验证 fork 安全，可由调用方显式覆盖 start method；
   多线程进程中的显式 fork 会被拒绝。

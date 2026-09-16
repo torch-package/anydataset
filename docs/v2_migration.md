@@ -53,16 +53,16 @@ The following names are no longer emitted or exposed: `MissingSampleIdsError.mis
 `ManifestCostSource.busy_policy` and the public `CostFallbackStats` counters are
 removed. Delete the `busy_policy` argument rather than translating its value.
 The `materialize_callable_costs` loading option is also removed. Callable costs
-are always bounded by the planner window; use an explicit rank-local
-`CostProducer` with a `ManifestCostSource` reader for asynchronous precomputation
-and cross-epoch reuse.
+are produced by the standalone rank-local cost process and consumed through a
+detached `ManifestCostSource` reader for asynchronous precomputation and
+cross-epoch reuse.
 `cost_for(index, row)` is now a consumer-only operation: it performs bounded
-point-lookup polling until the explicit rank-local whole-shard producer durably
-publishes the cost, and it never invokes `cost_row` or `cost_fn` as a foreground
-fallback. The producer is owned by the training/workflow orchestrator and is
-independent of `DataLoader` lifetime; it continuously advances through the
-whole local shard and its durable rows are reusable across epochs when the
-identity is unchanged. An incomplete manifest preserves the requested shuffle
+point-lookup polling until the standalone rank-local whole-shard process
+durably publishes the cost, and it never invokes `cost_row` or `cost_fn` as a
+foreground fallback. The producer process is independent of `DataLoader`
+lifetime; it continuously advances through the whole local shard and its
+durable rows are reusable across epochs when the identity is unchanged. An
+incomplete manifest preserves the requested shuffle
 and ordering semantics and either waits within the configured bound or fails
 explicitly; it does not silently enter an ordered warmup or drop samples. The
 producer now commits computed costs in batches (`publish_batch_size=256` by
@@ -71,16 +71,14 @@ outweighs durable write throughput.
 
 The producer-side `ManifestCostSource.compute_if_missing()`,
 `try_compute_if_missing()`, claim state, and per-index prefetch APIs are
-removed. Construct an explicit rank-local `CostProducer`, start it for the
-complete scope, and pass its read-only `CostReader` or `ManifestCostSource`
-facade to the planner. When the training process must keep a `fork`
-multiprocessing context, run the producer out of process instead:
-`ManifestCostSource.spawn_producer(...)` / `SubprocessCostProducer` or the
-`python -m anydataset.dataset.cost.produce` CLI. A cost miss waits for durable
-publication within the
-configured reader timeout; it never computes in the planner or a `DataLoader`
-worker. An old `claims.jsonl` manifest is rejected and must be migrated by
-publishing the desired costs into a fresh manifest.
+removed. Cost production now runs only in the standalone
+`anydataset-cost-producer` process (or its module equivalent), while training
+opens a detached read-only `CostReader`/`ManifestCostSource`. A cost miss waits
+for durable publication within the configured reader timeout; it never computes
+in the planner or a `DataLoader` worker. `publish_batch_size` and
+`publish_interval` control commit size and visibility latency. An old
+`claims.jsonl` manifest is rejected and must be migrated by publishing the
+desired costs into a fresh manifest.
 
 Compatibility that protects an external or persisted contract stays at its
 boundary: scalar `sample_id(index)` implementations are expanded only by
