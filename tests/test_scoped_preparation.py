@@ -291,6 +291,8 @@ def test_real_hf_builder_uses_only_scoped_files_and_preserves_original_url(
         {"data_files": {"train": ["hf://datasets/org/repo@main/a.tar"]}},
         {"data_files": {"train": [f"hf://datasets/org/repo@{'a' * 40}/*.tar"]}},
         {"streaming": True},
+        {"revision": "main"},
+        {"revision": "b" * 40},
         {"download_config": {}},
         {"storage_options": {}},
     ],

@@ -151,6 +151,11 @@ def _scoped_files(spec: Spec) -> tuple[str, ...]:
         raise ValueError(f"unsupported scoped HF option: {min(extra)}")
     if spec.load_options.get("streaming", False) is not False:
         raise ValueError("scoped HF preparation requires map-style data, not streaming")
+    revision = spec.load_options.get("revision")
+    if revision is not None and (
+        not isinstance(revision, str) or re.fullmatch(r"[0-9a-f]{40}", revision) is None
+    ):
+        raise ValueError("scoped HF revision must be an exact commit")
     selected = spec.load_options.get("data_files")
     if isinstance(selected, Mapping):
         if set(selected) != {spec.split}:
@@ -167,6 +172,8 @@ def _scoped_files(spec: Spec) -> tuple[str, ...]:
         if value.startswith("hf://"):
             if not _PINNED_HUB_FILE.fullmatch(value) or ".." in value.split("/"):
                 raise ValueError("scoped HF files require an exact pinned Hub URL")
+            if revision is not None and f"@{revision}/" not in value:
+                raise ValueError("scoped HF file revision differs from Spec revision")
         elif "://" in value or not Path(value).is_absolute() or not Path(value).is_file():
             raise ValueError("scoped HF files must be pinned Hub URLs or existing absolute files")
         if value in files:
