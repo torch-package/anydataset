@@ -14,6 +14,12 @@ with the same root and compatible logical identity observe the same committed
 object. They do not coordinate through a provider instance, process-local
 state, device policy, or a caller-visible update check.
 
+Repeated consumer scans read committed segment payloads without invoking the
+provider. The unused former `MaterializingViewDataset`, which recomputed values
+on access, has been removed. Its proposed private staged-payload replay is no
+longer a pending task for this producer/consumer architecture. Partial staging
+remains private; only committed segments are visible to consumers.
+
 `MaterializedViewBinding` adds an explicit permission role above those
 entrances. `access=MaterializedViewAccess.READ` permits `open()`, `open_live()`
 and `status()` and requires `provider_factory=None`.

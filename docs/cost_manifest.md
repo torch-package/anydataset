@@ -49,10 +49,11 @@ Cost state has three distinct lifetimes:
   `<ANYDATASET_HOME>/cache/costs`.
 - Producer session state (cursor, in-flight work, and publication buffers) is
   process-local intermediate state. The explicit whole-shard producer owns its
-  lane with an exclusive lease and does not claim individual rows. Session
-  state is not written into the manifest and may be reconstructed after a
-  restart. Published cost rows remain available because they live in the
-  manifest; they are not tied to an epoch or loader lifetime.
+  lane with an exclusive lease and does not claim individual rows. A bounded
+  rank-local session snapshot persists identity, progress and terminal status
+  for detached readers; queued work and publication buffers are reconstructed
+  after a restart. Published cost rows remain available independently of the
+  session snapshot and are not tied to an epoch or loader lifetime.
 - Producer waits, stage timings, timeouts, and cancellation/failure decisions
   are written to the persistent run logs under
   `<ANYDATASET_HOME>/logs/<timestamp>-<pid>/`, independently of both the
@@ -61,6 +62,13 @@ Cost state has three distinct lifetimes:
 Every DDP rank sharing a manifest must receive the same cost-root override. A
 rank-local NVMe override is an intentional isolated manifest and recomputes
 missing rows independently.
+
+Internally, the private session codec owns bounded snapshot I/O and schema
+validation; the manifest applies its identity/reuse policy. Readiness cursors
+belong to individual consumers but query identity, index revisions and local
+coverage through the manifest boundary. Readiness probes never recover JSONL
+rows or acquire persistent writer locks. These are implementation boundaries,
+not additional public APIs or changes to the persisted format.
 
 The JSONL shards are append-only recovery logs. `costs.index.sqlite3` is a
 persistent random-access index over those logs. It stores costs and durable

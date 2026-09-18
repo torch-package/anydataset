@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Remove the unused access-time materializing dataset and its cleanup helper.
+  Isolate producer-session snapshot validation and keep per-consumer readiness
+  cursors inside the cost manifest implementation. Public APIs and persisted
+  formats remain unchanged; the Chinese quick start now uses a detached cost
+  reader.
+
 - Make `ManifestCostSource.ready()` read committed index coverage without
   taking shared writer locks or replaying recovery logs. Invalidate cached
   coverage after other connections publish or rebuild the index; keep recovery

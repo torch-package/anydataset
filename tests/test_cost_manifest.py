@@ -828,6 +828,27 @@ def test_manifest_cost_source_ready_rejects_stale_row_with_matching_count(
     assert source.ready(2)
 
 
+def test_manifest_cost_source_ready_keeps_consumers_independent(
+    tmp_path: Path,
+) -> None:
+    with CostManifest(tmp_path / "costs", CostContext("v1"), rank=0) as manifest:
+        manifest.put("left-0", 11)
+        manifest.put("left-1", 13)
+        manifest.put("right-0", 17)
+        left = ManifestCostSource(manifest, lambda index: f"left-{index}")
+        right = ManifestCostSource(manifest, lambda index: f"right-{index}")
+        try:
+            assert left.ready(2)
+            assert right.ready(1)
+            assert not right.ready(2)
+            assert left.ready(2)
+            manifest.put("right-1", 19)
+            assert right.ready(2)
+        finally:
+            left.close()
+            right.close()
+
+
 def test_manifest_cost_source_ready_requires_dense_prefix_and_reopens(
     tmp_path: Path,
 ) -> None:

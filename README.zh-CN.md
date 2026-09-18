@@ -61,14 +61,21 @@ waveform, sample_rate = audio.waveform()
 一个完整的快速数据流示例：定义 schema、规划 cost-aware 动态 batch、collate：
 
 ```python
-from anydataset import AnyDataset
+from anydataset import AnyDataset, CostContext, CostManifest, ManifestCostSource
+from anydataset import anydataset_cost_home
 from anydataset.dataset import SchemaBatch, collate_fn
 from anydataset.types import AudioReq, AudioView, Modality, Role
 
 dataset = AnyDataset.preset("fleurs", split="train")
+# 另行启动 anydataset-cost-producer，使用相同的 manifest 和 context。
+manifest = CostManifest(
+    anydataset_cost_home() / "fleurs-frames-v1",
+    CostContext("frames-v1", universe_id="fleurs-train-revision"),
+)
+cost_reader = ManifestCostSource(manifest, dataset.sample_id)
 dataloader = (
     dataset.loading("cost_aware")
-    .costs(lambda row: row["frames"], max_batch_memory=64_000)
+    .costs(cost_reader, max_batch_memory=64_000)
     .batching(shuffle=True)
     .runtime(
         collate_fn=collate_fn(

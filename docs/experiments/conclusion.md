@@ -1,5 +1,12 @@
 # Verified conclusions
 
+- Rank-local cost production met the producer-faster loader-edge gate on the
+  declared host-121 topology: two ranks sharing a host-local sidecar, exact
+  50,016-row local scopes, strict completion, and zero post-first-yield
+  foreground bucket blocks. The warm relative and absolute gates and the slow
+  producer negative control are recorded in the same result; these findings
+  do not establish shared-NAS performance
+  ([result, lines 240-347](results/004_cost_producer_unist_ddp.md#L240-L347)).
 - Keep the one-request `ProviderServer` connection contract. Real LongCat
   requests showed a 0.135 ms connection/control upper bound, while most remote
   overhead came from batch serialization and transfer

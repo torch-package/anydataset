@@ -9,9 +9,7 @@ from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, S
 from dataclasses import dataclass, field, replace
 from itertools import islice
 from pathlib import Path
-from threading import Lock, Thread
-from types import TracebackType
-from typing import TYPE_CHECKING, Any, Literal, Optional, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from torch.utils.data import DataLoader
 
@@ -71,7 +69,6 @@ from ..._io.permissions import (
 )
 from ...dataset.abc import LiveMapStyleABC, MapStyleABC
 from ...dataset.batching import CostBatching
-from ...dataset.coverage import CoverageCoordinator, CoverageLease
 from ...dataset.universe import DatasetUniverse
 from ...dataset.view import SelectionView, _LiveSelectionView, live_selection
 from ...runtime import Runtime
@@ -100,11 +97,9 @@ from .batch import (
     with_resilient_batch_provider,
 )
 from ..config import DEFAULT_MAX_SHARD_BYTES, DEFAULT_MAX_SHARD_SAMPLES
-from .._identity import materialized_universe_id
 from .fragments import (
     FragmentBatchConfig,
     FragmentBatchWriter,
-    FragmentOutputSink,
     ProgressSink,
 )
 from .identity import (
@@ -142,7 +137,6 @@ from ..part.commit import (
     commit_store_parts,
     compact_completed_fragment_indexes,
 )
-from ..part.sample_write import inherited_sample_id, sample_id, sample_id_prefix
 from ..payload.integrity import IntegrityLevel
 from ..writer import DatasetWriter
 
@@ -2395,383 +2389,6 @@ class ViewMaterializer:
             )
 
 
-@dataclass
-class MaterializingViewDataset(MapStyleABC):
-    """Single-process online view with complete input background coverage.
-
-    Foreground access claims the requested indexes first when possible. A
-    background sweep independently covers every remaining source index, so
-    sampler behavior cannot reduce coverage of the supplied input dataset.
-    Completed staging indexes suppress duplicate persistence but are recomputed
-    when a caller needs their value because partial staging is never readable.
-    The dataset owns its source, provider, background sink and materializer lock
-    until ``close()``; closing waits for dense background coverage.
-    """
-
-    _source: Any = field(repr=False)
-    _provider: Provider = field(repr=False)
-    _materializer: ViewMaterializer = field(repr=False)
-    _sink: FragmentOutputSink = field(repr=False)
-    _lock: FileLock = field(repr=False)
-    _owner_pid: int = field(repr=False)
-    _owns_source: bool = field(default=True, repr=False)
-    _closed: bool = field(default=False, init=False, repr=False)
-    _coverage: CoverageCoordinator = field(init=False, repr=False)
-    _operation_lock: Any = field(init=False, repr=False)
-    _start_lock: Any = field(init=False, repr=False)
-    _sweep_thread: Thread = field(init=False, repr=False)
-    _sweep_started: bool = field(default=False, init=False, repr=False)
-    _sweep_error: BaseException | None = field(default=None, init=False, repr=False)
-
-    def __post_init__(self) -> None:
-        self._coverage = CoverageCoordinator(
-            len(self._source),
-            completed=self._sink.completed,
-        )
-        self._operation_lock = Lock()
-        self._start_lock = Lock()
-        self._sweep_thread = Thread(
-            target=self._run_full_sweep,
-            name=f"anydataset-materialize-{self._materializer._dataset_id}",
-            daemon=True,
-        )
-
-    def __len__(self) -> int:
-        self._ensure_accessible()
-        return len(self._source)
-
-    def _planning_length(self) -> int:
-        self._ensure_accessible()
-        planning = getattr(self._source, "_planning_length", None)
-        if callable(planning):
-            value = planning()
-            if isinstance(value, bool) or not isinstance(value, int):
-                raise TypeError(
-                    "materialization source _planning_length() must return an integer."
-                )
-            if value < 0:
-                raise ValueError(
-                    "materialization source _planning_length() must be non-negative."
-                )
-            return value
-        return len(self._source)
-
-    def wait_until(self, count: int, *, timeout: float | None = None) -> None:
-        self._ensure_accessible()
-        method = getattr(self._source, "wait_until", None)
-        if not callable(method):
-            raise TypeError("materialization source does not provide wait_until().")
-        if timeout is None:
-            method(count)
-        else:
-            method(count, timeout=timeout)
-
-    @property
-    def sealed(self) -> bool:
-        self._ensure_accessible()
-        value = getattr(self._source, "sealed", True)
-        if type(value) is not bool:
-            raise TypeError(
-                "materialization source sealed must be a boolean when provided."
-            )
-        return value
-
-    def __getitem__(self, index: int) -> Sample:
-        self._ensure_accessible()
-        normalized = self._index(index)
-        lease = self._coverage.claim(normalized, require_value=True)
-        if lease.owner:
-            try:
-                self._materialize_owned((lease,))
-            finally:
-                self._start_sweep()
-        else:
-            self._start_sweep()
-        return cast(Sample, lease.wait())
-
-    def __getitems__(self, indexes: Sequence[int]) -> list[Sample]:
-        self._ensure_accessible()
-        normalized = tuple(self._index(index) for index in indexes)
-        if not normalized:
-            return []
-        batch = self._coverage.claim_batch(normalized, require_value=True)
-        if batch.owners:
-            try:
-                self._materialize_owned(batch.owners)
-            finally:
-                self._start_sweep()
-        else:
-            self._start_sweep()
-        return list(cast(tuple[Sample, ...], batch.wait()))
-
-    def cost_row(self, index: int) -> Any:
-        self._ensure_accessible()
-        normalized = self._index(index)
-        cost_row = getattr(self._source, "cost_row", None)
-        if callable(cost_row):
-            return cost_row(normalized)
-        raise NotImplementedError(
-            f"{type(self).__qualname__} cannot provide cost_row() because "
-            f"materializer source {type(self._source).__qualname__} has no "
-            "explicit cost_row capability"
-        )
-
-    def sample_id(self, index: int) -> str:
-        normalized = self._index(index)
-        source_sample_id = inherited_sample_id(self._source, normalized)
-        if source_sample_id is not None:
-            return source_sample_id
-        return sample_id(
-            sample_id_prefix(self._materializer._dataset_id),
-            normalized,
-        )
-
-    def global_index(self, index: int) -> int:
-        normalized = self._index(index)
-        global_index = getattr(self._source, "global_index", None)
-        if not callable(global_index):
-            return normalized
-        value = global_index(normalized)
-        if type(value) is not int:
-            raise TypeError("global_index() must return an integer.")
-        return value
-
-    def universe_id(self) -> str:
-        schema = self._materializer.schema
-        if schema is None:
-            raise RuntimeError("online materialization requires a complete schema.")
-        value = materialized_universe_id(
-            self._materializer._dataset_id,
-            self._materializer.split,
-            self._materializer._provenance,
-            len(self._source),
-            _schema_views(schema),
-        )
-        if value is None:
-            raise RuntimeError(
-                "online materialization provenance is incomplete for universe identity."
-            )
-        return value
-
-    def _shuffle(
-        self,
-        *,
-        shuffle: bool,
-        seed: int,
-        epoch: int,
-        num_replicas: int,
-        rank: int,
-    ) -> Iterator[Sequence[int]]:
-        self._ensure_accessible()
-        source_shuffle = cast(
-            Optional[Callable[..., Iterable[Sequence[int]]]],
-            getattr(self._source, "_shuffle", None),
-        )
-        if callable(source_shuffle):
-            yield from source_shuffle(
-                shuffle=shuffle,
-                seed=seed,
-                epoch=epoch,
-                num_replicas=num_replicas,
-                rank=rank,
-            )
-            return
-        yield from super()._shuffle(
-            shuffle=shuffle,
-            seed=seed,
-            epoch=epoch,
-            num_replicas=num_replicas,
-            rank=rank,
-        )
-
-    @property
-    def closed(self) -> bool:
-        return self._closed
-
-    def flush(self) -> None:
-        self._ensure_accessible()
-        self._start_sweep()
-        with self._operation_lock:
-            self._sink.flush()
-        self._raise_sweep_error()
-
-    @property
-    def coverage_complete(self) -> bool:
-        return self._coverage.complete
-
-    @property
-    def completed_count(self) -> int:
-        return self._coverage.completed_count
-
-    def wait(self) -> None:
-        """Wait until the background transform and staging writes are complete."""
-
-        self._ensure_owner()
-        self._start_sweep()
-        try:
-            self._coverage.wait_complete()
-        finally:
-            self._sweep_thread.join()
-        self._raise_sweep_error()
-
-    def close(self) -> None:
-        self._ensure_owner()
-        if self._closed:
-            self._sink.close()
-            return
-
-        error: BaseException | None = None
-        try:
-            self.wait()
-        except BaseException as exc:
-            error = exc
-        try:
-            self._coverage.close()
-        except BaseException as exc:
-            if error is None:
-                error = exc
-        try:
-            self._sink.close()
-        except BaseException as exc:
-            if error is None:
-                error = exc
-        resources = (
-            (self._provider, self._source) if self._owns_source else (self._provider,)
-        )
-        for resource in resources:
-            try:
-                _close_resource(resource)
-            except BaseException as exc:
-                if error is None:
-                    error = exc
-        try:
-            self._lock.__exit__(None, None, None)
-        except BaseException as exc:
-            if error is None:
-                error = exc
-        self._closed = True
-        if error is not None:
-            raise error
-
-    def __enter__(self) -> MaterializingViewDataset:
-        self._ensure_accessible()
-        return self
-
-    def __exit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc: BaseException | None,
-        traceback: TracebackType | None,
-    ) -> None:
-        self.close()
-
-    def __getstate__(self) -> dict[str, Any]:
-        raise RuntimeError(
-            "MaterializingViewDataset cannot be pickled; use DataLoader(num_workers=0)."
-        )
-
-    def _index(self, index: int) -> int:
-        if isinstance(index, bool) or not isinstance(index, int):
-            raise TypeError("dataset index must be an integer.")
-        length = len(self._source)
-        if index < 0:
-            index += length
-        if index < 0 or index >= length:
-            raise IndexError("materializing view dataset index out of range.")
-        return index
-
-    def _run_full_sweep(self) -> None:
-        pending: list[CoverageLease] = []
-        try:
-            for lease in self._coverage.full_sweep():
-                pending.append(lease)
-                if len(pending) >= self._materializer.batch_size:
-                    self._materialize_owned(tuple(pending))
-                    pending.clear()
-            if pending:
-                self._materialize_owned(tuple(pending))
-            self._coverage.wait_complete()
-            with self._operation_lock:
-                self._sink.flush()
-        except BaseException as exc:
-            self._sweep_error = exc
-            self._coverage.abort(exc)
-
-    def _start_sweep(self) -> None:
-        with self._start_lock:
-            if self._sweep_started:
-                return
-            self._sweep_started = True
-            self._sweep_thread.start()
-
-    def _materialize_owned(
-        self,
-        leases: Sequence[CoverageLease],
-    ) -> tuple[Sample, ...]:
-        if not leases:
-            return ()
-        indexes = tuple(lease.index for lease in leases)
-        try:
-            with self._operation_lock:
-                sources = self._source_samples(indexes)
-                batch_transform = getattr(self._provider, "batch_transform_fn", True)
-                if batch_transform is not None and callable(
-                    getattr(self._provider, "call_batch", None)
-                ):
-                    outputs = tuple(
-                        self._materializer._resilient_samples_with_batch_provider(
-                            sources,
-                            self._provider,
-                        )
-                    )
-                else:
-                    outputs = tuple(
-                        self._materializer._sample_with_provider(
-                            sample,
-                            self._provider,
-                        )
-                        for sample in sources
-                    )
-                validate_batch_outputs(outputs, len(sources))
-                self._sink.submit(tuple(zip(indexes, outputs, strict=True)))
-            for lease, output in zip(leases, outputs, strict=True):
-                lease.complete(output)
-            return outputs
-        except BaseException as exc:
-            for lease in leases:
-                try:
-                    lease.fail(exc)
-                except BaseException:
-                    pass
-            self._coverage.abort(exc)
-            raise
-
-    def _source_samples(self, indexes: Sequence[int]) -> tuple[Sample, ...]:
-        getitems = getattr(self._source, "__getitems__", None)
-        if callable(getitems):
-            samples = tuple(cast(Iterable[Sample], getitems(indexes)))
-            validate_batch_outputs(samples, len(indexes))
-            return samples
-        return tuple(self._source[index] for index in indexes)
-
-    def _raise_sweep_error(self) -> None:
-        if self._sweep_error is not None:
-            raise self._sweep_error
-
-    def _ensure_owner(self) -> None:
-        if os.getpid() != self._owner_pid:
-            raise RuntimeError(
-                "MaterializingViewDataset cannot be used from a forked process; "
-                "use DataLoader(num_workers=0)."
-            )
-
-    def _ensure_accessible(self) -> None:
-        self._ensure_owner()
-        if self._closed:
-            raise RuntimeError("MaterializingViewDataset is closed.")
-        self._raise_sweep_error()
-
-
 @dataclass(frozen=True)
 class _FragmentStrategy:
     materializer: ViewMaterializer
@@ -3282,27 +2899,6 @@ def _close_resources_quietly(*resources: object | None) -> None:
     for resource in resources:
         try:
             _close_resource(resource)
-        except BaseException:
-            pass
-
-
-def _abort_online_open(
-    sink: FragmentOutputSink | None,
-    provider: object | None,
-    source: object | None,
-    lock: FileLock | None,
-) -> None:
-    """Release partial online resources while preserving the setup failure."""
-
-    if sink is not None:
-        try:
-            sink.abort()
-        except BaseException:
-            pass
-    _close_resources_quietly(provider, source)
-    if lock is not None:
-        try:
-            lock.__exit__(None, None, None)
         except BaseException:
             pass
 

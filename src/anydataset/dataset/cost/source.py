@@ -76,9 +76,7 @@ class ManifestCostSource:
         self._scope = scope
         self._identity = identity
         self._reader: CostReader | None = None
-        self._ready_lock = threading.Lock()
-        self._ready_frontier = 0
-        self._ready_manifest_revision: tuple[int, int] | None = None
+        self._readiness = manifest._readiness(sample_id)
 
     def reader(self) -> CostReader:
         """Return the source's single consumer-only reader view."""
@@ -204,55 +202,13 @@ class ManifestCostSource:
 
         expected = _non_negative_int(sample_count, "sample_count")
         declared_scope, declared_identity = self._sync_reader_declaration()
-        if declared_scope is not None:
-            if self.manifest._read_identity_file() is None:
-                return False
-            validated_identity = self.manifest._validate_scope_identity(
-                declared_scope,
-                declared_identity,
-                require_persisted=True,
-            )
-            with self._lock:
-                self._identity = validated_identity
-        scope_indexes = None if declared_scope is None else declared_scope.indexes
-        target_count = (
-            expected if scope_indexes is None else min(expected, len(scope_indexes))
+        ready, identity = self._readiness.check(
+            expected, scope=declared_scope, identity=declared_identity
         )
-        with self._ready_lock:
-            while True:
-                revision = self.manifest._read_index_revision()
-                actual = self.manifest._count(local=declared_scope is not None)
-                if actual < target_count:
-                    return False
-                if self._ready_manifest_revision != revision:
-                    self._ready_frontier = 0
-                    self._ready_manifest_revision = revision
-                if self._ready_frontier > target_count:
-                    raise RuntimeError(
-                        "cost readiness sample_count decreased after coverage was verified."
-                    )
-                if self._ready_frontier == target_count:
-                    return True
-                start = self._ready_frontier
-                if scope_indexes is None:
-                    requested = (
-                        self.sample_id(index) for index in range(start, target_count)
-                    )
-                else:
-                    requested = (
-                        self.sample_id(index)
-                        for index in scope_indexes[start:target_count]
-                    )
-                covered = self.manifest._covered_prefix(
-                    requested,
-                    local=declared_scope is not None,
-                    max_entries=target_count - start,
-                )
-                self._ready_frontier += covered
-                if self.manifest._read_index_revision() != revision:
-                    self._ready_frontier = 0
-                    continue
-                return self._ready_frontier == target_count
+        if declared_scope is not None:
+            with self._lock:
+                self._identity = identity
+        return ready
 
     def close(self) -> None:
         """Close the consumer view without stopping its external producer."""
