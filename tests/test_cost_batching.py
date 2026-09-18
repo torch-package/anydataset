@@ -4673,6 +4673,89 @@ def test_window_planning_rebatches_without_dropping_rank_local_samples() -> None
     assert max(plan.cost for plan in result) <= max(plan.cost for plan in plans)
 
 
+def test_window_planning_stops_when_rank_exhausts_after_shared_prefix() -> None:
+    plans = [
+        _Plan(records=(_Record(index=index, cost=1),), cost=1) for index in range(3)
+    ]
+    plan_count_out: list[int] = []
+    sink = _RecordingAuditSink()
+
+    with (
+        mock.patch("anydataset.dataset._ddp._rank_id", return_value=0),
+        mock.patch(
+            "anydataset.dataset._ddp._call_plan_counts",
+            side_effect=[(2, 2), (0, 1)],
+        ),
+        pytest.warns(RuntimeWarning, match="dropped rank-local final batches"),
+    ):
+        result = list(
+            dataset_ddp._synchronized_windows(
+                plans,
+                drop_tail=True,
+                world_size=2,
+                window=2,
+                audit_sink=sink,
+                plan_count_out=plan_count_out,
+                process_group=_PLANNER_GROUP,
+            )
+        )
+
+    assert len(result) == 2
+    assert plan_count_out == [2]
+    truncated = [record for record in sink.records if record["event"] == "plan_sync_truncated"]
+    assert len(truncated) == 1
+    assert truncated[0]["counts"] == [0, 1]
+    assert truncated[0]["dropped_batches"] == 1
+    assert truncated[0]["epoch_ended_early"] is True
+
+
+def test_window_planning_keeps_first_window_empty_rank_fail_fast() -> None:
+    plans = [_Plan(records=(_Record(index=0, cost=1),), cost=1)]
+
+    with (
+        mock.patch("anydataset.dataset._ddp._rank_id", return_value=0),
+        mock.patch(
+            "anydataset.dataset._ddp._call_plan_counts",
+            return_value=(0, 1),
+        ),
+        pytest.raises(RuntimeError, match="produced zero batches"),
+    ):
+        list(
+            dataset_ddp._synchronized_windows(
+                plans,
+                drop_tail=True,
+                world_size=2,
+                window=2,
+                process_group=_PLANNER_GROUP,
+            )
+        )
+
+
+def test_window_planning_keeps_late_rank_exhaustion_strict_without_tail_drop() -> None:
+    plans = [
+        _Plan(records=(_Record(index=index, cost=1),), cost=1) for index in range(3)
+    ]
+
+    with (
+        mock.patch("anydataset.dataset._ddp._rank_id", return_value=0),
+        mock.patch(
+            "anydataset.dataset._ddp._call_plan_counts",
+            side_effect=[(2, 2), (0, 1)],
+        ),
+    ):
+        synchronized = dataset_ddp._synchronized_windows(
+            plans,
+            drop_tail=False,
+            world_size=2,
+            window=2,
+            process_group=_PLANNER_GROUP,
+        )
+        assert next(synchronized).records[0].index == 0
+        assert next(synchronized).records[0].index == 1
+        with pytest.raises(RuntimeError, match="equal rank-local batch counts"):
+            next(synchronized)
+
+
 def test_tail_rebatch_fails_when_rank_has_insufficient_split_capacity() -> None:
     plans = [_Plan(records=(_Record(index=0, cost=8),), cost=8)]
 

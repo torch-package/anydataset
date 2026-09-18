@@ -444,6 +444,12 @@ warning、audit 或 balance-key 异常不能改变其他 rank 的 collective 路
 只使用 planner group，不复用 default model group。`distributed_plan_sync="epoch"` 是显式的
 全量保守模式，其首步延迟等于完整 rank-local planning 时间。
 
+`drop_distributed_tail=True` 是默认值：window 模式对齐到 `min(counts)`。已经产出共同前缀后，
+任一 rank 在窗口中耗尽都会让所有 rank 同步结束本 epoch，其它 rank 已 plan 的窗口尾部会被
+丢弃，并通过 `RuntimeWarning`、`plan_sync_truncated` 和
+`cost_plan_rank_tail_truncated` 明确记录。首个窗口就有 rank 为零仍直接失败，避免静默产生
+零步 epoch。
+
 `drop_distributed_tail=False` 在 window 模式下表示保留覆盖：rank-local batch 数出现偏差时，
 planner 把较少一侧已经满足预算的 batch 进一步拆分到当前 window 的最大 batch 数。拆分不会
 复制/丢弃 sample、不会跨 rank 移动 ownership，也不会提高 `sum` 或 `padded_max` 的显存上限。

@@ -1652,7 +1652,7 @@ def test_ddp_one_empty_rank_fails_before_first_yield(tmp_path: Path) -> None:
     not dist.is_available() or not dist.is_gloo_available(),
     reason="Gloo distributed backend is unavailable.",
 )
-def test_ddp_window_rank_exhaustion_after_first_chunk_fails_loudly(
+def test_ddp_window_rank_exhaustion_stops_after_first_chunk(
     tmp_path: Path,
 ) -> None:
     context = mp.get_context("spawn")
@@ -1667,10 +1667,10 @@ def test_ddp_window_rank_exhaustion_after_first_chunk_fails_loudly(
     )
 
     results = sorted(result_queue.get(timeout=2.0) for _ in range(2))
-    assert all(result[1] == "RuntimeError" for result in results)
-    assert all("produced zero batches" in result[2] for result in results)
-    assert all("chunk=1" in result[2] for result in results)
-    assert all(result[3] == (0, 1) for result in results)
+    assert results == [
+        (0, "ok", (0, 1)),
+        (1, "ok", (0, 1)),
+    ]
 
 
 @pytest.mark.skipif(

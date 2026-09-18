@@ -18,6 +18,7 @@ from anydataset._runtime.logging import (
     run_logs_dir,
     worker_logger,
     write_event,
+    write_info,
     write_report,
     write_warning,
 )
@@ -275,6 +276,26 @@ class CacheManagerTest(unittest.TestCase):
             logs = list((home / "logs").glob("*/source.log"))
             self.assertEqual(len(logs), 1)
             self.assertIn("WARNING careful", logs[0].read_text(encoding="utf-8"))
+
+    def test_write_warning_mirrors_into_run_severity_log(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            home = Path(tmpdir)
+            with mock.patch.dict(os.environ, {"ANYDATASET_HOME": str(home)}):
+                write_info("source", "routine")
+                write_warning("other", "careful")
+                write_event(
+                    "cost",
+                    "cost_plan_rank_tail_truncated",
+                    {"dropped_batches": 1},
+                    level="WARNING",
+                )
+
+            severity_logs = list((home / "logs").glob("*/warnings.log"))
+            self.assertEqual(len(severity_logs), 1)
+            lines = severity_logs[0].read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines), 2)
+            self.assertIn("WARNING other careful", lines[0])
+            self.assertIn("WARNING cost cost_plan_rank_tail_truncated", lines[1])
 
     def test_runtime_logs_rotate_with_bounded_retention(self):
         with tempfile.TemporaryDirectory() as tmpdir:

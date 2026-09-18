@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- End a windowed DDP epoch when any rank exhausts its local plans instead of
+  failing on the resulting zero-count window. Ranks keep their shared prefix;
+  dropped tail batches emit a `RuntimeWarning`, `plan_sync_truncated` audit
+  record, and `cost_plan_rank_tail_truncated` log event. A zero count in the
+  first window and `drop_distributed_tail=False` remain fail-fast.
+
 - Remove the unused access-time materializing dataset and its cleanup helper.
   Isolate producer-session snapshot validation and keep per-consumer readiness
   cursors inside the cost manifest implementation. Public APIs and persisted

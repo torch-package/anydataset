@@ -1810,10 +1810,18 @@ def _synchronized_epoch_impl(
     ):
         delivery_error = _capture_delivery_error(
             delivery_error,
-            lambda: warnings.warn(
-                "dataloader dropped rank-local final batches for equal DDP steps.",
-                RuntimeWarning,
-                stacklevel=2,
+            lambda: _warn_plan_truncation(
+                chunk=0,
+                window=None,
+                mode="epoch",
+                counts=counts,
+                kept=kept_count,
+                local_count=local_count,
+                rank_id=rank_id,
+                audit_name=audit_name,
+                audit_sink=audit_sink,
+                audit_operation_id=audit_operation_id,
+                audit_fields=audit_fields,
             ),
         )
     if debug_plans_enabled():
@@ -2079,7 +2087,13 @@ def _synchronized_windows(
             )
         else:
             kept = min(counts) if drop_tail or rebatch is None else max(counts)
-            if kept == 0 and any(count > 0 for count in counts):
+            # A zero count before any shared plan was accepted means at least
+            # one rank has no usable epoch at all, so keep the fail-fast
+            # diagnostic.  After a shared prefix, the same shape is the
+            # ordinary distributed tail: with tail dropping enabled every
+            # rank must stop this epoch together and discard the longer
+            # ranks' already prepared suffix.
+            if kept == 0 and any(count > 0 for count in counts) and kept_total == 0:
                 failure = (
                     "rank_balance",
                     RuntimeError(
@@ -2171,10 +2185,18 @@ def _synchronized_windows(
         if any(count != kept for count in counts) and len(local) > kept:
             delivery_error = _capture_delivery_error(
                 delivery_error,
-                lambda: warnings.warn(
-                    "dataloader dropped rank-local final batches for equal DDP steps.",
-                    RuntimeWarning,
-                    stacklevel=2,
+                lambda: _warn_plan_truncation(
+                    chunk=chunk,
+                    window=window,
+                    mode="window",
+                    counts=counts,
+                    kept=kept,
+                    local_count=local_count,
+                    rank_id=rank_id,
+                    audit_name=audit_name,
+                    audit_sink=audit_sink,
+                    audit_operation_id=audit_operation_id,
+                    audit_fields=audit_fields,
                 ),
             )
         if debug_plans_enabled():
@@ -2415,6 +2437,77 @@ def _try_emit_plan_sync_error(**fields: object) -> None:
         # The synchronized failure is authoritative; a broken diagnostic sink
         # must not replace it on only one rank after the sentinel completed.
         return
+
+
+def _try_emit_plan_truncated(**fields: object) -> None:
+    try:
+        _emit_plan_event("plan_sync_truncated", **fields)  # type: ignore[arg-type]
+    except BaseException:
+        # Truncation is diagnostic-only. A broken sink must not let one rank
+        # leave the collective protocol on a different path from its peers.
+        return
+
+
+def _warn_plan_truncation(
+    *,
+    chunk: int,
+    window: int | None,
+    mode: Literal["epoch", "window"],
+    counts: Sequence[int],
+    kept: int,
+    local_count: int,
+    rank_id: int,
+    audit_name: str | None,
+    audit_sink: AuditSink | None,
+    audit_operation_id: str | None,
+    audit_fields: Mapping[str, object] | None,
+) -> None:
+    """Record dropped rank-local plans durably, then issue the warning."""
+
+    dropped = sum(int(count) - kept for count in counts if count > kept)
+    if dropped <= 0:
+        return
+    ended_early = mode == "window" and kept == 0
+    reason = (
+        "epoch ended early on rank-local plan exhaustion"
+        if ended_early
+        else "equal DDP steps"
+    )
+    message = (
+        f"dataloader dropped rank-local final batches for {reason} (data loss): "
+        f"mode={mode} chunk={chunk} window={window} rank={rank_id} kept={kept} "
+        f"counts={tuple(counts)} dropped_batches={dropped}"
+    )
+    fields: dict[str, object] = {
+        "mode": mode,
+        "chunk": chunk,
+        "window": window,
+        "rank": rank_id,
+        "local_count": local_count,
+        "kept_count": kept,
+        "counts": list(counts),
+        "count_skew": max(counts) - min(counts),
+        "dropped_batches": dropped,
+        "local_dropped_batches": max(0, int(local_count) - kept),
+        "epoch_ended_early": ended_early,
+        "data_loss": True,
+    }
+    _write_plan_retention_diagnostic(
+        write_warning,
+        message,
+        event="cost_plan_rank_tail_truncated",
+        fields=fields,
+    )
+    _try_emit_plan_truncated(
+        sink=audit_sink,
+        audit_name=audit_name,
+        audit_fields=audit_fields,
+        operation_id=_plan_operation_id(audit_operation_id, chunk),
+        planner_operation_id=audit_operation_id,
+        status="truncated",
+        **fields,
+    )
+    warnings.warn(message, RuntimeWarning, stacklevel=3)
 
 
 def _plan_operation_id(base: str | None, chunk: int) -> str:

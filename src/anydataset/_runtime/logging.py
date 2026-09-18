@@ -53,6 +53,10 @@ _RUN_DIR_LOCK = threading.Lock()
 
 _MAX_LOG_FILE_BYTES = 16 * 1024 * 1024
 _MAX_LOG_FILE_GENERATIONS = 4
+# ``<source>.log`` interleaves INFO and WARNING, so a long-running source can
+# bury the warnings a caller must act on. The severity log is a single extra
+# append-only file per run that carries the same rotation policy.
+_WARNINGS_LOG_NAME = "warnings.log"
 # Reports are immutable snapshots, so retain only a bounded recent set.  The
 # byte budget is independent of the count budget because callers may add
 # moderately large (but individually bounded) report fields.
@@ -134,6 +138,12 @@ def write_event(
         # covers the complete event envelope.
         "fields": fields if fields is not None else {},
     }
+    if level == "WARNING":
+        message = fields.get("message") if fields is not None else None
+        _write_severity_log(
+            bounded_source,
+            message if isinstance(message, str) else bounded_event,
+        )
     _append_json_line(path / "events.jsonl", entry)
 
 
@@ -212,13 +222,28 @@ class _BelowErrorFilter(logging.Filter):
 def _write_log(source: str, level: str, message: str) -> None:
     bounded_source = _bounded_path_component(source, name="source")
     path = run_logs_dir() / f"{bounded_source}.log"
-    path.parent.mkdir(parents=True, exist_ok=True)
     timestamp = datetime.now().isoformat(timespec="seconds")
-    line = f"{timestamp} {level} {_bounded_log_text(message)}\n".encode("utf-8")
+    _append_log_line(path, f"{timestamp} {level} {_bounded_log_text(message)}\n")
+
+
+def _write_severity_log(source: str, message: str) -> None:
+    """Mirror one warning into the run-level severity log."""
+
+    bounded_source = _bounded_path_component(source, name="source")
+    path = run_logs_dir() / _WARNINGS_LOG_NAME
+    timestamp = datetime.now().isoformat(timespec="seconds")
+    _append_log_line(
+        path, f"{timestamp} WARNING {bounded_source} {_bounded_log_text(message)}\n"
+    )
+
+
+def _append_log_line(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    encoded = text.encode("utf-8")
     with _LOG_FILE_LOCK:
-        _rotate_log_file(path, len(line))
+        _rotate_log_file(path, len(encoded))
         with path.open("ab") as file:
-            file.write(line)
+            file.write(encoded)
 
 
 def _write_message_event(

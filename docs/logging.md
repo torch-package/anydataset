@@ -7,6 +7,8 @@
   package version, and resolved `ANYDATASET_HOME`.
 - `<source>.log` files remain human-readable text logs for warnings, resume
   summaries, cache decisions, lifecycle messages, and failures.
+- `warnings.log` mirrors every WARNING-level record into one run-level severity
+  log, while preserving the per-source and structured logs.
 - `events.jsonl` mirrors those operational messages as structured JSON lines
   with `source`, `event`, `level`, `run_id`, `pid`, and event-specific
   `fields`.
@@ -115,6 +117,12 @@ collective wait. `plan_sync_done` is emitted only after count validation passes.
 `plan_sync_error.stage` locates the failure as `local_planning`,
 `count_collective`, `remote_planning`, `count_validation`, or `rank_balance`;
 the same record includes `counts`, `local_count`, `error_type`, and `error`.
+
+Equal-step tail truncation emits `plan_sync_truncated` and
+`cost_plan_rank_tail_truncated` records with `counts`, `kept_count`,
+`count_skew`, `dropped_batches`, `local_dropped_batches`,
+`epoch_ended_early`, and `data_loss=true`. The promotable `RuntimeWarning`
+remains available to callers that prefer a hard failure.
 
 Cost-planner retention diagnostics are emitted even when the audit sink is not
 configured. `cost_iterable_cache_enabled` identifies a one-pass iterable cost
