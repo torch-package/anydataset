@@ -104,6 +104,19 @@ german_stream = german.streaming()
 
 ## YODAS
 
+Validated classic16-bit PCM WAV members on little-endian hosts decode directly
+to float32 with exact power-of-two scaling and unchanged channel/frame order.
+All other widths/formats/hosts still require TorchCodec; decode errors are not
+caught as a fallback. RIFF validation and structured EmptyAudio evidence remain
+unchanged, including duplicate/truncated/partial-frame rejection. This does not
+resample, crop, filter or change source/row identity. Byte parity against native
+TorchCodec is tested across all signed16values and multichannel/extra-chunk WAVs.
+The scoped diagnostic's `--compare-native` additionally checks each real raw
+row, alternating invocation order; raw reading and parity hashing are excluded
+from its decoder timers. Full preset timing includes labels/SHA whereas native
+timing covers decoder construction and samples only; do not equate these with
+whole-producer supply throughput.
+
 `YODAS` maps the public `espnet/yodas` WebDataset audio shards to canonical
 audio-only samples. The repository contains about 369,510 hours across 149
 languages and is split into bounded `<language><shard>` archives. The preset

@@ -25,7 +25,9 @@ from typing import Any
 
 import torch
 
+from anydataset import AnyDataset
 from anydataset.presets import YODAS
+from anydataset.presets.yodas import _pcm_info
 from anydataset.types import AudioItem, AudioMeta, Modality, Role
 from anydataset.virtual_disk import VirtualDisk
 from anydataset._io.waits import WaitSampler
@@ -148,6 +150,50 @@ def inspect_archive(path: Path) -> None:
         raise ValueError("WAV diagnostic found no WAV members")
 
 
+def compare_pcm16(dataset: AnyDataset) -> dict[str, Any]:
+    """Compare full preset parse with native decode on the same raw bytes."""
+    from torchcodec.decoders import AudioDecoder  # pyright: ignore[reportPrivateImportUsage]
+
+    parse_seconds = native_seconds = 0.0
+    rows = pcm16_rows = 0
+    digest = hashlib.sha256()
+    for index, row in enumerate(dataset.prepare()):
+        payload = row["wav"]["bytes"]
+        info = _pcm_info(payload)
+        pcm16_rows += int(info is not None and info[0]["bits_per_sample"] == 16)
+        actual = expected = None
+        for operation in ("parse", "native") if index % 2 == 0 else ("native", "parse"):
+            started = time.perf_counter()
+            if operation == "parse":
+                item = dataset.parse_fn(row)[Role.DEFAULT, Modality.AUDIO]
+                if not isinstance(item, AudioItem):
+                    raise TypeError("expected canonical audio")
+                actual = item.waveform()
+                parse_seconds += time.perf_counter() - started
+            else:
+                expected = AudioDecoder(payload).get_all_samples()
+                native_seconds += time.perf_counter() - started
+        assert actual is not None and expected is not None
+        waveform, rate = actual
+        if rate != expected.sample_rate or not torch.equal(waveform, expected.data):
+            raise ValueError(f"PCM decode differs from native at row {index}")
+        data = waveform.contiguous().numpy().tobytes()
+        if data != expected.data.contiguous().numpy().tobytes():
+            raise ValueError(f"PCM decode bytes differ from native at row {index}")
+        digest.update(data)
+        rows += 1
+        if rows % 500 == 0:
+            logging.getLogger(__name__).info("PCM decode parity rows=%s", rows)
+    return {
+        "rows": rows,
+        "pcm16_rows": pcm16_rows,
+        "preset_parse_seconds": parse_seconds,
+        "native_decode_seconds": native_seconds,
+        "waveform_sha256": digest.hexdigest(),
+        "basis": "same raw rows, alternating order; read/hash outside timing; parse includes labels/SHA",
+    }
+
+
 def run(
     root: Path,
     *,
@@ -156,6 +202,7 @@ def run(
     rounds: int,
     slot_bytes: int,
     inspect_wavs: bool = False,
+    compare_native: bool = False,
 ) -> dict[str, Any]:
     if rounds <= 0:
         raise ValueError("rounds must be positive")
@@ -169,6 +216,7 @@ def run(
             with disk.staging(f"round-{index}") as stage:
                 dataset = stage.prepare(YODAS(archive=archive, revision=revision))
                 prepared = time.perf_counter()
+                comparison = compare_pcm16(dataset) if compare_native else None
                 if inspect_wavs:
                     # Deliberately inspect this experiment's source scratch, not
                     # a public archive-discovery API or a production data path.
@@ -234,6 +282,8 @@ def run(
                 "waveform_sha256": digest.hexdigest(),
             }
             results.append(result)
+            if comparison is not None:
+                result["pcm16_comparison"] = comparison
             print(json.dumps(result, sort_keys=True), flush=True)
     return {"archive": archive, "revision": revision, "rounds": results}
 
@@ -245,6 +295,7 @@ def main() -> None:
     parser.add_argument("--revision", required=True)
     parser.add_argument("--rounds", type=int, default=1)
     parser.add_argument("--observe-waits", action="store_true")
+    parser.add_argument("--compare-native", action="store_true")
     parser.add_argument("--slot-bytes", type=int, default=64 * 1024**2)
     parser.add_argument(
         "--inspect-wavs",

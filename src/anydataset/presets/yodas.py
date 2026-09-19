@@ -4,12 +4,15 @@ import re
 import os
 import hashlib
 import struct
+import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
 from importlib import import_module
 from typing import Any, Literal, cast
 from urllib.parse import quote
+
+import torch
 
 from ..dataset.abc import AnyDataset
 from ..permissions import WritePermissions
@@ -230,7 +233,8 @@ def _parse_yodas_row(row: Any, *, dataset: str) -> dict[tuple[Role, Modality], A
         )
     if isinstance(value, Mapping) and isinstance(value.get("bytes"), bytes):
         payload = value["bytes"]
-        info = _pcm_info(payload)
+        pcm = _pcm_info(payload)
+        info, data_offset = pcm if pcm is not None else (None, 0)
         digest = hashlib.sha256(payload).hexdigest()
         stable_row["yodas_sha256"] = digest
         if info is not None and info["frames"] == 0:
@@ -238,25 +242,40 @@ def _parse_yodas_row(row: Any, *, dataset: str) -> dict[tuple[Role, Modality], A
             if not isinstance(archive, str) or not isinstance(key, str):
                 raise ValueError("empty YODAS member requires archive and native key")
             raise EmptyAudio(archive=archive, key=key, sha256=digest, evidence=info)
-        # Required decoder; no fallback and no metadata-derived crop/pad.
-        from torchcodec.decoders import AudioDecoder  # pyright: ignore[reportPrivateImportUsage]
+        if (
+            info is not None
+            and info["bits_per_sample"] == 16
+            and sys.byteorder == "little"
+        ):
+            # Only validated classic s16le PCM. Scaling by a power of two is
+            # exact in float32; preserve interleaved channel order and all frames.
+            buffer = bytearray(
+                memoryview(payload)[data_offset : data_offset + info["data_bytes"]]
+            )
+            data = torch.frombuffer(buffer, dtype=torch.int16).to(torch.float32)
+            data = data.reshape(-1, info["channels"]).T.contiguous().mul_(1 / 32768)
+            sample_rate = info["sample_rate"]
+        else:
+            # Other formats still require the existing decoder; no error fallback.
+            from torchcodec.decoders import AudioDecoder  # pyright: ignore[reportPrivateImportUsage]
 
-        try:
-            samples = AudioDecoder(payload).get_all_samples()
-        except RuntimeError as error:
-            raise RuntimeError(
-                f"YODAS audio decode failed: archive={stable_row.get('yodas_archive')!r} "
-                f"key={stable_row.get('yodas_key')!r}: {error}"
-            ) from error
+            try:
+                samples = AudioDecoder(payload).get_all_samples()
+            except RuntimeError as error:
+                raise RuntimeError(
+                    f"YODAS audio decode failed: archive={stable_row.get('yodas_archive')!r} "
+                    f"key={stable_row.get('yodas_key')!r}: {error}"
+                ) from error
+            data, sample_rate = samples.data, samples.sample_rate
         if info is not None and (
-            samples.data.shape[-1] != info["frames"]
-            or samples.sample_rate != info["sample_rate"]
-            or samples.data.shape[0] != info["channels"]
+            data.shape[-1] != info["frames"]
+            or sample_rate != info["sample_rate"]
+            or data.shape[0] != info["channels"]
         ):
             raise ValueError("decoded PCM shape differs from validated container")
         stable_row["wav"] = {
-            "array": samples.data,
-            "sampling_rate": samples.sample_rate,
+            "array": data,
+            "sampling_rate": sample_rate,
         }
     try:
         audio = audio_item(
@@ -275,7 +294,7 @@ def _parse_yodas_row(row: Any, *, dataset: str) -> dict[tuple[Role, Modality], A
     return {(Role.DEFAULT, Modality.AUDIO): audio}
 
 
-def _pcm_info(payload: bytes) -> dict[str, int] | None:
+def _pcm_info(payload: bytes) -> tuple[dict[str, int], int] | None:
     """Validate RIFF boundaries; recognize only classic PCM for empty evidence."""
     if payload[:4] != b"RIFF":
         return None
@@ -289,6 +308,7 @@ def _pcm_info(payload: bytes) -> dict[str, int] | None:
     chunks = 0
     fmt: bytes | None = None
     data_bytes: int | None = None
+    data_offset = 0
     while offset < len(payload):
         chunks += 1
         if offset + 8 > len(payload):
@@ -307,6 +327,7 @@ def _pcm_info(payload: bytes) -> dict[str, int] | None:
             if data_bytes is not None:
                 raise ValueError("duplicate WAV data chunk")
             data_bytes = size
+            data_offset = start
     if fmt is None or len(fmt) < 16 or data_bytes is None:
         raise ValueError("WAV requires format and data chunks")
     tag, channels, rate, byte_rate, align, bits = struct.unpack_from("<HHIIHH", fmt)
@@ -331,7 +352,7 @@ def _pcm_info(payload: bytes) -> dict[str, int] | None:
         "sample_rate": rate,
         "bits_per_sample": bits,
         "file_bytes": len(payload),
-    }
+    }, data_offset
 
 
 def _archive_label(value: Any) -> str | None:
