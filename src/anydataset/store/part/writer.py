@@ -7,6 +7,7 @@ from typing import Union
 
 from ..._io.atomic import replace_dir
 from ..._io.permissions import touch
+from ..._io.timing import iterate, measure
 from ..._runtime.sharding import validate_shard
 from ..._validation import optional_positive_int, positive_int, validate_path_segment
 from ...types.item import Modality, Role, Sample, View
@@ -53,14 +54,15 @@ def write_sample_records(
 ) -> tuple[int, tuple[tuple[Role, Modality, View], ...]]:
     sinks: dict[tuple[Role, Modality, View], ViewWriter] = {}
     sample_views: dict[tuple[Role, Modality], frozenset[View]] = {}
-    sample_manifest = sample_manifest_writer(root)
+    with measure("sample_manifest_open"):
+        sample_manifest = sample_manifest_writer(root)
     sample_count = 0
     previous_index: int | None = None
     prefix = sample_id_prefix(dataset_id)
 
     sample_ids = UniqueSampleIds(root)
     try:
-        for record in samples:
+        for record in iterate(samples):
             sample_index, source_sample_id, sample = _sample_record(record)
             if previous_index is not None and sample_index <= previous_index:
                 raise ValueError("Materialized sample indexes must be increasing.")
@@ -79,9 +81,10 @@ def write_sample_records(
                 raise ValueError(f"Sample {current_sample_id} has no views.")
             if views is None:
                 validate_view_sets(sample, sample_views, current_sample_id)
-            sample_manifest.write(
-                sample_manifest_entry(sample, current_sample_id, sample_index)
-            )
+            with measure("sample_manifest_write"):
+                sample_manifest.write(
+                    sample_manifest_entry(sample, current_sample_id, sample_index)
+                )
             sample_count += 1
             for view in selected:
                 try:
@@ -109,8 +112,10 @@ def write_sample_records(
             sample_count=sample_count,
             provenance=provenance,
         )
-        write_json(dataset_json_path(root), dataset_manifest_dict(manifest))
-        sample_manifest.close()
+        with measure("dataset_manifest"):
+            write_json(dataset_json_path(root), dataset_manifest_dict(manifest))
+        with measure("sample_manifest_close"):
+            sample_manifest.close()
         for sink in sinks.values():
             sink.close()
         return sample_count, tuple(sinks)

@@ -17,6 +17,7 @@ import torch
 from ..._io.files import StatFingerprint as _StatFingerprint
 from ..._io.files import portable_stat_fingerprint as _portable_stat_fingerprint
 from ..._io.files import stat_fingerprint as _stat_fingerprint
+from ..._io.timing import measure
 from ..._validation import validate_path_segment
 from ...types.item import AudioView, FileBytes, Modality, Role, TextView, View
 from ..jsonio import read_json, write_json
@@ -326,7 +327,7 @@ def write_payload_index(
     fingerprint = _stat_fingerprint(stat)
     portable_fingerprint = _portable_stat_fingerprint(stat)
     members: dict[str, dict[str, int]] = {}
-    with tarfile.open(path, "r|") as archive:
+    with measure("tar_scan"), tarfile.open(path, "r|") as archive:
         for member in archive:
             if not member.isfile():
                 continue

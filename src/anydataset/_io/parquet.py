@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from .permissions import create_file, make_directory
+from .timing import measure
 
 
 ParquetSchema = tuple[tuple[str, str], ...]
@@ -44,8 +45,10 @@ class ParquetRowWriter:
             return
         if self.rows or not self._wrote_rows:
             self._flush()
-        self.writer.close()
-        os.replace(self.tmp, self.path)
+        with measure("parquet_close"):
+            self.writer.close()
+        with measure("parquet_publish"):
+            os.replace(self.tmp, self.path)
         self.closed = True
 
     def abort(self) -> None:
@@ -56,11 +59,12 @@ class ParquetRowWriter:
         self.closed = True
 
     def _flush(self) -> None:
-        table = self.pa.Table.from_pylist(self.rows, schema=self.schema)
-        self.writer.write_table(table)
-        if self.rows:
-            self._wrote_rows = True
-        self.rows.clear()
+        with measure("parquet_flush"):
+            table = self.pa.Table.from_pylist(self.rows, schema=self.schema)
+            self.writer.write_table(table)
+            if self.rows:
+                self._wrote_rows = True
+            self.rows.clear()
 
 
 def read_rows(

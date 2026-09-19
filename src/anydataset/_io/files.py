@@ -7,6 +7,7 @@ import uuid
 from pathlib import Path
 
 from .permissions import create_file_descriptor, make_directory
+from .timing import measure
 
 StatFingerprint = tuple[int, int, int, int, int]
 PortableStatFingerprint = tuple[int, int]
@@ -24,16 +25,21 @@ def atomic_write_bytes(
     tmp = target.parent / f".{target.name}.{uuid.uuid4().hex}.tmp"
     created = False
     try:
-        fd = create_file_descriptor(tmp, default_mode=default_mode)
+        with measure("atomic_open"):
+            fd = create_file_descriptor(tmp, default_mode=default_mode)
         created = True
         with os.fdopen(fd, "wb") as file:
-            file.write(data)
+            with measure("atomic_write"):
+                file.write(data)
             if durable:
-                file.flush()
-                os.fsync(file.fileno())
-        os.replace(tmp, target)
+                with measure("file_fsync"):
+                    file.flush()
+                    os.fsync(file.fileno())
+        with measure("atomic_rename"):
+            os.replace(tmp, target)
         if durable:
-            fsync_directory(target.parent)
+            with measure("directory_fsync"):
+                fsync_directory(target.parent)
     except Exception:
         if created and tmp.exists():
             tmp.unlink()

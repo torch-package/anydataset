@@ -73,6 +73,8 @@ restored = dataset[0]
 - `write(samples)` 与 `write(dataset_factory=...)` 互斥。默认（`num_shards=1`、
   `num_workers=0`）在调用进程内写，两种形式都接受；并行写时必须传可 pickle 的
   `dataset_factory`，让每个进程构造自己的 dataset。
+- 同步写入可用 `write(..., profile=True)` 记录聚合wall spans；不改变store身份或
+  持久化保证，默认关闭，暂不支持parallel profiling。见[writer profiling](../writer_profiling.md)。
 - 显式 `WritePermissions(file=..., directory=...)` 是创建最终 store 及可恢复 staging、
   fragment、catalog 和 lock 时传给 syscall 的 requested mode；在线 catalog 的初始化、
   原子更新和 seal 与普通 fragment/store 文件一样，受 `umask`、default ACL 和文件系统语义

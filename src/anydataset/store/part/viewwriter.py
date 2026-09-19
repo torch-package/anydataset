@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any
 
 from ..._io.permissions import create_file, make_directory, touch
+from ..._io.timing import measure
 from ...types.item import Modality, Role, View
 from ..manifest.schema import (
     ViewManifestEntry,
@@ -37,36 +38,40 @@ class ViewWriter:
         self.shard_index = 0
         self.shard = _shard_name(self.shard_index, self.shard_prefix)
         self.shard_samples = 0
-        self.manifest = view_manifest_writer(root, view)
+        with measure("view_manifest_open"):
+            self.manifest = view_manifest_writer(root, view)
         self.tar = self._open_shard(self.shard)
         self.closed = False
 
     def write(self, sample_index: int, value: Any) -> None:
-        self.write_payload(
-            sample_index,
-            payload_for_view(self.view, sample_index, value),
-        )
+        with measure("serialize"):
+            payload = payload_for_view(self.view, sample_index, value)
+        self.write_payload(sample_index, payload)
 
     def write_payload(self, sample_index: int, payload: Payload) -> None:
         if self._should_roll(payload):
             self._roll_shard()
-        add_payload(self.tar, payload)
+        with measure("tar_append"):
+            add_payload(self.tar, payload)
         self.shard_samples += 1
-        self.manifest.write(
-            ViewManifestEntry(
-                role=self.view[0],
-                modality=self.view[1],
-                view=self.view[2],
-                sample_index=sample_index,
-                shard=self.shard,
-                key=payload.key,
+        with measure("view_manifest_write"):
+            self.manifest.write(
+                ViewManifestEntry(
+                    role=self.view[0],
+                    modality=self.view[1],
+                    view=self.view[2],
+                    sample_index=sample_index,
+                    shard=self.shard,
+                    key=payload.key,
+                )
             )
-        )
 
     def close(self) -> None:
         self.close_payload()
-        self.manifest.close()
-        touch(view_ready_path(self.root, self.view))
+        with measure("view_manifest_close"):
+            self.manifest.close()
+        with measure("view_ready"):
+            touch(view_ready_path(self.root, self.view))
 
     def close_payload(self) -> None:
         if not self.closed:
@@ -100,16 +105,19 @@ class ViewWriter:
     def _close_shard(self, *, write_index: bool) -> None:
         if self.closed:
             return
-        self.tar.close()
+        with measure("tar_close"):
+            self.tar.close()
         self.closed = True
         if write_index:
-            write_payload_index(self.root, self.view, self.shard)
+            with measure("payload_index"):
+                write_payload_index(self.root, self.view, self.shard)
 
     def _open_shard(self, shard: str) -> tarfile.TarFile:
-        path = view_shard_path(self.root, self.view, shard)
-        make_directory(path.parent, parents=True, exist_ok=True)
-        create_file(path)
-        return tarfile.open(path, "w")
+        with measure("tar_open"):
+            path = view_shard_path(self.root, self.view, shard)
+            make_directory(path.parent, parents=True, exist_ok=True)
+            create_file(path)
+            return tarfile.open(path, "w")
 
 
 def _shard_name(index: int, prefix: str = "") -> str:

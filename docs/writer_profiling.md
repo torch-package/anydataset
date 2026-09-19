@@ -1,0 +1,50 @@
+# Synchronous writer profiling
+
+`DatasetWriter(...).write(samples, profile=True)` (also with `dataset_factory=`)
+logs one JSON `writer timing:` summary at INFO on `anydataset.store.writer`.
+Configure Python logging in the application to see it. It is disabled by default;
+the disabled path reads no diagnostic clock and retains no timing records, but
+lightweight context checks still have overhead. No diagnostic files are written.
+
+This first version requires `num_shards=1, num_workers=0`; requesting profiling
+with parallel writing fails before source access or output I/O. It never presents
+parent-only timing as a worker profile. `profile` is a call option, not serialized
+writer state, store provenance, identity or a new physical format.
+
+Each fixed-name span path reports `calls`, `errors`, `seconds`, `self_seconds`,
+`first_seconds` and `max_seconds`. `seconds` includes child spans; `self_seconds`
+subtracts direct children. Never sum inclusive ancestors and descendants.
+Self time includes uninstrumented orchestration and instrumentation; it is not
+pure CPU, disk, network wait or kernel syscall time. No row-level history is
+retained. Names aggregate across views/shards, rather than growing per sample.
+
+`write/records/source_next` measures upstream iteration, including decode or
+normalization performed by the iterable. It ends before control reaches the
+writer. Its call count includes the terminal StopIteration check (not an error).
+`serialize` includes canonical payload preparation and serialization; `tar_append`
+includes tar headers, copying and buffered file writes, not durable completion.
+Manifest open/write/close, Parquet flush/close/rename, tar open/close, index
+scan/publication, payload groups and final directory publication are separate
+paths. Atomic JSON writes further expose flush+file-fsync, rename and directory
+fsync. Existing durability/error behavior is unchanged, including platform
+directory-fsync limitations. No fsync is removed or moved by profiling.
+
+Summary logging is outside the measured write. On failure it reports
+`status="error"` and the exception type, not a success; original exceptions
+propagate and cleanup is still the existing writer's responsibility. A logging
+handler failure cannot replace the original exception or turn a published store
+into a failed return. Do not treat diagnostic logs as durable receipts. Nested
+writer calls have independent collectors, including explicitly unprofiled calls.
+`complete` requires every opened span to have closed before the summary; false
+means the timing must not be treated as complete. `errors` counts exceptions
+leaving each span, including ancestors of the same failure, not distinct failed
+samples. The top `write` span ends after synchronous close, publication and
+directory fsync return (or after their failure cleanup); it excludes summary
+formatting/logging and entry validation. No timing spans cross threads or yields.
+
+Compare on/off artifacts and wall time on the target filesystem before drawing
+performance conclusions. Filesystem fingerprints in offset/group sidecars vary
+between independent stores even without profiling; compare their semantic
+contents separately from fingerprints, and compare all canonical payload and
+manifest bytes directly. Index-scan-only microbenchmarks do not certify writer
+throughput or end-to-end source supply.

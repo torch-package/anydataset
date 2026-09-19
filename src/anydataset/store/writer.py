@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import logging
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -9,6 +11,7 @@ from typing import Any
 
 from .._io.atomic import replace_dir
 from .._io.permissions import touch, use_permissions, validate_permissions
+from .._io.timing import collect, measure
 from ..permissions import WritePermissions
 from .._validation import non_negative_int, optional_positive_int, positive_int
 from ._pickle_state import decode_pickle_state, validate_pickle_fields
@@ -22,6 +25,7 @@ from .manifest.schema import normalize_provenance
 from .paths import dataset_ready_path
 
 DATASET_WRITER_PICKLE_VERSION = 3
+LOG = logging.getLogger(__name__)
 
 _DATASET_WRITER_PICKLE_FIELDS = frozenset(
     {
@@ -138,9 +142,47 @@ class DatasetWriter:
         samples: Iterable[Sample] | None = None,
         *,
         dataset_factory: DatasetFactory | None = None,
+        profile: bool = False,
     ) -> Path:
-        with use_permissions(self.permissions):
-            return self._write(samples, dataset_factory=dataset_factory)
+        """Write a store; optionally log aggregate synchronous wall timings.
+
+        Profiling is supported for num_shards=1, num_workers=0 only. It does
+        not change artifacts, pickle state or durability, and logs no payloads.
+        """
+        if not isinstance(profile, bool):
+            raise TypeError("profile must be a bool.")
+        if profile and (self.num_shards != 1 or self.num_workers != 0):
+            raise ValueError("writer profiling requires num_shards=1, num_workers=0.")
+        error_type: str | None = None
+        timing = None
+        try:
+            with collect(profile) as timing:
+                with measure("write"), use_permissions(self.permissions):
+                    result = self._write(samples, dataset_factory=dataset_factory)
+        except BaseException as exc:
+            error_type = type(exc).__name__
+            raise
+        finally:
+            if timing is not None:
+                # Diagnostics must not replace a write failure or turn an
+                # already published store into an apparent failed write.
+                try:
+                    LOG.info(
+                        "writer timing: %s",
+                        json.dumps(
+                            {
+                                "dataset_id": self.dataset_id,
+                                "status": "ok" if error_type is None else "error",
+                                "error_type": error_type,
+                                "complete": timing.complete,
+                                "spans": timing.report(),
+                            },
+                            sort_keys=True,
+                        ),
+                    )
+                except Exception:
+                    pass
+        return result
 
     def _write(
         self,
@@ -163,7 +205,9 @@ class DatasetWriter:
                 "write accepts either samples or dataset_factory, not both."
             )
         if self.num_shards == 1 and self.num_workers == 0:
-            return self._write_single(dataset_factory())
+            with measure("source_factory"):
+                source = dataset_factory()
+            return self._write_single(source)
         dataset_id, provenance = self._metadata()
         return write_dataset_parts(
             self.output_dir,
@@ -188,18 +232,21 @@ class DatasetWriter:
 
     def _write_to_tmp(self, root: Path, samples: Any) -> Path:
         dataset_id, provenance = self._metadata()
-        sample_count, written_views = write_sample_records(
-            root,
-            ordered_sample_records(samples),
-            dataset_id=dataset_id,
-            split=self.split,
-            views=self.views,
-            max_shard_samples=self.max_shard_samples,
-            max_shard_bytes=self.max_shard_bytes,
-            provenance=provenance,
-        )
-        write_payload_groups(root, written_views, sample_count)
-        touch(dataset_ready_path(root))
+        with measure("records"):
+            sample_count, written_views = write_sample_records(
+                root,
+                ordered_sample_records(samples),
+                dataset_id=dataset_id,
+                split=self.split,
+                views=self.views,
+                max_shard_samples=self.max_shard_samples,
+                max_shard_bytes=self.max_shard_bytes,
+                provenance=provenance,
+            )
+        with measure("payload_groups"):
+            write_payload_groups(root, written_views, sample_count)
+        with measure("dataset_ready"):
+            touch(dataset_ready_path(root))
         return root
 
     def _metadata(self) -> tuple[str, Mapping[str, str]]:

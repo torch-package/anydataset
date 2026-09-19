@@ -11,6 +11,7 @@ from typing import TypeVar
 
 from .files import fsync_directory
 from .permissions import make_directory
+from .timing import measure
 
 ValueT = TypeVar("ValueT")
 _CLEANUP_ATTEMPTS = 5
@@ -21,17 +22,22 @@ if hasattr(errno, "ESTALE"):
 
 
 def replace_dir(target: str | Path, write: Callable[[Path], ValueT]) -> Path:
-    target = Path(target)
-    validate_empty_target(target)
-    tmp = tmp_dir(target)
-    make_directory(tmp, parents=True)
+    with measure("staging_open"):
+        target = Path(target)
+        validate_empty_target(target)
+        tmp = tmp_dir(target)
+        make_directory(tmp, parents=True)
     try:
         write(tmp)
-        os.replace(tmp, target)
-        fsync_directory(target.parent)
+        with measure("publish"):
+            with measure("rename"):
+                os.replace(tmp, target)
+            with measure("directory_fsync"):
+                fsync_directory(target.parent)
         return target
     except BaseException:
-        cleanup_dir(tmp)
+        with measure("abort_cleanup"):
+            cleanup_dir(tmp)
         raise
 
 
