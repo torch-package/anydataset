@@ -65,3 +65,16 @@ not a production option. Alternate fresh outputs on the same revision and
 compare the emitted artifact maps (only named filesystem fingerprint fields
 excluded); hashing occurs after the measured writer. This does not measure
 normalization, downloads, GPU utilization or complete producer supply.
+
+The benchmark's optional `--observe-waits` is Linux-only. A bounded background
+sampler reads the writer main thread's procfs wait channel, state and scheduler
+counters every100ms, together with function-name/line-only Python stacks (no
+locals or payloads). Before/after stack equality is a weak coherence flag, not
+an atomic kernel snapshot. Sampling stops with the writer and its report is
+emitted outside writer timing. Unsupported/missing procfs fails before writing;
+runtime sampling failures and10000-record truncation are explicit in the report.
+The maximum sample gap includes boundary gaps. GIL contention and scheduling can
+hide entire native calls: counts are observations, never precise blocked-time
+durations. A zero wchan can mean running or unavailable symbols. Process CPU
+user/system deltas include sampler and library threads, not only the main thread.
+Compare observation on/off with matching artifact hashes before using timings.
