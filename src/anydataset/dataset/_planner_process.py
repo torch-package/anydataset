@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 import warnings
 
+from .._runtime.cancellation import cancel_reads
 from ._planning import _Plan, _Record, receive, send
 
 
@@ -183,7 +184,12 @@ class Planner:
             while not cancelled.is_set():
                 kind, value = receive(connection, timeout=self.timeout)
                 if kind == "read":
-                    rows = tuple(islice(source, value))
+                    # Propagate close() into store lock acquisition, including
+                    # sample-id resolution before CostReader polls its event.
+                    # Leave the scope before closing the source so cleanup is
+                    # never interrupted by the cancellation it is handling.
+                    with cancel_reads(cancelled):
+                        rows = tuple(islice(source, value))
                     if cancelled.is_set():
                         return
                     send(connection, [(r.index, r.cost) for r in rows])

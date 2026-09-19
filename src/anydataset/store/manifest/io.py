@@ -17,6 +17,7 @@ from ..._io.parquet import (
 )
 from ..._io.files import StatFingerprint as _StatFingerprint
 from ..._io.files import stat_fingerprint as _stat_fingerprint
+from ..._runtime.cancellation import hold_lock
 from ...types.item import Modality, Role, View
 from .schema import (
     SampleItem,
@@ -122,7 +123,7 @@ class ManifestParquetCache:
         """Keep cached Parquet handles alive during an actual read."""
 
         self._reset_after_fork()
-        with self._lock:
+        with hold_lock(self._lock):
             yield
 
     def close(self) -> None:

@@ -1,5 +1,14 @@
 # Pending Validation
 
+## Store-backed packed-budget process crash
+
+- Reproduce the reported 2026-09-19 hard crash using its exact checkout,
+  command, and skip/stack evidence. The currently available downstream tests
+  pass after explicitly producing costs, both with and without planner lock
+  cancellation; the native crash remains unconfirmed.
+- See [planner shutdown validation](../planner_shutdown.md) for the verified
+  close fix and the completed comparison.
+
 ## Versioned physical Parquet shards for distributed reads
 
 - **Status:** design and benchmark pending.

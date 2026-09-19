@@ -15,6 +15,7 @@ from .._io.files import StatFingerprint as _StatFingerprint
 from .._io.files import atomic_write_bytes, stat_fingerprint
 from .._io.locking import FileLock
 from .._io.permissions import use_permissions, validate_permissions
+from .._runtime.cancellation import acquire
 from ..cache import anydataset_home
 from ..dataset.abc import MapStyleABC
 from ..dataset._shuffle import (
@@ -123,7 +124,7 @@ class _ReaderLock:
         self._lock = threading.RLock()
 
     def __enter__(self) -> None:
-        self._lock.acquire()
+        acquire(self._lock)
 
     def __exit__(self, *_args: object) -> None:
         self._lock.release()

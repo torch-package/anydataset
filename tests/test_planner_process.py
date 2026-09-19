@@ -162,6 +162,96 @@ def test_bounded_prefetch_progresses_without_next_call():
         worker.close()
 
 
+@pytest.mark.parametrize("lock_name", ["samples", "reader", "parquet"])
+@pytest.mark.parametrize("close_worker", [False, True])
+def test_close_cancels_store_sample_id_lock_wait(
+    tmp_path, monkeypatch, lock_name, close_worker
+):
+    import anydataset._runtime.cancellation as cancellation
+    import anydataset.store.reader as store_reader
+    from anydataset.dataset import CostContext, CostManifest, CostReader
+    from anydataset.store import DatasetWriter
+    from anydataset.store.reader import read_store_dataset
+    from anydataset.types import Modality, Role, TextItem, TextView
+
+    root = tmp_path / "store"
+    DatasetWriter(root, dataset_id="cancel-lock", split="train").write(
+        [{(Role.DEFAULT, Modality.TEXT): TextItem(views={TextView.TEXT: "row"})}] * 32
+    )
+    dataset = read_store_dataset(root)
+    manifest = CostManifest(tmp_path / "costs", CostContext("cancel-lock"), rank=0)
+    for index in range(len(dataset)):
+        manifest.put(dataset.sample_id(index), 1)
+    entered = threading.Event()
+    proceed = threading.Event()
+    released = threading.Event()
+
+    def sample_id(index):
+        if index == 8:
+            entered.set()
+            assert proceed.wait(3)
+        return dataset.sample_id(index)
+
+    reader = CostReader(manifest, sample_id)
+    cancel = threading.Event()
+
+    def records():
+        try:
+            for start in range(0, len(dataset), 8):
+                costs = reader.wait_for(range(start, start + 8), cancel_event=cancel)
+                yield from (_Record(index, cost) for index, cost in costs.items())
+        finally:
+            released.set()
+
+    lock = {
+        "samples": dataset.samples._lock,
+        "reader": dataset._reader_lock._lock,
+        "parquet": dataset.samples._manifest_cache._lock,
+    }[lock_name]
+    acquiring = threading.Event()
+    acquire = cancellation.acquire
+
+    def tracked_acquire(target):
+        if target is lock and threading.current_thread() is not threading.main_thread():
+            acquiring.set()
+        acquire(target)
+
+    monkeypatch.setattr(cancellation, "acquire", tracked_acquire)
+    monkeypatch.setattr(store_reader, "acquire", tracked_acquire)
+    worker = Planner(timeout=0.5)
+    config = dict(CONFIG, max_batch_memory=4, planning_window=8, max_batch_samples=4)
+    iterator = worker.plans(records(), cancel_event=cancel, **config)
+    try:
+        assert len(next(iterator).records) == 4
+        assert entered.wait(1)
+        # Force a cold sample row group so the Parquet lock is also exercised.
+        dataset.samples._validated_groups.clear()
+        dataset.samples._row_group_cache.clear()
+        with lock:
+            proceed.set()
+            assert acquiring.wait(1)
+            thread = worker._thread
+            if close_worker:
+                worker.close()
+            else:
+                iterator.close()
+            assert released.is_set()
+            assert thread is not None and not thread.is_alive()
+            assert worker.pid is None
+        iterator.close()
+        assert list(worker.plans([_Record(0, 1)], **config))
+    finally:
+        proceed.set()
+        cancel.set()
+        if worker._thread is not None:
+            worker._thread.join(2)
+        iterator.close()
+        worker.close()
+        reader.close()
+        manifest.close()
+        dataset.close()
+
+
 def test_child_crash_is_explicit_and_reaped():
     worker = Planner(timeout=1)
     config = dict(CONFIG, planning_window=4, max_batch_samples=4)

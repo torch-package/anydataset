@@ -12,6 +12,7 @@ import threading
 from typing import Any, overload
 
 from ..._io.files import StatFingerprint, stat_fingerprint
+from ..._runtime.cancellation import hold_lock
 from ...types import item
 from .._refs import validate_entry_ref, view_path
 from ..paths import samples_parquet_path, view_manifest_parquet_path, view_ready_path
@@ -89,7 +90,7 @@ class SampleManifestSequence(Sequence[SampleManifestEntry]):
         self,
         index: int | slice,
     ) -> SampleManifestEntry | tuple[SampleManifestEntry, ...]:
-        with self._lock:
+        with hold_lock(self._lock):
             if isinstance(index, slice):
                 start, stop, step = index.indices(len(self))
                 return tuple(self[position] for position in range(start, stop, step))
