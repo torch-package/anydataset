@@ -1518,7 +1518,10 @@ class CostReader:
             if session is None:
                 return None
             snapshot, session_identity = session
-            if snapshot["scope_digest"] != scope.digest:
+            if (
+                snapshot["scope_digest"] != scope.digest
+                and self.manifest.reuse is CostReuse.STRICT
+            ):
                 raise CostManifestMismatch(
                     "producer session scope_digest does not match reader scope: "
                     f"index={index}, rank={self.manifest.rank}."
@@ -2286,6 +2289,17 @@ class CostProducer:
     ) -> CostProducer:
         """Validate and start continuous production for one immutable scope."""
 
+        return self._start(scope, identity)
+
+    def _start(
+        self,
+        scope: LocalShardScope | Iterable[int] | None = None,
+        identity: CostIdentity | CostContext | None = None,
+        *,
+        lease: FileLease | None = None,
+    ) -> CostProducer:
+        """Start a scope, optionally borrowing the CLI follow owner's lease."""
+
         selected_scope = self._initial_scope if scope is None else scope
         if selected_scope is None:
             raise TypeError("CostProducer.start requires a LocalShardScope.")
@@ -2421,22 +2435,22 @@ class CostProducer:
                 or self._phase is CostProducerPhase.CANCELLED
             ):
                 raise CostProducerCancelled("cost producer cancelled")
-            producer_lease = FileLease(
-                self.manifest.producer_lease_path,
-                mode="exclusive",
-            )
-            try:
-                # FileLease.acquire() is nonblocking when no wait timeout is
-                # supplied.  A second live producer therefore fails at the
-                # ownership boundary instead of silently competing for a shard.
-                producer_lease.acquire()
-            except FileLockError as error:
-                raise RuntimeError(
-                    "a live CostProducer already owns this rank-local manifest: "
-                    f"rank={self.manifest.rank}, "
-                    f"manifest={self.manifest.path}"
-                ) from error
-            self._producer_lease = producer_lease
+            if lease is None:
+                producer_lease = FileLease(
+                    self.manifest.producer_lease_path,
+                    mode="exclusive",
+                )
+                try:
+                    producer_lease.acquire()
+                except FileLockError as error:
+                    raise RuntimeError(
+                        "a live CostProducer already owns this rank-local manifest: "
+                        f"rank={self.manifest.rank}, "
+                        f"manifest={self.manifest.path}"
+                    ) from error
+                self._producer_lease = producer_lease
+            # A borrowed lease belongs to the whole follow invocation. Cycle
+            # completion and close must never release it between scopes.
             # Commit deferred reader declarations only after the durable
             # identity has been accepted.  A reader may close while manifest
             # validation is in progress; closed views are intentionally not
@@ -2533,8 +2547,7 @@ class CostProducer:
                 self._thread.start()
             except BaseException:
                 self.manifest._clear_producer_scope_tracking()
-                self._producer_lease.close()
-                self._producer_lease = None
+                self._release_producer_lease_locked()
                 self._thread = None
                 self._phase = CostProducerPhase.IDLE
                 self._started_at = None

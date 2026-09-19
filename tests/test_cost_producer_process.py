@@ -19,6 +19,8 @@ from anydataset.dataset import (
     CostIdentity,
     CostManifest,
     CostProducerPhase,
+    CostProducerCancelled,
+    CostProducerError,
     CostReader,
     CostReuse,
     LocalShardScope,
@@ -70,6 +72,13 @@ def _follow_count() -> int | None:
     """Committed source length for the follow CLI test; ``None`` seals it."""
 
     return _FOLLOW_COUNT
+
+
+def _follow_file_count() -> int | None:
+    value = (Path(os.environ["ANYDATASET_HOME"]) / "follow-count").read_text()
+    if value == "fail":
+        raise RuntimeError("follow count failed")
+    return None if value == "sealed" else int(value)
 
 
 def _failing_row(_index: int) -> int:
@@ -601,5 +610,115 @@ def test_produce_cli_follow_extends_scope_and_reuses_prefix(tmp_path: Path) -> N
             index: index * 10 + 1 for index in range(4)
         }
     finally:
+        reader.close()
+        manifest.close()
+
+
+@pytest.mark.parametrize("initial_count", [0, 2])
+@pytest.mark.parametrize("terminal", ["sealed", "cancelled", "killed", "failed"])
+def test_follow_reader_waits_across_cycles_and_observes_terminal_state(
+    tmp_path: Path, initial_count: int, terminal: str
+) -> None:
+    from anydataset._io.locking import FileLease, FileLockError
+
+    path = tmp_path / "costs"
+    data_home = tmp_path / "anydataset-home"
+    data_home.mkdir()
+    count_path = data_home / "follow-count"
+
+    def publish_count(value: str) -> None:
+        staging = count_path.with_suffix(".tmp")
+        staging.write_text(value)
+        staging.replace(count_path)
+
+    publish_count(str(initial_count))
+    manifest = CostManifest(
+        path, CostContext("follow-reader-v1"), reuse=CostReuse.SAMPLE_IDENTITY
+    )
+    # Training starts first and already sees more committed source rows than
+    # the producer's current snapshot, including an initially empty source.
+    reader = CostReader(
+        manifest,
+        _sample_id,
+        scope=LocalShardScope.contiguous(initial_count + 2),
+        wait_timeout=10,
+        poll_interval=0.01,
+    )
+    module = Path(__file__).stem
+    process, _, _ = _start_producer(
+        tmp_path,
+        signature="follow-reader-v1",
+        sample_count=initial_count,
+        extra_args=(
+            "--follow",
+            f"--sample-count-fn={module}:_follow_file_count",
+            "--follow-interval=0.02",
+            "--publish-batch-size=1",
+        ),
+    )
+
+    def wait_for_idle(count: int) -> None:
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            snapshot = read_producer_session_snapshot(path, rank=0)
+            if (
+                snapshot is not None
+                and snapshot["phase"] == CostProducerPhase.RUNNING.value
+                and snapshot["current_stage"] == "follow_wait"
+                and snapshot["total_count"] == count
+            ):
+                return
+            assert process.poll() is None
+            time.sleep(0.01)
+        raise AssertionError("follow producer did not reach its idle frontier")
+
+    try:
+        wait_for_idle(initial_count)
+        # Caught up is still live, with exclusive ownership across cycles.
+        with pytest.raises(FileLockError):
+            with FileLease(manifest.producer_lease_path, mode="exclusive"):
+                pass
+        assert reader.try_get(initial_count) is None
+        with pytest.raises(TimeoutError):
+            reader.get(initial_count, timeout=0.06)
+        publish_count(str(initial_count + 2))
+        assert reader.get(initial_count) == initial_count * 10 + 1
+        assert reader.get(initial_count + 1) == (initial_count + 1) * 10 + 1
+        wait_for_idle(initial_count + 2)
+        reader.declare_scope(LocalShardScope.contiguous(initial_count + 4))
+        assert reader.try_get(initial_count + 2) is None
+
+        if terminal == "sealed":
+            publish_count("sealed")
+        elif terminal == "failed":
+            publish_count("fail")
+        elif terminal == "cancelled":
+            process.terminate()
+        else:
+            process.kill()
+        stdout, stderr = _communicate(process)
+        if terminal == "sealed":
+            assert process.returncode == 0, (stdout, stderr)
+            expected = CostProducerError
+            message = "completed without publishing"
+        elif terminal == "cancelled":
+            expected = CostProducerCancelled
+            message = "cancelled"
+        elif terminal == "failed":
+            expected = CostProducerError
+            message = "follow count failed"
+        else:
+            expected = CostProducerError
+            message = "stale producer session"
+        with pytest.raises(expected, match=message):
+            reader.get(initial_count + 2, timeout=1)
+        # Durable prefix values always survive shutdown and failure.
+        assert reader.get(initial_count) == initial_count * 10 + 1
+        with FileLease(manifest.producer_lease_path, mode="exclusive"):
+            pass
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.communicate(timeout=10)
         reader.close()
         manifest.close()

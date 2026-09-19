@@ -437,7 +437,12 @@ callback reports the source sealed. Follow selects `CostReuse.SAMPLE_IDENTITY`
 by default so the already durable prefix is reused as the scope grows; a
 detached reader may extend its declared scope to the wider prefix. This is the
 cost analogue of the filter/materialization follower: the producer stays alive
-and the manifest only ever gains rows, keyed by stable `sample_id`.
+and the manifest only ever gains rows, keyed by stable `sample_id`. The invocation
+holds the rank lease between cycles and advertises `RUNNING` / `follow_wait`
+while caught up. A reader ahead of that frontier waits for the next cycle;
+only source sealing publishes final `COMPLETED`. The training manifest must
+also opt into sample-identity reuse. The count callback reports the final
+committed length before returning `None`, so no final suffix is skipped.
 
 Publication is configured independently from callback throughput:
 `publish_batch_size` bounds rows per commit and `publish_interval` bounds the

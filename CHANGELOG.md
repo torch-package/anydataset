@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Keep the cost follow producer's rank lease across idle cycles. Training may
+  wait for newly appended costs before the next cycle starts; only source
+  sealing completes the session. Preserve timeout, cancellation and crash
+  detection, and honor sample-identity reuse in detached session checks.
+
 - Add opt-in synchronous `DatasetWriter.write(..., profile=True)` timing with
   bounded aggregate spans for source iteration, serialization, payload and
   manifest I/O, and publication. Reject parallel profiling and preserve store

@@ -54,11 +54,32 @@ rank-local manifest current as a growing source commits. Each cycle:
 3. runs a whole-shard producer for that scope, skipping already durable rows;
 4. waits `--follow-interval` seconds and repeats.
 
-The producer holds no lease between cycles, so a detached reader sees the
-last completed coverage and can extend its own declared scope to the wider
-prefix (allowed under sample-identity reuse, which `--follow` selects by
-default). `SIGTERM`/`SIGINT` request a cooperative shutdown and leave every
-durable row in place.
+The follow invocation holds the rank's exclusive producer lease across all
+cycles, including the idle interval. A caught-up cycle remains `RUNNING` with
+stage `follow_wait`; only source sealing publishes `COMPLETED` and releases the
+lease. A detached reader can start before the CLI and extend its declared scope
+to a wider prefix under `CostReuse.SAMPLE_IDENTITY` (configure this policy on
+both the producer and training manifest; `--follow` selects it by default).
+If training sees new rows before the next producer cycle, missing costs wait
+within the reader's existing deadline. The source and cost callbacks must expose
+the same stable IDs and refresh committed source rows as the scope grows.
+
+The count callback must return the final committed length before returning
+`None`: sealing ends follow and does not discover an unreported final suffix.
+`SIGTERM`/`SIGINT` request a cooperative shutdown and leave every durable row in
+place. Cancellation and callback failure publish terminal state before releasing
+the lease; a hard exit leaves an inactive lease and is reported as a stale
+session. Sealed sessions still reject missing coverage. Fixed-scope production
+and strict identity checks retain their existing terminal behavior.
+
+Training does not need whole-shard `ready()` before starting. It waits only for
+its requested batch/pool costs; shuffled requests far ahead of the producer's
+sequential cursor can still delay the first batch. Dataset growth is refreshed
+at iteration preparation, rather than extending an active finite epoch forever.
+When using an explicitly scoped reader/source, the caller must also call
+`declare_scope(LocalShardScope.contiguous(new_count, rank_id=..., world_size=...))`
+before consuming the new range, or construct a new source with that scope. The
+loader's length refresh does not infer or rewrite a caller-owned shard scope.
 
 ## Streaming ID-keyed backend
 
