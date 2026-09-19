@@ -1,5 +1,30 @@
 # Planner shutdown and store lock cancellation
 
+## Root fix: suspended manifest iterators (2026-09-19)
+
+`SampleManifestSequence.__iter__` held its reentrant lock across `yield`.
+`iter_sequential_payload_groups` retained that iterator while yielding index
+groups through `StoreDataset._shuffle` to the batch sampler. The rank thread
+could then wait for a planner response while the transport thread waited for
+the sample lock to resolve costs. Closing on timeout could cancel the read
+after `7395c1b`, but ordinary iteration could still deadlock on that revision.
+
+The iterator must materialize each bounded row-group tuple under the lock and
+yield its entries after releasing the lock. `StoreViews.for_ref` has the same
+ownership issue and now resolves its view tuple under the lock before yielding
+outside it. Neither change depends on exhausting or closing downstream
+generators to make another reader progress.
+
+These fixes were present in the development working tree but omitted from
+`7395c1b`. They are published in the follow-up with regressions covering a
+suspended sample iterator, sequential payload groups, view iteration, and an
+actual store-backed planner reading a fully produced cost manifest.
+
+On the clean `d069645` baseline, the three suspended-iterator subtests failed
+and the store-backed planner timed out. With the root fix applied, all 126
+store/planner tests and 7 subtests passed, including both multi-worker store
+tests with loopback access. Ruff and the manifest index type check passed.
+
 ## Verified fix (2026-09-19)
 
 Closing a partially consumed planner iterator could leave its transport thread

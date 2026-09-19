@@ -104,9 +104,14 @@ class SampleManifestSequence(Sequence[SampleManifestEntry]):
             return rows[index - self._offsets[row_group]]
 
     def __iter__(self) -> Iterator[SampleManifestEntry]:
-        with self._lock:
-            for row_group in range(len(self._row_groups)):
-                yield from self._row_group(row_group)
+        # Never hold ``_lock`` across a yield: a suspended consumer would keep
+        # it while another thread (for example the batch planner's cost
+        # transport) needs the same sequence, deadlocking both. Each row group
+        # is materialized under the lock and yielded outside it.
+        for row_group in range(len(self._row_groups)):
+            with self._lock:
+                rows = self._row_group(row_group)
+            yield from rows
 
     def __getstate__(self) -> dict[str, Any]:
         return {
@@ -508,8 +513,14 @@ class StoreViews(Mapping[tuple[item.Role, item.Modality, item.View], StoreView])
         ref: tuple[item.Role, item.Modality],
     ) -> Iterator[tuple[tuple[item.Role, item.Modality, item.View], StoreView]]:
         with self._lock:
-            for view in self._views_by_ref.get(ref, ()):
-                yield view, self._view(view, validate_coverage=False)
+            # Resolve under the lock, then yield outside it: a suspended
+            # generator must not pin the view cache against other readers and
+            # the cost transport.
+            resolved = tuple(
+                (view, self._view(view, validate_coverage=False))
+                for view in self._views_by_ref.get(ref, ())
+            )
+        yield from resolved
 
     def bind_manifest_cache(self, cache: ManifestParquetCache) -> None:
         with self._lock:

@@ -269,6 +269,40 @@ def test_child_crash_is_explicit_and_reaped():
         worker.close()
 
 
+def test_store_sequential_groups_allow_planner_cost_reads(tmp_path):
+    from anydataset.dataset import CostContext, CostManifest, CostReader
+    from anydataset.store import DatasetWriter
+    from anydataset.store.reader import read_store_dataset
+    from anydataset.types import Modality, Role, TextItem, TextView
+
+    root = tmp_path / "store"
+    DatasetWriter(
+        root, dataset_id="sequential-planner", split="train", max_shard_samples=2
+    ).write(
+        [{(Role.DEFAULT, Modality.TEXT): TextItem(views={TextView.TEXT: "row"})}] * 8
+    )
+    dataset = read_store_dataset(root)
+    manifest = CostManifest(tmp_path / "costs", CostContext("sequential"), rank=0)
+    for index in range(len(dataset)):
+        manifest.put(dataset.sample_id(index), 1)
+    reader = CostReader(manifest, dataset.sample_id, wait_timeout=1)
+    loader = (
+        dataset.loading("cost_aware")
+        .costs(reader, max_batch_memory=2)
+        .batching(planning_window=2, max_batch_samples=2, shuffle=False)
+        .build()
+    )
+    sampler = loader.batch_sampler
+    sampler._planner.timeout = 1
+    try:
+        assert list(sampler) == [[0, 1], [2, 3], [4, 5], [6, 7]]
+    finally:
+        sampler.close()
+        reader.close()
+        manifest.close()
+        dataset.close()
+
+
 def test_worker_and_source_failures_do_not_silently_fallback():
     worker = Planner()
     try:

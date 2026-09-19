@@ -104,6 +104,62 @@ class StoreSourceTest(unittest.TestCase):
         self.assertEqual(audio.meta[AudioMeta.LABEL], "speech")
         self.assertEqual(text.views[TextView.TEXT], "hello")
 
+    def test_sample_manifest_iteration_releases_lock_across_yield(self):
+        """A suspended manifest iterator must not pin the sequence lock.
+
+        The batch planner's cost transport reads ``sample_id`` on a second
+        thread while the rank main thread lazily consumes payload groups; a
+        lock held across ``yield`` deadlocks both.
+        """
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            output = Path(tmpdir) / "dataset"
+            DatasetWriter(output, dataset_id="iter-lock").write(
+                [
+                    _audio_sample(waveform=torch.tensor([[float(i)]]), text=str(i))
+                    for i in range(4)
+                ]
+            )
+            dataset = read_store_dataset(output)
+            view = (Role.DEFAULT, Modality.TEXT, TextView.TEXT)
+            iterators = {
+                "samples": iter(dataset.samples),
+                "sequential_groups": dataset._shuffle(
+                    shuffle=False, seed=0, epoch=0, num_replicas=1, rank=0
+                ),
+                "views": dataset.views.for_ref(view[:2]),
+            }
+            try:
+                for name, iterator in iterators.items():
+                    with self.subTest(iterator=name):
+                        next(iterator)
+                        resolved = []
+
+                        def read_one() -> None:
+                            if name == "views":
+                                resolved.append(dataset.views[view])
+                            else:
+                                resolved.append(dataset.sample_id(0))
+
+                        reader = threading.Thread(
+                            target=read_one, name="manifest-reader"
+                        )
+                        reader.start()
+                        try:
+                            reader.join(timeout=1.0)
+                            self.assertFalse(
+                                reader.is_alive(),
+                                "suspended iteration must not retain a manifest lock",
+                            )
+                            self.assertEqual(len(resolved), 1)
+                        finally:
+                            iterator.close()
+                            reader.join(timeout=2.0)
+            finally:
+                for iterator in iterators.values():
+                    iterator.close()
+                dataset.close()
+
     def test_store_reader_rejects_custom_payload_objects_by_default(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             output = Path(tmpdir) / "dataset"
