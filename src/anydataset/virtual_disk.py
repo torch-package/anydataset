@@ -170,7 +170,9 @@ class StagingChunk:
         try:
             remaining = self._slot_bytes - self.check_capacity()
             if remaining <= 0:
-                raise VirtualDiskCapacityError("no space remains for source preparation")
+                raise VirtualDiskCapacityError(
+                    "no space remains for source preparation"
+                )
             if not self._owns_sources:
                 self._source_root.mkdir()
                 self._owns_sources = True
@@ -228,14 +230,17 @@ class StagingChunk:
         finally:
             if self._owns_sources:
                 if self.path.is_symlink() or not self.path.is_dir():
-                    raise VirtualDiskError("staging directory was replaced before cleanup")
+                    raise VirtualDiskError(
+                        "staging directory was replaced before cleanup"
+                    )
                 if self._source_root.is_symlink():
                     self._source_root.unlink()
                 elif self._source_root.exists():
                     shutil.rmtree(self._source_root)
                 _LOG.info(
                     "staging sources released: path=%s peak_observed_bytes=%d",
-                    self.path, self.peak_observed_bytes,
+                    self.path,
+                    self.peak_observed_bytes,
                 )
 
     def __getstate__(self) -> dict[str, Any]:

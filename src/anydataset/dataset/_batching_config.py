@@ -7,7 +7,7 @@ Execution, cost-source adaptation, and batch selection remain in
 
 from __future__ import annotations
 
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from math import isfinite
@@ -353,6 +353,106 @@ class LengthBucketTelemetry:
                         },
                     )
             return True
+
+
+class PlannerTelemetry:
+    """Bounded timing statistics for one planner iteration, without execution state."""
+
+    def __init__(self) -> None:
+        self.operations = 0
+        self.errors = 0
+        self.ready_count = 0
+        self.total_ms = 0.0
+        self.wait_ms = 0.0
+        self.sync_ms = 0.0
+        self.ready_latencies: deque[float] = deque(maxlen=4096)
+
+    def record(
+        self,
+        elapsed_ms: float,
+        wait_ms: float,
+        sync_ms: float,
+        *,
+        ready: bool = False,
+        error: bool = False,
+    ) -> None:
+        self.operations += 1
+        self.total_ms += max(0.0, elapsed_ms)
+        bounded_wait_ms = max(0.0, min(elapsed_ms, wait_ms))
+        self.wait_ms += bounded_wait_ms
+        remaining_ms = max(0.0, elapsed_ms - bounded_wait_ms)
+        bounded_sync_ms = max(0.0, min(remaining_ms, sync_ms))
+        self.sync_ms += bounded_sync_ms
+        if ready:
+            self.ready_count += 1
+            self.ready_latencies.append(max(0.0, elapsed_ms))
+        if error:
+            self.errors += 1
+
+    def summary(self) -> dict[str, object]:
+        values = sorted(self.ready_latencies)
+        if values:
+            p50 = values[(len(values) - 1) // 2]
+            p95 = values[min(len(values) - 1, int(len(values) * 0.95))]
+            maximum = values[-1]
+        else:
+            p50 = p95 = maximum = 0.0
+        compute_ms = max(0.0, self.total_ms - self.wait_ms - self.sync_ms)
+        dominant = max(
+            (
+                ("cost_wait", self.wait_ms),
+                ("plan_sync", self.sync_ms),
+                ("planner", compute_ms),
+            ),
+            key=lambda item: item[1],
+        )
+        dominant_stage = "none" if dominant[1] <= 0.0 else dominant[0]
+        return {
+            "planner_summary_schema_version": 2,
+            "planner_operations": self.operations,
+            "planner_ready_operations": self.ready_count,
+            "planner_error_operations": self.errors,
+            "planner_total_ms": self.total_ms,
+            "planner_wait_ms": self.wait_ms,
+            "planner_sync_ms": self.sync_ms,
+            "planner_compute_ms": compute_ms,
+            "planner_dominant_stage": dominant_stage,
+            "dominant_stage": dominant_stage,
+            "planner_wait_fraction": 0.0
+            if self.total_ms <= 0.0
+            else self.wait_ms / self.total_ms,
+            "planner_sync_fraction": 0.0
+            if self.total_ms <= 0.0
+            else self.sync_ms / self.total_ms,
+            "planner_compute_fraction": 0.0
+            if self.total_ms <= 0.0
+            else compute_ms / self.total_ms,
+            "planner_latency_p50_ms": p50,
+            "planner_latency_p95_ms": p95,
+            "planner_latency_max_ms": maximum,
+            "planner_latency_sample_count": len(self.ready_latencies),
+            "planner_latency_sample_bounded": True,
+        }
+
+    @staticmethod
+    def batch(elapsed_ms: float, timing: Mapping[str, float]) -> dict[str, object]:
+        wait_ms = max(0.0, min(elapsed_ms, timing.get("wait_ms", 0.0)))
+        remaining_ms = max(0.0, elapsed_ms - wait_ms)
+        sync_ms = max(0.0, min(remaining_ms, timing.get("sync_ms", 0.0)))
+        remaining_ms -= sync_ms
+        compute_ms = max(0.0, remaining_ms)
+        dominant = max(
+            (("cost_wait", wait_ms), ("plan_sync", sync_ms), ("planner", compute_ms)),
+            key=lambda item: item[1],
+        )
+        dominant_stage = "none" if dominant[1] <= 0.0 else dominant[0]
+        return {
+            "planner_wait_ms": wait_ms,
+            "planner_sync_ms": sync_ms,
+            "planner_compute_ms": compute_ms,
+            "planner_dominant_stage": dominant_stage,
+            "dominant_stage": dominant_stage,
+        }
 
 
 __all__ = [

@@ -24,7 +24,7 @@ import anydataset
 import anydataset.dataset
 import anydataset.dataset._ddp as dataset_ddp
 import anydataset.dataset.batching as batching_module
-import anydataset.dataset.cost as cost_module
+import anydataset.dataset.cost._cost_limits as cost_cost_limits
 from anydataset import AnyDataset, Source, Spec
 from anydataset.dataset import (
     AppendOnlyMapStyleABC,
@@ -54,9 +54,9 @@ from anydataset.dataset.cost import (
     CostProducerCancelled,
     CostProducerPhase,
     LocalShardScope,
-    _planner_group_identity,
 )
 from anydataset.dataset.cost._core import CostProducer
+from anydataset.dataset.cost._storage import _planner_group_identity
 
 
 _PLANNER_GROUP = object()
@@ -905,7 +905,7 @@ def test_parallel_callback_slow_log_keeps_worker_index(
         if index == 1:
             later_logged.set()
 
-    monkeypatch.setattr(cost_module, "_write_cost_diagnostic", capture)
+    monkeypatch.setattr(cost_cost_limits, "_write_cost_diagnostic", capture)
 
     def cost_row(index: int) -> int:
         if index == 0:
@@ -1221,7 +1221,12 @@ def test_rejects_integer_costs() -> None:
 
 
 def test_rejects_oversized_sample() -> None:
-    loader = _dataset([9]).loading("cost_aware").costs(CostValues([9]), max_batch_memory=8).build()
+    loader = (
+        _dataset([9])
+        .loading("cost_aware")
+        .costs(CostValues([9]), max_batch_memory=8)
+        .build()
+    )
 
     with pytest.raises(ValueError, match="index=0 memory=9 budget=8"):
         list(loader)
@@ -1256,14 +1261,24 @@ def test_drop_oversized_sample_handles_non_oldest_pending_record() -> None:
 
 
 def test_rejects_non_positive_sample_cost() -> None:
-    loader = _dataset([0]).loading("cost_aware").costs(CostValues([0]), max_batch_memory=1).build()
+    loader = (
+        _dataset([0])
+        .loading("cost_aware")
+        .costs(CostValues([0]), max_batch_memory=1)
+        .build()
+    )
 
     with pytest.raises(ValueError, match="sample cost must be a positive integer"):
         list(loader)
 
 
 def test_batch_count_is_explicitly_unavailable() -> None:
-    loader = _dataset([1]).loading("cost_aware").costs(CostValues([1]), max_batch_memory=1).build()
+    loader = (
+        _dataset([1])
+        .loading("cost_aware")
+        .costs(CostValues([1]), max_batch_memory=1)
+        .build()
+    )
 
     with pytest.raises(TypeError, match="unavailable before planning"):
         len(loader)
@@ -4668,17 +4683,18 @@ def test_window_planning_rebatches_without_dropping_rank_local_samples() -> None
         )
 
     assert len(result) == 3
-    assert [record.index for plan in result for record in plan.records] == list(range(6))
+    assert [record.index for plan in result for record in plan.records] == list(
+        range(6)
+    )
     assert sum(plan.cost for plan in result) == 33
     assert max(plan.cost for plan in result) <= max(plan.cost for plan in plans)
 
 
-def test_window_planning_stops_when_rank_exhausts_after_shared_prefix() -> None:
+def test_window_planning_stops_epoch_when_a_rank_exhausts_after_a_full_window() -> None:
     plans = [
         _Plan(records=(_Record(index=index, cost=1),), cost=1) for index in range(3)
     ]
     plan_count_out: list[int] = []
-    sink = _RecordingAuditSink()
 
     with (
         mock.patch("anydataset.dataset._ddp._rank_id", return_value=0),
@@ -4686,7 +4702,7 @@ def test_window_planning_stops_when_rank_exhausts_after_shared_prefix() -> None:
             "anydataset.dataset._ddp._call_plan_counts",
             side_effect=[(2, 2), (0, 1)],
         ),
-        pytest.warns(RuntimeWarning, match="dropped rank-local final batches"),
+        pytest.warns(RuntimeWarning, match="epoch ended early"),
     ):
         result = list(
             dataset_ddp._synchronized_windows(
@@ -4694,22 +4710,19 @@ def test_window_planning_stops_when_rank_exhausts_after_shared_prefix() -> None:
                 drop_tail=True,
                 world_size=2,
                 window=2,
-                audit_sink=sink,
                 plan_count_out=plan_count_out,
                 process_group=_PLANNER_GROUP,
             )
         )
 
+    # The first full window is kept on every rank; the epoch ends here instead
+    # of planning a second window only one rank could fill, and the prepared
+    # plan this rank discarded is reported through the truncation warning.
     assert len(result) == 2
     assert plan_count_out == [2]
-    truncated = [record for record in sink.records if record["event"] == "plan_sync_truncated"]
-    assert len(truncated) == 1
-    assert truncated[0]["counts"] == [0, 1]
-    assert truncated[0]["dropped_batches"] == 1
-    assert truncated[0]["epoch_ended_early"] is True
 
 
-def test_window_planning_keeps_first_window_empty_rank_fail_fast() -> None:
+def test_window_planning_fails_when_the_first_window_has_an_empty_rank() -> None:
     plans = [_Plan(records=(_Record(index=0, cost=1),), cost=1)]
 
     with (

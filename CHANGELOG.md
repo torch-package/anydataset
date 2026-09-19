@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Add opt-in synchronous `DatasetWriter.write(..., profile=True)` timing with
+  bounded aggregate spans for source iteration, serialization, payload and
+  manifest I/O, and publication. Reject parallel profiling and preserve store
+  artifacts, durability and original write failures.
+
 - Prevent duplicate payload keys when repacking across multiple merge levels.
   Generate rewritten keys from output sample indexes even when intermediate
   stores have already absorbed index offsets; preserve encoding suffixes and
@@ -13,17 +18,54 @@
   groups before atomic publication. Reject damaged checkpoints and serialize
   competing destinations; legacy random temporary roots are not adopted.
 
-- End a windowed DDP epoch when any rank exhausts its local plans instead of
-  failing on the resulting zero-count window. Ranks keep their shared prefix;
-  dropped tail batches emit a `RuntimeWarning`, `plan_sync_truncated` audit
-  record, and `cost_plan_rank_tail_truncated` log event. A zero count in the
-  first window and `drop_distributed_tail=False` remain fail-fast.
+- Apply one socket deadline to provider connection, authentication, send and
+  complete response reads; close timed-out connections without background
+  request workers. Keep the existing authentication and message wire format.
+- Replace cost runtime class injection and module monkeypatch forwarding with
+  direct imports through shared storage primitives. Extract planner iteration
+  telemetry and expose private selection index capabilities. Refresh the type
+  completeness baseline and normalize repository Python formatting.
 
 - Remove the unused access-time materializing dataset and its cleanup helper.
   Isolate producer-session snapshot validation and keep per-consumer readiness
   cursors inside the cost manifest implementation. Public APIs and persisted
   formats remain unchanged; the Chinese quick start now uses a detached cost
   reader.
+
+- End a windowed DDP epoch when any rank exhausts its local plans instead of
+  failing on the resulting zero-count window. Ranks keep the full windows they
+  already share, the current window is truncated to `min(counts)`, and the
+  dropped batches are reported through a promotable `RuntimeWarning`, the new
+  run-level `warnings.log`, a `plan_sync_truncated` audit record, and a
+  `cost_plan_rank_tail_truncated` log event with `dropped_batches` and
+  `epoch_ended_early`. A zero count in the first window still fails loudly, and
+  `distributed_plan_sync="epoch"` still requires native equal counts. This makes
+  the default `drop_distributed_tail=True` policy usable with small
+  `distributed_plan_window` values without a full-epoch scan.
+
+- Consolidate every cost identity check into one declarative key/value
+  comparison (`compare_identity_fields`): hard fields reject any mismatch,
+  soft provenance fields reject under `STRICT` and warn under
+  `SAMPLE_IDENTITY`, and fields omitted on one side merge. Manifest, reader,
+  producer, group-header and scope validation now share that primitive instead
+  of repeating per-field branches.
+
+- Add an explicit `CostReuse.SAMPLE_IDENTITY` manifest policy and `--reuse`
+  producer flag. Under it, durable cost rows are reused by stable `sample_id`
+  while the soft provenance fields (`dataset_revision`, `scope_digest`,
+  `cost_row_version`, `cost_fn_version`) may drift; the newer values are
+  recorded instead of raising. `STRICT` remains the default.
+
+- Add `anydataset-cost-producer --follow` with `--sample-count-fn` and
+  `--follow-interval`. The standalone producer keeps one rank shard current as
+  an append-only source grows, reusing the published prefix and ending when the
+  callback reports the source sealed. Under sample-identity reuse a declared
+  reader scope may also be extended to the wider prefix.
+
+- Release `SampleManifestSequence` and `StoreViews` locks around every yield.
+  A suspended manifest iterator no longer pins the sequence lock against a
+  second reader (the batch planner's cost transport), which previously
+  deadlocked store-backed cost-aware loaders before their first batch.
 
 - Make `ManifestCostSource.ready()` read committed index coverage without
   taking shared writer locks or replaying recovery logs. Invalidate cached

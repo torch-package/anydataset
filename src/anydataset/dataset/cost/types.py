@@ -131,6 +131,141 @@ _PRODUCER_SESSION_PHASES = frozenset(
 )
 
 
+class CostReuse(str, Enum):
+    """How strictly a manifest binds a reader/producer to persisted identity.
+
+    ``STRICT`` (the default) rejects any identity drift, including a changed
+    cost-function version or dataset revision. ``SAMPLE_IDENTITY`` keeps only
+    the sample-identity contract hard: cost rows are reused by stable
+    ``sample_id`` while the soft provenance fields (``dataset_revision``,
+    ``scope_digest``, ``cost_row_version``, ``cost_fn_version``) may drift.
+    Drift is recorded as a warning instead of raising, so an approximate
+    planning cost can be reused across a cost-function edit or an append-only
+    revision extension.
+    """
+
+    STRICT = "strict"
+    SAMPLE_IDENTITY = "sample-identity"
+
+
+def cost_reuse(value: object) -> CostReuse:
+    """Coerce one explicit reuse policy value."""
+
+    if isinstance(value, CostReuse):
+        return value
+    if isinstance(value, str):
+        try:
+            return CostReuse(value)
+        except ValueError:
+            pass
+    raise ValueError(
+        "reuse must be CostReuse or one of "
+        f"{sorted(member.value for member in CostReuse)!r}."
+    )
+
+
+# Every identity decision in this package is one key/value comparison over the
+# field set below. A field is either hard (any mismatch rejects) or soft (a
+# both-present mismatch rejects under ``STRICT`` and is accepted drift under
+# ``SAMPLE_IDENTITY``); a soft field omitted on either side is merged.
+_IDENTITY_HARD_FIELDS: tuple[str, ...] = (
+    "signature",
+    "universe_id",
+    "rank_id",
+    "world_size",
+    "sharding_version",
+    "metadata",
+)
+_IDENTITY_SOFT_FIELDS: tuple[str, ...] = (
+    "dataset_revision",
+    "scope_digest",
+    "cost_row_version",
+    "cost_fn_version",
+)
+_IDENTITY_FIELDS: tuple[str, ...] = _IDENTITY_HARD_FIELDS + _IDENTITY_SOFT_FIELDS
+
+
+@dataclass(frozen=True)
+class IdentityComparison:
+    """Per-field outcome of comparing two identity declarations."""
+
+    conflicts: tuple[str, ...] = ()
+    drift: tuple[str, ...] = ()
+
+    def __bool__(self) -> bool:
+        return bool(self.conflicts or self.drift)
+
+
+def identity_fields(
+    value: CostIdentity | CostContext | Mapping[str, object],
+) -> dict[str, object]:
+    """Flatten one identity/context into the canonical comparison mapping.
+
+    A ``CostContext`` keeps its rank-local and version fields inside
+    ``metadata``; they are lifted to the top level here so every comparison
+    path sees one shape.
+    """
+
+    if isinstance(value, CostIdentity):
+        return {name: getattr(value, name) for name in _IDENTITY_FIELDS}
+    if isinstance(value, CostContext):
+        context_metadata: Mapping[str, object] = value.metadata
+        fields: dict[str, object] = {
+            "signature": value.signature,
+            "universe_id": value.universe_id,
+            "metadata": dict(context_metadata),
+        }
+        for name in _IDENTITY_FIELDS:
+            if name not in fields:
+                fields[name] = context_metadata.get(name)
+        return fields
+    if isinstance(value, Mapping):
+        mapping_metadata = value.get("metadata", {})
+        if not isinstance(mapping_metadata, Mapping):
+            raise TypeError("identity metadata must be a mapping.")
+        mapping_fields = dict(value)
+        for name in _IDENTITY_FIELDS:
+            if name not in mapping_fields:
+                mapping_fields[name] = mapping_metadata.get(name)
+        return mapping_fields
+    raise TypeError("identity must be CostIdentity, CostContext, or a mapping.")
+
+
+def compare_identity_fields(
+    expected: Mapping[str, object],
+    actual: Mapping[str, object],
+    *,
+    reuse: CostReuse = CostReuse.STRICT,
+    fields: Sequence[str] = _IDENTITY_FIELDS,
+    missing_ok: bool = False,
+) -> IdentityComparison:
+    """Compare key/value identity fields under the declared strictness policy.
+
+    A soft field omitted on either side is always a merge, never a conflict.
+    ``missing_ok`` extends that to hard fields; it is the right mode when one
+    side is a partial declaration (a root ``CostContext`` or a
+    ``LocalShardScope``) rather than a full ``CostIdentity``.
+    """
+
+    conflicts: list[str] = []
+    drift: list[str] = []
+    for name in fields:
+        left = expected.get(name)
+        right = actual.get(name)
+        if name in _IDENTITY_SOFT_FIELDS:
+            if left is None or right is None or left == right:
+                continue
+            if reuse is CostReuse.SAMPLE_IDENTITY:
+                drift.append(name)
+            else:
+                conflicts.append(name)
+        elif left != right:
+            if missing_ok and (left is None or right is None):
+                continue
+            conflicts.append(name)
+    return IdentityComparison(tuple(conflicts), tuple(drift))
+
+
 class CostProducerError(RuntimeError):
     """Base error raised by the explicit cost producer/reader protocol."""
 

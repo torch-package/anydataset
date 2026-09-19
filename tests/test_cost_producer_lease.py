@@ -9,7 +9,8 @@ from typing import Any
 
 import pytest
 
-import anydataset.dataset.cost as cost_module
+import anydataset.dataset.cost._storage as cost_storage
+import anydataset.dataset.cost._cost_limits as cost_cost_limits
 from anydataset.dataset import (
     CostContext,
     CostManifest,
@@ -32,7 +33,7 @@ def test_local_shard_scope_digest_is_cached_after_construction(
     def forbid_serialization(*_args: object, **_kwargs: object) -> str:
         raise AssertionError("scope digest was recomputed")
 
-    monkeypatch.setattr(cost_module.json, "dumps", forbid_serialization)
+    monkeypatch.setattr(cost_storage.json, "dumps", forbid_serialization)
     assert scope.digest == expected
     assert scope.scope_digest == expected
 
@@ -771,7 +772,7 @@ def test_cost_producer_failure_retention_growth_is_diagnosed(
     ) -> None:
         events.append((event, {"message": message, **dict(fields)}))
 
-    monkeypatch.setattr(cost_module, "_write_cost_diagnostic", capture)
+    monkeypatch.setattr(cost_cost_limits, "_write_cost_diagnostic", capture)
     manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
     producer = CostProducer(
         manifest,
@@ -823,7 +824,7 @@ def test_cost_producer_failure_preview_is_bounded_and_durable_rows_remain(
     ) -> None:
         events.append((event, {"message": message, **dict(fields)}))
 
-    monkeypatch.setattr(cost_module, "_write_cost_diagnostic", capture)
+    monkeypatch.setattr(cost_cost_limits, "_write_cost_diagnostic", capture)
     manifest = CostManifest(tmp_path / "bounded", CostContext("v1"), rank=0)
     scope = LocalShardScope(range(3), rank_id=0, world_size=1)
     producer = CostProducer(

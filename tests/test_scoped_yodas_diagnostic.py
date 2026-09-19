@@ -27,8 +27,7 @@ def test_diagnostic_reports_empty_and_nonempty_pcm(frames: int) -> None:
     if "error" not in report["ffmpeg"]:
         assert report["ffmpeg"]["frames_16khz_mono"] == frames
     if frames == 0:
-        assert ("error" in report["torchcodec"]
-                or report["torchcodec"]["frames"] == 0)
+        assert "error" in report["torchcodec"] or report["torchcodec"]["frames"] == 0
 
 
 def test_diagnostic_does_not_confuse_declared_and_actual_frames() -> None:

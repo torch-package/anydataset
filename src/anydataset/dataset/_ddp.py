@@ -31,7 +31,9 @@ import torch.distributed as dist
 from .._runtime.logging import process_max_rss_bytes, write_info, write_warning
 from .._runtime.sharding import runtime_rank
 from .audit import AuditSink, audit_collective, audit_event
-from .cost import _MAX_COST_CONFIG_ENTRIES
+from .cost._cost_limits import (
+    _MAX_COST_CONFIG_ENTRIES,
+)
 
 
 _DEFAULT_PLAN_WINDOW = 32
@@ -2087,12 +2089,13 @@ def _synchronized_windows(
             )
         else:
             kept = min(counts) if drop_tail or rebatch is None else max(counts)
-            # A zero count before any shared plan was accepted means at least
-            # one rank has no usable epoch at all, so keep the fail-fast
-            # diagnostic.  After a shared prefix, the same shape is the
-            # ordinary distributed tail: with tail dropping enabled every
-            # rank must stop this epoch together and discard the longer
-            # ranks' already prepared suffix.
+            # A zero count in the first window means a rank never produced a
+            # batch at all (empty local shard, or a world size wider than the
+            # dataset).  Equal steps would require a silent zero-step epoch, so
+            # that stays a loud failure.  Past the first window a zero count
+            # only means a rank ran out earlier than its peers: end the epoch
+            # here instead of planning further, and report the prepared
+            # rank-local batches the truncation discarded.
             if kept == 0 and any(count > 0 for count in counts) and kept_total == 0:
                 failure = (
                     "rank_balance",
@@ -2443,8 +2446,8 @@ def _try_emit_plan_truncated(**fields: object) -> None:
     try:
         _emit_plan_event("plan_sync_truncated", **fields)  # type: ignore[arg-type]
     except BaseException:
-        # Truncation is diagnostic-only. A broken sink must not let one rank
-        # leave the collective protocol on a different path from its peers.
+        # Truncation is a diagnostic, never a collective decision.  A broken
+        # sink must not let one rank leave the window protocol early.
         return
 
 
@@ -2462,7 +2465,15 @@ def _warn_plan_truncation(
     audit_operation_id: str | None,
     audit_fields: Mapping[str, object] | None,
 ) -> None:
-    """Record dropped rank-local plans durably, then issue the warning."""
+    """Record dropped rank-local plans durably, then issue the caller's warning.
+
+    Equal-step truncation is data loss, so it must survive Python's ``warnings``
+    filter (which is per-location and suppresses repeats) and stay visible
+    without grepping a mixed INFO/WARNING source log.  The durable writers
+    swallow their own failures so a broken log path cannot pick a different
+    collective route on one rank; the final ``warnings.warn`` stays promotable
+    because callers may prefer a hard failure over silent loss.
+    """
 
     dropped = sum(int(count) - kept for count in counts if count > kept)
     if dropped <= 0:

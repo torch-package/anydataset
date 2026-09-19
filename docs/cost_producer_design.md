@@ -430,6 +430,15 @@ runs the whole shard to its terminal state, and exits `0` only on
 restart the process after failure; the rank-local lease and append-only JSONL
 tail make already-durable rows reusable without recomputing them.
 
+For an append-only source that is still committing, `--follow` (with
+`--sample-count-fn` and `--follow-interval`) makes the same process re-derive
+the rank-local scope each cycle and publish only the new suffix until the
+callback reports the source sealed. Follow selects `CostReuse.SAMPLE_IDENTITY`
+by default so the already durable prefix is reused as the scope grows; a
+detached reader may extend its declared scope to the wider prefix. This is the
+cost analogue of the filter/materialization follower: the producer stays alive
+and the manifest only ever gains rows, keyed by stable `sample_id`.
+
 Publication is configured independently from callback throughput:
 `publish_batch_size` bounds rows per commit and `publish_interval` bounds the
 time a partial batch remains invisible. Completion and slow-stage events record

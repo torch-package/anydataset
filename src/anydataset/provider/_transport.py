@@ -1,7 +1,15 @@
 from __future__ import annotations
 
 import ipaddress
-from multiprocessing.connection import Client
+import io
+import socket
+import time
+from multiprocessing.connection import (
+    Client,
+    Connection,
+    answer_challenge,
+    deliver_challenge,
+)
 from pathlib import Path
 from typing import Any
 
@@ -36,8 +44,14 @@ def request(
     validate_address(address, allow_unsafe_tcp=allow_unsafe_tcp)
     timeout = optional_positive_float("request_timeout", timeout)
     validate_descriptor(expected_descriptor)
-    conn = Client(connection_address(address), authkey=_authkey_value(authkey))
+    deadline = None if timeout is None else time.monotonic() + timeout
+    conn = None
     try:
+        conn = (
+            Client(connection_address(address), authkey=authkey)
+            if deadline is None
+            else _connect(connection_address(address), authkey, deadline)
+        )
         conn.send(
             _ProviderRequest(
                 command=command,
@@ -45,11 +59,18 @@ def request(
                 expected_descriptor=expected_descriptor,
             )
         )
-        if timeout is not None and not conn.poll(timeout):
-            raise TimeoutError(f"Provider request timed out after {timeout:g} seconds.")
         response = conn.recv()
+        if deadline is not None:
+            _remaining(deadline)
+    except TimeoutError as error:
+        if timeout is None:
+            raise
+        raise TimeoutError(
+            f"Provider request timed out after {timeout:g} seconds."
+        ) from error
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
     if not isinstance(response, _ProviderResponse):
         raise TypeError("Provider server returned an invalid response.")
     _validate_wire_version(response, peer="response")
@@ -102,5 +123,67 @@ def _is_loopback(host: str) -> bool:
         return False
 
 
-def _authkey_value(authkey: bytes | None) -> bytes | None:
-    return authkey
+def _remaining(deadline: float) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("Provider request deadline expired.")
+    return remaining
+
+
+class _DeadlineConnection(Connection):
+    """Reuse multiprocessing framing/authentication with deadline-aware socket I/O.
+
+    Own the socket instead of detaching it: closing the connection releases it
+    even if authentication or a partial frame fails. No background request can
+    outlive a timeout. Serialization itself remains synchronous Python work.
+    """
+
+    def __init__(self, sock: socket.socket, deadline: float) -> None:
+        self._socket = sock
+        self._deadline = deadline
+        super().__init__(sock.fileno())
+
+    def _close(self) -> None:
+        self._socket.close()
+
+    def _send(self, buf: bytes | memoryview) -> None:
+        self._socket.settimeout(_remaining(self._deadline))
+        self._socket.sendall(buf)
+
+    def _recv(self, size: int) -> io.BytesIO:
+        result = io.BytesIO()
+        remaining = size
+        while remaining:
+            self._socket.settimeout(_remaining(self._deadline))
+            chunk = self._socket.recv(min(remaining, 64 * 1024))
+            if not chunk:
+                if remaining == size:
+                    raise EOFError
+                raise OSError("got end of file during message")
+            result.write(chunk)
+            remaining -= len(chunk)
+        return result
+
+
+def _connect(
+    address: str | tuple[str, int], authkey: bytes | None, deadline: float
+) -> Connection:
+    if isinstance(address, str) and address.startswith("\\\\"):
+        raise ValueError("Provider request_timeout requires a TCP or Unix socket.")
+    sock = socket.socket(
+        socket.AF_INET if isinstance(address, tuple) else socket.AF_UNIX
+    )
+    conn = _DeadlineConnection(sock, deadline)
+    try:
+        sock.settimeout(_remaining(deadline))
+        sock.connect(address)
+        if authkey is not None:
+            if not isinstance(authkey, bytes):
+                raise TypeError("authkey should be a byte string")
+            answer_challenge(conn, authkey)
+            deliver_challenge(conn, authkey)
+        _remaining(deadline)
+        return conn
+    except BaseException:
+        conn.close()
+        raise

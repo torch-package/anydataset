@@ -9,6 +9,7 @@ from anydataset.dataset import (
     SelectionView,
 )
 from anydataset.dataset.view import DecisionSet, project_selection, rebase_selection
+from anydataset.dataset.view import _resolved_selection_indices, StaticSelection
 from anydataset.types import Modality, Role, Source, Spec, TextItem, TextView
 
 
@@ -34,6 +35,19 @@ class _UnpreparedDataset(AnyDataset):
 
     def sample_id(self, index: int) -> str:
         return f"sample-{index}"
+
+
+def test_resolved_snapshot_does_not_wait_for_unknown_decisions(monkeypatch) -> None:
+    source = _UnpreparedDataset()
+    source.prepare()
+    selection = DecisionSet(DatasetUniverse(source), (True, None, True)).select(True)
+
+    def forbid_wait(*args, **kwargs):
+        raise AssertionError("a resolved snapshot must not wait for publication")
+
+    monkeypatch.setattr(StaticSelection, "wait_complete", forbid_wait, raising=False)
+    monkeypatch.setattr(StaticSelection, "wait_decision", forbid_wait, raising=False)
+    assert _resolved_selection_indices(selection, sample_count=3) == (0,)
 
 
 def test_selection_view_read_guard_does_not_prepare_unless_opted_in() -> None:

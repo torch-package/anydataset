@@ -40,7 +40,9 @@ class ScopedDatasetSource(Protocol):
     Unsupported configurations must fail before downloading anything.
     """
 
-    def prepare_scoped(self, spec: Spec, cache_path: Path, *, max_bytes: int | None) -> Any:
+    def prepare_scoped(
+        self, spec: Spec, cache_path: Path, *, max_bytes: int | None
+    ) -> Any:
         raise NotImplementedError
 
 

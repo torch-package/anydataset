@@ -129,6 +129,17 @@ if __name__ == "__main__":
 match the output view produced by the provider in the server. Device keys in
 `addresses` must exactly match the strings passed through `devices`.
 
+Set `request_timeout` to bound socket I/O with one monotonic deadline covering
+connection establishment, authentication, sending and the complete response
+frame. Timeout closes the client connection immediately, including after a
+partial frame, and leaves no client worker thread running. It does not cancel
+provider work already executing on the server; the server can accept another
+request once that work returns. `None` retains the ordinary blocking transport.
+Timed requests support TCP and Unix sockets; Windows named pipes reject this
+option explicitly. Python payload serialization/deserialization and system DNS
+resolution are synchronous and cannot be interrupted by the socket deadline;
+use numeric addresses for a bounded connection wait.
+
 ## Remote Filter
 
 Filters require a map-style dataset. This example assumes WMT19 has already

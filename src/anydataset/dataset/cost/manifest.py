@@ -57,17 +57,20 @@ from .types import (
     CostFailure,
     CostIdentity,
     CostManifestMismatch,
+    CostReuse,
     CostScopeError,
     LocalShardScope,
+    compare_identity_fields,
+    cost_reuse,
+    identity_fields,
 )
-from ._core import (
+from ._storage import (
     _CostGroupIdentity,
     _CostManifestBusy,
     _CoverageGap,
     _ShardState,
     _bounded_artifact_paths,
     _bounded_sqlite_text_set,
-    _call_manifest_method,
     _complete_identity,
     _contexts_compatible,
     _cost_failure_from_row,
@@ -144,6 +147,7 @@ class CostManifest:
         allow_scan: bool = False,
         lock_wait_timeout: float = 1.0,
         lock_poll_interval: float | None = None,
+        reuse: CostReuse | str = CostReuse.STRICT,
     ) -> None:
         supplied_identity = context if isinstance(context, CostIdentity) else None
         if isinstance(context, CostIdentity):
@@ -152,6 +156,7 @@ class CostManifest:
             raise TypeError("context must be a CostContext or CostIdentity.")
         self.path = Path(path)
         self.context = context
+        self.reuse = cost_reuse(reuse)
         resolved_rank = _rank() if rank is None else _non_negative_int(rank, "rank")
         if supplied_identity is not None and resolved_rank != supplied_identity.rank_id:
             raise CostScopeError(
@@ -363,6 +368,7 @@ class CostManifest:
         if not _contexts_compatible(
             self.context.to_dict(),
             _group_context(group).to_dict(),
+            reuse=self.reuse,
         ):
             raise CostManifestMismatch(
                 "cost manifest context conflicts with the committed group identity: "
@@ -392,8 +398,8 @@ class CostManifest:
                     ),
                     default_mode=0o666,
                 )
-            _validate_group_identity(committed, requested)
-        return _identity_with_group(identity, committed)
+            _validate_group_identity(committed, requested, reuse=self.reuse)
+        return _identity_with_group(identity, committed, reuse=self.reuse)
 
     def _legacy_group_identity(
         self,
@@ -751,18 +757,10 @@ class CostManifest:
             or getattr(failure_method, "__func__", None)
             is not CostManifest._lookup_failure_local
         ):
-            cached = _call_manifest_method(
-                lookup_method,
-                sample_id,
-                blocking=blocking,
-            )
+            cached = lookup_method(sample_id, blocking=blocking)
             if cached is not None:
                 return cached, None
-            failure = _call_manifest_method(
-                failure_method,
-                sample_id,
-                blocking=blocking,
-            )
+            failure = failure_method(sample_id, blocking=blocking)
             return None, failure
 
         with self._local_lock(blocking=blocking):
@@ -1799,6 +1797,7 @@ class CostManifest:
             compatible = _contexts_compatible(
                 expected_context,
                 actual_context,
+                reuse=self.reuse,
             )
             if actual.get("schema_version") != expected.get("schema_version"):
                 compatible = False
@@ -1876,6 +1875,7 @@ class CostManifest:
         if not _contexts_compatible(
             identity.to_context().to_dict(),
             self.context.to_dict(),
+            reuse=self.reuse,
         ):
             raise CostManifestMismatch(
                 "cost identity context does not match manifest context: "
@@ -1896,7 +1896,7 @@ class CostManifest:
             existing = self._read_identity_file()
             if existing is not None:
                 try:
-                    selected = _complete_identity(existing, identity)
+                    selected = _complete_identity(existing, identity, reuse=self.reuse)
                 except CostManifestMismatch:
                     raise CostManifestMismatch(
                         "cost manifest rank-local identity does not match: "
@@ -1994,6 +1994,7 @@ class CostManifest:
         if not _contexts_compatible(
             context.to_dict(),
             self.context.to_dict(),
+            reuse=self.reuse,
         ):
             raise CostManifestMismatch(
                 f"{label} context does not match manifest context."
@@ -2052,21 +2053,34 @@ class CostManifest:
                     f"committed={group.world_size}."
                 )
             if requested is not None:
-                requested = _identity_with_group(requested, group)
+                requested = _identity_with_group(requested, group, reuse=self.reuse)
 
         def validate_values(value: CostIdentity, *, label: str) -> None:
             self._validate_identity_context(value, label=label)
-            if value.rank_id != scope.rank_id or value.world_size != scope.world_size:
-                raise CostScopeError(f"{label} rank/world_size does not match scope.")
-            if (
-                value.dataset_revision is not None
-                and value.dataset_revision != scope.dataset_revision
-            ):
-                raise CostScopeError(f"{label} dataset_revision does not match scope.")
-            if value.sharding_version != scope.sharding_version:
-                raise CostScopeError(f"{label} sharding_version does not match scope.")
-            if value.scope_digest is not None and value.scope_digest != scope.digest:
-                raise CostScopeError(f"{label} scope_digest does not match scope.")
+            comparison = compare_identity_fields(
+                identity_fields(value),
+                {
+                    "rank_id": scope.rank_id,
+                    "world_size": scope.world_size,
+                    "sharding_version": scope.sharding_version,
+                    "dataset_revision": scope.dataset_revision,
+                    "scope_digest": scope.digest,
+                },
+                reuse=self.reuse,
+                fields=(
+                    "rank_id",
+                    "world_size",
+                    "sharding_version",
+                    "dataset_revision",
+                    "scope_digest",
+                ),
+                missing_ok=True,
+            )
+            if comparison.conflicts:
+                raise CostScopeError(
+                    f"{label} does not match scope: "
+                    f"fields={sorted(comparison.conflicts)!r}."
+                )
 
         if requested is not None:
             validate_values(requested, label="requested cost identity")
@@ -2093,10 +2107,10 @@ class CostManifest:
                 "an explicit all-rank identity migration."
             )
 
-        persisted = _identity_with_group(persisted, group)
+        persisted = _identity_with_group(persisted, group, reuse=self.reuse)
         validate_values(persisted, label="persisted cost identity")
         if requested is not None:
-            return _complete_identity(persisted, requested)
+            return _complete_identity(persisted, requested, reuse=self.reuse)
         return persisted
 
     def _ensure_index(self) -> None:

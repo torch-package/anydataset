@@ -76,8 +76,9 @@ class EmptyAudio(ValueError):
 
     reason = "empty_pcm_v1"
 
-    def __init__(self, *, archive: str, key: str, sha256: str,
-                 evidence: dict[str, int]) -> None:
+    def __init__(
+        self, *, archive: str, key: str, sha256: str, evidence: dict[str, int]
+    ) -> None:
         self.archive, self.key, self.sha256 = archive, key, sha256
         self.evidence = evidence
         super().__init__(f"YODAS empty PCM: archive={archive!r} key={key!r}")
@@ -180,7 +181,9 @@ def create_spec(
     **load_options: Any,
 ) -> Spec:
     options = dict(load_options)
-    reject_options(options, {"config_name", "name", "data_files", "decode_audio"}, _DATASET)
+    reject_options(
+        options, {"config_name", "name", "data_files", "decode_audio"}, _DATASET
+    )
     options["decode_audio"] = False
     resolved_split = _split(split, default="train", dataset=_DATASET, valid=_SPLITS)
     resolved_caption = _caption(caption)
@@ -217,8 +220,14 @@ def _parse_yodas_row(row: Any, *, dataset: str) -> dict[tuple[Role, Modality], A
         if archive is not None:
             stable_row["yodas_archive"] = archive
     value = stable_row.get("wav")
-    if isinstance(value, Mapping) and "bytes" in value and not isinstance(value["bytes"], bytes):
-        raise ValueError("YODAS encoded WAV requires embedded bytes, not a path-only value")
+    if (
+        isinstance(value, Mapping)
+        and "bytes" in value
+        and not isinstance(value["bytes"], bytes)
+    ):
+        raise ValueError(
+            "YODAS encoded WAV requires embedded bytes, not a path-only value"
+        )
     if isinstance(value, Mapping) and isinstance(value.get("bytes"), bytes):
         payload = value["bytes"]
         info = _pcm_info(payload)
@@ -245,7 +254,10 @@ def _parse_yodas_row(row: Any, *, dataset: str) -> dict[tuple[Role, Modality], A
             or samples.data.shape[0] != info["channels"]
         ):
             raise ValueError("decoded PCM shape differs from validated container")
-        stable_row["wav"] = {"array": samples.data, "sampling_rate": samples.sample_rate}
+        stable_row["wav"] = {
+            "array": samples.data,
+            "sampling_rate": samples.sample_rate,
+        }
     try:
         audio = audio_item(
             stable_row,
@@ -267,8 +279,11 @@ def _pcm_info(payload: bytes) -> dict[str, int] | None:
     """Validate RIFF boundaries; recognize only classic PCM for empty evidence."""
     if payload[:4] != b"RIFF":
         return None
-    if (len(payload) < 12 or payload[8:12] != b"WAVE"
-            or struct.unpack_from("<I", payload, 4)[0] + 8 != len(payload)):
+    if (
+        len(payload) < 12
+        or payload[8:12] != b"WAVE"
+        or struct.unpack_from("<I", payload, 4)[0] + 8 != len(payload)
+    ):
         raise ValueError("invalid WAV RIFF length/header")
     offset = 12
     chunks = 0
@@ -278,7 +293,7 @@ def _pcm_info(payload: bytes) -> dict[str, int] | None:
         chunks += 1
         if offset + 8 > len(payload):
             raise ValueError("truncated WAV chunk header")
-        kind = payload[offset:offset + 4]
+        kind = payload[offset : offset + 4]
         size = struct.unpack_from("<I", payload, offset + 4)[0]
         start = offset + 8
         offset = start + size + size % 2
@@ -287,7 +302,7 @@ def _pcm_info(payload: bytes) -> dict[str, int] | None:
         if kind == b"fmt ":
             if fmt is not None:
                 raise ValueError("duplicate WAV format chunk")
-            fmt = payload[start:start + size]
+            fmt = payload[start : start + size]
         elif kind == b"data":
             if data_bytes is not None:
                 raise ValueError("duplicate WAV data chunk")
@@ -297,15 +312,26 @@ def _pcm_info(payload: bytes) -> dict[str, int] | None:
     tag, channels, rate, byte_rate, align, bits = struct.unpack_from("<HHIIHH", fmt)
     if tag != 1:
         return None
-    if (channels <= 0 or rate <= 0 or bits not in {8, 16, 24, 32}
-            or align != channels * (bits // 8) or byte_rate != rate * align
-            or data_bytes % align or (len(fmt) != 16 and fmt[16:] != b"\0\0")):
+    if (
+        channels <= 0
+        or rate <= 0
+        or bits not in {8, 16, 24, 32}
+        or align != channels * (bits // 8)
+        or byte_rate != rate * align
+        or data_bytes % align
+        or (len(fmt) != 16 and fmt[16:] != b"\0\0")
+    ):
         raise ValueError("invalid PCM format or partial frame")
     if data_bytes == 0 and chunks != 2:
         raise ValueError("zero-data PCM with extra chunks is not proven empty")
-    return {"frames": data_bytes // align, "data_bytes": data_bytes,
-            "channels": channels, "sample_rate": rate, "bits_per_sample": bits,
-            "file_bytes": len(payload)}
+    return {
+        "frames": data_bytes // align,
+        "data_bytes": data_bytes,
+        "channels": channels,
+        "sample_rate": rate,
+        "bits_per_sample": bits,
+        "file_bytes": len(payload),
+    }
 
 
 def _archive_label(value: Any) -> str | None:
@@ -453,8 +479,7 @@ def _repo_info(repository: str, revision: str) -> Any:
         hub = import_module("huggingface_hub")
     except ImportError as exc:
         raise ImportError(
-            "YODAS catalog discovery requires "
-            "'pip install anydataset[huggingface]'."
+            "YODAS catalog discovery requires 'pip install anydataset[huggingface]'."
         ) from exc
     api_type = getattr(hub, "HfApi", None)
     if api_type is None:
@@ -553,7 +578,9 @@ def _archives(paths: Sequence[str]) -> tuple[YODASArchive, ...]:
         )
     orphan_text = sorted(set(by_kind["text"]) - audio_keys)
     if orphan_text:
-        raise ValueError(f"YODAS text sidecar has no audio archive: {orphan_text[0]!r}.")
+        raise ValueError(
+            f"YODAS text sidecar has no audio archive: {orphan_text[0]!r}."
+        )
 
     archives = []
     for subset_name, archive_name in sorted(audio_keys):
@@ -622,7 +649,9 @@ def _languages(
     resolved: list[str] = []
     for value in selected:
         if not isinstance(value, str) or not _LANGUAGE_PATTERN.fullmatch(value):
-            raise ValueError("YODAS language must contain two or three lowercase letters.")
+            raise ValueError(
+                "YODAS language must contain two or three lowercase letters."
+            )
         if value in resolved:
             raise ValueError(f"Duplicate YODAS language: {value!r}.")
         resolved.append(value)

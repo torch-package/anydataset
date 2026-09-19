@@ -7,16 +7,15 @@ from collections.abc import Callable, Iterable, Mapping
 from typing import Protocol, runtime_checkable
 
 from ..._validation import positive_float
-from ._core import (
+from ._core import CostReader
+from .types import (
     CostContext,
     CostIdentity,
-    CostReader,
     CostReaderStatus,
     CostScopeError,
     LocalShardScope,
-    _DEFAULT_WAIT_TIMEOUT,
-    _non_negative_int,
 )
+from ._cost_limits import _DEFAULT_WAIT_TIMEOUT, _non_negative_int
 from .manifest import CostManifest
 
 

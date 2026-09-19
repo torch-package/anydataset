@@ -58,9 +58,7 @@ def test_default_spec_selects_all_yodas_audio_shards() -> None:
     assert spec.load_options == {
         "decode_audio": False,
         "data_files": {
-            "train": (
-                "hf://datasets/espnet/yodas@revision-1/data/*/audio/*.tar.gz",
-            )
+            "train": ("hf://datasets/espnet/yodas@revision-1/data/*/audio/*.tar.gz",)
         },
         "revision": "revision-1",
     }
@@ -88,6 +86,7 @@ def test_exact_archive_prepare_passes_only_selected_audio_to_hf(tmp_path: Any) -
     fake_hf = types.ModuleType("datasets")
     load_dataset = mock.Mock(return_value=SimpleNamespace(features={}))
     from datasets import Audio
+
     fake_hf.Audio = Audio
     fake_hf.load_dataset = load_dataset  # type: ignore[attr-defined]
     with mock.patch.dict(sys.modules, {"datasets": fake_hf}):
@@ -95,7 +94,11 @@ def test_exact_archive_prepare_passes_only_selected_audio_to_hf(tmp_path: Any) -
     load_dataset.assert_called_once_with(
         "webdataset",
         split="train",
-        data_files={"train": [f"hf://datasets/espnet/yodas@{_REVISION}/data/en000/audio/00000000.tar.gz"]},
+        data_files={
+            "train": [
+                f"hf://datasets/espnet/yodas@{_REVISION}/data/en000/audio/00000000.tar.gz"
+            ]
+        },
         revision=_REVISION,
         cache_dir=str(tmp_path),
     )
@@ -206,10 +209,18 @@ def test_yodas_is_map_style_and_registered() -> None:
 
 def test_decoder_failure_reports_archive_and_member_without_skipping() -> None:
     dataset = YODAS()
-    dataset._dataset = [{"wav": _waveform(), "__key__": "member", "__url__": "data/en000/audio/00000000.tar.gz"}]
+    dataset._dataset = [
+        {
+            "wav": _waveform(),
+            "__key__": "member",
+            "__url__": "data/en000/audio/00000000.tar.gz",
+        }
+    ]
     failure = RuntimeError("No audio frames were decoded")
     with mock.patch("anydataset.presets.yodas.audio_item", side_effect=failure):
-        with pytest.raises(RuntimeError, match="archive=.*en000.*key='member'") as caught:
+        with pytest.raises(
+            RuntimeError, match="archive=.*en000.*key='member'"
+        ) as caught:
             dataset[0]
     assert caught.value.__cause__ is failure
 
@@ -292,10 +303,13 @@ def test_catalog_pairs_sidecars_and_resolves_exact_revision() -> None:
     ("kwargs", "expected"),
     [
         ({"language": "en", "caption": "manual"}, ("en000/00000000",)),
-        ({"languages": ("de", "en"), "caption": "manual"}, (
-            "de000/00000001",
-            "en000/00000000",
-        )),
+        (
+            {"languages": ("de", "en"), "caption": "manual"},
+            (
+                "de000/00000001",
+                "en000/00000000",
+            ),
+        ),
         ({"subset": "automatic"}, ("en100/00000002",)),
         ({"subset": ("en100",)}, ("en100/00000002",)),
     ],

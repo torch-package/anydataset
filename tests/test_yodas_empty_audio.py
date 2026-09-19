@@ -24,9 +24,13 @@ def pcm(frames: int) -> bytes:
 
 def dataset(payload: bytes) -> YODAS:
     result = YODAS(archive="aa000/00000000", revision="a" * 40)
-    result._dataset = [{"wav": {"bytes": payload, "path": "member.wav"},
-                        "__key__": "./00000000/member",
-                        "__url__": "data/aa000/audio/00000000.tar.gz"}]
+    result._dataset = [
+        {
+            "wav": {"bytes": payload, "path": "member.wav"},
+            "__key__": "./00000000/member",
+            "__url__": "data/aa000/audio/00000000.tar.gz",
+        }
+    ]
     return result
 
 
@@ -43,16 +47,23 @@ def test_empty_pcm_has_structured_evidence_and_no_canonical_sample() -> None:
 
 
 @pytest.mark.parametrize("frames", [1, 860, 7196, 32000])
-def test_nonempty_silence_short_audio_and_duplicates_are_not_rejected(frames: int) -> None:
+def test_nonempty_silence_short_audio_and_duplicates_are_not_rejected(
+    frames: int,
+) -> None:
     payload = pcm(frames)
     for _ in range(2):
         item = dataset(payload)[0][Role.DEFAULT, Modality.AUDIO]
         waveform, rate = item.waveform()
         assert waveform.shape[-1] == frames and rate == 16000
-        assert item.meta[AudioMeta.LABELS]["yodas_sha256"] == hashlib.sha256(payload).hexdigest()
+        assert (
+            item.meta[AudioMeta.LABELS]["yodas_sha256"]
+            == hashlib.sha256(payload).hexdigest()
+        )
 
 
-@pytest.mark.parametrize("damage", ["truncate", "duplicate-data", "duplicate-fmt", "extra-empty", "partial"])
+@pytest.mark.parametrize(
+    "damage", ["truncate", "duplicate-data", "duplicate-fmt", "extra-empty", "partial"]
+)
 def test_invalid_or_ambiguous_pcm_is_not_classified_as_empty(damage: str) -> None:
     payload = pcm(0 if damage == "extra-empty" else 16)
     if damage == "truncate":

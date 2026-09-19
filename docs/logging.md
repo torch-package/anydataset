@@ -6,9 +6,14 @@
 - `run.json` records the run id, process id, working directory, command argv,
   package version, and resolved `ANYDATASET_HOME`.
 - `<source>.log` files remain human-readable text logs for warnings, resume
-  summaries, cache decisions, lifecycle messages, and failures.
-- `warnings.log` mirrors every WARNING-level record into one run-level severity
-  log, while preserving the per-source and structured logs.
+  summaries, cache decisions, lifecycle messages, and failures. They interleave
+  INFO and WARNING lines and carry the level as the second whitespace token.
+- `warnings.log` is a single run-level severity log that mirrors every
+  WARNING-level record — both `write_warning` and
+  `write_event(..., level="WARNING")` — as
+  `<timestamp> WARNING <source> <message-or-event>`. It keeps the actionable
+  surface short no matter how many INFO lifecycle lines a source emits; it
+  never replaces `<source>.log` or the structured stream.
 - `events.jsonl` mirrors those operational messages as structured JSON lines
   with `source`, `event`, `level`, `run_id`, `pid`, and event-specific
   `fields`.
@@ -17,10 +22,11 @@
   preserve the same summary fields without requiring consumers to replay a
   mixed event stream.
 
-The runtime log files are bounded retention stores. `events.jsonl` and each
-human-readable source log rotate at 16 MiB and retain four numbered backups;
-the active file can exceed the threshold only by one already-bounded event or
-message. Reports retain at most 256 recent JSON files and 256 MiB in total.
+The runtime log files are bounded retention stores. `events.jsonl`, each
+human-readable source log, and `warnings.log` rotate at 16 MiB and retain four
+numbered backups; the active file can exceed the threshold only by one
+already-bounded event or message. Reports retain at most 256 recent JSON files
+and 256 MiB in total.
 Older reports are removed after a successful write, so high-frequency cost
 diagnostics cannot make the run directory grow without limit. These limits are
 process-local housekeeping safeguards and do not change the durable cost
@@ -118,11 +124,14 @@ collective wait. `plan_sync_done` is emitted only after count validation passes.
 `count_collective`, `remote_planning`, `count_validation`, or `rank_balance`;
 the same record includes `counts`, `local_count`, `error_type`, and `error`.
 
-Equal-step tail truncation emits `plan_sync_truncated` and
-`cost_plan_rank_tail_truncated` records with `counts`, `kept_count`,
-`count_skew`, `dropped_batches`, `local_dropped_batches`,
-`epoch_ended_early`, and `data_loss=true`. The promotable `RuntimeWarning`
-remains available to callers that prefer a hard failure.
+Equal-step tail truncation is data loss, so it is reported twice: a
+`plan_sync_truncated` audit record and a `cost_plan_rank_tail_truncated` run-log
+event, both carrying `mode`, `chunk`, `window`, `rank`, `local_count`,
+`kept_count`, `counts`, `count_skew`, `dropped_batches`,
+`local_dropped_batches`, `epoch_ended_early`, and `data_loss=true`. The warning
+also stays a promotable `RuntimeWarning`, so a caller can turn data loss into a
+hard failure; the durable writers swallow their own errors so a broken log path
+cannot change the collective route on a single rank.
 
 Cost-planner retention diagnostics are emitted even when the audit sink is not
 configured. `cost_iterable_cache_enabled` identifies a one-pass iterable cost

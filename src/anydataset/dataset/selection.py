@@ -49,6 +49,11 @@ class IndexSelection:
     def indices(self) -> tuple[int, ...]:
         return self._indices
 
+    def _materialized_indices(
+        self, *, allow_scan: bool, sample_count: int | None, cached_only: bool = False
+    ) -> tuple[int, ...]:
+        return self._indices
+
     def contains(self, universe_index: int) -> bool:
         require_prepared(
             self._universe,

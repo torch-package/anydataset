@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -19,6 +20,7 @@ from anydataset.dataset import (
     CostManifest,
     CostProducerPhase,
     CostReader,
+    CostReuse,
     LocalShardScope,
     ManifestCostSource,
 )
@@ -59,6 +61,15 @@ def _sample_ids(indexes: Sequence[int]) -> list[str]:
 
 def _sample_id(index: int) -> str:
     return f"sample-{index}"
+
+
+_FOLLOW_COUNT: int | None = 2
+
+
+def _follow_count() -> int | None:
+    """Committed source length for the follow CLI test; ``None`` seals it."""
+
+    return _FOLLOW_COUNT
 
 
 def _failing_row(_index: int) -> int:
@@ -510,3 +521,85 @@ def test_produce_cli_rejects_unknown_callback_module(tmp_path: Path) -> None:
         ]
     )
     assert exitcode == 2
+
+
+def _wait_for_published(path: Path, count: int, *, timeout: float) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        snapshot = read_producer_session_snapshot(path, rank=0)
+        if (
+            snapshot is not None
+            and int(snapshot.get("published_count", 0) or 0) >= count
+        ):
+            return
+        time.sleep(0.02)
+    raise AssertionError(f"producer did not publish {count} rows before timeout")
+
+
+def test_produce_cli_follow_extends_scope_and_reuses_prefix(tmp_path: Path) -> None:
+    """A follow producer extends the same rank shard as the source grows."""
+
+    global _FOLLOW_COUNT
+    module = Path(__file__).stem
+    path = tmp_path / "cli-follow"
+    _FOLLOW_COUNT = 2
+    outcome: list[int] = []
+
+    def run() -> None:
+        outcome.append(
+            produce_main(
+                [
+                    "--manifest",
+                    str(path),
+                    "--signature",
+                    "follow-v1",
+                    "--rank",
+                    "0",
+                    "--world-size",
+                    "1",
+                    "--follow",
+                    f"--sample-count-fn={module}:_follow_count",
+                    "--follow-interval",
+                    "0.02",
+                    f"--cost-fn={module}:_cost_fn",
+                    f"--cost-row={module}:_cost_row",
+                    f"--cost-rows={module}:_cost_rows",
+                    f"--sample-id={module}:_sample_id",
+                    f"--sample-ids={module}:_sample_ids",
+                    "--publish-batch-size",
+                    "2",
+                    "--publish-interval",
+                    "0",
+                    "--poll-interval",
+                    "0.01",
+                ]
+            )
+        )
+
+    worker = threading.Thread(target=run, name="follow-producer")
+    worker.start()
+    try:
+        _wait_for_published(path, 2, timeout=15.0)
+        _FOLLOW_COUNT = 4
+        _wait_for_published(path, 4, timeout=15.0)
+    finally:
+        _FOLLOW_COUNT = None
+    worker.join(timeout=15.0)
+
+    assert not worker.is_alive()
+    assert outcome == [0]
+    manifest = CostManifest(
+        path,
+        CostContext("follow-v1"),
+        rank=0,
+        reuse=CostReuse.SAMPLE_IDENTITY,
+    )
+    scope = LocalShardScope(range(4), rank_id=0, world_size=1)
+    reader = CostReader(manifest, _sample_id, scope=scope, poll_interval=0.01)
+    try:
+        assert reader.wait_for(range(4), timeout=5.0) == {
+            index: index * 10 + 1 for index in range(4)
+        }
+    finally:
+        reader.close()
+        manifest.close()

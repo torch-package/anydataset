@@ -846,9 +846,7 @@ class AuditedMapDataset(Dataset[Any]):
                 result: list[Any] = []
                 for item_position, index in enumerate(values):
                     assert parent_operation_id is not None
-                    item_operation_id = (
-                        f"{parent_operation_id}:item:{item_position}"
-                    )
+                    item_operation_id = f"{parent_operation_id}:item:{item_position}"
                     value = self._read(
                         "getitem",
                         (index,),

@@ -12,7 +12,7 @@ from unittest import mock
 
 import pytest
 
-import anydataset.dataset.cost as cost_module
+import anydataset.dataset.cost.manifest as cost_manifest
 from anydataset.dataset import CostContext, CostManifest
 from anydataset.store.manifest.io import (
     ManifestParquetCache,
@@ -64,7 +64,7 @@ def test_manifest_stores_uint64_inode_fingerprints(
     huge_inode = (1 << 64) - 1
     file_state = cast(
         Callable[[Path], tuple[int, int, int, int, int] | None],
-        getattr(cost_module, "_file_state", None),
+        getattr(cost_manifest, "_file_state", None),
     )
     assert callable(file_state)
 
@@ -75,7 +75,7 @@ def test_manifest_stores_uint64_inode_fingerprints(
         device, _inode, size, mtime_ns, ctime_ns = state
         return (device, huge_inode, size, mtime_ns, ctime_ns)
 
-    monkeypatch.setattr(cost_module, "_file_state", fake_file_state)
+    monkeypatch.setattr(cost_manifest, "_file_state", fake_file_state)
 
     path = tmp_path / "costs"
     manifest = CostManifest(path, CostContext("v1"), rank=0)

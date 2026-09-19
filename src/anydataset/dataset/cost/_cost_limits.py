@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import operator
-import sys
 import traceback
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from itertools import islice
@@ -175,13 +174,7 @@ def _write_cost_diagnostic(
 
 
 def _active_cost_diagnostic_writer() -> Callable[..., None]:
-    """Return the public cost diagnostic hook, honoring test monkeypatches."""
-
-    module = sys.modules.get("anydataset.dataset.cost")
-    if module is not None:
-        candidate = getattr(module, "_write_cost_diagnostic", None)
-        if callable(candidate):
-            return cast(Callable[..., None], candidate)
+    """Return the cost diagnostic sink owned by this implementation layer."""
     return _write_cost_diagnostic
 
 

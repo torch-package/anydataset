@@ -24,6 +24,42 @@ manifest/index contention is an explicit error rather than a fallback or a
 silent change of ordering. Changing the context signature requires a new
 manifest namespace and is rejected when opening an existing directory.
 
+## Reuse policy: strict versus sample identity
+
+`CostManifest(reuse=...)` (and `anydataset-cost-producer --reuse`) selects how
+strictly a reader or producer is bound to the persisted identity:
+
+- `CostReuse.STRICT` (default) rejects any drift, including a changed
+  `dataset_revision`, `scope_digest`, `cost_row_version`, or `cost_fn_version`.
+- `CostReuse.SAMPLE_IDENTITY` keeps only sample identity hard: a durable row is
+  reused by its stable `sample_id` while the soft provenance fields may drift.
+  The newer values are written back to the per-rank identity file and the drift
+  is a diagnostic, not an error. `signature`, `universe_id`, `rank_id`,
+  `world_size`, `sharding_version`, and ordinary metadata stay hard.
+
+Use the opt-in policy only for costs whose value is a planning hint that may be
+recomputed at a different quality (for example an approximate length estimate).
+An exact or model-derived cost should keep the strict default; changing the
+cost function then requires a fresh namespace, which the caller derives from
+the context signature.
+
+## Follow mode for append-only sources
+
+`anydataset-cost-producer --follow --sample-count-fn module:count_fn` keeps one
+rank-local manifest current as a growing source commits. Each cycle:
+
+1. calls `count_fn()` for the current committed length (`None` means the source
+   is sealed and ends the loop);
+2. builds the canonical contiguous scope for this rank and world size;
+3. runs a whole-shard producer for that scope, skipping already durable rows;
+4. waits `--follow-interval` seconds and repeats.
+
+The producer holds no lease between cycles, so a detached reader sees the
+last completed coverage and can extend its own declared scope to the wider
+prefix (allowed under sample-identity reuse, which `--follow` selects by
+default). `SIGTERM`/`SIGINT` request a cooperative shutdown and leave every
+durable row in place.
+
 ## Streaming ID-keyed backend
 
 `DurableCostBackend` is the separate persistence primitive for an iterable
@@ -69,6 +105,12 @@ belong to individual consumers but query identity, index revisions and local
 coverage through the manifest boundary. Readiness probes never recover JSONL
 rows or acquire persistent writer locks. These are implementation boundaries,
 not additional public APIs or changes to the persisted format.
+
+Shared storage/identity primitives have no reader or producer dependencies.
+The manifest imports those primitives, and reader/producer code imports the
+concrete manifest normally. The package facade exports public names explicitly;
+it no longer injects placeholder classes or forwards diagnostic monkeypatches
+between modules. Internal tests patch the module that owns each capability.
 
 The JSONL shards are append-only recovery logs. `costs.index.sqlite3` is a
 persistent random-access index over those logs. It stores costs and durable

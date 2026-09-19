@@ -646,7 +646,9 @@ class AnyDataset(_Base, MapStyleABC):
         self._scoped_max_bytes = (
             None if max_bytes is None else positive_int("max_bytes", max_bytes)
         )
-        self._scoped_cache = Path(cache_dir).expanduser().resolve() / self.spec.cache_relpath
+        self._scoped_cache = (
+            Path(cache_dir).expanduser().resolve() / self.spec.cache_relpath
+        )
         self._scoped_pid = os.getpid()
         try:
             self.prepare()

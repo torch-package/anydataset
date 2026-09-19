@@ -26,11 +26,9 @@ class TypeCounts:
         return self.ambiguous + self.unknown
 
 
-# BasedPyright 1.39.9 reports stricter exported-symbol completeness for
-# stdlib StrEnum and PyTorch Dataset bases than the older ratchet. Keep the
-# baseline at the post-cycle-cleanup value so future changes must improve or
-# preserve the current public surface under the supported dev dependency range.
-BASELINE = TypeCounts(known=1953, ambiguous=28, unknown=431)
+# BasedPyright 1.39.9 baseline after the storage dependency and selection
+# capability cleanup. Preserve both the attained ratio and incomplete count.
+BASELINE = TypeCounts(known=3321, ambiguous=95, unknown=253)
 
 
 def main() -> None:

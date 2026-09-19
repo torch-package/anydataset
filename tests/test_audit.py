@@ -819,9 +819,7 @@ def test_dataset_read_error_reports_reader_latency(tmp_path: Path) -> None:
         dataset[0]
 
     error = next(
-        record
-        for record in sink._records
-        if record["event"] == "dataset_read_error"
+        record for record in sink._records if record["event"] == "dataset_read_error"
     )
     assert error["reader_latency_ms"] > 0.0
     assert error["timing_schema_version"] == 1
@@ -835,9 +833,7 @@ def test_dataset_read_reports_identity_and_reader_timings(tmp_path: Path) -> Non
     assert dataset[0] == 7
 
     done = next(
-        record
-        for record in sink._records
-        if record["event"] == "dataset_read_done"
+        record for record in sink._records if record["event"] == "dataset_read_done"
     )
     assert done["timing_schema_version"] == 1
     assert done["identity_latency_ms"] >= 0.0
@@ -865,18 +861,18 @@ def test_getitems_breakdown_emits_scalar_children(tmp_path: Path) -> None:
     children = [
         record
         for record in sink._records
-        if record["event"] == "dataset_read_done"
-        and record["operation"] == "getitem"
+        if record["event"] == "dataset_read_done" and record["operation"] == "getitem"
     ]
     assert [record["indexes"] for record in children] == [[0], [1]]
     assert [record["item_position"] for record in children] == [0, 1]
     parent = next(
         record
         for record in sink._records
-        if record["event"] == "dataset_read_done"
-        and record["operation"] == "getitems"
+        if record["event"] == "dataset_read_done" and record["operation"] == "getitems"
     )
-    assert all(record["parent_operation_id"] == parent["operation_id"] for record in children)
+    assert all(
+        record["parent_operation_id"] == parent["operation_id"] for record in children
+    )
     sink.discard()
 
 
@@ -1250,7 +1246,9 @@ def test_cost_planner_closes_batch_span_before_consumer_runs(tmp_path: Path) -> 
     sink.discard()
 
 
-def test_cost_planner_keeps_background_reader_wait_out_of_foreground_timing(tmp_path: Path) -> None:
+def test_cost_planner_keeps_background_reader_wait_out_of_foreground_timing(
+    tmp_path: Path,
+) -> None:
     class Reader:
         def wait_for(self, indexes, *, timeout=None):
             del timeout
@@ -1283,8 +1281,7 @@ def test_cost_planner_keeps_background_reader_wait_out_of_foreground_timing(tmp_
     ready = next(
         record
         for record in sink._records
-        if record["event"] == "planner_batch_done"
-        and record["status"] == "ready"
+        if record["event"] == "planner_batch_done" and record["status"] == "ready"
     )
     assert ready["planner_wait_ms"] == 0.0
     assert ready["planner_sync_ms"] == 0.0

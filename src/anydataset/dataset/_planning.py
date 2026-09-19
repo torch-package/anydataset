@@ -350,9 +350,7 @@ def _select_candidate(
             # the last cap records bound every candidate ending here or earlier.
             # Strict inequality preserves equal-cost padding/arrival tie breaks.
             upper_start = (
-                0
-                if max_batch_samples is None
-                else max(0, stop - max_batch_samples + 1)
+                0 if max_batch_samples is None else max(0, stop - max_batch_samples + 1)
             )
             if (
                 best_threshold is not None
@@ -525,7 +523,9 @@ def worker(connection: socket.socket) -> None:
                         return
                     yield from (_Record(*row) for row in rows)
 
-            def forward_warning(message, category, filename, lineno, file=None, line=None):
+            def forward_warning(
+                message, category, filename, lineno, file=None, line=None
+            ):
                 send(connection, ("warning", str(message)))
 
             with warnings.catch_warnings():

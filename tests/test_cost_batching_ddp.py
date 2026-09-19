@@ -736,24 +736,35 @@ def _window_rank_exhaustion_worker(
     )
     planner_group = dist.new_group(backend="gloo")
     yielded: list[int] = []
+    truncations: list[str] = []
+    error: BaseException | None = None
     try:
-        try:
-            for plan in synchronized_plans(
-                range(2 + rank),
-                drop_tail=True,
-                mode="window",
-                plan_window=2,
-                plan_identity="window-rank-exhaustion",
-                process_group=planner_group,
-            ):
-                yielded.append(plan)
-        except BaseException as error:
-            result_queue.put((rank, type(error).__name__, str(error), tuple(yielded)))
-        else:
-            result_queue.put((rank, "ok", tuple(yielded)))
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            try:
+                for plan in synchronized_plans(
+                    range(2 + rank),
+                    drop_tail=True,
+                    mode="window",
+                    plan_window=2,
+                    plan_identity="window-rank-exhaustion",
+                    process_group=planner_group,
+                ):
+                    yielded.append(plan)
+            except BaseException as failure:
+                error = failure
+            truncations.extend(
+                str(item.message)
+                for item in caught
+                if "dropped rank-local final batches" in str(item.message)
+            )
     finally:
         dist.destroy_process_group(planner_group)
         dist.destroy_process_group()
+    if error is not None:
+        result_queue.put((rank, type(error).__name__, str(error), tuple(yielded)))
+    else:
+        result_queue.put((rank, "ok", tuple(yielded), tuple(truncations)))
 
 
 def _window_tail_rebatch_worker(
@@ -1652,7 +1663,7 @@ def test_ddp_one_empty_rank_fails_before_first_yield(tmp_path: Path) -> None:
     not dist.is_available() or not dist.is_gloo_available(),
     reason="Gloo distributed backend is unavailable.",
 )
-def test_ddp_window_rank_exhaustion_stops_after_first_chunk(
+def test_ddp_window_rank_exhaustion_stops_epoch_after_first_chunk(
     tmp_path: Path,
 ) -> None:
     context = mp.get_context("spawn")
@@ -1667,10 +1678,16 @@ def test_ddp_window_rank_exhaustion_stops_after_first_chunk(
     )
 
     results = sorted(result_queue.get(timeout=2.0) for _ in range(2))
-    assert results == [
+    # Both ranks keep the first full window and end the epoch together; the
+    # longer rank reports the prepared batches the truncation discarded.
+    assert [result[:3] for result in results] == [
         (0, "ok", (0, 1)),
         (1, "ok", (0, 1)),
     ]
+    assert results[0][3] == ()
+    assert len(results[1][3]) == 1
+    assert "epoch ended early on rank-local plan exhaustion" in results[1][3][0]
+    assert "dropped_batches=1" in results[1][3][0]
 
 
 @pytest.mark.skipif(

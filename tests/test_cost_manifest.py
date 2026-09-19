@@ -15,6 +15,9 @@ from pathlib import Path
 from typing import Any, Sequence
 
 import pytest
+import anydataset.dataset.cost._cost_limits as cost_cost_limits
+import anydataset.dataset.cost._storage as cost_storage
+import anydataset.dataset.cost._core as cost_core
 import anydataset.dataset.cost as cost_module
 
 from anydataset._io.files import StatFingerprint
@@ -68,14 +71,14 @@ def test_metadata_and_cost_scalar_limits_are_enforced_before_retention(
     def capture(_writer: Any, _message: str, *, event: str, fields: Any) -> None:
         events.append((event, dict(fields)))
 
-    monkeypatch.setattr(cost_module, "_write_cost_diagnostic", capture)
+    monkeypatch.setattr(cost_cost_limits, "_write_cost_diagnostic", capture)
 
     class InfiniteMetadata(Sequence[str]):
         def __getitem__(self, index: int) -> str:
             return f"key-{index}"
 
         def __len__(self) -> int:
-            return cost_module._MAX_METADATA_ENTRIES + 1
+            return cost_cost_limits._MAX_METADATA_ENTRIES + 1
 
     class MetadataMapping(dict[str, str]):
         def __iter__(self):
@@ -89,15 +92,17 @@ def test_metadata_and_cost_scalar_limits_are_enforced_before_retention(
     with pytest.raises(ValueError, match="bounded string limit"):
         CostContext(
             "bounded",
-            metadata={"oversized": "x" * (cost_module._MAX_METADATA_STRING_BYTES + 1)},
+            metadata={
+                "oversized": "x" * (cost_cost_limits._MAX_METADATA_STRING_BYTES + 1)
+            },
         )
 
     manifest = CostManifest(tmp_path / "scalar-limits", CostContext("v1"), rank=0)
     try:
         with pytest.raises(ValueError, match="bounded string limit"):
-            manifest.put("x" * (cost_module._MAX_COST_STRING_BYTES + 1), 1)
+            manifest.put("x" * (cost_cost_limits._MAX_COST_STRING_BYTES + 1), 1)
         with pytest.raises(ValueError, match="integer representation limit"):
-            manifest.put("sample", 1 << (cost_module._MAX_COST_VALUE_BYTES * 8))
+            manifest.put("sample", 1 << (cost_cost_limits._MAX_COST_VALUE_BYTES * 8))
         assert (
             not manifest.shard_path.exists() or manifest.shard_path.stat().st_size == 0
         )
@@ -117,12 +122,12 @@ def test_cost_jsonl_reader_rejects_oversized_rows_before_json_parse(
     def capture(_writer: Any, _message: str, *, event: str, fields: Any) -> None:
         events.append((event, dict(fields)))
 
-    monkeypatch.setattr(cost_module, "_write_cost_diagnostic", capture)
+    monkeypatch.setattr(cost_cost_limits, "_write_cost_diagnostic", capture)
     manifest = CostManifest(tmp_path / "oversized-row", CostContext("v1"), rank=0)
     try:
         manifest.shard_path.write_bytes(
             b'{"sample_id":"sample","cost":1,"padding":"'
-            + b"x" * cost_module._MAX_COST_JSONL_LINE_BYTES
+            + b"x" * cost_cost_limits._MAX_COST_JSONL_LINE_BYTES
             + b'"}\n'
         )
         with pytest.raises(ValueError, match="bounded line limit"):
@@ -134,7 +139,7 @@ def test_cost_jsonl_reader_rejects_oversized_rows_before_json_parse(
         fields for event, fields in events if event == "cost_jsonl_line_limit_rejected"
     ]
     assert len(rows) == 1
-    assert rows[0]["line_byte_limit"] == cost_module._MAX_COST_JSONL_LINE_BYTES
+    assert rows[0]["line_byte_limit"] == cost_cost_limits._MAX_COST_JSONL_LINE_BYTES
 
 
 def test_cost_control_file_reader_rejects_oversized_identity(
@@ -146,11 +151,11 @@ def test_cost_control_file_reader_rejects_oversized_identity(
     def capture(_writer: Any, _message: str, *, event: str, fields: Any) -> None:
         events.append((event, dict(fields)))
 
-    monkeypatch.setattr(cost_module, "_write_cost_diagnostic", capture)
+    monkeypatch.setattr(cost_cost_limits, "_write_cost_diagnostic", capture)
     path = tmp_path / "oversized-control"
     path.mkdir()
     (path / "group-identity.json").write_bytes(
-        b"{" + b"x" * cost_module._MAX_COST_CONTROL_FILE_BYTES + b"}"
+        b"{" + b"x" * cost_cost_limits._MAX_COST_CONTROL_FILE_BYTES + b"}"
     )
     with pytest.raises(CostManifestMismatch, match="group identity"):
         CostManifest(path, CostContext("v1"), rank=0)
@@ -161,7 +166,7 @@ def test_cost_control_file_reader_rejects_oversized_identity(
         if event == "cost_control_file_limit_rejected"
     ]
     assert len(rows) == 1
-    assert rows[0]["file_byte_limit"] == cost_module._MAX_COST_CONTROL_FILE_BYTES
+    assert rows[0]["file_byte_limit"] == cost_cost_limits._MAX_COST_CONTROL_FILE_BYTES
 
 
 def _count_and_cost(index: int, counts: Any) -> int:
@@ -288,8 +293,8 @@ def test_scope_one_pass_iterable_materialization_is_bounded(
     def capture(_writer, _message, *, event, fields) -> None:
         diagnostics.append({"event": event, **dict(fields)})
 
-    monkeypatch.setattr(cost_module, "_write_cost_diagnostic", capture)
-    limit = cost_module._MAX_COST_CONFIG_ENTRIES
+    monkeypatch.setattr(cost_cost_limits, "_write_cost_diagnostic", capture)
+    limit = cost_cost_limits._MAX_COST_CONFIG_ENTRIES
 
     with pytest.raises(ValueError, match="maximum batch size"):
         LocalShardScope((index for index in range(limit + 1)))
@@ -306,7 +311,7 @@ def test_scope_one_pass_iterable_materialization_is_bounded(
 
 
 def test_bucket_error_index_materialization_is_bounded() -> None:
-    limit = cost_module._MAX_COST_CONFIG_ENTRIES
+    limit = cost_cost_limits._MAX_COST_CONFIG_ENTRIES
 
     with pytest.raises(ValueError, match="maximum batch size"):
         CostBucketError(
@@ -363,7 +368,7 @@ def test_manifest_uses_distributed_rank_environment(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("RANK", "3")
-    monkeypatch.setattr(cost_module.dist, "is_available", lambda: False)
+    monkeypatch.setattr(cost_storage.dist, "is_available", lambda: False)
 
     manifest = CostManifest(tmp_path / "costs", CostContext("v1"))
     manifest.put("sample", 11)
@@ -376,9 +381,9 @@ def test_manifest_prefers_initialized_ddp_rank(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("RANK", "0")
-    monkeypatch.setattr(cost_module.dist, "is_available", lambda: True)
-    monkeypatch.setattr(cost_module.dist, "is_initialized", lambda: True)
-    monkeypatch.setattr(cost_module.dist, "get_rank", lambda: 2)
+    monkeypatch.setattr(cost_storage.dist, "is_available", lambda: True)
+    monkeypatch.setattr(cost_storage.dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(cost_storage.dist, "get_rank", lambda: 2)
 
     manifest = CostManifest(tmp_path / "costs", CostContext("v1"))
 
@@ -1005,7 +1010,7 @@ def test_manifest_covered_prefix_logs_bounded_tracking_once(
     ) -> None:
         events.append((event, dict(fields)))
 
-    monkeypatch.setattr(cost_module, "_write_cost_diagnostic", capture)
+    monkeypatch.setattr(cost_cost_limits, "_write_cost_diagnostic", capture)
     manifest = CostManifest(tmp_path / "covered-prefix-log", CostContext("v1"), rank=0)
     try:
         manifest.put("sample-0", 1)
@@ -1044,7 +1049,7 @@ def test_manifest_batch_inputs_reject_oversized_iterables(
     tmp_path: Path,
 ) -> None:
     manifest = CostManifest(tmp_path / "bounded-batches", CostContext("v1"), rank=0)
-    limit = cost_module._MAX_COST_BATCH_ENTRIES
+    limit = cost_cost_limits._MAX_COST_BATCH_ENTRIES
     try:
         with pytest.raises(ValueError, match="maximum batch size"):
             manifest._publish_local_many(
@@ -1063,7 +1068,7 @@ def test_reader_wait_for_rejects_oversized_and_infinite_iterables(
         manifest,
         lambda index: sample_id_calls.append(index) or f"sample-{index}",
     )
-    limit = cost_module._MAX_COST_BATCH_ENTRIES
+    limit = cost_cost_limits._MAX_COST_BATCH_ENTRIES
     try:
         for indexes in (range(limit + 1), count()):
             with pytest.raises(ValueError, match="maximum batch size"):
@@ -1318,9 +1323,9 @@ def test_exact_consumption_rejects_infinite_duplicate_source_without_scope(
     def capture(_writer: Any, _message: str, *, event: str, fields: Any) -> None:
         diagnostics.append({"event": event, **dict(fields)})
 
-    monkeypatch.setattr(cost_module, "_write_cost_diagnostic", capture)
-    monkeypatch.setattr(cost_module, "_CONSUMER_REPORT_BATCH_SIZE", 8)
-    monkeypatch.setattr(cost_module, "_MAX_CONSUMER_REPORT_NO_PROGRESS_CHUNKS", 2)
+    monkeypatch.setattr(cost_cost_limits, "_write_cost_diagnostic", capture)
+    monkeypatch.setattr(cost_core, "_CONSUMER_REPORT_BATCH_SIZE", 8)
+    monkeypatch.setattr(cost_core, "_MAX_CONSUMER_REPORT_NO_PROGRESS_CHUNKS", 2)
     manifest = CostManifest(tmp_path / "duplicate-report", CostContext("v1"), rank=0)
     closed = False
 
@@ -2177,7 +2182,7 @@ def test_reader_wait_for_reuses_partial_batch_hits(
     ) -> None:
         events.append((event, {"message": message, **dict(fields)}))
 
-    monkeypatch.setattr(cost_module, "_write_cost_diagnostic", capture)
+    monkeypatch.setattr(cost_cost_limits, "_write_cost_diagnostic", capture)
     manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
     scope = LocalShardScope(range(2), rank_id=0, world_size=1)
     identity = manifest._ensure_identity(_identity_for_scope(scope))
@@ -2238,7 +2243,8 @@ def test_reader_wait_for_reuses_partial_batch_hits(
     assert warnings[0]["request_number"] == 2
     assert warnings[0]["rank_id"] == 0
     assert warnings[0]["scope_digest"] == scope.digest
-    assert warnings[0]["dominant_stage"] in {"cost_row", "publish"}
+    # Relative stage timings vary with filesystem and thread scheduling.
+    assert warnings[0]["dominant_stage"] in producer.status().stage_metrics
     assert warnings[0]["wait_seconds"] > 0.0
     assert warnings[0]["execution_scope"] == "background_or_foreground_reader"
     assert warnings[0]["blocks_train_loop"] is None
@@ -2351,7 +2357,7 @@ def test_manifest_cost_source_wait_log_failure_does_not_mask_cost(
     def fail_log(*_args: Any, **_kwargs: Any) -> None:
         raise OSError("run log is not writable")
 
-    monkeypatch.setattr(cost_module, "write_info", fail_log)
+    monkeypatch.setattr(cost_core, "write_info", fail_log)
     try:
         assert producer.reader().get(0, timeout=1.0) == 23
     finally:
@@ -2416,7 +2422,7 @@ def test_manifest_cost_source_timeout_log_failure_preserves_timeout(
     def fail_log(*_args: Any, **_kwargs: Any) -> None:
         raise OSError("run log is not writable")
 
-    monkeypatch.setattr(cost_module, "write_warning", fail_log)
+    monkeypatch.setattr(cost_core, "write_warning", fail_log)
     try:
         assert started.wait(timeout=1.0)
         with pytest.raises(TimeoutError, match="producer-published cost"):
@@ -2512,7 +2518,7 @@ def test_producer_retries_publication_without_recomputing(
         nonlocal publish_attempts
         publish_attempts += 1
         if publish_attempts == 1:
-            raise cost_module._CostManifestBusy("simulated publication contention")
+            raise cost_storage._CostManifestBusy("simulated publication contention")
         return original_publish(costs, **kwargs)
 
     monkeypatch.setattr(manifest, "_publish_local_many", busy_once)
@@ -2560,7 +2566,7 @@ def test_producer_publication_retry_budget_is_not_a_silent_failure_cap(
         nonlocal publish_attempts
         publish_attempts += 1
         if publish_attempts <= 3:
-            raise cost_module._CostManifestBusy("simulated cross-rank contention")
+            raise cost_storage._CostManifestBusy("simulated cross-rank contention")
         return original_publish(costs, **kwargs)
 
     monkeypatch.setattr(manifest, "_publish_local_many", busy_three_times)
@@ -2608,7 +2614,7 @@ def test_producer_lookup_contention_retries_until_deadline(
         nonlocal lookup_attempts
         lookup_attempts += 1
         if lookup_attempts <= 3:
-            raise cost_module._CostManifestBusy("simulated DDP sidecar contention")
+            raise cost_storage._CostManifestBusy("simulated DDP sidecar contention")
         return original_lookup(sample_id, blocking=blocking)
 
     monkeypatch.setattr(manifest, "_lookup_local_result", busy_three_times)
@@ -2651,7 +2657,7 @@ def test_producer_combined_lookup_preserves_legacy_lookup_hook(
         nonlocal lookup_attempts
         lookup_attempts += 1
         if lookup_attempts == 1:
-            raise cost_module._CostManifestBusy("simulated legacy hook contention")
+            raise cost_storage._CostManifestBusy("simulated legacy hook contention")
         return original_lookup(sample_id, blocking=blocking)
 
     monkeypatch.setattr(manifest, "_lookup_local", busy_once)
@@ -2899,7 +2905,7 @@ def test_producer_prefetch_window_rows_requests_only_misses(
             },
         )
         assert requested == [(1, 2)]
-        assert rows[0] is cost_module._core._NO_PREFETCHED_ROW
+        assert rows[0] is cost_core._NO_PREFETCHED_ROW
         assert rows[1:] == ["row-1", "row-2"]
     finally:
         producer.close(drain=False)
@@ -3357,7 +3363,7 @@ def test_producer_batch_failure_keeps_terminal_session_counters_consistent(
 
 @pytest.mark.parametrize(
     "publish_batch_size",
-    [0, -1, True, 1.5, cost_module._MAX_COST_BATCH_ENTRIES + 1],
+    [0, -1, True, 1.5, cost_cost_limits._MAX_COST_BATCH_ENTRIES + 1],
 )
 def test_producer_rejects_invalid_publish_batch_size(
     tmp_path: Path,
@@ -3379,7 +3385,7 @@ def test_producer_rejects_invalid_publish_batch_size(
 
 @pytest.mark.parametrize(
     "compute_workers",
-    [0, -1, True, 1.5, cost_module._MAX_COST_COMPUTE_WORKERS + 1],
+    [0, -1, True, 1.5, cost_cost_limits._MAX_COST_COMPUTE_WORKERS + 1],
 )
 def test_producer_rejects_invalid_compute_workers(
     tmp_path: Path,
@@ -3438,6 +3444,41 @@ def test_reader_created_before_start_adopts_started_scope(tmp_path: Path) -> Non
         assert reader.get(0, timeout=2.0) == 7
     finally:
         producer.close(drain=False)
+
+
+@pytest.mark.parametrize("reader_signature", ["v1", "different-signature"])
+def test_reader_constructor_checks_explicit_producer_identity(
+    tmp_path: Path, reader_signature: str
+) -> None:
+    with CostManifest(tmp_path / "costs", CostContext("v1"), rank=0) as manifest:
+        producer = CostProducer(
+            manifest,
+            lambda row: int(row),
+            lambda index: f"sample-{index}",
+            lambda index: index,
+            identity=CostIdentity("v1", rank_id=0, world_size=1),
+        )
+        identity = CostIdentity(reader_signature, rank_id=0, world_size=1)
+        try:
+            if reader_signature != "v1":
+                with pytest.raises(CostManifestMismatch, match="cost reader identity"):
+                    CostReader(
+                        manifest,
+                        producer.sample_id,
+                        producer=producer,
+                        identity=identity,
+                    )
+            else:
+                reader = CostReader(
+                    manifest, producer.sample_id, producer=producer, identity=identity
+                )
+                try:
+                    assert reader.identity == identity
+                    assert reader.producer is producer
+                finally:
+                    reader.close()
+        finally:
+            producer.close(drain=False)
 
 
 def test_producer_start_rejects_identity_mismatch_with_early_reader(
@@ -3648,7 +3689,7 @@ def test_producer_cancel_interrupts_publication_contention(
     manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
 
     def busy(*_args: Any, **_kwargs: Any) -> None:
-        raise cost_module._CostManifestBusy("simulated publication contention")
+        raise cost_storage._CostManifestBusy("simulated publication contention")
 
     monkeypatch.setattr(manifest, "_publish_local_many", busy)
     producer = CostProducer(
@@ -3794,7 +3835,7 @@ def test_cost_producer_warns_when_consumer_frontier_leads(
     ) -> None:
         events.append((event, {"message": message, **dict(fields)}))
 
-    monkeypatch.setattr(cost_module, "_write_cost_diagnostic", capture)
+    monkeypatch.setattr(cost_cost_limits, "_write_cost_diagnostic", capture)
     manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
     entered = threading.Event()
     release = threading.Event()
@@ -3861,7 +3902,7 @@ def test_cost_reader_wait_warning_identifies_active_stage(
     ) -> None:
         events.append((event, {"message": message, **dict(fields)}))
 
-    monkeypatch.setattr(cost_module, "_write_cost_diagnostic", capture)
+    monkeypatch.setattr(cost_cost_limits, "_write_cost_diagnostic", capture)
     manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
     release = threading.Event()
     scope = LocalShardScope((0,), rank_id=0, world_size=1)

@@ -54,8 +54,9 @@ _RUN_DIR_LOCK = threading.Lock()
 _MAX_LOG_FILE_BYTES = 16 * 1024 * 1024
 _MAX_LOG_FILE_GENERATIONS = 4
 # ``<source>.log`` interleaves INFO and WARNING, so a long-running source can
-# bury the warnings a caller must act on. The severity log is a single extra
-# append-only file per run that carries the same rotation policy.
+# bury the warnings a caller must act on.  The severity log is a single extra
+# append-only file per run that carries the same rotation policy; it never
+# replaces the existing per-source or structured files.
 _WARNINGS_LOG_NAME = "warnings.log"
 # Reports are immutable snapshots, so retain only a bounded recent set.  The
 # byte budget is independent of the count budget because callers may add
@@ -139,6 +140,10 @@ def write_event(
         "fields": fields if fields is not None else {},
     }
     if level == "WARNING":
+        # Severity is the routing key: every WARNING-level record also lands in
+        # the short run-level severity log, including structured events that do
+        # not pass through ``write_warning``.  Mirror before the JSON append so
+        # a failed structured write still leaves the severity record.
         message = fields.get("message") if fields is not None else None
         _write_severity_log(
             bounded_source,
@@ -227,7 +232,12 @@ def _write_log(source: str, level: str, message: str) -> None:
 
 
 def _write_severity_log(source: str, message: str) -> None:
-    """Mirror one warning into the run-level severity log."""
+    """Mirror one warning into the run-level severity log.
+
+    The severity log keeps the warning surface short no matter how many INFO
+    lifecycle lines a source emits.  It repeats the source name so a reader can
+    still route the entry back to ``<source>.log`` and ``events.jsonl``.
+    """
 
     bounded_source = _bounded_path_component(source, name="source")
     path = run_logs_dir() / _WARNINGS_LOG_NAME

@@ -53,6 +53,7 @@ from ._planning import (
     _plans as _cpu_plans,
 )
 from ._batching_config import (
+    PlannerTelemetry,
     CostAggregation,
     CostBatching,
     LengthBucketOrder,
@@ -83,6 +84,9 @@ from .cost import (
     LocalShardScope,
     CostProducerCancelled,
     CostSpec,
+)
+
+from .cost._cost_limits import (
     _CONSUMER_REPORT_RECENT_ENTRIES,
     _MAX_CONSUMER_REPORT_NO_PROGRESS_CHUNKS,
     _MAX_CONSUMER_REPORT_SCAN_ENTRIES,
@@ -90,7 +94,13 @@ from .cost import (
     _MAX_COST_BUCKET_RESIDENT_ENTRIES,
     _bounded_cost_integer,
     _materialize_cost_batch,
+)
+
+from .cost._storage import (
     _planner_group_identity,
+)
+
+from .cost._core import (
     _write_cost_diagnostic,
 )
 from .cost.source import validate_cost_source
@@ -583,7 +593,6 @@ class _ReaderCosts(Sequence[int]):
     def _record_wait_total(self, elapsed: float) -> None:
         with self._lock:
             self._wait_seconds_total += max(0.0, elapsed)
-
 
     def wait_for(
         self,
@@ -1728,123 +1737,8 @@ class _BatchSampler(Sampler[list[int]]):
         planned_samples = 0
         plan_sequence = 0
         sample_count: int | None = None
-        planner_operations = 0
-        planner_errors = 0
-        planner_ready_count = 0
-        planner_total_ms = 0.0
-        planner_wait_ms = 0.0
-        planner_sync_ms = 0.0
+        telemetry = PlannerTelemetry()
         plan_sync_timing = {"seconds": 0.0}
-        # Keep percentile retention bounded even for very long epochs. The
-        # aggregate totals remain exact; percentiles are computed over this
-        # recent bounded sample and are explicitly labelled as such below.
-        planner_ready_latencies: deque[float] = deque(maxlen=4096)
-
-        def record_planner_operation(
-            elapsed_ms: float,
-            wait_ms: float,
-            sync_ms: float,
-            *,
-            ready: bool = False,
-            error: bool = False,
-        ) -> None:
-            nonlocal planner_operations, planner_errors, planner_ready_count
-            nonlocal planner_total_ms, planner_wait_ms, planner_sync_ms
-            planner_operations += 1
-            planner_total_ms += max(0.0, elapsed_ms)
-            bounded_wait_ms = max(0.0, min(elapsed_ms, wait_ms))
-            planner_wait_ms += bounded_wait_ms
-            remaining_ms = max(0.0, elapsed_ms - bounded_wait_ms)
-            bounded_sync_ms = max(
-                0.0,
-                min(remaining_ms, sync_ms),
-            )
-            planner_sync_ms += bounded_sync_ms
-            if ready:
-                planner_ready_count += 1
-                planner_ready_latencies.append(max(0.0, elapsed_ms))
-            if error:
-                planner_errors += 1
-
-        def planner_summary_fields() -> dict[str, object]:
-            values = sorted(planner_ready_latencies)
-            if values:
-                p50 = values[(len(values) - 1) // 2]
-                p95 = values[min(len(values) - 1, int(len(values) * 0.95))]
-                maximum = values[-1]
-            else:
-                p50 = p95 = maximum = 0.0
-            compute_ms = max(
-                0.0,
-                planner_total_ms
-                - planner_wait_ms
-                - planner_sync_ms,
-            )
-            dominant = max(
-                (
-                    ("cost_wait", planner_wait_ms),
-                    ("plan_sync", planner_sync_ms),
-                    ("planner", compute_ms),
-                ),
-                key=lambda item: item[1],
-            )
-            dominant_stage = "none" if dominant[1] <= 0.0 else dominant[0]
-            return {
-                "planner_summary_schema_version": 2,
-                "planner_operations": planner_operations,
-                "planner_ready_operations": planner_ready_count,
-                "planner_error_operations": planner_errors,
-                "planner_total_ms": planner_total_ms,
-                "planner_wait_ms": planner_wait_ms,
-                "planner_sync_ms": planner_sync_ms,
-                "planner_compute_ms": compute_ms,
-                "planner_dominant_stage": dominant_stage,
-                "dominant_stage": dominant_stage,
-                "planner_wait_fraction": (
-                    0.0
-                    if planner_total_ms <= 0.0
-                    else planner_wait_ms / planner_total_ms
-                ),
-                "planner_sync_fraction": (
-                    0.0
-                    if planner_total_ms <= 0.0
-                    else planner_sync_ms / planner_total_ms
-                ),
-                "planner_compute_fraction": (
-                    0.0 if planner_total_ms <= 0.0 else compute_ms / planner_total_ms
-                ),
-                "planner_latency_p50_ms": p50,
-                "planner_latency_p95_ms": p95,
-                "planner_latency_max_ms": maximum,
-                "planner_latency_sample_count": len(planner_ready_latencies),
-                "planner_latency_sample_bounded": True,
-            }
-
-        def planner_batch_timing_fields(
-            elapsed_ms: float,
-            timing: Mapping[str, float],
-        ) -> dict[str, object]:
-            wait_ms = max(0.0, min(elapsed_ms, timing.get("wait_ms", 0.0)))
-            remaining_ms = max(0.0, elapsed_ms - wait_ms)
-            sync_ms = max(0.0, min(remaining_ms, timing.get("sync_ms", 0.0)))
-            remaining_ms -= sync_ms
-            compute_ms = max(0.0, remaining_ms)
-            dominant = max(
-                (
-                    ("cost_wait", wait_ms),
-                    ("plan_sync", sync_ms),
-                    ("planner", compute_ms),
-                ),
-                key=lambda item: item[1],
-            )
-            dominant_stage = "none" if dominant[1] <= 0.0 else dominant[0]
-            return {
-                "planner_wait_ms": wait_ms,
-                "planner_sync_ms": sync_ms,
-                "planner_compute_ms": compute_ms,
-                "planner_dominant_stage": dominant_stage,
-                "dominant_stage": dominant_stage,
-            }
 
         # ``synchronized_plans`` fills this before its first DDP yield.  A
         # local path fills it when exhausted, so the same iterator contract is
@@ -2059,7 +1953,7 @@ class _BatchSampler(Sampler[list[int]]):
                                 **common,
                             )
                             raise shortfall
-                        record_planner_operation(
+                        telemetry.record(
                             elapsed_ms,
                             batch_timing.get("wait_ms", 0.0),
                             batch_timing.get("sync_ms", 0.0),
@@ -2074,7 +1968,7 @@ class _BatchSampler(Sampler[list[int]]):
                             planned_samples=planned_samples,
                             status="exhausted",
                             latency_ms=elapsed_ms,
-                            **planner_batch_timing_fields(elapsed_ms, batch_timing),
+                            **telemetry.batch(elapsed_ms, batch_timing),
                             execution_scope="foreground",
                             blocks_train_loop=True,
                             **common,
@@ -2090,7 +1984,7 @@ class _BatchSampler(Sampler[list[int]]):
                             reason="source_exhausted",
                             execution_scope="metadata",
                             blocks_train_loop=False,
-                            **planner_summary_fields(),
+                            **telemetry.summary(),
                             **common,
                         )
                         return
@@ -2101,7 +1995,7 @@ class _BatchSampler(Sampler[list[int]]):
                     elapsed_ms = (
                         time.perf_counter_ns() - planner_started
                     ) / 1_000_000.0
-                    record_planner_operation(
+                    telemetry.record(
                         elapsed_ms,
                         batch_timing.get("wait_ms", 0.0),
                         batch_timing.get("sync_ms", 0.0),
@@ -2118,7 +2012,7 @@ class _BatchSampler(Sampler[list[int]]):
                         planned_samples=planned_samples,
                         status="ready",
                         latency_ms=elapsed_ms,
-                        **planner_batch_timing_fields(elapsed_ms, batch_timing),
+                        **telemetry.batch(elapsed_ms, batch_timing),
                         execution_scope="foreground",
                         blocks_train_loop=True,
                         **common,
@@ -2127,7 +2021,7 @@ class _BatchSampler(Sampler[list[int]]):
                     elapsed_ms = (
                         time.perf_counter_ns() - planner_started
                     ) / 1_000_000.0
-                    record_planner_operation(
+                    telemetry.record(
                         elapsed_ms,
                         batch_timing.get("wait_ms", 0.0),
                         batch_timing.get("sync_ms", 0.0),
@@ -2143,7 +2037,7 @@ class _BatchSampler(Sampler[list[int]]):
                         planned_samples=planned_samples,
                         status="error",
                         latency_ms=elapsed_ms,
-                        **planner_batch_timing_fields(elapsed_ms, batch_timing),
+                        **telemetry.batch(elapsed_ms, batch_timing),
                         error_type=_bounded_type_name(error),
                         error=_planner_error_text(error),
                         execution_scope="foreground",
@@ -2163,7 +2057,7 @@ class _BatchSampler(Sampler[list[int]]):
                         error=_planner_error_text(error),
                         execution_scope="metadata",
                         blocks_train_loop=False,
-                        **planner_summary_fields(),
+                        **telemetry.summary(),
                         **common,
                     )
                     _safe_audit_flush(sink=self.audit_sink)
@@ -2178,7 +2072,7 @@ class _BatchSampler(Sampler[list[int]]):
                 sample_count=sample_count,
                 planned_batches=planned_batches,
                 planned_samples=planned_samples,
-                **planner_summary_fields(),
+                **telemetry.summary(),
                 status="cancelled",
                 reason="consumer_closed",
                 execution_scope="metadata",
@@ -3358,8 +3252,7 @@ def _rebatch_plans_for_equal_steps(
         selected = max(
             candidates,
             key=lambda index: (
-                (record_counts[index] + part_counts[index] - 1)
-                // part_counts[index],
+                (record_counts[index] + part_counts[index] - 1) // part_counts[index],
                 source[index].cost // part_counts[index],
                 -index,
             ),

@@ -24,18 +24,22 @@ from __future__ import annotations
 
 import argparse
 import importlib
+import signal
 import sys
+import threading
 from collections.abc import Callable, Sequence
 from typing import Any
 
-from .producer_process import _run_cost_producer
+from .producer_process import _run_cost_producer, _run_cost_producer_follow
 from .types import (
     CostContext,
     CostIdentity,
     CostProducerCancelled,
     CostProducerError,
+    CostReuse,
     CostScopeError,
     LocalShardScope,
+    cost_reuse,
 )
 
 
@@ -165,6 +169,28 @@ def _build_parser() -> argparse.ArgumentParser:
         help="explicit complete local shard as a comma-separated index list",
     )
     parser.add_argument(
+        "--follow",
+        action="store_true",
+        help=(
+            "keep the manifest current as the source grows: re-derive the "
+            "scope from --sample-count-fn and publish the new suffix each cycle"
+        ),
+    )
+    parser.add_argument(
+        "--sample-count-fn",
+        default=None,
+        help=(
+            "dotted import path of a callable returning the current committed "
+            "sample count, or None when the source is sealed (follow mode)"
+        ),
+    )
+    parser.add_argument(
+        "--follow-interval",
+        type=float,
+        default=30.0,
+        help="seconds between follow cycles (default 30)",
+    )
+    parser.add_argument(
         "--dataset-revision",
         default="default",
         help="dataset revision recorded in the scope and cost identity",
@@ -242,18 +268,70 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="accept a sparse shard when per-index failures occur",
     )
+    parser.add_argument(
+        "--reuse",
+        choices=[member.value for member in CostReuse],
+        default=None,
+        help=(
+            "identity policy: 'strict' rejects any drift; 'sample-identity' "
+            "reuses rows by stable sample_id while tolerating soft provenance "
+            "drift (default: strict, or sample-identity with --follow)"
+        ),
+    )
     return parser
+
+
+def _follow_scope(
+    count: object,
+    *,
+    rank: int,
+    world_size: int,
+    dataset_revision: str,
+) -> LocalShardScope | None:
+    """Build the current contiguous scope; ``None`` means the source sealed."""
+
+    if count is None:
+        return None
+    if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+        raise ValueError(
+            "--sample-count-fn must return a non-negative integer or None."
+        )
+    return LocalShardScope.contiguous(
+        count,
+        rank_id=rank,
+        world_size=world_size,
+        dataset_revision=dataset_revision,
+    )
+
+
+def _install_cancel_handlers(cancel_event: threading.Event) -> None:
+    """Turn SIGTERM/SIGINT into a cooperative follow shutdown."""
+
+    def _handle(_signum: int, _frame: object) -> None:
+        cancel_event.set()
+
+    for signum in (signal.SIGTERM, signal.SIGINT):
+        try:
+            signal.signal(signum, _handle)
+        except ValueError:  # pragma: no cover - non-main thread
+            continue
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
-    from ._core import _rank, _world_size
+    from ._storage import _rank, _world_size
 
     rank = _rank() if args.rank is None else args.rank
     world_size = _world_size() if args.world_size is None else args.world_size
+    if args.reuse is None:
+        # A growing scope must reuse the published prefix, so follow defaults
+        # to sample-identity; a one-shot producer stays strict.
+        reuse = CostReuse.SAMPLE_IDENTITY if args.follow else CostReuse.STRICT
+    else:
+        reuse = cost_reuse(args.reuse)
+    reported_scope: LocalShardScope | None = None
     try:
-        scope = _build_scope(args, rank=rank, world_size=world_size)
         cost_fn = _import_target(args.cost_fn, option="--cost-fn")
         cost_row = _import_target(args.cost_row, option="--cost-row")
         cost_rows = (
@@ -271,36 +349,97 @@ def main(argv: Sequence[str] | None = None) -> int:
             signature=args.signature,
             universe_id=args.universe_id,
         )
-        identity: CostIdentity | None = None
-        if args.cost_row_version is not None or args.cost_fn_version is not None:
-            identity = CostIdentity(
-                signature=context.signature,
-                universe_id=context.universe_id,
-                rank_id=rank,
-                world_size=world_size,
-                dataset_revision=scope.dataset_revision,
-                scope_digest=scope.digest,
-                cost_row_version=args.cost_row_version,
-                cost_fn_version=args.cost_fn_version,
+        if args.follow:
+            if args.scope_indexes is not None:
+                raise ValueError("--follow cannot be combined with --scope-indexes.")
+            if args.sample_count_fn is None:
+                raise ValueError("--follow requires --sample-count-fn.")
+            if args.follow_interval < 0.0:
+                raise ValueError("--follow-interval must be non-negative.")
+            count_fn = _import_target(args.sample_count_fn, option="--sample-count-fn")
+
+            def scope_provider() -> LocalShardScope | None:
+                return _follow_scope(
+                    count_fn(),
+                    rank=rank,
+                    world_size=world_size,
+                    dataset_revision=args.dataset_revision,
+                )
+
+            def identity_factory(scope: LocalShardScope) -> CostIdentity | None:
+                if args.cost_row_version is None and args.cost_fn_version is None:
+                    return None
+                return CostIdentity(
+                    signature=context.signature,
+                    universe_id=context.universe_id,
+                    rank_id=rank,
+                    world_size=world_size,
+                    dataset_revision=scope.dataset_revision,
+                    scope_digest=scope.digest,
+                    cost_row_version=args.cost_row_version,
+                    cost_fn_version=args.cost_fn_version,
+                )
+
+            cancel_event = threading.Event()
+            _install_cancel_handlers(cancel_event)
+            status = _run_cost_producer_follow(
+                args.manifest,
+                context,
+                rank,
+                cost_fn,
+                sample_id,
+                cost_row,
+                scope_provider=scope_provider,
+                follow_interval=args.follow_interval,
+                cancel_event=cancel_event,
+                identity_factory=identity_factory,
+                compute_workers=args.compute_workers,
+                publish_batch_size=args.publish_batch_size,
+                publish_interval=args.publish_interval,
+                poll_interval=args.poll_interval,
+                allow_degraded=args.allow_degraded,
+                cost_rows=cost_rows,
+                sample_ids=sample_ids,
+                reuse=reuse,
             )
-        status = _run_cost_producer(
-            args.manifest,
-            context,
-            rank,
-            cost_fn,
-            sample_id,
-            cost_row,
-            scope=scope,
-            identity=identity,
-            compute_workers=args.compute_workers,
-            publish_batch_size=args.publish_batch_size,
-            publish_interval=args.publish_interval,
-            poll_interval=args.poll_interval,
-            allow_degraded=args.allow_degraded,
-            cost_rows=cost_rows,
-            sample_ids=sample_ids,
-        )
-    except (CostProducerError, CostProducerCancelled) as error:
+            reported_scope = scope_provider()
+        else:
+            scope = _build_scope(args, rank=rank, world_size=world_size)
+            identity: CostIdentity | None = None
+            if args.cost_row_version is not None or args.cost_fn_version is not None:
+                identity = CostIdentity(
+                    signature=context.signature,
+                    universe_id=context.universe_id,
+                    rank_id=rank,
+                    world_size=world_size,
+                    dataset_revision=scope.dataset_revision,
+                    scope_digest=scope.digest,
+                    cost_row_version=args.cost_row_version,
+                    cost_fn_version=args.cost_fn_version,
+                )
+            status = _run_cost_producer(
+                args.manifest,
+                context,
+                rank,
+                cost_fn,
+                sample_id,
+                cost_row,
+                scope=scope,
+                identity=identity,
+                compute_workers=args.compute_workers,
+                publish_batch_size=args.publish_batch_size,
+                publish_interval=args.publish_interval,
+                poll_interval=args.poll_interval,
+                allow_degraded=args.allow_degraded,
+                cost_rows=cost_rows,
+                sample_ids=sample_ids,
+                reuse=reuse,
+            )
+            reported_scope = scope
+    except CostProducerCancelled as error:
+        print(f"cost producer cancelled: {error}", file=sys.stderr)
+        return 130 if args.follow else 1
+    except CostProducerError as error:
         print(f"cost producer did not complete: {error}", file=sys.stderr)
         return 1
     except (TypeError, ValueError, CostScopeError, ImportError) as error:
@@ -309,10 +448,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     except KeyboardInterrupt:
         print("cost producer interrupted; durable rows remain", file=sys.stderr)
         return 130
+    digest = "none" if reported_scope is None else reported_scope.digest
     print(
         f"cost producer completed: rank={rank} "
         f"published={status.published_count}/{status.total_count} "
-        f"failed={status.failed_count} scope_digest={scope.digest}"
+        f"failed={status.failed_count} scope_digest={digest}"
     )
     return 0
 

@@ -452,6 +452,9 @@ class _DecisionIndex:
 
 
 class _DecisionSelection:
+    def _indexed_decisions(self) -> bool:
+        return True
+
     def __init__(
         self,
         *,
@@ -940,6 +943,9 @@ def _valid_id_set(value: object) -> TypeGuard[set[str]]:
 
 class _ReferencedDecisionSelection:
     """Decision membership joined onto a target universe by stable sample ID."""
+
+    def _indexed_decisions(self) -> bool:
+        return True
 
     def __init__(
         self,
@@ -1788,6 +1794,9 @@ class _ReferencedDecisionSelection:
 
 class _LiveDecisionSelection:
     """Published decision membership over one complete growing universe."""
+
+    def _indexed_decisions(self) -> bool:
+        return True
 
     def __init__(
         self,

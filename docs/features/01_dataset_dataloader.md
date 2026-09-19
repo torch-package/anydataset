@@ -444,20 +444,29 @@ warning、audit 或 balance-key 异常不能改变其他 rank 的 collective 路
 只使用 planner group，不复用 default model group。`distributed_plan_sync="epoch"` 是显式的
 全量保守模式，其首步延迟等于完整 rank-local planning 时间。
 
-`drop_distributed_tail=True` 是默认值：window 模式对齐到 `min(counts)`。已经产出共同前缀后，
-任一 rank 在窗口中耗尽都会让所有 rank 同步结束本 epoch，其它 rank 已 plan 的窗口尾部会被
-丢弃，并通过 `RuntimeWarning`、`plan_sync_truncated` 和
-`cost_plan_rank_tail_truncated` 明确记录。首个窗口就有 rank 为零仍直接失败，避免静默产生
-零步 epoch。
+`drop_distributed_tail=True` 是默认值：window 模式的每个窗口对齐到 `min(counts)`，各 rank
+只发出共同拥有的 batch 数，尾部多出的完整 batch 被丢弃。丢失只可能发生在尾部，且**不需要
+全盘 planning**：终止条件直接来自每个窗口的 count collective（在 yield 之前完成），某个 rank
+一旦在本窗口耗尽，本窗口就是最后一个窗口——epoch 到此结束，其它 rank 本窗口已 plan 但未发出
+的 batch 被丢弃。因此预取深度很小（例如 `distributed_plan_window=2`）也不会挂住，只是丢弃
+窗口更小、警告更频繁。丢弃不是静默的：每次截断都会发出
+`RuntimeWarning`、写入 `$ANYDATASET_HOME` 下的 run severity log（`warnings.log`）、并发出
+`plan_sync_truncated` audit 事件和 `cost_plan_rank_tail_truncated` 日志事件，携带 `counts`、
+`kept_count`、`count_skew`、`dropped_batches`（本窗口跨 rank 合计）、`local_dropped_batches`
+和 `epoch_ended_early`。未 plan 的剩余部分不在计数内——这正是"不扫全盘"的代价，警告不会
+声称知道完整 epoch 的丢失总量。首个窗口就出现零 batch（空 rank、或 world size 大于数据集）
+仍然直接失败：等步数只能是零步 epoch，静默训练零步比报错更糟。
 
-`drop_distributed_tail=False` 在 window 模式下表示保留覆盖：rank-local batch 数出现偏差时，
-planner 把较少一侧已经满足预算的 batch 进一步拆分到当前 window 的最大 batch 数。拆分不会
-复制/丢弃 sample、不会跨 rank 移动 ownership，也不会提高 `sum` 或 `padded_max` 的显存上限。
-如果某个 rank 没有 batch，或已有 batch 全是 singleton、没有足够 sample 可以拆到目标步数，
-planner 明确失败并建议增大 chunk、减少 rank，或由训练 orchestrator 显式支持 uneven input；
-它不会生成空/重复 batch。epoch 模式仍要求原生 batch 数相等，因为磁盘 spool 不能在不做第二次
-全量保留的情况下安全改写 batch 边界。`drop_distributed_tail=True` 保持原有行为，只截断各 rank
-最后多出的完整 batch，并记录 warning/audit。
+`drop_distributed_tail=False` 是 opt-in 的保留覆盖模式：rank-local batch 数出现偏差时，planner
+把较少一侧已经满足预算的 batch 进一步拆分到当前窗口的最大 batch 数。拆分不会复制/丢弃
+sample、不会跨 rank 移动 ownership，也不会提高 `sum` 或 `padded_max` 的显存上限。代价是它
+要求所有 rank 在同一个窗口耗尽，否则某个 rank 需要从 0 个 plan 拆出 batch——这是不可能的。
+此时 planner 明确失败并建议增大 chunk、减少 rank，或由训练 orchestrator 显式支持 uneven
+input；它不会生成空/重复 batch。
+
+`distributed_plan_sync="epoch"` 是显式的全量保守模式，要求在首个 batch 前生成完整 rank-local
+plans 并做一次 count 对齐。它仍要求原生 batch 数相等，且任何零 batch rank 都直接失败，因为
+磁盘 spool 不能在不做第二次全量保留的情况下安全改写 batch 边界。
 
 独立 planner group 只隔离通信载荷，不解除 NCCL 对多个 process group 的全局 collective
 顺序要求。orchestrator 必须让所有 rank 以相同 loader/window/model 顺序推进，不能从不同

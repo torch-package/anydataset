@@ -19,7 +19,9 @@ from .batching import (
     LengthBucketOrder,
     LengthBucketTelemetry,
 )
-from .cost import _MAX_COST_CONFIG_ENTRIES
+from .cost._cost_limits import (
+    _MAX_COST_CONFIG_ENTRIES,
+)
 from ._guards import require_prepared
 from .cost.source import validate_cost_source
 

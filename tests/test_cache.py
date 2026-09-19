@@ -285,8 +285,8 @@ class CacheManagerTest(unittest.TestCase):
                 write_warning("other", "careful")
                 write_event(
                     "cost",
-                    "cost_plan_rank_tail_truncated",
-                    {"dropped_batches": 1},
+                    "streaming_cost_access_history_error",
+                    {"error_type": "OSError"},
                     level="WARNING",
                 )
 
@@ -295,7 +295,7 @@ class CacheManagerTest(unittest.TestCase):
             lines = severity_logs[0].read_text(encoding="utf-8").splitlines()
             self.assertEqual(len(lines), 2)
             self.assertIn("WARNING other careful", lines[0])
-            self.assertIn("WARNING cost cost_plan_rank_tail_truncated", lines[1])
+            self.assertIn("WARNING cost streaming_cost_access_history_error", lines[1])
 
     def test_runtime_logs_rotate_with_bounded_retention(self):
         with tempfile.TemporaryDirectory() as tmpdir:

@@ -18,7 +18,9 @@ class HuggingFaceSource:
     def prepare(self, spec: Spec, cache_path: Path) -> Any:
         return _prepare_hf(spec, cache_path)
 
-    def prepare_scoped(self, spec: Spec, cache_path: Path, *, max_bytes: int | None) -> Any:
+    def prepare_scoped(
+        self, spec: Spec, cache_path: Path, *, max_bytes: int | None
+    ) -> Any:
         return _prepare_scoped(spec, cache_path, max_bytes=max_bytes)
 
     def iter_shard(
@@ -151,9 +153,7 @@ def _normalize_data_files(value: Any) -> Any:
     return value
 
 
-_PINNED_HUB_FILE = re.compile(
-    r"^hf://datasets/[\w.-]+/[\w.-]+@[0-9a-f]{40}/[\w./-]+$"
-)
+_PINNED_HUB_FILE = re.compile(r"^hf://datasets/[\w.-]+/[\w.-]+@[0-9a-f]{40}/[\w./-]+$")
 
 
 def _scoped_files(spec: Spec) -> tuple[str, ...]:
@@ -161,8 +161,16 @@ def _scoped_files(spec: Spec) -> tuple[str, ...]:
     # writes contract here. Hub builders and caller DownloadConfig/storage
     # overrides could write to caches outside the lease.
     if spec.path != "webdataset" or spec.split is None:
-        raise ValueError("scoped HF preparation requires webdataset and an explicit split")
-    allowed = {"data_files", "revision", "streaming", "writer_batch_size", "decode_audio"}
+        raise ValueError(
+            "scoped HF preparation requires webdataset and an explicit split"
+        )
+    allowed = {
+        "data_files",
+        "revision",
+        "streaming",
+        "writer_batch_size",
+        "decode_audio",
+    }
     extra = set(spec.load_options) - allowed
     if extra:
         raise ValueError(f"unsupported scoped HF option: {min(extra)}")
@@ -178,7 +186,9 @@ def _scoped_files(spec: Spec) -> tuple[str, ...]:
     selected = spec.load_options.get("data_files")
     if isinstance(selected, Mapping):
         if set(selected) != {spec.split}:
-            raise ValueError("scoped HF data_files must contain only the selected split")
+            raise ValueError(
+                "scoped HF data_files must contain only the selected split"
+            )
         selected = selected[spec.split]
     if isinstance(selected, str):
         selected = (selected,)
@@ -193,8 +203,12 @@ def _scoped_files(spec: Spec) -> tuple[str, ...]:
                 raise ValueError("scoped HF files require an exact pinned Hub URL")
             if revision is not None and f"@{revision}/" not in value:
                 raise ValueError("scoped HF file revision differs from Spec revision")
-        elif "://" in value or not Path(value).is_absolute() or not Path(value).is_file():
-            raise ValueError("scoped HF files must be pinned Hub URLs or existing absolute files")
+        elif (
+            "://" in value or not Path(value).is_absolute() or not Path(value).is_file()
+        ):
+            raise ValueError(
+                "scoped HF files must be pinned Hub URLs or existing absolute files"
+            )
         if value in files:
             raise ValueError("scoped HF data_files must not contain duplicate files")
         files.append(value)
@@ -227,24 +241,33 @@ def _prepare_scoped(
 
     cache_path.mkdir(parents=True, exist_ok=False)
     originals: dict[str, str] = {}
-    for index, (original, size, expected_hash) in enumerate(zip(files, sizes, hashes, strict=True)):
+    for index, (original, size, expected_hash) in enumerate(
+        zip(files, sizes, hashes, strict=True)
+    ):
         target = cache_path / "inputs" / str(index) / Path(original).name
         target.parent.mkdir(parents=True, exist_ok=True)
         if original.startswith("hf://"):
             assert filesystem is not None
             # This is a byte download, not an iterable dataset. The official
             # HTTP stream uses no persistent Hub/XET cache and owns retries.
-            with filesystem.open(original, "rb", block_size=0, cache_type="none") as source:
+            with filesystem.open(
+                original, "rb", block_size=0, cache_type="none"
+            ) as source:
                 with target.open("xb") as output:
                     digest = _copy_scoped(source, output, size)
         else:
             with Path(original).open("rb") as source, target.open("xb") as output:
                 digest = _copy_scoped(source, output, size)
         if expected_hash is not None and digest != expected_hash:
-            raise ValueError("scoped Hub download content hash differs from LFS metadata")
+            raise ValueError(
+                "scoped Hub download content hash differs from LFS metadata"
+            )
         logging.getLogger(__name__).info(
             "scoped HF download ready: spec=%s file=%d bytes=%d sha256=%s",
-            spec.id, index, size, digest,
+            spec.id,
+            index,
+            size,
+            digest,
         )
         originals[str(target)] = original
 
