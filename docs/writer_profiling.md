@@ -78,3 +78,9 @@ hide entire native calls: counts are observations, never precise blocked-time
 durations. A zero wchan can mean running or unavailable symbols. Process CPU
 user/system deltas include sampler and library threads, not only the main thread.
 Compare observation on/off with matching artifact hashes before using timings.
+
+`scripts/experiment_scoped_yodas.py --observe-waits` reuses the same isolated
+private sampler for source preparation/decoding diagnostics. Its snapshots cover
+the whole scoped probe, not only writer work. It retains only its decoded audit;
+the existing leased raw/Arrow scratch cleanup is unchanged. Repeated warm runs
+cannot certify a cold first-example stall or eliminate shared-runtime latency.

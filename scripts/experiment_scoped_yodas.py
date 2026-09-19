@@ -19,6 +19,7 @@ import subprocess
 import tarfile
 import time
 import wave
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +28,7 @@ import torch
 from anydataset.presets import YODAS
 from anydataset.types import AudioItem, AudioMeta, Modality, Role
 from anydataset.virtual_disk import VirtualDisk
+from anydataset._io.waits import WaitSampler
 
 
 def inspect_wav(payload: bytes) -> dict[str, Any]:
@@ -242,6 +244,7 @@ def main() -> None:
     parser.add_argument("--archive", required=True)
     parser.add_argument("--revision", required=True)
     parser.add_argument("--rounds", type=int, default=1)
+    parser.add_argument("--observe-waits", action="store_true")
     parser.add_argument("--slot-bytes", type=int, default=64 * 1024**2)
     parser.add_argument(
         "--inspect-wavs",
@@ -251,7 +254,12 @@ def main() -> None:
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
     torch.set_num_threads(1)
-    report = run(**vars(args))
+    options = vars(args)
+    sampler = WaitSampler() if options.pop("observe_waits") else None
+    with sampler if sampler is not None else nullcontext():
+        report = run(**options)
+    if sampler is not None:
+        report["wait_observation"] = sampler.report()
     print(json.dumps({"completed": True, **report}, sort_keys=True), flush=True)
 
 

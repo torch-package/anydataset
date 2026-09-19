@@ -5,7 +5,7 @@ from unittest import mock
 
 import pytest
 
-from scripts.benchmark_writer_index import WaitSampler
+from anydataset._io.waits import WaitSampler
 
 
 def sampler(tmp_path, *, limit=10):
