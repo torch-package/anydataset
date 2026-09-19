@@ -5,10 +5,11 @@ import pickle
 import tarfile
 import threading
 from collections import OrderedDict
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from io import BytesIO
+from itertools import zip_longest
 from pathlib import Path
 from typing import Any, BinaryIO, Callable, cast
 
@@ -285,7 +286,15 @@ def read_payload_bytes(
 def add_payload(archive: tarfile.TarFile, payload: Payload) -> None:
     _validate_payload_key(payload.key)
     info = _payload_info(payload)
+    offset = archive.offset
     archive.addfile(info, BytesIO(payload.data))
+    # TarFile retains a copy, but addfile does not populate its read offsets.
+    # Deriving the data offset from the final position includes PAX/GNU headers.
+    recorded = archive.getmembers()[-1]
+    recorded.offset = offset
+    recorded.offset_data = archive.offset - (
+        (info.size + tarfile.BLOCKSIZE - 1) // tarfile.BLOCKSIZE * tarfile.BLOCKSIZE
+    )
 
 
 def payload_tar_span(archive: tarfile.TarFile, payload: Payload) -> int:
@@ -313,6 +322,8 @@ def write_payload_index(
     root: str | Path,
     view: tuple[Role, Modality, View],
     shard: str,
+    *,
+    written_members: Sequence[tarfile.TarInfo] | None = None,
 ) -> Path:
     """Write a seekable payload offset index for a completed tar shard.
 
@@ -320,6 +331,10 @@ def write_payload_index(
     is checked by readers and a missing or malformed index falls back to a
     bounded tar member scan, so small older stores remain readable without
     allowing a large legacy shard to block a normal payload read.
+
+    Fresh uncompressed ViewWriter shards may supply their retained member list.
+    This cross-checks disk headers and end padding while seeking past payloads;
+    maintenance callers without those records retain the streaming scan.
     """
 
     path = view_shard_path(root, view, shard)
@@ -327,8 +342,14 @@ def write_payload_index(
     fingerprint = _stat_fingerprint(stat)
     portable_fingerprint = _portable_stat_fingerprint(stat)
     members: dict[str, dict[str, int]] = {}
-    with measure("tar_scan"), tarfile.open(path, "r|") as archive:
-        for member in archive:
+    mode = "r|" if written_members is None else "r:"
+    span = "tar_scan" if written_members is None else "tar_headers"
+    with measure(span), tarfile.open(path, mode) as archive:
+        if written_members is None:
+            source = iter(archive)
+        else:
+            source = _verified_written_members(archive, written_members, stat.st_size)
+        for member in source:
             if not member.isfile():
                 continue
             if member.name in members:
@@ -340,6 +361,8 @@ def write_payload_index(
                 "offset": member.offset_data,
                 "size": member.size,
             }
+    if _stat_fingerprint(path.stat()) != fingerprint:
+        raise ValueError(f"View shard changed while indexing: {path}")
     index_path = view_shard_index_path(root, view, shard)
     write_json(
         index_path,
@@ -351,6 +374,42 @@ def write_payload_index(
         },
     )
     return index_path
+
+
+def _verified_written_members(
+    archive: tarfile.TarFile,
+    written: Sequence[tarfile.TarInfo],
+    size: int,
+) -> Iterator[tarfile.TarInfo]:
+    """Verify closed writer output with header seeks, not a payload reread."""
+
+    end = 0
+    for actual, expected in zip_longest(archive, written):
+        if (
+            actual is None
+            or expected is None
+            or not actual.isreg()
+            or (actual.name, actual.offset, actual.offset_data, actual.size)
+            != (expected.name, expected.offset, expected.offset_data, expected.size)
+        ):
+            raise ValueError("Closed view shard does not match written members.")
+        end = actual.offset_data + (
+            (actual.size + tarfile.BLOCKSIZE - 1)
+            // tarfile.BLOCKSIZE
+            * tarfile.BLOCKSIZE
+        )
+        yield actual
+    closed_size = (
+        (end + 2 * tarfile.BLOCKSIZE + tarfile.RECORDSIZE - 1)
+        // tarfile.RECORDSIZE
+        * tarfile.RECORDSIZE
+    )
+    if size != closed_size:
+        raise ValueError("Closed view shard has an unexpected length.")
+    archive.fileobj.seek(end)
+    padding = archive.fileobj.read(closed_size - end)
+    if padding != b"\x00" * (closed_size - end):
+        raise ValueError("Closed view shard has invalid end padding.")
 
 
 def _torch_payload(

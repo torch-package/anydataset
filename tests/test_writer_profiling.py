@@ -156,6 +156,7 @@ def test_parallel_profile_fails_before_io(tmp_path, kwargs):
     [
         "anydataset.store.part.viewwriter.payload_for_view",
         "anydataset.store.part.viewwriter.add_payload",
+        "anydataset.store.part.viewwriter.write_payload_index",
         "anydataset._io.files.os.fsync",
     ],
 )

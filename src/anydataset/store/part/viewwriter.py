@@ -105,12 +105,15 @@ class ViewWriter:
     def _close_shard(self, *, write_index: bool) -> None:
         if self.closed:
             return
+        written_members = self.tar.getmembers()
         with measure("tar_close"):
             self.tar.close()
         self.closed = True
         if write_index:
             with measure("payload_index"):
-                write_payload_index(self.root, self.view, self.shard)
+                write_payload_index(
+                    self.root, self.view, self.shard, written_members=written_members
+                )
 
     def _open_shard(self, shard: str) -> tarfile.TarFile:
         with measure("tar_open"):

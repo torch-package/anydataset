@@ -48,3 +48,20 @@ between independent stores even without profiling; compare their semantic
 contents separately from fingerprints, and compare all canonical payload and
 manifest bytes directly. Index-scan-only microbenchmarks do not certify writer
 throughput or end-to-end source supply.
+
+Fresh uncompressed writer shards now use `payload_index/tar_headers`: after
+successful close, seekable header parsing cross-checks the member records
+already retained by TarFile, plus exact completed length and zero end padding.
+Payload contents are not hashed by either this check or the previous streaming
+scan. The optimization comes from seeking past payloads, not from eliminating
+all read I/O. Existing maintenance rebuilds retain `tar_scan`. No close, flush,
+fsync or publication ordering is relaxed, and no extra per-shard record list is
+retained by the writer. The parser and output mapping still use O(members) memory.
+
+`scripts/benchmark_writer_index.py --input-root STORE --output-root FRESH`
+measures a public synchronous DatasetWriter rewrite from one fixed store.
+`--reference-scan` is an upstream diagnostic-only scoped reference override,
+not a production option. Alternate fresh outputs on the same revision and
+compare the emitted artifact maps (only named filesystem fingerprint fields
+excluded); hashing occurs after the measured writer. This does not measure
+normalization, downloads, GPU utilization or complete producer supply.
