@@ -89,6 +89,7 @@ def _append_catalog_segment(root: Path, index: int, *, sealed: bool = False) -> 
     ]
     revision = len(entries)
     relative = f"segments/{revision:08d}-{index:012d}-{index + 1:012d}"
+
     def write(segment_root: Path) -> Path:
         write_sample_records(
             segment_root,
@@ -217,9 +218,11 @@ def test_segment_pack_reuse_hardlinks_payload_shards(tmp_path: Path):
         assert dataset.sample_ids([0, 1]) == ("sample-0", "sample-1")
 
 
+@pytest.mark.parametrize("payload_mode", ["reuse", "repack"])
 def test_segment_pack_slice_merge_bounds_fan_in_without_shard_collisions(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    payload_mode: str,
 ):
     source = tmp_path / "source"
     (source / "segments").mkdir(parents=True)
@@ -238,15 +241,18 @@ def test_segment_pack_slice_merge_bounds_fan_in_without_shard_collisions(
         source,
         tmp_path / "packed",
         group_size=5,
-        payload_mode="reuse",
+        payload_mode=payload_mode,
     )
 
     catalog = read_json(packed / "catalog.json")
-    assert len(list(packed.rglob("*.tar"))) == 5
+    assert len(list(packed.rglob("*.tar"))) == (5 if payload_mode == "reuse" else 1)
     with read_store_dataset(packed / catalog["entries"][0]["store_path"]) as dataset:
         assert dataset.sample_ids(range(5)) == tuple(
             f"sample-{index}" for index in range(5)
         )
+        assert [
+            dataset[index][Role.DEFAULT, Modality.TEXT].text() for index in range(5)
+        ] == [f"value-{index}" for index in range(5)]
 
 
 def test_segment_pack_reuses_stable_prefix_and_extends_open_tail(tmp_path: Path):
@@ -454,10 +460,10 @@ def test_segment_pack_extends_legacy_large_prefix_without_scanning_old_groups(
     assert validated_starts == [12, 13, 14]
     catalog = read_json(extended / "catalog.json")
     assert [entry["sample_count"] for entry in catalog["entries"]] == [3] * 5
-    assert tuple(
-        (extended / path / "dataset.json").stat().st_ino
-        for path in old_paths
-    ) == old_inodes
+    assert (
+        tuple((extended / path / "dataset.json").stat().st_ino for path in old_paths)
+        == old_inodes
+    )
 
 
 def test_segment_pack_target_sample_count_bounds_groups(tmp_path: Path):
@@ -1538,3 +1544,382 @@ def test_resume_length_validation_rejects_inconsistent_packed_fragment(
 def test_small_fragment_samples_warn():
     with pytest.warns(RuntimeWarning, match="below 1000"):
         ViewMaterializer("unused", fragment_samples=999)
+
+
+def _resume_source(root: Path, count: int = 6) -> Path:
+    (root / "segments").mkdir(parents=True)
+    entries = []
+    for index in range(count):
+        relative = f"segments/{index:08d}-{index:012d}-{index + 1:012d}"
+        _write_store(root / relative, f"sample-{index}", f"value-{index}")
+        entries.append(SegmentEntry(index, index, 1, relative))
+    write_catalog(root, SegmentCatalog("pack-test", "train", {}, tuple(entries)))
+    return root
+
+
+def _interrupted_pack(source: Path, output: Path, monkeypatch, **kwargs) -> Path:
+    commit = pack_module.commit_store_slices
+    calls = 0
+
+    def interrupt(*args, **options):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise InterruptedError("simulated interruption")
+        return commit(*args, **options)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pack_module, "commit_store_slices", interrupt)
+        with pytest.raises(InterruptedError, match="simulated interruption"):
+            pack_materialization_segments(source, output, group_size=2, **kwargs)
+    assert not output.exists()
+    return next(output.parent.glob(f".{output.name}.pack-*.tmp"))
+
+
+@pytest.mark.parametrize("payload_mode", ["reuse", "repack"])
+def test_segment_pack_resumes_checkpointed_groups(tmp_path, monkeypatch, payload_mode):
+    source = _resume_source(tmp_path / "source")
+    output = tmp_path / "packed"
+    stage = _interrupted_pack(source, output, monkeypatch, payload_mode=payload_mode)
+    first = next((stage / "segments").iterdir())
+    inode = (first / "samples.parquet").stat().st_ino
+    commit = pack_module.commit_store_slices
+    written = []
+
+    def track(target, *args, **kwargs):
+        written.append(target.name)
+        return commit(target, *args, **kwargs)
+
+    monkeypatch.setattr(pack_module, "commit_store_slices", track)
+    pack_materialization_segments(
+        source, output, group_size=2, payload_mode=payload_mode
+    )
+    assert len(written) == 2
+    assert first.name not in written
+    assert (output / "segments" / first.name / "samples.parquet").stat().st_ino == inode
+    assert not stage.exists()
+    assert len(list((output / ".pack-progress").glob("*.json"))) == 3
+    catalog = read_json(output / "catalog.json")
+    assert [entry["start"] for entry in catalog["entries"]] == [0, 2, 4]
+    ids = []
+    values = []
+    for entry in catalog["entries"]:
+        with read_store_dataset(output / entry["store_path"]) as dataset:
+            ids.extend(dataset.sample_ids(list(range(len(dataset)))))
+            values.extend(
+                dataset[index][Role.DEFAULT, Modality.TEXT].text()
+                for index in range(len(dataset))
+            )
+    assert ids == [f"sample-{index}" for index in range(6)]
+    assert values == [f"value-{index}" for index in range(6)]
+
+
+def test_segment_pack_redoes_uncheckpointed_group_and_orphan(tmp_path, monkeypatch):
+    source = _resume_source(tmp_path / "source")
+    output = tmp_path / "packed"
+    write = pack_module.write_json
+
+    def fail_checkpoint(path, *args, **kwargs):
+        if path.parent.name == ".pack-progress" and path.name == "00000001.json":
+            raise InterruptedError("checkpoint not written")
+        return write(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pack_module, "write_json", fail_checkpoint)
+        with pytest.raises(InterruptedError):
+            pack_materialization_segments(source, output, group_size=2)
+    stage = next(tmp_path.glob(".packed.pack-*.tmp"))
+    entries = sorted((stage / "segments").iterdir())
+    assert len(entries) == 2
+    orphan = stage / "segments" / f".{entries[1].name}.interrupted.tmp"
+    orphan.mkdir()
+    (orphan / "partial.parquet").write_bytes(b"incomplete")
+    commit = pack_module.commit_store_slices
+    written = []
+
+    def track(target, *args, **kwargs):
+        written.append(target.name)
+        return commit(target, *args, **kwargs)
+
+    monkeypatch.setattr(pack_module, "commit_store_slices", track)
+    pack_materialization_segments(source, output, group_size=2)
+    assert written[0] == entries[1].name
+    assert len(written) == 2
+    assert not list((output / "segments").glob(".*.tmp"))
+
+
+@pytest.mark.parametrize("phase", ["catalog", "publish"])
+def test_segment_pack_resumes_after_all_groups_complete(tmp_path, monkeypatch, phase):
+    source = _resume_source(tmp_path / "source")
+    output = tmp_path / "packed"
+    replace = pack_module.os.replace
+
+    def fail_replace(src, dst):
+        if Path(dst) == output:
+            raise InterruptedError("publish interrupted")
+        return replace(src, dst)
+
+    def fail_catalog(*args, **kwargs):
+        raise InterruptedError("catalog interrupted")
+
+    with monkeypatch.context() as patch:
+        if phase == "catalog":
+            patch.setattr(pack_module, "write_catalog", fail_catalog)
+        else:
+            patch.setattr(pack_module.os, "replace", fail_replace)
+        with pytest.raises(InterruptedError):
+            pack_materialization_segments(source, output, group_size=2)
+    assert not output.exists()
+
+    def no_repack(*args, **kwargs):
+        raise AssertionError("completed groups must not be rewritten")
+
+    monkeypatch.setattr(pack_module, "commit_store_slices", no_repack)
+    pack_materialization_segments(source, output, group_size=2)
+    assert len(read_json(output / "catalog.json")["entries"]) == 3
+    assert len(read_json(output / "pack-state.json")["entries"]) == 3
+
+
+@pytest.mark.parametrize("change", ["policy", "source", "permissions"])
+def test_segment_pack_changed_request_selects_new_staging(
+    tmp_path, monkeypatch, change
+):
+    source = _resume_source(tmp_path / "source")
+    output = tmp_path / "packed"
+    stage = _interrupted_pack(source, output, monkeypatch)
+    first = next((stage / "segments").iterdir())
+    inode = (first / "samples.parquet").stat().st_ino
+    kwargs = {"group_size": 2}
+    if change == "policy":
+        kwargs["group_size"] = 3
+    elif change == "source":
+        _append_catalog_segment(source, 6)
+    else:
+        kwargs["permissions"] = WritePermissions(file=0o640, directory=0o750)
+    pack_materialization_segments(source, output, **kwargs)
+    assert stage.is_dir()
+    assert (first / "samples.parquet").stat().st_ino == inode
+    new_entry = read_json(output / "catalog.json")["entries"][0]
+    assert (output / new_entry["store_path"] / "samples.parquet").stat().st_ino != inode
+    assert read_json(output / "pack-staging.json") != read_json(
+        stage / "pack-staging.json"
+    )
+
+
+@pytest.mark.parametrize("damage", ["header", "checkpoint", "missing", "modified"])
+def test_segment_pack_rejects_invalid_checkpoint(tmp_path, monkeypatch, damage):
+    source = _resume_source(tmp_path / "source")
+    output = tmp_path / "packed"
+    stage = _interrupted_pack(source, output, monkeypatch)
+    if damage == "header":
+        header = read_json(stage / "pack-staging.json")
+        header["schema_version"] = 99
+        write_json(stage / "pack-staging.json", header)
+    elif damage == "checkpoint":
+        write_json(stage / ".pack-progress/00000000.json", {"schema_version": 99})
+    else:
+        first = next((stage / "segments").iterdir()) / "samples.parquet"
+        if damage == "missing":
+            first.unlink()
+        else:
+            first.write_bytes(b"truncated")
+    with pytest.raises(
+        ValueError, match="identity mismatch|Invalid segment pack|files changed"
+    ):
+        pack_materialization_segments(source, output, group_size=2)
+    assert not output.exists()
+    assert stage.is_dir()
+
+
+def test_segment_pack_serializes_different_sources_to_same_output(
+    tmp_path, monkeypatch
+):
+    source = _resume_source(tmp_path / "source")
+    other = _resume_source(tmp_path / "other")
+    output = tmp_path / "packed"
+    commit = pack_module.commit_store_slices
+
+    def competing(*args, **kwargs):
+        with pytest.raises(FileLockError, match="already held"):
+            pack_materialization_segments(other, output, group_size=3)
+        return commit(*args, **kwargs)
+
+    monkeypatch.setattr(pack_module, "commit_store_slices", competing)
+    pack_materialization_segments(source, output, group_size=2)
+    assert len(list(tmp_path.glob(".packed.pack-*.tmp"))) == 0
+
+
+def test_segment_pack_resumes_after_hard_process_exit(tmp_path, monkeypatch):
+    import subprocess
+    import sys
+
+    source = _resume_source(tmp_path / "source")
+    output = tmp_path / "packed"
+    script = """
+import os, sys
+from anydataset.store.materialize import pack
+commit = pack.commit_store_slices
+calls = 0
+def interrupted(*args, **kwargs):
+    global calls
+    calls += 1
+    if calls == 2:
+        os._exit(73)
+    return commit(*args, **kwargs)
+pack.commit_store_slices = interrupted
+pack.pack_materialization_segments(sys.argv[1], sys.argv[2], group_size=2)
+"""
+    result = subprocess.run(
+        [sys.executable, "-X", "faulthandler", "-c", script, str(source), str(output)],
+        env={**os.environ, "PYTHONPATH": str(Path(pack_module.__file__).parents[3])},
+        capture_output=True,
+        timeout=30,
+    )
+    assert result.returncode == 73, result.stderr.decode()
+    stage = next(tmp_path.glob(".packed.pack-*.tmp"))
+    first = next((stage / "segments").iterdir())
+    inode = (first / "samples.parquet").stat().st_ino
+    pack_materialization_segments(source, output, group_size=2)
+    assert (output / "segments" / first.name / "samples.parquet").stat().st_ino == inode
+    assert not stage.exists()
+
+
+def test_segment_pack_resumes_copied_base_prefix(tmp_path, monkeypatch):
+    source = _resume_source(tmp_path / "source", count=3)
+    base = pack_materialization_segments(source, tmp_path / "base", group_size=2)
+    for index in range(3, 6):
+        _append_catalog_segment(source, index)
+    output = tmp_path / "packed"
+    stage = _interrupted_pack(source, output, monkeypatch, base=base)
+    first = sorted((stage / "segments").iterdir())[0]
+    inode = (first / "samples.parquet").stat().st_ino
+    copy_tree = pack_module._copy_tree
+
+    def no_prefix_copy(src, dst):
+        if src.parent == base / "segments":
+            raise AssertionError("checkpointed prefix must not be copied again")
+        return copy_tree(src, dst)
+
+    monkeypatch.setattr(pack_module, "_copy_tree", no_prefix_copy)
+    pack_materialization_segments(source, output, base=base, group_size=2)
+    assert (output / "segments" / first.name / "samples.parquet").stat().st_ino == inode
+    assert [
+        e["sample_count"] for e in read_json(output / "catalog.json")["entries"]
+    ] == [2, 2, 2]
+
+
+def test_segment_pack_does_not_adopt_legacy_random_staging(tmp_path):
+    source = _resume_source(tmp_path / "source", count=2)
+    orphan = tmp_path / ".packed.deadbeef.tmp"
+    orphan.mkdir()
+    (orphan / "old.parquet").write_bytes(b"unknown origin")
+    pack_materialization_segments(source, tmp_path / "packed", group_size=2)
+    assert (orphan / "old.parquet").read_bytes() == b"unknown origin"
+    assert not (tmp_path / "packed/old.parquet").exists()
+
+
+def test_segment_pack_recovers_interrupted_initial_header(tmp_path, monkeypatch):
+    source = _resume_source(tmp_path / "source", count=2)
+    output = tmp_path / "packed"
+    write = pack_module.write_json
+
+    def interrupted_header(path, *args, **kwargs):
+        if path.name == "pack-staging.json":
+            (path.parent / ".pack-staging.json.deadbeef.tmp").write_bytes(b"partial")
+            raise InterruptedError("header interrupted")
+        return write(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pack_module, "write_json", interrupted_header)
+        with pytest.raises(InterruptedError):
+            pack_materialization_segments(source, output, group_size=2)
+    stage = next(tmp_path.glob(".packed.pack-*.tmp"))
+    pack_materialization_segments(source, output, group_size=2)
+    assert not stage.exists()
+    assert not list(output.glob(".pack-staging.json.*.tmp"))
+
+
+def test_segment_pack_resumes_with_explicit_permissions(tmp_path, monkeypatch):
+    source = _resume_source(tmp_path / "source")
+    output = tmp_path / "new-parent" / "packed"
+    permissions = WritePermissions(file=0o640, directory=0o750)
+    previous_umask = os.umask(0)
+    try:
+        stage = _interrupted_pack(source, output, monkeypatch, permissions=permissions)
+        pack_materialization_segments(
+            source, output, group_size=2, permissions=permissions
+        )
+    finally:
+        os.umask(previous_umask)
+    assert not stage.exists()
+    assert stat.S_IMODE(output.parent.stat().st_mode) == permissions.directory
+    assert (
+        stat.S_IMODE((output.parent / ".packed.pack.lock").stat().st_mode)
+        == permissions.file
+    )
+    assert (
+        stat.S_IMODE((output / ".pack-progress/00000000.json").stat().st_mode)
+        == permissions.file
+    )
+
+
+def test_segment_pack_redoes_partial_base_copy(tmp_path, monkeypatch):
+    source = _resume_source(tmp_path / "source", count=4)
+    base = pack_materialization_segments(source, tmp_path / "base", group_size=2)
+    _append_catalog_segment(source, 4)
+    output = tmp_path / "packed"
+    copy_tree = pack_module._copy_tree
+    calls = 0
+
+    def interrupt(src, dst):
+        nonlocal calls
+        if src.parent == base / "segments":
+            calls += 1
+            if calls == 2:
+                dst.mkdir(parents=True)
+                (dst / "partial").write_bytes(b"interrupted")
+                raise InterruptedError("base copy interrupted")
+        return copy_tree(src, dst)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pack_module, "_copy_tree", interrupt)
+        with pytest.raises(InterruptedError, match="base copy"):
+            pack_materialization_segments(source, output, base=base, group_size=2)
+    stage = next(tmp_path.glob(".packed.pack-*.tmp"))
+    assert len(list((stage / ".pack-progress").glob("*.json"))) == 1
+    pack_materialization_segments(source, output, base=base, group_size=2)
+    assert not list(output.rglob("partial"))
+    assert [
+        e["sample_count"] for e in read_json(output / "catalog.json")["entries"]
+    ] == [2, 2, 1]
+
+
+def test_segment_pack_128_repack_matches_single_pass(tmp_path, monkeypatch):
+    from anydataset.store.manifest.io import read_view_manifest
+
+    source = _resume_source(tmp_path / "source", count=256)
+    packed = pack_materialization_segments(source, tmp_path / "packed", group_size=128)
+    monkeypatch.setattr(commit_module, "_MERGE_FAN_IN", 256)
+    single_pass = pack_materialization_segments(
+        source, tmp_path / "single-pass", group_size=128
+    )
+    catalog = read_json(packed / "catalog.json")
+    assert [entry["sample_count"] for entry in catalog["entries"]] == [128, 128]
+    view = (Role.DEFAULT, Modality.TEXT, TextView.TEXT)
+    for entry in catalog["entries"]:
+        start = entry["start"]
+        group = packed / entry["store_path"]
+        reference = single_pass / entry["store_path"]
+        manifest = tuple(read_view_manifest(group, view))
+        assert [row.key for row in manifest] == [
+            f"{index:012d}.txt" for index in range(128)
+        ]
+        assert manifest == tuple(read_view_manifest(reference, view))
+        with read_store_dataset(group) as dataset:
+            assert dataset.sample_ids(range(128)) == tuple(
+                f"sample-{index}" for index in range(start, start + 128)
+            )
+            assert [
+                dataset[index][Role.DEFAULT, Modality.TEXT].text()
+                for index in range(128)
+            ] == [f"value-{index}" for index in range(start, start + 128)]

@@ -1172,9 +1172,7 @@ def _commit_fixed_layout_fragments_to_tmp(
             repack_max_shard_bytes=repack_max_shard_bytes,
             progress=progress,
             copy_payloads=copy_payloads,
-            sample_index_offsets=tuple(
-                item.sample_index_offset for item in bounded
-            ),
+            sample_index_offsets=tuple(item.sample_index_offset for item in bounded),
             shard_prefixes=tuple(item.shard_prefix for item in bounded),
         )
 
@@ -1500,9 +1498,6 @@ def _write_repacked_view_manifest(
         max_shard_bytes=max_shard_bytes,
         shard_prefix=shard_prefix,
     )
-    canonicalize_payload_keys = any(
-        offset != 0 for offset in (sample_index_offsets or ())
-    )
     payloads = PayloadCache()
     count = 0
     expected_count = 0
@@ -1525,11 +1520,7 @@ def _write_repacked_view_manifest(
             writer.write_payload(
                 sample_index,
                 Payload(
-                    _repacked_payload_key(
-                        sample_index,
-                        entry.key,
-                        canonicalize=canonicalize_payload_keys,
-                    ),
+                    _repacked_payload_key(sample_index, entry.key),
                     read_payload_bytes(source, view, entry, cache=payloads),
                 ),
             )
@@ -1560,20 +1551,15 @@ def _write_repacked_view_manifest(
 def _repacked_payload_key(
     sample_index: int,
     source_key: str,
-    *,
-    canonicalize: bool,
 ) -> str:
-    """Choose a collision-free key while retaining the historical suffix.
+    """Name rewritten payloads by output index, retaining the encoding suffix.
 
-    Segment/fixed packing translates local source indexes into a new dense
-    coordinate space.  Canonical stores historically named payloads from that
-    local index (``000000000000.ext``); rebuilding the same form keeps old
-    consumers and physical-layout comparisons working.  Variable fragments
-    already use global indexes, so their source key is retained.
+    Intermediate merges translate indexes but reuse input shards and their
+    local keys. The final pass can therefore have zero offsets while keys
+    still collide. Output indexes are unique regardless of merge depth or
+    the input's original key namespace.
     """
 
-    if not canonicalize:
-        return source_key
     prefix = f"{sample_index:012d}"
     if len(source_key) >= 12 and source_key[:12].isdigit():
         return prefix + source_key[12:]

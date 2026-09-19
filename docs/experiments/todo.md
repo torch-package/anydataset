@@ -1,5 +1,13 @@
 # Pending Validation
 
+## Segment pack staging on NFS
+
+- Validate process-kill recovery, checkpoint visibility and destination locking
+  on the production NFS mount after deploying resumable segment packing. Local
+  macOS tests cover hard process exit and publication interruptions; they do
+  not establish NFS crash-durability or throughput. Keep the source snapshot
+  fixed and verify completed groups are reused without payload writes.
+
 ## Store-backed packed-budget process crash
 
 - Reproduce the reported 2026-09-19 hard crash using its exact checkout,

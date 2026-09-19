@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- Prevent duplicate payload keys when repacking across multiple merge levels.
+  Generate rewritten keys from output sample indexes even when intermediate
+  stores have already absorbed index offsets; preserve encoding suffixes and
+  keep payload-reuse behavior unchanged.
+
+- Resume interrupted segment packs from deterministic staging for the same
+  source/base snapshot, output, policy and permissions. Flush and checkpoint
+  each completed group, validate it before reuse, and rebuild unacknowledged
+  groups before atomic publication. Reject damaged checkpoints and serialize
+  competing destinations; legacy random temporary roots are not adopted.
+
 - End a windowed DDP epoch when any rank exhausts its local plans instead of
   failing on the resulting zero-count window. Ranks keep their shared prefix;
   dropped tail batches emit a `RuntimeWarning`, `plan_sync_truncated` audit

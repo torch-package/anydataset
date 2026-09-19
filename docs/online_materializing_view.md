@@ -129,6 +129,46 @@ large legacy prefix is not rebuilt. When the old packed root and the complete
 raw source are separate roots, pass it as `base=...` to reuse the same
 watermark explicitly. Both paths write a sidecar for later incremental packs.
 
+### Restarting an interrupted segment pack
+
+Segment packing now keeps a deterministic sibling directory named
+`.<output>.pack-<sha256>.tmp`. The digest binds the resolved source/base paths
+and root identities, captured catalogs and incremental pack state, output path,
+packing policy, and explicit output permissions. Repeating the same command
+against the same immutable snapshot automatically resumes that directory; no
+new API argument or CLI flag is needed. Source catalog append/seal changes,
+different bases or policies select another staging directory and retain the old
+one. Fragment packing still uses its existing non-resumable temporary roots.
+
+Each completed output group (including a copied base prefix) is flushed before
+an atomic, versioned `.pack-progress/<revision>.json` checkpoint is written.
+`pack-staging.json` identifies the complete request. On restart, checkpoints
+and each group's file inventory are validated before skipping payload work.
+Missing, replaced, truncated or modified checkpointed files fail explicitly;
+the inventory uses file identity, size, mtime and mode, not full payload hashes.
+This relies on the existing immutable-source segment contract and is not a
+replacement for an integrity audit.
+
+A group without a checkpoint is rebuilt, even if its directory looks complete.
+Only that group's uncommitted directory and abandoned temporary directories are
+removed. The final `catalog.json` and `pack-state.json` are reconstructed from
+the same grouping plan, and the whole staging root is atomically renamed to the
+output. Checkpoint metadata stays in the published root; readers ignore it.
+The output remains unavailable until publication, and `cleanup_source=True`
+still removes source data only after publication. A destination lock also
+prevents different source/policy requests from publishing to the same output
+concurrently.
+
+Logs identify the staging path (`segment_pack_staging`), newly checkpointed
+groups (`segment_pack_group_completed`) and reused groups
+(`segment_pack_group_reused`). Interrupted runs retain their staging data on
+exceptions and process death. Legacy UUID-named `.tmp` directories have no
+verifiable checkpoints and are never adopted automatically; this feature does
+not salvage previous interrupted packs. For a staging validation error, keep
+the reported directory for diagnosis or explicitly remove that exact staging
+directory to start again. Already published, nonempty output roots remain
+protected against overwrite.
+
 Segmentation is a dataset property, not a filter feature. Other
 one-to-one operations may consume the same fixed segment sequence, while a
 non-empty plain map-style dataset is adapted as one logical segment. An empty

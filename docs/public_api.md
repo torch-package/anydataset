@@ -93,6 +93,12 @@ Use these paths for application code:
   When the original segment root is much larger than the newly materialized
   suffix, pass `base=...` (or CLI `--base`) with the earlier packed root; the
   base watermark is copied/linked and only the suffix is packed.
+  Interrupted segment packs automatically resume deterministic staging for an
+  identical source/base snapshot, output, policy and explicit permissions.
+  Completed groups are checkpointed and validated before reuse; incomplete
+  groups are rebuilt before atomic root publication. A changed request starts
+  separate staging. Legacy random temporary roots are not adopted. See
+  [segment pack recovery](online_materializing_view.md#restarting-an-interrupted-segment-pack).
   Fixed-prefix fragments remain physically retained by the online publisher
   for same-K reuse; published variable deltas live in the canonical segment
   catalog and may be reclaimed from staging.

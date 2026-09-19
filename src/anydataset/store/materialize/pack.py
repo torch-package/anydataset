@@ -7,18 +7,21 @@ catalog, which keeps active readers pinned to immutable data.
 from __future__ import annotations
 
 import os
+import hashlib
+import json
 import sqlite3
 import shutil
 import tempfile
 import warnings
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from heapq import heappop, heappush, merge
 from pathlib import Path
 from typing import Literal, cast
 
-from ..._io.atomic import cleanup_dir, replace_dir
+from ..._io.atomic import cleanup_dir, replace_dir, validate_empty_target
+from ..._io.files import fsync_directory
 from ..._io.locking import FileLock
 from ..._io.permissions import (
     active_permissions,
@@ -72,6 +75,8 @@ _MAX_PACK_SAMPLE_INDEX = (1 << 63) - 1
 _PACK_STATE_SCHEMA_VERSION = 1
 _PACK_STATE_FILENAME = "pack-state.json"
 _PACK_LOCK_FILENAME = ".pack.lock"
+_PACK_STAGING_SCHEMA_VERSION = 1
+_PACK_PROGRESS_DIRNAME = ".pack-progress"
 
 PayloadPackMode = Literal["reuse", "repack"]
 
@@ -585,6 +590,11 @@ def pack_materialization_segments(
     bare payload-shard names when a prefixed producer suffix has been appended
     in place.
 
+    Interrupted runs retain deterministic staging and per-group checkpoints.
+    Repeating the same source/base catalog snapshot, output and policy reuses
+    verified groups. A changed snapshot or policy selects separate staging;
+    old random temporary roots without checkpoints are never adopted.
+
     ``payload_mode="repack"`` re-shards raw bytes without decoding samples;
     ``"reuse"`` hardlinks immutable payload shards and only rewrites manifests.
     The source is retained unless ``cleanup_source=True``; enabled cleanup runs
@@ -655,18 +665,25 @@ def pack_materialization_segments(
         base_catalog: SegmentCatalog | None = None,
     ) -> Path:
         with use_permissions(selected):
-            return replace_dir(
-                output_path,
-                lambda root: _pack_segments_to(
-                    root,
-                    source_path,
-                    catalog,
-                    policy=policy,
-                    cache_permissions=selected_cache,
-                    base_root=base_path,
-                    base_catalog=base_catalog,
-                ),
+            root = _prepare_segment_staging(
+                output_path, source_path, catalog, policy, base_path, base_catalog
             )
+            _pack_segments_to(
+                root,
+                source_path,
+                catalog,
+                policy=policy,
+                cache_permissions=selected_cache,
+                base_root=base_path,
+                base_catalog=base_catalog,
+            )
+            # Recheck after the expensive work. Checkpoints remain in the
+            # published root so a crash before rename never loses progress.
+            validate_empty_target(output_path)
+            fsync_directory(root)
+            os.replace(root, output_path)
+            fsync_directory(output_path.parent)
+            return output_path
 
     # A normal pack only needs the producer lock long enough to capture the
     # append-only catalog. Immutable segment directories remain valid while a
@@ -683,6 +700,11 @@ def pack_materialization_segments(
         )
     )
     with ExitStack() as pack_locks:
+        with use_permissions(selected):
+            make_directory(output_path.parent, parents=True, exist_ok=True)
+            pack_locks.enter_context(
+                FileLock(output_path.parent / f".{output_path.name}.pack.lock")
+            )
         for lock_root in lock_roots:
             pack_locks.enter_context(FileLock(lock_root / _PACK_LOCK_FILENAME))
         if cleanup_source:
@@ -693,22 +715,16 @@ def pack_materialization_segments(
                     )
                 catalog = _load_pack_catalog(source_path)
                 base_catalog = (
-                    None
-                    if base_path is None
-                    else _load_pack_catalog(base_path)
+                    None if base_path is None else _load_pack_catalog(base_path)
                 )
                 packed = pack_snapshot(catalog, base_catalog)
                 _cleanup_source(source_path)
                 return packed
         with ExitStack() as producer_locks:
             for lock_root in lock_roots:
-                producer_locks.enter_context(
-                    FileLock(producer_lock_path(lock_root))
-                )
+                producer_locks.enter_context(FileLock(producer_lock_path(lock_root)))
             catalog = _load_pack_catalog(source_path)
-            base_catalog = (
-                None if base_path is None else _load_pack_catalog(base_path)
-            )
+            base_catalog = None if base_path is None else _load_pack_catalog(base_path)
         return pack_snapshot(catalog, base_catalog)
 
 
@@ -1634,6 +1650,148 @@ def _copy_tree(source: Path, target: Path) -> None:
             shutil.copy2(child, destination)
 
 
+def _prepare_segment_staging(
+    output: Path,
+    source: Path,
+    catalog: SegmentCatalog,
+    policy: _SegmentPackPolicy,
+    base: Path | None,
+    base_catalog: SegmentCatalog | None,
+) -> Path:
+    """Bind staging to one immutable catalog snapshot and packing policy."""
+
+    validate_empty_target(output)
+
+    def snapshot(root: Path, value: SegmentCatalog) -> dict[str, object]:
+        stat = root.stat()
+        state = root / _PACK_STATE_FILENAME
+        return {
+            "root": str(root),
+            "inode": stat.st_ino,
+            "catalog": asdict(value),
+            "pack_state": read_json(state) if state.is_file() else None,
+        }
+
+    permissions = active_permissions()
+    request = {
+        "schema_version": _PACK_STAGING_SCHEMA_VERSION,
+        "source": snapshot(source, catalog),
+        "base": (
+            None
+            if base is None or base_catalog is None
+            else snapshot(base, base_catalog)
+        ),
+        "output": str(output),
+        "policy": _segment_pack_policy_dict(policy),
+        "permissions": None if permissions is None else permissions.to_dict(),
+    }
+    encoded = json.dumps(request, sort_keys=True, separators=(",", ":"))
+    request = json.loads(encoded)
+    digest = hashlib.sha256(encoded.encode()).hexdigest()
+    root = output.parent / f".{output.name}.pack-{digest}.tmp"
+    header = root / "pack-staging.json"
+    if header.is_file():
+        if read_json(header) != request:
+            raise ValueError(f"Segment pack staging identity mismatch: {root}")
+    else:
+        if root.exists():
+            # Atomic header replacement may itself have been interrupted.
+            # No groups are written before this header is durable.
+            for orphan in root.glob(".pack-staging.json.*.tmp"):
+                orphan.unlink()
+            if any(root.iterdir()):
+                raise ValueError(
+                    f"Segment pack staging has no valid checkpoint header: {root}"
+                )
+        make_directory(root, parents=True, exist_ok=True)
+        write_json(header, request)
+        fsync_directory(root.parent)
+    write_info(
+        "store.pack",
+        "segment pack staging selected",
+        event="segment_pack_staging",
+        fields={"staging": str(root), "output": str(output)},
+    )
+    return root
+
+
+def _scan_segment_files(root: Path, *, sync: bool = False) -> str:
+    """Fingerprint closed group files without rereading large payloads.
+
+    Segment stores are immutable. File identity, size and mtime detect missing,
+    replaced or modified staged files; this is not a payload checksum audit.
+    """
+
+    digest = hashlib.sha256()
+
+    def read_error(error: OSError) -> None:
+        raise error
+
+    for directory, directories, files in os.walk(root, onerror=read_error):
+        directories.sort()
+        for name in sorted(files):
+            path = Path(directory) / name
+            if sync:
+                with path.open("rb") as handle:
+                    os.fsync(handle.fileno())
+            stat = path.stat()
+            value = (
+                str(path.relative_to(root)),
+                stat.st_ino,
+                stat.st_size,
+                stat.st_mtime_ns,
+                stat.st_mode,
+            )
+            digest.update(json.dumps(value, separators=(",", ":")).encode() + b"\n")
+        if sync:
+            fsync_directory(Path(directory))
+    return digest.hexdigest()
+
+
+def _checkpoint_segment(
+    output: Path, entry: SegmentEntry, write: Callable[[Path], object]
+) -> None:
+    """Acknowledge one complete group; never adopt an unacknowledged directory."""
+
+    target = output / entry.store_path
+    checkpoint = output / _PACK_PROGRESS_DIRNAME / f"{entry.revision:08d}.json"
+    expected = {"schema_version": _PACK_STAGING_SCHEMA_VERSION, "entry": asdict(entry)}
+    if checkpoint.is_file():
+        saved = read_json(checkpoint)
+        if (
+            not isinstance(saved, dict)
+            or saved != {**expected, "files_digest": saved.get("files_digest")}
+            or not isinstance(saved.get("files_digest"), str)
+        ):
+            raise ValueError(f"Invalid segment pack checkpoint: {checkpoint}")
+        if not target.is_dir() or _scan_segment_files(target) != saved["files_digest"]:
+            raise ValueError(f"Checkpointed segment files changed: {target}")
+        write_info(
+            "store.pack",
+            "reusing checkpointed segment",
+            event="segment_pack_group_reused",
+            fields={"revision": entry.revision, "sample_count": entry.sample_count},
+        )
+        return
+    # A crash can leave either a published group awaiting its checkpoint or
+    # the commit helper's random temporary directory. Only this group is redone.
+    if target.exists():
+        cleanup_dir(target)
+    for orphan in target.parent.glob(f".{target.name}.*.tmp"):
+        cleanup_dir(orphan)
+    write(target)
+    files_digest = _scan_segment_files(target, sync=True)
+    fsync_directory(target.parent)
+    write_json(checkpoint, {**expected, "files_digest": files_digest})
+    fsync_directory(output)
+    write_info(
+        "store.pack",
+        "checkpointed segment",
+        event="segment_pack_group_completed",
+        fields={"revision": entry.revision, "sample_count": entry.sample_count},
+    )
+
+
 def _pack_segments_to(
     output_root: Path,
     source_root: Path,
@@ -1694,7 +1852,11 @@ def _pack_segments_to(
         )
     for ordinal in range(reusable_count):
         entry = catalog.entries[ordinal]
-        _copy_tree(source_root / entry.store_path, output_root / entry.store_path)
+        _checkpoint_segment(
+            output_root,
+            entry,
+            lambda target: _copy_tree(source_root / entry.store_path, target),
+        )
         output_entries.append(entry)
         state_entries.append(
             reusable_state.entries[ordinal]
@@ -1746,7 +1908,6 @@ def _pack_segment_units_to(
         group_start = group[0].entry.start
         group_stop = group[-1].entry.stop
         relative = f"segments/{revision:08d}-{group_start:012d}-{group_stop:012d}"
-        target = output_root / relative
         slices: list[StoreSlice] = []
         local_offset = 0
         for source_ordinal, unit in enumerate(group):
@@ -1758,30 +1919,30 @@ def _pack_segment_units_to(
                 )
             )
             local_offset += unit.entry.sample_count
-        commit_store_slices(
-            target,
-            slices,
-            dataset_id=catalog.dataset_id,
-            split=catalog.split,
-            provenance=catalog.provenance,
-            dense=True,
-            expected_sample_count=group_stop - group_start,
-            max_shard_samples=(
-                policy.max_shard_samples if policy.payload_mode == "repack" else None
+        entry = SegmentEntry(revision, group_start, group_stop - group_start, relative)
+        _checkpoint_segment(
+            output_root,
+            entry,
+            lambda target: commit_store_slices(
+                target,
+                slices,
+                dataset_id=catalog.dataset_id,
+                split=catalog.split,
+                provenance=catalog.provenance,
+                dense=True,
+                expected_sample_count=group_stop - group_start,
+                max_shard_samples=(
+                    policy.max_shard_samples
+                    if policy.payload_mode == "repack"
+                    else None
+                ),
+                max_shard_bytes=(
+                    policy.max_shard_bytes if policy.payload_mode == "repack" else None
+                ),
+                copy_payloads=policy.payload_mode == "repack",
             ),
-            max_shard_bytes=(
-                policy.max_shard_bytes if policy.payload_mode == "repack" else None
-            ),
-            copy_payloads=policy.payload_mode == "repack",
         )
-        output_entries.append(
-            SegmentEntry(
-                revision=revision,
-                start=group_start,
-                sample_count=group_stop - group_start,
-                store_path=relative,
-            )
-        )
+        output_entries.append(entry)
         state_entries.append(
             _PackedSegmentEntry(
                 start=group_start,
@@ -1863,7 +2024,11 @@ def _pack_segments_from_base(
             reusable_count -= 1
         for ordinal in range(reusable_count):
             entry = base_catalog.entries[ordinal]
-            _copy_tree(base_root / entry.store_path, output_root / entry.store_path)
+            _checkpoint_segment(
+                output_root,
+                entry,
+                lambda target: _copy_tree(base_root / entry.store_path, target),
+            )
             output_entries.append(entry)
             state_entries.append(reusable_state.entries[ordinal])
         if reusable_state.open_tail and delta_entries:
@@ -1883,15 +2048,17 @@ def _pack_segments_from_base(
         # the source suffix.  Mark retained entries closed in the new state so
         # a later incremental pack never regroups them accidentally.
         for entry in base_catalog.entries:
-            _copy_tree(base_root / entry.store_path, output_root / entry.store_path)
+            _checkpoint_segment(
+                output_root,
+                entry,
+                lambda target: _copy_tree(base_root / entry.store_path, target),
+            )
             output_entries.append(entry)
             state_entries.append(
                 _PackedSegmentEntry(entry.start, entry.sample_count, policy.group_size)
             )
 
-    units.extend(
-        _SegmentPackUnit(source_root, entry, 1) for entry in delta_entries
-    )
+    units.extend(_SegmentPackUnit(source_root, entry, 1) for entry in delta_entries)
     return _pack_segment_units_to(
         output_root,
         catalog,
