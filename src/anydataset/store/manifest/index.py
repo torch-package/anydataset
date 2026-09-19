@@ -7,6 +7,7 @@ from bisect import bisect_left, bisect_right
 from collections import OrderedDict
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from operator import attrgetter
 from pathlib import Path
 import threading
 from typing import Any, overload
@@ -201,6 +202,9 @@ class ViewEntryIndex:
             and all(left <= right for left, right in zip(max_indexes, max_indexes[1:]))
             else None
         )
+        self._validated_groups: OrderedDict[int, tuple[ViewManifestEntry, ...]] = (
+            OrderedDict()
+        )
         self._max_cached_groups = max_cached_groups
         self._manifest_cache = (
             manifest_parquet_cache() if manifest_cache is None else manifest_cache
@@ -283,11 +287,12 @@ class ViewEntryIndex:
                     if sample_index > upper:
                         continue
                 rows = self._row_group(row_group_index)
-                for entry in rows:
-                    if entry.sample_index == sample_index:
-                        return entry
-                    if entry.sample_index > sample_index:
-                        return None
+                position = bisect_left(
+                    rows, sample_index, key=attrgetter("sample_index")
+                )
+                if position < len(rows):
+                    entry = rows[position]
+                    return entry if entry.sample_index == sample_index else None
                 if bounds is not None and sample_index <= bounds[1]:
                     return None
             return None
@@ -382,6 +387,12 @@ class ViewEntryIndex:
             cache=self._manifest_cache,
             row_group_cache=self._row_group_cache,
         )
+        # Keep the reader's fingerprint check on every access. Only the exact
+        # immutable tuple already validated by this index can skip validation;
+        # a changed manifest or a re-decoded group must pass all checks again.
+        if self._validated_groups.get(row_group) is rows:
+            self._validated_groups.move_to_end(row_group)
+            return rows
         if len(rows) != self._row_groups[row_group]:
             raise ValueError(f"View {view_path(self.view)} changed while reading.")
         previous: int | None = None
@@ -416,6 +427,10 @@ class ViewEntryIndex:
                         f"View {view_path(self.view)} index changed while reading."
                     )
             previous = entry.sample_index
+        self._validated_groups[row_group] = rows
+        self._validated_groups.move_to_end(row_group)
+        while len(self._validated_groups) > self._max_cached_groups:
+            self._validated_groups.popitem(last=False)
         return rows
 
 

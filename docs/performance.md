@@ -110,8 +110,14 @@
 - sample/view manifest 的 schema、row count 和 row-group layout 由同一个
   `ParquetFile` 读取；sample index 的全量一致性校验按 store path 和文件 fingerprint
   缓存，后续打开不再重复扫描，同时仍会拒绝打开过程中发生变化的 manifest。
-- store view manifest 先加载 `sample_index` 轻量列建立查找索引，具体 shard/key 行按
-  row group 懒加载；随机读单个样本不需要把整个 view manifest 转成对象。
+- store view manifest 使用 Parquet row-group min/max statistics 定位候选 group，
+  再懒加载并完整校验该组，在已验证的有序行中二分查找；不扫描全量 index 列。
+  每次读取仍经过原 reader 的 path/stat fingerprint 检查。仅当返回的是本 index 已完整
+  验证的同一个 immutable tuple 时跳过重复校验；文件更换或 decoded cache 淘汰后重新
+  解码的 tuple 必须重新校验。validated LRU 按 `max_cached_groups` 有界，命中更新顺序，
+  失败不写缓存，pickle/spawn 不携带缓存。不增加文件句柄或改变 manifest 格式、校验规则。
+  该优化依赖原有 fingerprint（device/inode/size/mtime_ns/ctime_ns）和不可变行约束，
+  不提供跨 manifest 的并发更新事务；更改布局后仍应重新打开 store。
 - store sample 和 view manifest 的 row-group LRU 默认各保留 2 个 group；访问模式明显
   打散、且进程内内存允许时，可通过 `read_store_dataset(...,
   max_cached_groups=N)` 或 `AnyDataset.from_store(..., max_cached_groups=N)` 增大该
