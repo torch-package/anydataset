@@ -10,7 +10,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from math import isfinite
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast, overload
 
 from ._map_style import _BatchDataset
 from .batching import (
@@ -26,6 +26,7 @@ from ._guards import require_prepared
 from .cost.source import validate_cost_source
 
 if TYPE_CHECKING:
+    from .reader_session import Reader, ReaderLoader, ReaderSession
     from .cost import CostSource
     from torch.utils.data import DataLoader, Sampler
 
@@ -299,8 +300,33 @@ class LoadingPlan:
         merged.update(loader_kwargs)
         return replace(self, loader_kwargs=merged)
 
-    def build(self) -> DataLoader[Any]:
-        """Construct the concrete PyTorch DataLoader."""
+    @overload
+    def build(self) -> DataLoader[Any]: ...
+
+    @overload
+    def build(
+        self, *, session: ReaderSession, reader_factory: Callable[[], Reader]
+    ) -> ReaderLoader: ...
+
+    def build(
+        self,
+        *,
+        session: ReaderSession | None = None,
+        reader_factory: Callable[[], Reader] | None = None,
+    ) -> DataLoader[Any] | ReaderLoader:
+        """Build a loader, optionally reading through a reusable ReaderSession."""
+
+        if (session is None) != (reader_factory is None):
+            raise ValueError("session and reader_factory must be supplied together")
+        if session is not None:
+            supported = {"num_workers", "pin_memory", "collate_fn", "generator", "audit_name"}
+            if set(self.loader_kwargs) - supported:
+                raise ValueError(
+                    "reader session does not support these DataLoader runtime kwargs: "
+                    + str(sorted(set(self.loader_kwargs) - supported))
+                )
+            if self.loader_kwargs.get("num_workers", 0) != 0:
+                raise ValueError("reader session owns workers; runtime num_workers must be zero")
 
         if self.max_batch_memory is None:
             raise ValueError(
@@ -332,7 +358,7 @@ class LoadingPlan:
         )
         from .batching import _DataLoader
 
-        return _DataLoader(
+        loader = _DataLoader(
             self.dataset,
             costs=self.cost_source,
             max_batch_memory=self.max_batch_memory,
@@ -357,6 +383,11 @@ class LoadingPlan:
             plan_observer=self.plan_observer,
             **self.loader_kwargs,
         )
+        if session is not None and reader_factory is not None:
+            from .reader_session import ReaderLoader
+
+            return ReaderLoader(loader, session, reader_factory)
+        return loader
 
     def effective_config(self) -> dict[str, Any]:
         """Return a serializable summary of the effective loading configuration."""

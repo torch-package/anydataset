@@ -1,5 +1,11 @@
 # Public API Boundaries
 
+Optional cross-resource process reuse is documented in
+[Reusable reader sessions](reader-session.md):
+`anydataset.dataset.reader_session.ReaderSession` and
+`LoadingPlan.build(session=..., reader_factory=...)`. The ordinary fixed-dataset
+DataLoader remains the default; callers continue to own storage leases.
+
 This document defines which import paths are stable for users and which paths
 are internal implementation details. Python may allow importing an internal
 module, but only the public paths below are covered by compatibility promises.
