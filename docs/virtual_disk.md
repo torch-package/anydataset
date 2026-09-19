@@ -136,9 +136,11 @@ embedded bytes before a decoder is constructed. It validates RIFF/PCM bounds;
 only structurally proven empty PCM raises `anydataset.presets.yodas.EmptyAudio`
 with archive/key/SHA-256/format evidence. This is not automatic filtering:
 ordinary canonical reads still raise, and the producer must explicitly audit
-the exception before excluding that member. Nonempty audio uses TorchCodec;
-unknown formats/errors, truncated data and path-only encoded members never
-become empty-member evidence. Sample/canonical contracts are unchanged.
+the exception before excluding that member. Unknown formats/errors, truncated
+data and path-only encoded members never become empty-member evidence.
+Validated nonempty classic16-bit PCM is decoded
+directly on little-endian hosts with exact float32 scaling; other formats and
+hosts still use TorchCodec. Sample/canonical contracts are unchanged.
 
 HF Hub files are read through `HfFileSystem`'s bounded HTTP byte reader into
 scratch (1 MiB copy buffer), without the persistent Hub/XET download path.
