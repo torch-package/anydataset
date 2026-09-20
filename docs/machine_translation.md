@@ -172,11 +172,10 @@ do not reuse a full-universe source ID or output root. Branch-specific reader
 selections remain preferable when languages use different rules or translation
 generation should stay complete.
 
-Role projection delegates source `sample_id`, `global_index`, `cost_row`, and
-dataset-owned shuffle ordering. `costs` accepts a read-only `CostSource`
-(such as `CostReader`/`ManifestCostSource`) aligned to the branch materializer
-input indexes. Cost callbacks run in the standalone cost producer; callbacks,
-sequences and iterables are rejected by branch configuration.
+Role projection delegates source `sample_id`, `global_index`, metadata, and
+dataset-owned shuffle ordering. `costs` accepts a batch metadata `cost_fn` or
+an application-owned indexed `CostSource`, aligned to materializer input indexes.
+The formula consumes existing numeric columns and returns positive integers.
 `max_batch_memory` controls the cost budget and the
 collection's `batch_size` remains the maximum number of samples per provider
 call. Oversized samples are rejected by default; an ordinary DataLoader may
@@ -201,9 +200,8 @@ devices to one branch additionally enables materializer index sharding.
 Language assignment keys are accepted only when exactly one branch in the
 source generates that language. Use an explicit `branch_id` when a source has
 several branches for the same target language. Dataset, backend, provider, and
-cost reader configurations must be picklable for process-backed execution.
-Live `CostReader`/manifest handles cannot cross a process boundary; custom
-readers must reopen their read handles in the owning process.
+metadata/cost configurations must be picklable for process-backed execution.
+Mmap descriptors reopen in the owning process; callbacks must be picklable.
 
 `permissions=` applies to the collection catalog and each branch's staging,
 fragments, locks, segment catalogs, and published stores. `cache_permissions=`

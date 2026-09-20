@@ -25,9 +25,6 @@ class IndexDataset(MapStyleABC):
     def __getitem__(self, index: int) -> Sample:
         raise AssertionError("planner benchmark must not read payloads")
 
-    def cost_row(self, index: int) -> int:
-        raise AssertionError("precomputed costs must never invoke cost_row")
-
 
 class DurationCosts:
     def __init__(self, size: int, delay: float = 0.0) -> None:

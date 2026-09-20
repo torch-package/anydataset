@@ -326,7 +326,7 @@ class StoreSourceTest(unittest.TestCase):
             AnyDataset.from_store("/data/store").spec.id,
         )
 
-    def test_store_dataset_cost_row_is_manifest_entry(self):
+    def test_store_dataset_sample_manifest_entry(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             output = Path(tmpdir) / "dataset"
             DatasetWriter(output, dataset_id="toy-audio").write(
@@ -334,7 +334,7 @@ class StoreSourceTest(unittest.TestCase):
             )
             dataset = read_store_dataset(output)
 
-            row = dataset.cost_row(0)
+            row = dataset.samples[0]
 
         self.assertIsInstance(row, SampleManifestEntry)
         self.assertEqual(row.sample_index, 0)
@@ -358,9 +358,9 @@ class StoreSourceTest(unittest.TestCase):
                 original(sample, index)  # type: ignore[arg-type]
 
             with mock.patch.object(manifest_index, "validate_sample_entry", counting):
-                first = dataset.cost_row(0)
-                second = dataset.cost_row(0)
-                third = dataset.cost_row(3)
+                first = dataset.samples[0]
+                second = dataset.samples[0]
+                third = dataset.samples[3]
 
             self.assertEqual(first.sample_index, 0)
             self.assertEqual(second.sample_index, first.sample_index)
@@ -371,7 +371,7 @@ class StoreSourceTest(unittest.TestCase):
                 "each row-group row must validate exactly once, not per access",
             )
 
-    def test_store_dataset_cost_rows_batch_preserves_request_order(self):
+    def test_store_dataset_sample_ids_batch_preserves_request_order(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             output = Path(tmpdir) / "dataset"
             DatasetWriter(output, dataset_id="cost-rows-batch").write(
@@ -382,12 +382,12 @@ class StoreSourceTest(unittest.TestCase):
             )
             dataset = read_store_dataset(output)
 
-            rows = dataset.cost_rows((4, 0, -1, 4))
+            rows = dataset.sample_ids((4, 0, -1, 4))
 
         self.assertIsInstance(rows, tuple)
-        self.assertEqual([row.sample_index for row in rows], [4, 0, 5, 4])
+        self.assertEqual(list(rows), [dataset.sample_id(i) for i in (4, 0, 5, 4)])
 
-    def test_store_wrapper_cost_rows_forwards_to_reader_batch(self):
+    def test_store_wrapper_sample_ids_forwards_to_reader_batch(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             output = Path(tmpdir) / "dataset"
             DatasetWriter(output, dataset_id="wrapper-cost-rows").write(
@@ -398,13 +398,13 @@ class StoreSourceTest(unittest.TestCase):
             )
             wrapper = AnyDataset.from_store(output)
 
-            rows = wrapper.cost_rows((2, 0))
+            rows = wrapper.sample_ids((2, 0))
 
         self.assertIsInstance(rows, tuple)
-        self.assertEqual([row.sample_index for row in rows], [2, 0])
-        self.assertTrue(all(isinstance(row, SampleManifestEntry) for row in rows))
+        self.assertEqual(list(rows), [wrapper.sample_id(i) for i in (2, 0)])
+        self.assertTrue(all(isinstance(row, str) for row in rows))
 
-    def test_store_dataset_supports_concurrent_getitem_and_cost_row(self):
+    def test_store_dataset_supports_concurrent_payload_and_manifest_reads(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             output = Path(tmpdir) / "dataset"
             DatasetWriter(output, dataset_id="concurrent-reader").write(
@@ -421,7 +421,7 @@ class StoreSourceTest(unittest.TestCase):
             def read(index: int) -> None:
                 barrier.wait()
                 sample = dataset[index]
-                row = dataset.cost_row(index)
+                row = dataset.samples[index]
                 with results_lock:
                     results.append(
                         (
@@ -494,7 +494,7 @@ class StoreSourceTest(unittest.TestCase):
             restored = pickle.loads(pickle.dumps(dataset))
             try:
                 self.assertIsNot(restored._reader_lock, dataset._reader_lock)
-                self.assertEqual(restored.cost_row(0).sample_index, 0)
+                self.assertEqual(restored.samples[0].sample_index, 0)
             finally:
                 dataset.close()
                 restored.close()

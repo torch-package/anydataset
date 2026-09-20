@@ -21,6 +21,12 @@ from anydataset.dataset.selection import IndexSelection
 from anydataset.types import AudioItem, AudioView, Modality, Role, Sample
 
 
+import numpy as np
+from anydataset.dataset.metadata import Column, Field, Metadata
+
+KEY = (Role.DEFAULT, Modality.AUDIO, AudioView.WAVEFORM, "num_frames")
+
+
 class _Dataset(MapStyleABC):
     def __init__(
         self,
@@ -32,6 +38,12 @@ class _Dataset(MapStyleABC):
         self.values = tuple(values)
         self._sample_ids = tuple(sample_ids)
         self.global_offset = global_offset
+
+    @property
+    def metadata(self):
+        return Metadata.from_columns(
+            (Field(KEY),), {KEY: Column(np.asarray(self.values))}
+        )
 
     def __len__(self) -> int:
         return len(self.values)
@@ -48,9 +60,6 @@ class _Dataset(MapStyleABC):
 
     def global_index(self, index: int) -> int:
         return self.global_offset + index
-
-    def cost_row(self, index: int) -> tuple[str, int]:
-        return "cost", self.values[index]
 
     def _shuffle(
         self,
@@ -357,7 +366,7 @@ def test_universe_delegates_payload_identity_cost_and_shuffle() -> None:
     assert _value(universe[1]) == 20
     assert universe.sample_id(1) == "b"
     assert universe.global_index(1) == 101
-    assert universe.cost_row(1) == ("cost", 20)
+    assert universe.metadata[1][KEY] == 20
     assert tuple(
         tuple(group)
         for group in universe._shuffle(
@@ -485,7 +494,7 @@ def test_selection_view_intersects_ordered_static_selections() -> None:
     assert view.universe_index(-1) == 3
     assert [_value(sample) for sample in view] == [20, 40]
     assert view.global_index(0) == 101
-    assert view.cost_row(1) == ("cost", 40)
+    assert view.metadata[1][KEY] == 40
 
     first = _shuffled(view, 0)
     second = _shuffled(view, 1)
@@ -647,10 +656,12 @@ def test_append_only_projected_scalar_lookup_is_bounded() -> None:
         poll_interval=0.001,
     )
 
-    with pytest.raises(RuntimeError, match="allow_scan=True"):
+    with pytest.raises(IndexError):
         projected.selected_index(0)
-
-    assert projected.selected_index(0, allow_scan=True) == count - 1
+    with pytest.raises(IndexError):
+        projected.selected_index(0, allow_scan=True)
+    projected.refresh()
+    assert projected.selected_index(0) == count - 1
 
 
 def test_large_intersection_rejects_implicit_full_scans() -> None:
@@ -1036,7 +1047,7 @@ def test_live_selection_reuses_cached_prefix_for_scalar_and_batch_reads() -> Non
     assert dataset.length_calls == after_open
 
     assert live.selected_index(-1) == 3
-    assert dataset.length_calls > after_open
+    assert dataset.length_calls == after_open
 
 
 def test_large_live_opaque_scalar_lookup_is_bounded() -> None:
@@ -1059,7 +1070,7 @@ def test_large_live_opaque_scalar_lookup_is_bounded() -> None:
     )
     initial_calls = selected.contains_calls
 
-    with pytest.raises(RuntimeError, match="allow_scan=True"):
+    with pytest.raises(IndexError):
         live.selected_index(0)
 
     # Opening a live reader publishes a small prefix.  A scalar lookup may
@@ -1067,8 +1078,9 @@ def test_large_live_opaque_scalar_lookup_is_bounded() -> None:
     assert selected.contains_calls - initial_calls <= 4096
     assert selected.contains_calls < count
 
-    with pytest.warns(RuntimeWarning, match="waiting"):
-        assert live.selected_index(0, allow_scan=True) == count - 1
+    assert selected.contains_calls == initial_calls
+    live.refresh()
+    assert live.selected_index(0) == count - 1
     assert selected.contains_calls == count
 
 
@@ -1152,6 +1164,9 @@ def test_append_only_projection_reuses_incremental_selected_index_mapping() -> N
     before = selected.contains_calls
     assert projected.selected_index(128) == 256
     assert selected.contains_calls == before
+    assert projected.selected_index(-1) == 1022
+    assert selected.contains_calls == before
+    projected.refresh()
     assert projected.selected_index(-1) == count - 2
     assert selected.contains_calls == count
 

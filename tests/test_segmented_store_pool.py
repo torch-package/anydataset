@@ -167,6 +167,8 @@ def test_live_segment_refresh_caches_unchanged_catalog_parse(
         assert reads == 1
 
         _write_catalog(root, 1201)
+        assert len(live) == 1200
+        live.refresh()
         assert len(live) == 1201
         assert reads == 2
     finally:
@@ -186,7 +188,7 @@ def test_live_segment_refresh_rejects_catalog_shrink(tmp_path: Path) -> None:
     try:
         _write_catalog(root, 1)
         with pytest.raises(ValueError, match="catalog prefix changed"):
-            len(live)
+            live.refresh()
     finally:
         live.close()
 
@@ -227,7 +229,7 @@ def test_live_segment_refresh_rejects_catalog_prefix_replacement(
             ),
         )
         with pytest.raises(ValueError, match="catalog prefix changed"):
-            len(live)
+            live.refresh()
     finally:
         live.close()
 
@@ -285,7 +287,7 @@ def test_segment_store_pool_bounds_resources_and_reuses_committed_prefix(
 
         catalog_reads = 0
         assert live[0] == {}
-        assert live.cost_row(1)
+        assert live.sample_id(1)
         assert catalog_reads == 0
     finally:
         live.close()
@@ -459,6 +461,12 @@ def test_dataset_segments_observes_live_growth_without_mixing_snapshots(
 
     monkeypatch.setattr(segment_module, "load_catalog", grow_after_catalog_read)
     try:
+        assert len(dataset_segments(live, fallback_segment_id="fallback")) == 1
+        assert catalog_reads == 0
+        live.refresh()
+        assert len(live) == 1
+        assert catalog_reads == 1
+        live.refresh()
         segments = dataset_segments(live, fallback_segment_id="fallback")
         assert [segment.segment_id for segment in segments] == [
             "materialized-0",

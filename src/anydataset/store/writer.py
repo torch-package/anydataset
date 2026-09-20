@@ -4,15 +4,17 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
 
 from .._io.atomic import replace_dir
 from .._io.permissions import touch, use_permissions, validate_permissions
 from .._io.timing import collect, measure
 from ..permissions import WritePermissions
+from ..dataset.metadata import Field, Row
 from .._validation import non_negative_int, optional_positive_int, positive_int
 from ._pickle_state import decode_pickle_state, validate_pickle_fields
 from .part.dispatch import DatasetFactory, ordered_sample_records, write_dataset_parts
@@ -23,6 +25,7 @@ from .payload.groups import write_payload_groups
 from .part.sample_write import explicit_views
 from .manifest.schema import normalize_provenance
 from .paths import dataset_ready_path
+from ._metadata_capture import sync_tree, validate_capture
 
 DATASET_WRITER_PICKLE_VERSION = 3
 LOG = logging.getLogger(__name__)
@@ -143,22 +146,46 @@ class DatasetWriter:
         *,
         dataset_factory: DatasetFactory | None = None,
         profile: bool = False,
+        metadata_fields: Sequence[Field] | None = None,
+        metadata_fn: Callable[[Sample], Row] | None = None,
+        metadata_block_samples: int = 8192,
     ) -> Path:
         """Write a store; optionally log aggregate synchronous wall timings.
 
         Profiling is supported for num_shards=1, num_workers=0 only. It does
         not change artifacts, pickle state or durability, and logs no payloads.
+
+        metadata_fields + metadata_fn capture immutable facts in this same
+        sample traversal, including parallel parts. The callback returns
+        a row of declared scalar/fixed-shape values, never a cost. Metadata
+        block capacity is independent of payload shard capacity. This path
+        atomically publishes a complete store, not a live materialization.
         """
         if not isinstance(profile, bool):
             raise TypeError("profile must be a bool.")
         if profile and (self.num_shards != 1 or self.num_workers != 0):
             raise ValueError("writer profiling requires num_shards=1, num_workers=0.")
+        validate_capture(metadata_fields, metadata_fn)
+        if metadata_fields is not None:
+            metadata_fields = tuple(metadata_fields)
+        metadata_block_samples = positive_int(
+            "metadata_block_samples", metadata_block_samples
+        )
         error_type: str | None = None
         timing = None
         try:
             with collect(profile) as timing:
                 with measure("write"), use_permissions(self.permissions):
-                    result = self._write(samples, dataset_factory=dataset_factory)
+                    if metadata_fields is not None and metadata_fn is not None:
+                        result = self._write_metadata(
+                            samples,
+                            dataset_factory=dataset_factory,
+                            fields=metadata_fields,
+                            extract=metadata_fn,
+                            capacity=metadata_block_samples,
+                        )
+                    else:
+                        result = self._write(samples, dataset_factory=dataset_factory)
         except BaseException as exc:
             error_type = type(exc).__name__
             raise
@@ -183,6 +210,62 @@ class DatasetWriter:
                 except Exception:
                     pass
         return result
+
+    def _write_metadata(
+        self,
+        samples: Iterable[Sample] | None,
+        *,
+        dataset_factory: DatasetFactory | None,
+        fields: tuple[Field, ...],
+        extract: Callable[[Sample], Row],
+        capacity: int,
+    ) -> Path:
+        if (samples is None) == (dataset_factory is None):
+            raise TypeError("write requires exactly one of samples or dataset_factory.")
+        dataset_id, provenance = self._metadata()
+        if self.num_shards != 1 or self.num_workers != 0:
+            if dataset_factory is None:
+                raise TypeError(
+                    "dataset_factory is required for parallel metadata capture."
+                )
+            return write_dataset_parts(
+                self.output_dir,
+                dataset_id=dataset_id,
+                split=self.split,
+                views=self.views,
+                max_shard_samples=self.max_shard_samples,
+                max_shard_bytes=self.max_shard_bytes,
+                num_shards=self.num_shards,
+                num_workers=self.num_workers,
+                prefetch_factor=self.prefetch_factor,
+                provenance=provenance,
+                dataset_factory=dataset_factory,
+                permissions=self.permissions,
+                metadata_fields=fields,
+                metadata_fn=extract,
+                metadata_block_samples=capacity,
+            )
+        source = samples if dataset_factory is None else dataset_factory()
+
+        def write(root: Path) -> None:
+            count, views = write_sample_records(
+                root,
+                ordered_sample_records(source),
+                dataset_id=dataset_id,
+                split=self.split,
+                views=self.views,
+                max_shard_samples=self.max_shard_samples,
+                max_shard_bytes=self.max_shard_bytes,
+                provenance=provenance,
+                metadata_fields=fields,
+                metadata_fn=extract,
+                metadata_block_samples=capacity,
+            )
+            write_payload_groups(root, views, count)
+            touch(dataset_ready_path(root))
+            sync_tree(root)
+
+        return replace_dir(self.output_dir, write)
 
     def _write(
         self,

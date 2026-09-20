@@ -82,160 +82,6 @@ def _records(path: Path) -> list[dict[str, object]]:
     return [json.loads(line) for line in path.read_text().splitlines()]
 
 
-@pytest.mark.skipif(
-    "fork" not in multiprocessing.get_all_start_methods(),
-    reason="requires fork multiprocessing context",
-)
-def test_loader_rejects_fork_with_active_cost_producer_thread() -> None:
-    release = Event()
-    started = Event()
-
-    def hold_producer_thread() -> None:
-        started.set()
-        release.wait(timeout=5.0)
-
-    thread = Thread(
-        target=hold_producer_thread,
-        name="anydataset-cost-producer",
-        daemon=True,
-    )
-    thread.start()
-    try:
-        assert started.wait(timeout=1.0)
-        with pytest.raises(
-            RuntimeError,
-            match=r"forked worker processes.*active CostProducer.*spawn",
-        ):
-            AuditedDataLoader(
-                _Rows([1]),
-                batch_size=1,
-                num_workers=1,
-                multiprocessing_context="fork",
-            )
-    finally:
-        release.set()
-        thread.join(timeout=1.0)
-    assert not thread.is_alive()
-
-
-@pytest.mark.skipif(
-    "fork" not in multiprocessing.get_all_start_methods(),
-    reason="requires fork multiprocessing context",
-)
-def test_loader_rechecks_fork_safety_when_producer_starts_after_construction() -> None:
-    loader = AuditedDataLoader(
-        _Rows([1]),
-        batch_size=1,
-        num_workers=1,
-        multiprocessing_context="fork",
-    )
-    release = Event()
-    started = Event()
-
-    def hold_producer_thread() -> None:
-        started.set()
-        release.wait(timeout=5.0)
-
-    thread = Thread(
-        target=hold_producer_thread,
-        name="anydataset-cost-producer",
-        daemon=True,
-    )
-    thread.start()
-    try:
-        assert started.wait(timeout=1.0)
-        with pytest.raises(
-            RuntimeError,
-            match=r"forked worker processes.*active CostProducer.*spawn",
-        ):
-            iter(loader)
-    finally:
-        release.set()
-        thread.join(timeout=1.0)
-    assert not thread.is_alive()
-
-
-@pytest.mark.skipif(
-    "fork" not in multiprocessing.get_all_start_methods(),
-    reason="requires fork multiprocessing context",
-)
-def test_loader_rejects_positional_num_workers_with_active_cost_producer(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The guard also covers DataLoader's legacy positional signature."""
-
-    monkeypatch.setattr(audit_module, "active_cost_producer_thread", lambda: True)
-    with pytest.raises(
-        RuntimeError,
-        match=r"forked worker processes.*active CostProducer.*spawn",
-    ):
-        AuditedDataLoader(
-            _Rows([1]),
-            1,
-            None,
-            None,
-            None,
-            1,
-            None,
-            False,
-            False,
-            0,
-            None,
-            "fork",
-        )
-
-
-def test_fork_worker_creation_serializes_producer_startup() -> None:
-    fork_entered = Event()
-    release_fork = Event()
-    producer_entered = Event()
-
-    def hold_fork_window() -> None:
-        with audit_module._dataloader_cost_producer_fork_guard(
-            num_workers=1,
-            multiprocessing_context="fork",
-        ):
-            fork_entered.set()
-            release_fork.wait(timeout=5.0)
-
-    def start_producer() -> None:
-        with audit_module._cost_producer_start_guard():
-            producer_entered.set()
-
-    fork_thread = Thread(target=hold_fork_window)
-    producer_thread = Thread(target=start_producer)
-    with mock.patch.object(
-        audit_module,
-        "active_cost_producer_thread",
-        return_value=False,
-    ):
-        fork_thread.start()
-        assert fork_entered.wait(timeout=1.0)
-        producer_thread.start()
-        assert not producer_entered.wait(timeout=0.05)
-        release_fork.set()
-        fork_thread.join(timeout=1.0)
-        producer_thread.join(timeout=1.0)
-
-    assert not fork_thread.is_alive()
-    assert not producer_thread.is_alive()
-    assert producer_entered.is_set()
-
-
-def test_fork_guard_does_not_treat_boolean_worker_count_as_zero(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(audit_module, "active_cost_producer_thread", lambda: True)
-    with pytest.raises(
-        RuntimeError,
-        match=r"forked worker processes.*active CostProducer.*spawn",
-    ):
-        audit_module.validate_dataloader_cost_producer_fork(
-            num_workers=True,
-            multiprocessing_context="fork",
-        )
-
-
 def test_jsonl_sink_schema_and_unique_step_pruning(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("ANY_AUDIT_RUN_ID", "audit-test")
     monkeypatch.setenv("RANK", "2")
@@ -778,21 +624,6 @@ def test_dataset_identity_failure_is_a_point_event(tmp_path: Path) -> None:
     sink.discard()
 
 
-def test_cost_row_falls_back_to_wrapped_row(tmp_path: Path) -> None:
-    sink = JsonlAuditSink(tmp_path, flush_interval=0)
-    dataset = AuditedMapDataset(_Rows([7]), name="fallback", sink=sink)
-
-    assert dataset.cost_row(0) == 7
-
-    reads = [
-        record
-        for record in sink._records
-        if record["event"] == "dataset_read_start" and record["operation"] == "cost_row"
-    ]
-    assert len(reads) == 1
-    sink.discard()
-
-
 def test_cost_row_prefers_wrapped_cost_row(tmp_path: Path) -> None:
     sink = JsonlAuditSink(tmp_path, flush_interval=0)
 
@@ -1167,7 +998,7 @@ def test_cost_planner_audits_reader_without_cost_retention() -> None:
         for record in sink.records
         if record["event"] == "planner_iterator_opened"
     )
-    assert opened["cost_cache_kind"] == "durable_reader"
+    assert opened["cost_cache_kind"] == "metadata_reader"
     assert opened["cost_cache_retention_bounded"] is True
     assert opened["retained_cost_limit"] == 0
 

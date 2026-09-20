@@ -496,7 +496,7 @@ reader start method 的进程传递约束，不满足时显式使用 `num_worker
 | 读取视图 | 语义 | 物化侧 | 过滤侧 | 适用 |
 | --- | --- | --- | --- | --- |
 | **固定视图** | 打开时刻固定前缀，长度不变；重开/重载见新提交 | READ binding `.open()` | `DecisionView.open()` | 标准训练（epoch 边界刷新）、需要稳定长度的场景 |
-| **增长视图** | 打开后持续观察提交，长度只增不减；读取端始终看到所有已提交前缀 | READ binding `.open_live()` | `DecisionView.open_live()` | 持续消费：增量训练、在线评估、监控 |
+| **增长视图** | 显式 refresh 后观察新提交，长度只增不减 | READ binding `.open_live()` | `DecisionView.open_live()` | 持续消费：增量训练、在线评估、监控 |
 
 ```text
                 物化 binding                 过滤 DecisionView
@@ -523,20 +523,21 @@ WRITE lease 对其他 WRITE 排他，但不阻塞 `open_live()` 与 producer 并
 
 ### 增长视图语义
 
-`open_live()` 返回的 dataset 在查询长度、等待新位置或观察 segment 元数据时重新检查
-catalog，发现新 revision 就追加新 segment（只增不减，不重放旧段），并在 catalog sealed
-后冻结长度。已经落在 committed prefix 内的正向 index 直接读取，不为每条样本重复读取
-catalog。
+`open_live()` 在打开时取得已发布快照，之后由 `refresh()` 安装新提交的前缀。
+刷新不等待未来数据；payload、index、metadata 使用同一个 catalog 的发布边界。
 
-- `__len__`：返回**当前已提交长度**，不阻塞；长度随 producer 提交增长。
-- `__getitem__(index)`：index 在当前已提交前缀内时直接返回；超出已提交前缀时，发出
-  `RuntimeWarning`（说明该位置尚未提交、正在等待），然后阻塞等待直到 producer 推进
-  watermark 越过该 index 再返回；可传 `timeout` 时超时抛错。
-- `wait_until(count, timeout=None)`：显式等待至少 `count` 个样本已提交，供调用方先
-  wait 再进入稳定读取。
-- 等待期间轮询 `catalog.json` 的 revision；producer 失败或退出后等待语义由调用方的
-  `timeout` 控制，避免无限挂起。
+- `__len__`、segment 信息、identity、metadata 和正负索引都读取当前快照，不隐式刷新。
+- 标量、批量和 identity 访问越界立即抛出 `IndexError`。
+- `refresh()` 返回 `DatasetGrowth` 或 `None`；即使长度不变，也会更新 sealed 状态。
+- `wait_until(count, timeout=None)` 显式刷新并等待至少 `count` 个样本已发布；
+  sealed 后无法满足请求则抛出 `IndexError`，等待超时则抛出 `TimeoutError`。
+- pickle/spawn 保留已有快照，worker 显式刷新后才可见增长。
 - `close()` 释放有界 segment store pool 中已打开的 readers；不等待 producer。
+
+`status()` 报告已发布 coverage、`sealed` 和 `writer_active`。状态查询不获取 WRITE
+lease，只以非阻塞方式探测实际内核锁；不创建锁文件或目录。锁文件存在不代表 writer
+在运行，未完成且没有 writer 表示当前空闲、可以恢复。该观测会随并发活动改变，不能
+替代 `ProducerHandle` 的进程退出结果。物化和过滤各自独立 `start()`，没有统一调度器。
 
 与固定视图一样，`open_live()` 校验 catalog 的 `dataset_id`、`split`、provenance 和 schema
 identity，读取端永不看到未 commit 的私有 fragment。
@@ -681,7 +682,7 @@ consumer opened after revision 2 -> fixed logical dataset [0, 127381)
   `sealed=False` 的 source 才保持可追加。
 - 固定视图 `open()` 固定选中的 catalog revision，之后追加的 revision 对已打开 dataset
   不可见，DDP loader setup 使用本地固定长度且不发起 collective；增长视图 `open_live()`
-  在长度查询、等待或越过当前 watermark 时观察新 revision，DDP loader setup 由 rank 0
+  在显式 refresh 或 wait_until 时观察新 revision，DDP loader setup 由 rank 0
   广播 setup 时捕获的 committed prefix，所有 rank 使用同一轮 plan。两个入口都从不接受
   provider 或 device；`status()` 只检查已提交前缀，从不构造 provider。
 
@@ -725,9 +726,8 @@ source universe 的 selection row 是错误。
 - 打开未初始化 root 返回长度 0 且不写任何东西。
 - 打开同一兼容 root 返回其 catalog 命名的前缀。
 - 固定视图：在后续 commit 前打开的 dataset 保持原长度；下一个 epoch 重开观察到最新前缀。
-- 增长视图：`len()` 返回当前已提交长度；producer 提交后再次访问观察到增长的前缀。
-- 增长视图：读取未提交 index 发出 `RuntimeWarning` 并等待，提交后返回；超时或 sealed
-  后按文档契约报错。
+- 增长视图：producer 提交后，旧快照保持稳定；refresh 后才观察到增长。
+- 增长视图：越界立即报错；显式 wait_until 刷新并等待，超时或 sealed 后按契约报错。
 - 每个 committed segment 是不可变 delta，逻辑 dataset 是从 index 0 到最新 segment 的
   拼接。
 - provider 失败不能暴露未 commit 的 fragment。

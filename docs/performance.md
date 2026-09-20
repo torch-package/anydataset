@@ -35,41 +35,15 @@
   懒加载 sample/view manifest 的完整行。`preload=True` 仍表示显式加载并校验所有 view
   manifest。
 
-## Cost producer 与分桶边界
+## Metadata 与分桶边界
 
-预计算 cost 不再触发训练主进程中的排序/候选搜索：显式 cost loader 强制使用
-有界 CPU 子进程，冷启动、跨 epoch 复用和计时口径见
-[process planning](process_planning.md)。元数据读取线程不做 batch 选择。
-
-这是 cost-aware batching 的运行时约束，独立于具体的 DataLoader worker
-配置：
-
-- 每个 DDP rank 只有一个显式的 `CostProducer`，负责整个 rank-local
-  local-shard，而不是当前 epoch 的 sampler 子集。producer 持续执行
-  `cost_row -> cost_fn -> publish`，即使暂时没有 reader 请求也继续向前；首步
-  等待是可接受的，但等待必须有界并可观测。producer 生命周期由训练/工作流
-  orchestrator 管理，不随 DataLoader 创建、销毁或 worker 重启而隐式启停。
-- `CostManifest` 是跨 epoch、跨 loader 和跨运行复用的 durable per-index cost
-  结果。identity 至少包含 `rank_id`、`world_size`、`sharding_version`、数据
-  revision、cost/schema/version，以及会改变数值的 model/codec/tokenizer/runtime
-  标识；identity 不变时直接复用，变化时必须新建 namespace。epoch、shuffle seed
-  和 bucket membership 不进入 cost identity。
-- planner/DataLoader 只发送 scope/epoch 声明、批量 pool 请求、精确 consumed indexes 和
-  `cancel`/`close`；旧 reader 或能证明连续消费的外部 coordinator 仍可发送 prefix
-  watermark。它们不发送
-  per-index demand lane，不 request-on-read，
-  不在 foreground 执行 `cost_row`/`cost_fn`，也不因 manifest 尚未完整而静默改变
-  shuffle、ordered、drop 或 sample membership。
-- cost 与 length-bucket 共享 runtime 的 lifecycle、keyed completion、backpressure、
-  bounded wait、cancel 和错误传播能力，但保持两个阶段和两个结果契约。bucket
-  是在已发布 cost 上做 epoch/seed-dependent keyed read-side join，再排序和做
-  memory-budget batching；其 key 至少是
-  `(rank_id, epoch, order_id/seed, pool_id, bucket_config_version)`。
-  bucket 不重复执行 `cost_row`/`cost_fn`，也不写入 `CostManifest`；未来若需要
-  持久化，使用独立的 derived-manifest namespace。
-- bucket 与 cost 都保持 rank-local。DDP step count、尾部 drop/pad 和跨 rank shape
-  agreement 仍由 orchestrator 负责，不能由 cost producer 或 DataLoader worker
-  猜测或隐式修正。
+数据集保存不可变数值元信息；下游 `cost_fn` 按有界窗口计算整数 cost。
+不再有独立 cost producer、持久 cost manifest 或等待发布的轮询过程。
+metadata 按 block 预分配 mmap，提交大小与 block 容量独立；优先使用批量列读取。
+长度分桶复用同一批结果，排序和 packing 交给 CPU 子进程。
+DDP ownership、计划同步和尾部处理仍由 planner/orchestrator 管理。
+契约与测试见 [metadata](dataset_metadata_cost.md)，计时边界见
+[process planning](process_planning.md)。
 
 ## 运行时验证结论
 
@@ -132,17 +106,9 @@
   Parquet row group，预计算每个文件的 row-group stop，并以 LRU 复用已打开的
   `ParquetFile`；动态 batch shuffle 直接按 row group 生成有界 index group，避免 rank 和
   DataLoader worker 重复解析全部 CSV，也不构造全数据集 Python index list。
-- cost-aware planner 接受稳定 cost sequence、callable metadata cost 或单位 cost，并以
-  bounded lookahead 流式生成 batch；候选删除和 batch cost 更新不再随全量 pending list
-  或当前 batch size 重复放大。planner 的 lookahead 只限制 batch 规划内存，不限制
-  `CostProducer` 的进度。显式 rank-local producer 连续计算整个 local-shard，
-  `CostManifest` 持久化 per-index 结果并可跨 epoch/运行复用；planner 只随机读取已发布
-  cost，miss 时执行有界等待，不在 foreground 重复运行 `cost_fn`。批量等待返回同一批
-  `index -> cost` 结果，普通 planner 和 length bucket 都直接使用，不再二次逐条查询。当前显式 producer
-  按 `publish_batch_size` 聚合已计算 cost（默认 256），每批只执行一次 JSONL flush 和
-  SQLite transaction；末尾不足一批仍会提交。等待耗时、stage attribution 和慢 rank
-  告警进入独立的持久运行日志。manifest 不完整时保持用户请求的 shuffle/order 语义，
-  只等待或显式失败，不自动切换到 ordered warmup。
+- cost-aware planner 接受 metadata cost_fn、应用提供的 indexed CostSource 或单位 cost，
+  以有界 lookahead 规划 batch。它读取已准备的数值元信息并批量计算 cost；缺失元信息显式
+  失败，不读取 payload，不静默改变 shuffle/order。改变公式不会重写元信息。
   batch budget 默认按 cost 求和，
   也可显式按 `count * max(cost)` 约束 padded tensor 的硬上限。单样本超过 budget 时默认
   报错；普通 DataLoader 可通过 `CostBatching(drop_oversized=True)` 选择告警并丢弃，
@@ -240,25 +206,9 @@ materializer/filter 的性能报告同时记录 `reader_wait_seconds`、
 时，run-summary 会写入 `performance_warnings`，日志也会发出带建议的结构化
 `*_performance_warning` 事件。少于 1 秒的短观测不告警。
 
-cost producer 使用同一套结构化事件，把瓶颈归因到 `cost_row`、`cost_fn`、`publish`
-或 `schedule`。当前实现为实际执行的 callback/publish 阶段保存 count、total、average 和
-last，并通过 cursor/reader 等待状态识别 schedule lag；同时记录当前
-cursor/frontier、producer rate、reader wait、精确 consumption coverage 和诊断用 raw
-high-water mark。默认 planner 在 batch 交给 DataLoader 时上报精确 indexes；旧式 prefix
-watermark 与精确报告按集合并集计算。显式 FIFO
-producer 没有 request queue；`queue_depth` 表示等待下一次 durable commit 的已计算 cost 数，
-并受 `publish_batch_size` 限制。bucket 派生阶段另外记录 pool-join wait 和 sort time；失败事件带适用的 `rank_id`、
-`pool_id` 与 sample index。超时事件带 producer state、published frontier、最后进展阶段
-和最后错误，等待到期后显式失败，不改变 shuffle/order、不丢样本，也不在 reader 线程
-重算 cost。
-
-当 reported consumption coverage 在配置的观察窗口内持续领先 published frontier、reader 等待
-超过阈值，或 producer 吞吐低于 reader 消费速率时，发出带 dominant stage
-(`cost_row`、`cost_fn`、`publish` 或 `schedule`) 的 warning，并附带 rank-local rate、
-frontier lag 和阶段累计指标。producer 不做 collective；跨 rank 中位数或 outlier 比较由
-orchestrator 从带 rank/local-shard identity 的结构化事件汇总。producer 不满足
-“快于 DataLoader”的假设时必须保留这些告警和累计指标，不能静默退化为 loader-bound
-或 ordered warmup 模式。
+Planner 记录 metadata/cost 读取耗时、pool join 和排序时间。
+公式错误与缺失元信息会沿 planner 的取消、清理和 DDP 错误同步路径传播。
+不再产生独立 cost producer 的发布进度、frontier 或调度事件。
 
 公开生产入口为 map-style 数据读取提供两个 reader worker，并把每个 worker 的预取批数
 设为 4；调用方仍应根据任务、硬件和存储显式调优其他吞吐参数。启用默认 reader worker

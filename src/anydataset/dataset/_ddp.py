@@ -1800,7 +1800,7 @@ def _synchronized_epoch_impl(
             lambda: warnings.warn(
                 "DDP epoch cost planning consumed the full rank-local plan before "
                 "the first batch. This keeps planner collectives ahead of DataLoader "
-                "prefetch and model collectives; inspect cost producer throughput if "
+                "prefetch and model collectives; inspect metadata reads and cost evaluation if "
                 "the startup delay is unexpected.",
                 RuntimeWarning,
                 stacklevel=3,

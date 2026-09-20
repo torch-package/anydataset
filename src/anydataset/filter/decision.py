@@ -5,11 +5,12 @@ from __future__ import annotations
 import re
 
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
 from types import MappingProxyType
 from typing import cast
 
+from .._io.locking import FileLease, writer_active
 from .._runtime.producer import start_producer
 from .._runtime.devices import Devices
 from .._io.permissions import use_permissions, validate_permissions
@@ -47,6 +48,7 @@ from ._catalog import (
     _segment_input_id,
     _segment_sample_ids,
     _segments,
+    _source_is_sealed,
     _validate_catalog_prefix,
     _validate_decision_lineage_prefix,
 )
@@ -68,18 +70,26 @@ _MAX_LINEAGE_VALIDATION_SAMPLES = _MAX_DECISION_LINEAGE_SAMPLES
 
 @dataclass(frozen=True)
 class DecisionStatus:
-    """One consistent observation of published decision coverage."""
+    """Published decision coverage and an advisory writer-lock observation."""
 
     total_samples: int
     completed_samples: int
     counts: Mapping[str, int]
+    sealed: bool = False
+    writer_active: bool = False
 
     def __reduce__(self) -> tuple[object, tuple[object, ...]]:
         """Preserve the immutable counts mapping across producer processes."""
 
         return (
             _restore_decision_status,
-            (self.total_samples, self.completed_samples, dict(self.counts)),
+            (
+                self.total_samples,
+                self.completed_samples,
+                dict(self.counts),
+                self.sealed,
+                self.writer_active,
+            ),
         )
 
 
@@ -376,14 +386,37 @@ class DecisionView:
                 and self._status_entries is entries
                 and self._status_total_samples == total_samples
             ):
-                return self._status_snapshot
+                return self._observed_status(self._status_snapshot, universe, catalog)
             status = _decision_status(total_samples, entries)
             self._status_entries = entries
             self._status_total_samples = total_samples
             self._status_snapshot = status
-            return status
+            return self._observed_status(status, universe, catalog)
         finally:
             _close(source)
+
+    def _observed_status(
+        self,
+        status: DecisionStatus,
+        universe: MapStyleABC,
+        catalog: _DecisionCatalog | None,
+    ) -> DecisionStatus:
+        if catalog is None:
+            catalog = _decision_catalog(
+                universe,
+                self.rule,
+                input_id=self.input_id,
+                metrics=self.metrics,
+                max_new_samples=self.max_new_samples,
+                entries=(),
+                source=self._catalog_source(),
+            )
+        return replace(
+            status,
+            sealed=_source_is_sealed(universe)
+            and status.completed_samples == status.total_samples,
+            writer_active=writer_active(catalog.path.parent / ".producer.lock"),
+        )
 
     def produce(
         self,
@@ -477,7 +510,23 @@ class DecisionView:
     ) -> DecisionStatus:
 
         source, universe = _source(self.dataset_factory())
+        lease: FileLease | None = None
         try:
+            universe.refresh()
+            address = _decision_catalog(
+                universe,
+                self.rule,
+                input_id=self.input_id,
+                metrics=self.metrics,
+                max_new_samples=self.max_new_samples,
+                entries=(),
+                source=self._catalog_source(),
+            )
+            lease = FileLease(
+                address.path.parent / ".producer.lock",
+                mode="exclusive",
+                permissions=self.permissions,
+            ).acquire()
             segments = _segments(
                 universe,
                 input_id=self.input_id,
@@ -639,8 +688,14 @@ class DecisionView:
                     )
                 finally:
                     applied.generation.lease.close()
-            return _decision_status(len(universe), catalog.entries)
+            return replace(
+                _decision_status(len(universe), catalog.entries),
+                sealed=_source_is_sealed(universe)
+                and _covered_samples(catalog.entries) == len(universe),
+            )
         finally:
+            if lease is not None:
+                lease.close()
             _close(source)
 
     def iter_metrics(self, *, allow_scan: bool = False) -> Iterator[DecisionRecord]:
@@ -1145,11 +1200,15 @@ def _restore_decision_status(
     total_samples: int,
     completed_samples: int,
     counts: Mapping[str, int],
+    sealed: bool = False,
+    writer_active: bool = False,
 ) -> DecisionStatus:
     return DecisionStatus(
         total_samples=total_samples,
         completed_samples=completed_samples,
         counts=MappingProxyType(dict(counts)),
+        sealed=sealed,
+        writer_active=writer_active,
     )
 
 

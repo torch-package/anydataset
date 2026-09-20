@@ -19,9 +19,19 @@ from anydataset.dataset._selection import selected_index_groups
 from anydataset.types import AudioItem, AudioView, Modality, Role, Sample, Source, Spec
 
 
+import numpy as np
+from anydataset.dataset.metadata import Column, Field, Metadata
+
+KEY = (Role.DEFAULT, Modality.AUDIO, AudioView.WAVEFORM, "num_frames")
+
+
 class _Dataset(MapStyleABC):
     def __init__(self, values: Sequence[int]) -> None:
         self.values = tuple(values)
+
+    @property
+    def metadata(self):
+        return Metadata.from_columns((Field(KEY),), {KEY: Column(np.arange(len(self)))})
 
     def __len__(self) -> int:
         return len(self.values)
@@ -32,9 +42,6 @@ class _Dataset(MapStyleABC):
                 views={AudioView.WAVEFORM: self.values[index]}
             )
         }
-
-    def cost_row(self, index: int) -> object:
-        return {"cost_index": index}
 
     def global_index(self, index: int) -> int:
         return 100 + index
@@ -147,7 +154,7 @@ def test_preserves_explicit_order_and_delegates_rows() -> None:
 
     assert _values(selected) == [3, 0, 2]
     assert selected.indices == (3, 0, 2)
-    assert selected.cost_row(1) == {"cost_index": 0}
+    assert selected.metadata[1][KEY] == 0
     assert selected.global_index(2) == 102
     assert selected.sample_id(1) == "sample-0"
     assert selected.universe_id() == "ordered-index-test-v1"

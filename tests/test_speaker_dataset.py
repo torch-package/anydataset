@@ -13,6 +13,12 @@ from anydataset.dataset.speaker import (
 from anydataset.types import Modality, Role, TextItem, TextMeta, TextView
 
 
+import numpy as np
+from anydataset.dataset.metadata import Column, Field, Metadata
+
+KEY = (Role.DEFAULT, Modality.TEXT, TextView.TEXT, "num_chars")
+
+
 class _GrowingTextDataset(MapStyleABC):
     def __init__(self, text_ref: tuple[Role, Modality]) -> None:
         self.text_ref = text_ref
@@ -20,6 +26,12 @@ class _GrowingTextDataset(MapStyleABC):
         self.closed = False
         self.batch_reads: list[tuple[int, ...]] = []
         self.wait_calls: list[tuple[int, float | None]] = []
+
+    @property
+    def metadata(self):
+        return Metadata.from_columns(
+            (Field(KEY),), {KEY: Column(np.arange(len(self)) + 100)}
+        )
 
     def __len__(self) -> int:
         return 2
@@ -41,9 +53,6 @@ class _GrowingTextDataset(MapStyleABC):
 
     def global_index(self, index: int) -> int:
         return 10 + index
-
-    def cost_row(self, index: int) -> int:
-        return index + 100
 
     def _planning_length(self) -> int:
         return len(self)
@@ -253,7 +262,7 @@ class SpeakerIdDatasetTest(unittest.TestCase):
         self.assertFalse(wrapped.sealed)
         self.assertEqual(universe.sample_id(0), "text-0")
         self.assertEqual(universe.global_index(0), 10)
-        self.assertEqual(universe.cost_row(0), 100)
+        self.assertEqual(universe.metadata[0][KEY], 100)
         self.assertEqual(universe._planning_length(), 2)
         universe.wait_until(2, timeout=1.0)
         self.assertEqual(source.wait_calls, [(2, 1.0)])

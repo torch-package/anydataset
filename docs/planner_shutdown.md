@@ -1,5 +1,9 @@
 # Planner shutdown and store lock cancellation
 
+> Historical record: cost producer/manifest/reader APIs described below have
+> been removed. See [dataset metadata and cost functions](dataset_metadata_cost.md)
+> for the current contract and migration.
+
 ## Root fix: suspended manifest iterators (2026-09-19)
 
 `SampleManifestSequence.__iter__` held its reentrant lock across `yield`.

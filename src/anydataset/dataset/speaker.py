@@ -1,13 +1,16 @@
 from __future__ import annotations
 
+from types import TracebackType
+
 import hashlib
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from types import MappingProxyType
-from typing import Any, Literal, Protocol, cast
+from typing import Literal, Protocol, cast
 
 from ..types import Modality, Role, Sample, TextItem, TextMeta, TextView
 from .abc import DatasetGrowth, MapStyleABC
 from ._guards import require_prepared
+from .metadata import Metadata
 
 SpeakerMode = Literal["aligned", "cycle", "random"]
 TextRef = tuple[Role, Modality]
@@ -78,6 +81,24 @@ class SpeakerIdDataset(MapStyleABC):
     def assignments(self) -> Mapping[TextRef, SpeakerAssignment]:
         return MappingProxyType(self._assignments)
 
+    @property
+    def metadata(self) -> Metadata:
+        self._ensure_open()
+        self._require_ready()
+        if not isinstance(self.dataset, MapStyleABC):
+            raise NotImplementedError(
+                "Speaker input has no explicit metadata capability."
+            )
+        metadata = self.dataset.metadata
+        if any(
+            field.key[:2] in self._assignments and field.key[2] == TextView.SPEAKERS
+            for field in metadata.fields
+        ):
+            raise NotImplementedError(
+                "Assigned speaker views require new metadata facts."
+            )
+        return metadata
+
     def __len__(self) -> int:
         self._ensure_open()
         self._require_ready()
@@ -106,17 +127,6 @@ class SpeakerIdDataset(MapStyleABC):
             self._assign(index, sample)
             for index, sample in zip(positions, samples, strict=True)
         ]
-
-    def cost_row(self, index: int) -> Any:
-        self._require_ready()
-        method = getattr(self.dataset, "cost_row", None)
-        if callable(method):
-            return method(index)
-        raise NotImplementedError(
-            f"{type(self).__qualname__} cannot provide cost_row() because "
-            f"wrapped dataset {type(self.dataset).__qualname__} has no explicit "
-            "cost_row capability"
-        )
 
     def refresh(self) -> DatasetGrowth | None:
         self._require_ready()
@@ -208,7 +218,12 @@ class SpeakerIdDataset(MapStyleABC):
             enter()
         return self
 
-    def __exit__(self, exc_type, exc, traceback) -> None:
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
         self.close()
 
     def _assign(self, index: int, value: Sample) -> Sample:

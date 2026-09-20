@@ -4,12 +4,17 @@ from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import cast
 
+import numpy as np
+from anydataset.dataset.metadata import Column, Field, Metadata
+
 from anydataset import AnyDataset, FilterRule, Spec, register_source
 from anydataset.dataset import MapStyleABC, SelectionView
 from anydataset.dataset.source.registry import source_exists
 from anydataset.filter import FilterPipeline
 from anydataset.types import AudioItem, AudioView, Modality, Role, Sample
 
+
+KEY = (Role.DEFAULT, Modality.AUDIO, AudioView.WAVEFORM, "num_frames")
 
 _SOURCE = "unit_test_filtered_dataset_planning"
 
@@ -31,9 +36,11 @@ class _PlanningRows(MapStyleABC):
             )
         }
 
-    def cost_row(self, index: int) -> dict[str, int]:
-        self.cost_calls.append(index)
-        return {"frames": (self.values[index] + 1) * 10}
+    @property
+    def metadata(self):
+        return Metadata.from_columns(
+            (Field(KEY),), {KEY: Column((np.asarray(self.values) + 1) * 10)}
+        )
 
     def sample_id(self, index: int) -> str:
         return f"planning:{self.values[index]}"
@@ -61,10 +68,16 @@ class _PlanningSource:
         return _PlanningRows(spec.load_options["values"])
 
 
+class _PlanningDataset(AnyDataset):
+    @property
+    def metadata(self):
+        return self.dataset.metadata
+
+
 def _dataset() -> AnyDataset:
     if not source_exists(_SOURCE):
         register_source(_SOURCE, _PlanningSource)
-    return AnyDataset(
+    return _PlanningDataset(
         Spec(
             source=_SOURCE,
             path="/tmp/filtered-planning",
@@ -112,7 +125,7 @@ def _groups(
     )
 
 
-def test_cost_row_delegates_without_reading_selected_payload(
+def test_metadata_projects_without_reading_selected_payload(
     tmp_path: Path,
     monkeypatch,
 ) -> None:
@@ -124,11 +137,10 @@ def test_cost_row_delegates_without_reading_selected_payload(
     rows.payload_calls.clear()
     rows.cost_calls.clear()
 
-    cost = filtered.cost_row(2)
+    facts = filtered.metadata[2]
 
-    assert cost == {"frames": 40}
+    assert facts == {KEY: 40}
     assert rows.payload_calls == []
-    assert rows.cost_calls == [3]
 
 
 def test_shuffle_preserves_groups_and_balances_selected_positions(

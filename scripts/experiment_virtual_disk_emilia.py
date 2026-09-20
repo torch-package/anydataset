@@ -1,7 +1,7 @@
 """Exercise a three-by-one-GiB ring with a bounded Emilia-shaped stream.
 
 There are exactly three reserved logical slots: two one-GiB rotating payload
-slots and one fixed one-GiB metadata/cost slot. Five one-GiB chunks are streamed
+slots and one fixed one-GiB metadata slot. Five one-GiB chunks are streamed
 through the two payload slots, so the run exercises more data than the ring can
 hold at once without allocating five GiB physically. Rows use the official
 Emilia ``mp3``/``json`` shape and are parsed through ``Emilia().streaming()``'s
@@ -19,7 +19,10 @@ from pathlib import Path
 from typing import Any
 
 from anydataset.presets import Emilia
-from anydataset.dataset.cost.types import CostIdentity
+import numpy as np
+from anydataset.dataset.metadata import Field, Column
+from anydataset.store._metadata import MetadataCatalog, MetadataCatalogWriter
+from anydataset.types.item import Role, Modality, AudioView
 from anydataset.virtual_disk import VirtualDisk
 
 
@@ -81,12 +84,12 @@ def run(root: Path) -> dict[str, Any]:
     disk = VirtualDisk(root, slot_bytes=SLOT_BYTES, metadata_bytes=SLOT_BYTES)
     if disk.slot_bytes != SLOT_BYTES or disk.metadata_bytes != SLOT_BYTES:
         raise AssertionError("the experiment must reserve three one-GiB slots")
-    cost_backend = disk.open_cost_backend(
-        CostIdentity(
-            signature="emilia-duration",
-            dataset_revision="fixture-v1",
-            cost_fn_version="duration-v1",
-        )
+    duration = (Role.DEFAULT, Modality.AUDIO, AudioView.WAVEFORM, "duration_seconds")
+    metadata_root = disk.metadata_path / "sample-facts"
+    metadata_writer = MetadataCatalogWriter(
+        metadata_root,
+        (Field(duration, dtype="float64", unit="seconds"),),
+        capacity=ROWS_PER_CHUNK * 2,
     )
     seen: list[str] = []
     peak_payload_bytes = 0
@@ -100,12 +103,10 @@ def run(root: Path) -> dict[str, Any]:
         with disk.acquire_active() as active:
             ids = _read_rows(active.path, dataset.parse_fn)
             seen.extend(ids)
-            cost_backend.put_costs(
-                (
-                    (sample_id, chunk * ROWS_PER_CHUNK + offset + 1)
-                    for offset, sample_id in enumerate(ids)
-                )
+            metadata_writer.write(
+                {duration: Column(np.full(len(ids), 6.264, dtype=np.float64))}
             )
+            metadata_writer.commit()
             if chunk + 1 < CHUNKS:
                 next_prefetch = disk.prefetch_async(
                     f"emilia-{chunk + 1:03d}",
@@ -134,7 +135,19 @@ def run(root: Path) -> dict[str, Any]:
 
     probes = seen[:: max(1, len(seen) // 7)]
     lookup_started = time.perf_counter_ns()
-    random_costs = cost_backend.get_costs(probes)
+    metadata_writer.seal()
+    metadata_writer.close()
+    metadata = MetadataCatalog(metadata_root)
+    random_facts = dict(
+        zip(
+            probes,
+            metadata.read_many([seen.index(sample_id) for sample_id in probes])[
+                duration
+            ].values.tolist(),
+            strict=True,
+        )
+    )
+    metadata.close()
     lookup_us = (time.perf_counter_ns() - lookup_started) / max(1, len(probes)) / 1e3
     slot_directories = tuple(sorted(root.glob("slot-*")))
     result = {
@@ -149,14 +162,13 @@ def run(root: Path) -> dict[str, Any]:
         "peak_data_payload_directories": peak_payload_dirs,
         "total_slot_directories": len(slot_directories),
         "metadata_slot_fixed": disk.status().metadata_path.parent.name == "slot-2",
-        "all_cost_probes_hit": all(
-            value is not None for value in random_costs.values()
+        "all_metadata_probes_hit": all(
+            value is not None for value in random_facts.values()
         ),
-        "cost_lookup_us_per_id": round(lookup_us, 2),
-        "cost_probes": random_costs,
+        "metadata_lookup_us_per_id": round(lookup_us, 2),
+        "metadata_probes": random_facts,
         "elapsed_seconds": round(time.perf_counter() - started, 3),
     }
-    cost_backend.close()
     disk.close()
     return result
 

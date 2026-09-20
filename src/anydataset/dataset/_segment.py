@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import operator
 from bisect import bisect_right
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Iterator, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from types import TracebackType
-from typing import Any, Protocol, cast, overload, runtime_checkable
+from typing import Protocol, cast, overload, runtime_checkable
 
 from ..types.item import Sample
+from .metadata import Metadata, concatenate
 from ._guards import require_prepared
 from ._identity import SampleIdentity, resolve_sample_ids
 from ._shuffle import (
@@ -132,6 +133,10 @@ class SegmentedDataset(MapStyleABC):
         self._ensure_open()
         return self._sample_count
 
+    @property
+    def metadata(self) -> Metadata:
+        return concatenate(tuple(segment.dataset.metadata for segment in self.segments))
+
     def __getitem__(self, index: int) -> Sample:
         segment, local_index = self._locate(index)
         return segment.dataset[local_index]
@@ -160,15 +165,6 @@ class SegmentedDataset(MapStyleABC):
     def universe_id(self) -> str | None:
         self._ensure_open()
         return self._universe_id
-
-    def cost_row(self, index: int) -> Any:
-        segment, local_index = self._locate(index)
-        return segment.dataset.cost_row(local_index)
-
-    def cost_rows(self, indexes: Sequence[int]) -> tuple[Any, ...]:
-        self._ensure_open()
-        normalized = tuple(_position(index, len(self)) for index in indexes)
-        return tuple(_batch_segment_cost_rows(self._segments, self._stops, normalized))
 
     def _shuffle(
         self,
@@ -454,42 +450,6 @@ def _batch_segment_read(
         for (output_index, _local), value in zip(selected, values):
             output[output_index] = value
     return [cast(Sample, value) for value in output]
-
-
-def _batch_segment_cost_rows(
-    segments: Sequence[DatasetSegment],
-    stops: Sequence[int],
-    positions: Sequence[int],
-) -> list[Any]:
-    """Resolve cost rows in one batch per segment when the segment has it.
-
-    Segments without a batch ``cost_rows`` accessor degrade to the historical
-    per-row ``cost_row`` calls; output order always matches the request.
-    """
-
-    if not positions:
-        return []
-    requests: dict[int, list[tuple[int, int]]] = {}
-    for output_index, index in enumerate(positions):
-        segment_index = bisect_right(stops, index)
-        requests.setdefault(segment_index, []).append(
-            (output_index, index - segments[segment_index].start)
-        )
-    output: list[Any | None] = [None] * len(positions)
-    for segment_index, selected in requests.items():
-        dataset = segments[segment_index].dataset
-        local_indexes = tuple(local for _output, local in selected)
-        batch = getattr(dataset, "cost_rows", None)
-        if callable(batch):
-            read_rows = cast(Callable[[Sequence[int]], Iterable[Any]], batch)
-            values = tuple(read_rows(local_indexes))
-        else:
-            values = tuple(dataset.cost_row(local) for local in local_indexes)
-        for (output_index, _local), value in zip(selected, values, strict=True):
-            output[output_index] = value
-    if any(value is None for value in output):
-        raise AssertionError("segment cost-row routing left an unresolved row.")
-    return cast(list[Any], output)
 
 
 def _batch_segment_sample_ids(

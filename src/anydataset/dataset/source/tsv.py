@@ -125,11 +125,6 @@ class _TsvDataset:
             raise IndexError("TSV dataset index out of range.")
         return self._enrich(reader[index], self._part_root(index))
 
-    def cost_row(self, index: int) -> TsvRow:
-        """Return an enriched raw row without parsing or loading its payload."""
-
-        return self[index]
-
     def iter_shard(
         self,
         num_shards: int,

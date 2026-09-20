@@ -23,6 +23,8 @@ from pathlib import Path
 from threading import Condition, Lock, RLock, Thread, current_thread
 from types import TracebackType
 from typing import Any, cast
+from uuid import uuid4
+from weakref import WeakSet
 
 from ...dataset._segment import (
     DatasetSegment,
@@ -44,8 +46,10 @@ from ..._io.permissions import (
     validate_permissions,
 )
 from ..._io.files import StatFingerprint, stat_fingerprint
-from ...dataset.abc import MapStyleABC
-from ...dataset.universe import SampleIdentity
+from ...dataset.abc import DatasetGrowth, MapStyleABC
+from ...dataset.metadata import Column, Field, Indexes, Key, Metadata
+from .._metadata import MetadataCatalog, MetadataCatalogWriter
+from .._metadata_capture import open_store, sync_tree
 from ...permissions import WritePermissions
 from ...types.item import Modality, Role, Sample, Schema, View
 from .._identity import (
@@ -72,7 +76,7 @@ from ..payload.integrity import IntegrityLevel
 from ..paths import dataset_ready_path
 from ..reader import StoreDataset, read_store_dataset
 
-CATALOG_SCHEMA_VERSION = 2
+CATALOG_SCHEMA_VERSION = 3
 CATALOG_FILENAME = "catalog.json"
 SEGMENTS_DIRNAME = "segments"
 PRODUCER_LOCK_FILENAME = ".producer.lock"
@@ -122,6 +126,7 @@ class SegmentCatalog:
     provenance: Mapping[str, str]
     entries: tuple[SegmentEntry, ...] = ()
     sealed: bool = False
+    metadata_path: str | None = None
 
     @property
     def sample_count(self) -> int:
@@ -292,6 +297,10 @@ class _LazySegmentStore(MapStyleABC):
         self._path = path
         self._sample_count = sample_count
 
+    @property
+    def metadata(self) -> Metadata:
+        return _PooledMetadata(self)
+
     def __len__(self) -> int:
         return self._sample_count
 
@@ -310,10 +319,6 @@ class _LazySegmentStore(MapStyleABC):
     def sample_ids(self, indexes: Sequence[int]) -> tuple[str, ...]:
         with self._pool.borrow(self._path, self._sample_count) as dataset:
             return dataset.sample_ids(indexes)
-
-    def cost_row(self, index: int) -> Any:
-        with self._pool.borrow(self._path, self._sample_count) as dataset:
-            return dataset.cost_row(index)
 
     def _shuffle(
         self,
@@ -349,12 +354,35 @@ class _LazySegmentStore(MapStyleABC):
         return None
 
 
+class _PooledMetadata(Metadata):
+    """Own gathers before returning the segment reader to its evictable pool."""
+
+    def __init__(self, segment: _LazySegmentStore) -> None:
+        self._segment = segment
+        with segment._pool.borrow(segment._path, len(segment)) as dataset:
+            self._fields = dataset.metadata.fields
+
+    @property
+    def fields(self) -> tuple[Field, ...]:
+        return self._fields
+
+    def __len__(self) -> int:
+        return len(self._segment)
+
+    def read_many(
+        self, indexes: Indexes, *, fields: Sequence[Key] | None = None
+    ) -> Mapping[Key, Column]:
+        segment = self._segment
+        with segment._pool.borrow(segment._path, len(segment)) as dataset:
+            return dataset.metadata.read_many(indexes, fields=fields)
+
+
 class SegmentDataset(MapStyleABC):
     """A fixed snapshot or growing view of committed materialization segments.
 
     ``follow=False`` captures the catalog at construction. ``follow=True``
-    refreshes the same append-only state before observations and waits beyond
-    the current committed watermark.
+    advances only on explicit refresh() or wait_until(). Observations and
+    random access stay within the current committed snapshot.
     """
 
     def __init__(
@@ -386,6 +414,9 @@ class SegmentDataset(MapStyleABC):
             identity_ignore_keys
         )
         self._catalog_identity: SegmentCatalog | None = None
+        self._snapshot: SegmentCatalog | None = None
+        self._metadata_reader: MetadataCatalog | None = None
+        self._metadata_readers: WeakSet[MetadataCatalog] = WeakSet()
         self._catalog_entries: tuple[SegmentEntry, ...] = ()
         self._segments: list[DatasetSegment] = []
         self._stops: list[int] = []
@@ -420,6 +451,7 @@ class SegmentDataset(MapStyleABC):
             "follow": self._follow,
             "identity_ignore_keys": self._identity_ignore_keys,
             "catalog_identity": self._catalog_identity,
+            "snapshot": self._snapshot,
             "resources": self._resources,
             "closed": self._closed,
         }
@@ -444,6 +476,7 @@ class SegmentDataset(MapStyleABC):
             frozenset(legacy_fields),
             frozenset(compatibility_fields),
             frozenset(current_fields),
+            frozenset(current_fields | {"snapshot"}),
         }:
             raise TypeError("Invalid SegmentDataset pickle state.")
         resources = state["resources"]
@@ -499,6 +532,9 @@ class SegmentDataset(MapStyleABC):
                 )
             catalog_identity = _identity_only_catalog(catalog_identity)
         self._catalog_identity = catalog_identity
+        self._snapshot = state.get("snapshot")
+        self._metadata_reader = None
+        self._metadata_readers = WeakSet()
         self._catalog_entries = ()
         self._segments = []
         self._stops = []
@@ -523,9 +559,50 @@ class SegmentDataset(MapStyleABC):
             cache_permissions=self._cache_permissions,
         )
         if not self._closed:
-            self._refresh()
+            pinned_follow = self._follow
+            if self._snapshot is not None:
+                self._follow = False
+            try:
+                if self._snapshot is not None or "snapshot" not in state:
+                    self._refresh()
+            finally:
+                self._follow = pinned_follow
+                self._sealed = self._catalog_sealed or not pinned_follow
         else:
             self._pool.close()
+
+    @property
+    def metadata(self) -> Metadata:
+        self._ensure_open()
+        with self._lock:
+            snapshot = self._snapshot
+            if snapshot is None or snapshot.metadata_path is None:
+                raise NotImplementedError(
+                    "This materialization has no captured metadata; configure metadata_fields and metadata_fn."
+                )
+            path = self._root / snapshot.metadata_path
+            reader = self._metadata_reader
+            if (
+                reader is None
+                or reader.root != path.parent.resolve()
+                or reader._snapshot != path.name
+            ):
+                candidate = MetadataCatalog(path.parent, snapshot=path.name)
+                if (
+                    len(candidate) != snapshot.sample_count
+                    or candidate.sealed != snapshot.sealed
+                ):
+                    candidate.close()
+                    raise ValueError(
+                        "Published metadata and sample watermarks do not match."
+                    )
+                if reader is not None and candidate.fields != reader.fields:
+                    candidate.close()
+                    raise ValueError("Published metadata schema changed.")
+                self._metadata_reader = candidate
+                self._metadata_readers.add(candidate)
+                reader = candidate
+            return reader
 
     @property
     def follows_segment_growth(self) -> bool:
@@ -534,7 +611,6 @@ class SegmentDataset(MapStyleABC):
     @property
     def segments(self) -> tuple[DatasetSegment, ...]:
         self._ensure_open()
-        self._refresh()
         return tuple(self._segments)
 
     def _refresh(self) -> None:
@@ -576,6 +652,11 @@ class SegmentDataset(MapStyleABC):
                             mismatches,
                         )
                     )
+            if not self._follow and self._snapshot is not None:
+                pinned = self._snapshot
+                if catalog.entries[: len(pinned.entries)] != pinned.entries:
+                    raise ValueError("Pinned materialization catalog prefix changed.")
+                catalog = pinned
             entries = catalog.entries
             loaded_entries = self._catalog_entries
             if entries is not loaded_entries and (
@@ -585,6 +666,15 @@ class SegmentDataset(MapStyleABC):
                 raise ValueError(
                     "Materialization catalog prefix changed between live reads."
                 )
+            if (
+                self._snapshot is not None
+                and self._snapshot.metadata_path is not None
+                and catalog.metadata_path is None
+            ):
+                raise ValueError(
+                    "Materialization metadata disappeared from its published catalog."
+                )
+            self._snapshot = catalog
             self._catalog_identity = _identity_only_catalog(catalog)
             self._pool.bind_catalog(catalog)
             loaded = len(self._segments)
@@ -662,121 +752,48 @@ class SegmentDataset(MapStyleABC):
                 )
             time.sleep(self._poll_interval)
 
+    def refresh(self) -> DatasetGrowth | None:
+        """Install the latest committed prefix without waiting for future rows."""
+        self._ensure_open()
+        previous = self._sample_count
+        self._refresh()
+        current = self._sample_count
+        return DatasetGrowth(previous, current) if current > previous else None
+
     def __len__(self) -> int:
         self._ensure_open()
-        self._refresh()
         return self._sample_count
 
     def _planning_length(self) -> int:
         length = len(self)
-        if not self._follow:
-            return length
-        return broadcast_rank_length(length)
+        return broadcast_rank_length(length) if self._follow else length
 
     def __getitem__(self, index: int) -> Sample:
         self._ensure_open()
-        position = operator.index(index)
-        if position < 0:
-            self._refresh()
-            length = self._sample_count
-            position += length
-        elif position >= self._sample_count:
-            self._refresh()
-            length = self._sample_count
-        else:
-            length = self._sample_count
-        if position < 0:
-            raise IndexError("live segment index out of range")
-        if position >= length:
-            self._wait_for(position + 1)
-            self._refresh()
-            length = self._sample_count
-        if position >= length:
-            raise IndexError(
-                f"Live segment index {position} is beyond the sealed committed "
-                f"prefix of length {length}."
-            )
+        position = self._normalize_position(index, self._sample_count)
         segment, local_index = self._locate_position(position)
         return segment.dataset[local_index]
 
     def __getitems__(self, indexes: Sequence[int]) -> list[Sample]:
         self._ensure_open()
-        raw = tuple(operator.index(index) for index in indexes)
-        if any(position < 0 or position >= self._sample_count for position in raw):
-            self._refresh()
-        length = self._sample_count
-        positions = tuple(self._normalize_position(index, length) for index in raw)
-        target = 0 if not positions else max(positions) + 1
-        if target > length:
-            self._wait_for(target)
-            self._refresh()
-            length = self._sample_count
-        if any(position >= length for position in positions):
-            raise IndexError(
-                "Live segment index is beyond the sealed committed prefix."
-            )
+        positions = tuple(
+            self._normalize_position(index, self._sample_count) for index in indexes
+        )
         return _batch_segment_read(self._segments, self._stops, positions)
 
     def sample_id(self, index: int) -> str:
-        self._ensure_open()
-        position = operator.index(index)
-        if position < 0:
-            self._refresh()
-            length = self._sample_count
-            position += length
-        elif position >= self._sample_count:
-            self._refresh()
-            length = self._sample_count
-        else:
-            length = self._sample_count
-        if position < 0 or position >= length:
-            raise IndexError("live segment index out of range")
-        segment, local_index = self._locate_position(position)
-        identity = cast(SampleIdentity, segment.dataset)
-        value = identity.sample_id(local_index)
-        if not isinstance(value, str) or not value:
-            raise ValueError("live segment sample_id() must return a non-empty string.")
-        return value
+        return self.sample_ids((index,))[0]
 
     def sample_ids(self, indexes: Sequence[int]) -> tuple[str, ...]:
         self._ensure_open()
-        raw = tuple(operator.index(index) for index in indexes)
-        if any(position < 0 or position >= self._sample_count for position in raw):
-            self._refresh()
-        length = self._sample_count
-        positions = tuple(self._normalize_position(index, length) for index in raw)
-        target = 0 if not positions else max(positions) + 1
-        if target > length:
-            self._wait_for(target)
-            self._refresh()
-            length = self._sample_count
-        if any(position >= length for position in positions):
-            raise IndexError(
-                "Live segment identity index is beyond the sealed committed prefix."
-            )
+        positions = tuple(
+            self._normalize_position(index, self._sample_count) for index in indexes
+        )
         return tuple(_batch_segment_sample_ids(self._segments, self._stops, positions))
 
     def global_index(self, index: int) -> int:
         self._ensure_open()
-        self._refresh()
         return self._normalize_position(index, self._sample_count)
-
-    def cost_row(self, index: int) -> Any:
-        self._ensure_open()
-        position = operator.index(index)
-        if position < 0:
-            self._refresh()
-            length = self._sample_count
-            position += length
-        elif position >= self._sample_count:
-            self._refresh()
-            length = self._sample_count
-        else:
-            length = self._sample_count
-        if position < 0 or position >= length:
-            raise IndexError("live segment index out of range")
-        segment, local_index = self._locate_position(position)
-        return segment.dataset.cost_row(local_index)
 
     def _shuffle(
         self,
@@ -808,7 +825,6 @@ class SegmentDataset(MapStyleABC):
 
     def universe_id(self) -> str | None:
         self._ensure_open()
-        self._refresh()
         identity = self._catalog_identity
         if identity is None and self._identity_ignore_keys:
             return None
@@ -822,7 +838,6 @@ class SegmentDataset(MapStyleABC):
 
     def segment_catalog_id(self) -> str | None:
         self._ensure_open()
-        self._refresh()
         identity = self._catalog_identity
         if identity is None and self._identity_ignore_keys:
             return None
@@ -836,19 +851,20 @@ class SegmentDataset(MapStyleABC):
     @property
     def sealed(self) -> bool:
         self._ensure_open()
-        self._refresh()
         return self._sealed
 
     @property
     def catalog_sealed(self) -> bool:
         self._ensure_open()
-        self._refresh()
         return self._catalog_sealed
 
     def close(self) -> None:
         if self._closed:
             return
         self._closed = True
+        for reader in self._metadata_readers:
+            reader.close()
+        self._metadata_reader = None
         error: BaseException | None = None
         try:
             self._pool.close()
@@ -878,8 +894,10 @@ class SegmentDataset(MapStyleABC):
         position = operator.index(index)
         if position < 0:
             position += length
-        if position < 0:
-            raise IndexError("live segment index out of range")
+        if position < 0 or position >= length:
+            raise IndexError(
+                "live segment index outside the current snapshot; call refresh() for published growth"
+            )
         return position
 
     def _locate_position(self, position: int) -> tuple[DatasetSegment, int]:
@@ -921,21 +939,28 @@ class SegmentPublisher:
         max_shard_samples: int | None,
         max_shard_bytes: int | None,
         completed: Collection[int],
+        metadata_fields: tuple[Field, ...] | None = None,
+        metadata_block_samples: int = 8192,
         payload_integrity_level: IntegrityLevel = "full",
         cache_permissions: WritePermissions | None = None,
         permissions: WritePermissions | None = None,
     ) -> None:
-        self.root = Path(root).expanduser()
-        self.fragments_dir = Path(fragments_dir).expanduser()
+        self._metadata_fields = metadata_fields
+        self._metadata_capacity = metadata_block_samples
+        self._metadata_writer: MetadataCatalogWriter | None = None
+        self.root: Path = Path(root).expanduser()
+        self.fragments_dir: Path = Path(fragments_dir).expanduser()
         self.dataset_id = dataset_id
         self.split = split
-        self.provenance = normalize_provenance(provenance)
-        self.views = _schema_views(schema)
+        self.provenance: dict[str, str] = normalize_provenance(provenance)
+        self.views: tuple[tuple[Role, Modality, View], ...] = _schema_views(schema)
         self.max_shard_samples = max_shard_samples
         self.max_shard_bytes = max_shard_bytes
         self.payload_integrity_level: IntegrityLevel = payload_integrity_level
-        self.cache_permissions = validate_permissions(cache_permissions)
-        self.permissions = validate_permissions(permissions)
+        self.cache_permissions: WritePermissions | None = validate_permissions(
+            cache_permissions
+        )
+        self.permissions: WritePermissions | None = validate_permissions(permissions)
         # Context variables do not cross thread boundaries.  Keep the
         # effective policy captured at construction so a lazy publisher
         # observes the same inherited/explicit permissions as the caller.
@@ -956,12 +981,41 @@ class SegmentPublisher:
                 provenance=self.provenance,
             )
             with _use_catalog_permissions(self.permissions):
-                _initialize_catalog_root(self.root)
+                _initialize_catalog_root(
+                    self.root, metadata=metadata_fields is not None
+                )
+                if metadata_fields is not None:
+                    writer = self._open_metadata_writer(catalog)
+                    catalog = SegmentCatalog(
+                        dataset_id,
+                        split,
+                        self.provenance,
+                        metadata_path=str(writer.snapshot().relative_to(self.root)),
+                    )
                 write_catalog(self.root, catalog, permissions=self.permissions)
         else:
             _validate_packed_catalog_prefix(self.root, catalog)
+        if (catalog.metadata_path is None) != (metadata_fields is None):
+            raise ValueError(
+                "Materialization metadata capture configuration changed; rebuild explicitly."
+            )
+        if catalog.metadata_path is not None:
+            path = self.root / catalog.metadata_path
+            reader = MetadataCatalog(path.parent, snapshot=path.name)
+            try:
+                if (
+                    reader.fields != metadata_fields
+                    or reader.capacity != metadata_block_samples
+                    or len(reader) != catalog.sample_count
+                    or reader.sealed != catalog.sealed
+                ):
+                    raise ValueError(
+                        "Materialization metadata configuration or watermark changed."
+                    )
+            finally:
+                reader.close()
         self.catalog: SegmentCatalog = catalog
-        self.commit_seconds = 0.0
+        self.commit_seconds: float = 0.0
         # ``compact_completed_fragment_indexes`` returns a packed sequence for
         # large materializations. Keep it packed and put only newly reported
         # batches in a Python set; expanding millions of completed indexes here
@@ -1009,6 +1063,57 @@ class SegmentPublisher:
         # new producer work.  This is idempotent and only removes fragments
         # wholly below the catalog watermark.
         self._gc_committed_fragments(self.catalog.sample_count)
+
+    def _open_metadata_writer(self, catalog: SegmentCatalog) -> MetadataCatalogWriter:
+        if self._metadata_writer is not None:
+            return self._metadata_writer
+        fields = self._metadata_fields
+        if fields is None:
+            raise RuntimeError("Metadata capture is not configured.")
+        root = self.root / "metadata" / uuid4().hex
+        if catalog.metadata_path is None:
+            writer = MetadataCatalogWriter(
+                root, fields, capacity=self._metadata_capacity
+            )
+        else:
+            path = self.root / catalog.metadata_path
+            source = MetadataCatalog(path.parent, snapshot=path.name)
+            try:
+                writer = MetadataCatalogWriter.fork(root, source)
+            finally:
+                source.close()
+        self._metadata_writer = writer
+        return writer
+
+    def _metadata_snapshot(
+        self, catalog: SegmentCatalog, target: Path | None = None
+    ) -> str | None:
+        if self._metadata_fields is None:
+            if target is not None and (target / "metadata").exists():
+                raise ValueError(
+                    "Fragments contain metadata but publisher has no schema."
+                )
+            return None
+        writer = self._open_metadata_writer(catalog)
+        if target is not None:
+            manifest = read_store_manifest(target)
+            reader = open_store(target, manifest.dataset_id, manifest.sample_count)
+            try:
+                if reader.fields != writer.fields:
+                    raise ValueError("Fragment metadata schema changed.")
+                for start in range(0, len(reader), 512):
+                    writer.write(
+                        reader.read_many(range(start, min(start + 512, len(reader))))
+                    )
+                count = writer.commit()
+                if count != catalog.sample_count + len(reader):
+                    raise ValueError("Metadata append does not match sample commit.")
+            finally:
+                reader.close()
+        else:
+            if writer.seal() != catalog.sample_count:
+                raise ValueError("Metadata seal does not match sample watermark.")
+        return str(writer.snapshot().relative_to(self.root))
 
     @property
     def sample_count(self) -> int:
@@ -1127,6 +1232,8 @@ class SegmentPublisher:
         if thread is not None and thread is not current_thread():
             thread.join()
         with self._condition:
+            if self._metadata_writer is not None:
+                self._metadata_writer.close()
             self._closed = True
             self._closing = False
             self._condition.notify_all()
@@ -1188,6 +1295,7 @@ class SegmentPublisher:
                             provenance=catalog.provenance,
                             entries=catalog.entries,
                             sealed=True,
+                            metadata_path=self._metadata_snapshot(catalog),
                         )
                         with self._use_background_permissions():
                             write_catalog(
@@ -1268,6 +1376,9 @@ class SegmentPublisher:
                         copy_payloads=False,
                         repack_payloads=False,
                     )
+                metadata_path = self._metadata_snapshot(catalog, target)
+                if metadata_path is not None:
+                    sync_tree(target)
                 entry = SegmentEntry(revision, start, count, relative)
                 committed = SegmentCatalog(
                     dataset_id=catalog.dataset_id,
@@ -1275,6 +1386,7 @@ class SegmentPublisher:
                     provenance=catalog.provenance,
                     entries=catalog.entries + (entry,),
                     sealed=False,
+                    metadata_path=metadata_path,
                 )
                 write_catalog(
                     self.root,
@@ -1701,6 +1813,7 @@ def load_catalog(
         dict(catalog.provenance),
         catalog.entries,
         catalog.sealed,
+        catalog.metadata_path,
     )
 
 
@@ -1724,6 +1837,7 @@ def write_catalog(
 def _catalog_dict(catalog: SegmentCatalog) -> dict[str, Any]:
     return {
         "schema_version": CATALOG_SCHEMA_VERSION,
+        "metadata_path": catalog.metadata_path,
         "dataset_id": catalog.dataset_id,
         "split": catalog.split,
         "provenance": dict(catalog.provenance),
@@ -1751,9 +1865,14 @@ def _catalog_from_dict(value: object) -> SegmentCatalog:
         "sealed",
         "entries",
     }
+    version = value.get("schema_version")
+    if version == 3:
+        expected_fields.add("metadata_path")
     if set(value) != expected_fields:
-        raise ValueError("Materialization catalog fields do not match schema v2.")
-    if value["schema_version"] != CATALOG_SCHEMA_VERSION:
+        raise ValueError(
+            "Materialization catalog fields do not match its versioned schema."
+        )
+    if type(version) is not int or version not in {2, 3}:
         raise ValueError("Unsupported materialization catalog schema_version.")
     dataset_id = value["dataset_id"]
     split = value["split"]
@@ -1790,7 +1909,21 @@ def _catalog_from_dict(value: object) -> SegmentCatalog:
             )
         entries.append(entry)
         start = entry.stop
-    return SegmentCatalog(dataset_id, split, provenance, tuple(entries), sealed)
+    metadata_path = None
+    if version == 3 and value["metadata_path"] is not None:
+        metadata_path = value["metadata_path"]
+        if (
+            not isinstance(metadata_path, str)
+            or Path(metadata_path).is_absolute()
+            or len(Path(metadata_path).parts) != 3
+            or Path(metadata_path).parts[0] != "metadata"
+            or ".." in Path(metadata_path).parts
+            or not Path(metadata_path).name.startswith("snapshot-")
+        ):
+            raise ValueError("Invalid materialization metadata snapshot path.")
+    return SegmentCatalog(
+        dataset_id, split, provenance, tuple(entries), sealed, metadata_path
+    )
 
 
 def _validate_segment_store(
@@ -1933,14 +2066,18 @@ def _relative_store_path(value: object) -> str:
     return value
 
 
-def _initialize_catalog_root(root: Path) -> None:
+def _initialize_catalog_root(root: Path, *, metadata: bool = False) -> None:
     if dataset_ready_path(root).is_file():
         raise ValueError("A sealed canonical store cannot become a live catalog.")
     make_directory(root, parents=True, exist_ok=True)
     unexpected = {
         item.name
         for item in root.iterdir()
-        if item.name not in {PRODUCER_LOCK_FILENAME, SEGMENTS_DIRNAME}
+        if item.name
+        not in (
+            {PRODUCER_LOCK_FILENAME, SEGMENTS_DIRNAME}
+            | ({"metadata"} if metadata else set())
+        )
     }
     if unexpected:
         raise ValueError(f"Materialization root is not empty: {root}")

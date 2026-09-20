@@ -9,7 +9,7 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-from anydataset import Source, Spec, anydataset_cost_home, anydataset_home
+from anydataset import Source, Spec, anydataset_home
 from anydataset._runtime.logging import (
     _MAX_JSON_ITEMS,
     _MAX_JSON_STRING_CHARS,
@@ -29,30 +29,6 @@ from anydataset.permissions import WritePermissions
 
 
 class CacheManagerTest(unittest.TestCase):
-    def test_anydataset_cost_home_has_independent_override(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            source_home = os.path.join(tmpdir, "source")
-            cost_home = os.path.join(tmpdir, "cost")
-            with mock.patch.dict(
-                os.environ,
-                {
-                    "ANYDATASET_HOME": source_home,
-                    "ANYDATASET_COST_HOME": cost_home,
-                },
-            ):
-                self.assertEqual(anydataset_home(), Path(source_home))
-                self.assertEqual(anydataset_cost_home(), Path(cost_home))
-
-            with mock.patch.dict(
-                os.environ,
-                {"ANYDATASET_HOME": source_home},
-                clear=True,
-            ):
-                self.assertEqual(
-                    anydataset_cost_home(),
-                    Path(source_home) / "cache" / "costs",
-                )
-
     def test_file_lock_rejects_invalid_timing_options(self):
         path = Path("unused.lock")
         cases = (

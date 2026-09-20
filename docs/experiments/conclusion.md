@@ -1,6 +1,13 @@
 # Verified conclusions
 
-- Rank-local cost production met the producer-faster loader-edge gate on the
+- Dataset metadata now supports joint growing materialization, snapshot recovery,
+  inherited facts and downstream batched cost functions without an independent
+  cost producer. Local correctness, DDP failure agreement and benchmark scope
+  are recorded in [metadata integration](results/006_metadata_blocks.md#L191).
+  Explicit live snapshots and kernel-lock status observation are verified in
+  [asynchronous reader follow-up](results/006_metadata_blocks.md#L251).
+
+- Historical, retired cost runtime: rank-local cost production met the producer-faster loader-edge gate on the
   declared host-121 topology: two ranks sharing a host-local sidecar, exact
   50,016-row local scopes, strict completion, and zero post-first-yield
   foreground bucket blocks. The warm relative and absolute gates and the slow

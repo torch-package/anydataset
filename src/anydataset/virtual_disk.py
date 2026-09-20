@@ -5,7 +5,7 @@ source.  It keeps two bounded data slots and one fixed metadata slot:
 
 * ``active`` is leased by training readers;
 * ``prefetch`` is filled by a downloader/processor in the background; and
-* ``metadata`` is never rotated and is suitable for persistent cost indexes.
+* ``metadata`` is never rotated and is suitable for immutable dataset facts.
 
 The state file is the only authority for slot roles.  A staged slot becomes
 visible only after its complete directory has been moved into place and the
@@ -20,10 +20,8 @@ import json
 import logging
 import os
 import shutil
-import sqlite3
 import threading
-import uuid
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
@@ -38,8 +36,6 @@ from ._validation import optional_positive_float, positive_float, positive_int
 
 if TYPE_CHECKING:
     from .dataset.abc import AnyDataset
-    from .dataset.cost.backend import DurableCostBackend
-    from .dataset.cost.types import CostIdentity
 
 
 _STATE_VERSION = 1
@@ -162,7 +158,7 @@ class StagingChunk:
         self._failed = False
         self._owns_sources = False
         self._status: VirtualDiskStatus | None = None
-        self.peak_observed_bytes = 0
+        self.peak_observed_bytes: int = 0
 
     def prepare(self, dataset: AnyDataset) -> AnyDataset:
         """Prepare a fresh dataset without touching its persistent cache."""
@@ -247,117 +243,6 @@ class StagingChunk:
         raise TypeError("staging scope cannot be pickled or sent to workers")
 
 
-class VirtualDiskCostReader:
-    """Process-local persistent reader for ID-keyed costs.
-
-    Opening one reader keeps the SQLite handle warm across training batches;
-    unlike :meth:`VirtualDisk.get_cost`, it does not reopen the database for
-    every sample.  The metadata slot never rotates, so a read-only connection
-    remains valid while data chunks are swapped.
-    """
-
-    def __init__(self, database_path: Path) -> None:
-        self._database_path = database_path
-        self._mutex = threading.RLock()
-        self._connection: sqlite3.Connection | None = None
-        self._closed = False
-        self._open_if_present()
-
-    def __enter__(self) -> VirtualDiskCostReader:
-        self._ensure_open()
-        return self
-
-    def __exit__(self, *_args: object) -> None:
-        self.close()
-
-    def close(self) -> None:
-        with self._mutex:
-            if self._closed:
-                return
-            self._closed = True
-            connection = self._connection
-            self._connection = None
-        if connection is not None:
-            connection.close()
-
-    def get(self, sample_id: str) -> int | None:
-        """Return one cost without opening a new SQLite connection."""
-
-        _validate_metadata_key(sample_id)
-        with self._mutex:
-            self._ensure_open()
-            connection = self._connection
-            if connection is None:
-                return None
-            try:
-                row = connection.execute(
-                    "SELECT cost FROM costs WHERE sample_id = ?", (sample_id,)
-                ).fetchone()
-            except sqlite3.OperationalError as exc:
-                if "no such table" not in str(exc).lower():
-                    raise
-                connection.close()
-                self._connection = None
-                return None
-            return None if row is None else int(row[0])
-
-    def get_many(self, sample_ids: Sequence[str]) -> dict[str, int]:
-        """Return the currently persisted subset of a batch of IDs."""
-
-        ids = tuple(sample_ids)
-        for sample_id in ids:
-            _validate_metadata_key(sample_id)
-        with self._mutex:
-            self._ensure_open()
-            connection = self._connection
-            if connection is None:
-                return {}
-            output: dict[str, int] = {}
-            for start in range(0, len(ids), 900):
-                chunk = ids[start : start + 900]
-                if not chunk:
-                    continue
-                placeholders = ",".join("?" for _ in chunk)
-                try:
-                    rows = connection.execute(
-                        "SELECT sample_id, cost FROM costs "
-                        f"WHERE sample_id IN ({placeholders})",
-                        chunk,
-                    )
-                except sqlite3.OperationalError as exc:
-                    if "no such table" not in str(exc).lower():
-                        raise
-                    connection.close()
-                    self._connection = None
-                    return output
-                output.update({str(sample_id): int(cost) for sample_id, cost in rows})
-            return output
-
-    def _open_if_present(self) -> None:
-        if not self._database_path.exists():
-            return
-        uri = f"{self._database_path.resolve().as_uri()}?mode=ro"
-        self._connection = sqlite3.connect(
-            uri,
-            uri=True,
-            check_same_thread=False,
-            isolation_level=None,
-        )
-        self._connection.execute("PRAGMA query_only=ON")
-
-    def _ensure_open(self) -> None:
-        if self._closed:
-            raise RuntimeError("cost reader is closed")
-        if self._connection is None:
-            self._open_if_present()
-
-    def __del__(self) -> None:
-        try:
-            self.close()
-        except Exception:
-            pass
-
-
 class VirtualDisk:
     """A durable two-data-slot ring plus one persistent metadata slot.
 
@@ -376,17 +261,17 @@ class VirtualDisk:
         lock_wait_timeout: float | None = None,
         poll_interval: float = 0.2,
     ) -> None:
-        self.root = Path(root).expanduser().resolve()
-        self.slot_bytes = positive_int("slot_bytes", slot_bytes)
-        self.metadata_bytes = (
+        self.root: Path = Path(root).expanduser().resolve()
+        self.slot_bytes: int = positive_int("slot_bytes", slot_bytes)
+        self.metadata_bytes: int = (
             self.slot_bytes
             if metadata_bytes is None
             else positive_int("metadata_bytes", metadata_bytes)
         )
-        self.lock_wait_timeout = optional_positive_float(
+        self.lock_wait_timeout: float | None = optional_positive_float(
             "lock_wait_timeout", lock_wait_timeout
         )
-        self.poll_interval = positive_float("poll_interval", poll_interval)
+        self.poll_interval: float = positive_float("poll_interval", poll_interval)
         self._state_path = self.root / "state.json"
         self._lock_path = self.root / "state.lock"
         self._mutex = threading.RLock()
@@ -707,136 +592,6 @@ class VirtualDisk:
             except json.JSONDecodeError as exc:
                 raise VirtualDiskError(f"invalid metadata file: {path}") from exc
 
-    def put_cost(self, sample_id: str, cost: int) -> None:
-        """Persist a reusable integer cost in the metadata slot's SQLite index."""
-
-        _validate_metadata_key(sample_id)
-        if not isinstance(cost, int) or isinstance(cost, bool):
-            raise TypeError("cost must be an integer.")
-        if cost < 0:
-            raise ValueError("cost must be non-negative.")
-        with self._state_lock() as state:
-            metadata = self._slot_for_role(state, VirtualDiskRole.METADATA.value)
-            db_path = self._metadata_db(int(metadata["slot_id"]))
-            metadata_root = db_path.parent
-            existed = db_path.exists()
-            db_size = db_path.stat().st_size if existed else 0
-            available = self.metadata_bytes - (_tree_bytes(metadata_root) - db_size)
-            backup: Path | None = self.root / f".cost-backup-{uuid.uuid4().hex}"
-            if existed:
-                shutil.copyfile(db_path, backup)
-            connection = sqlite3.connect(db_path)
-            success = False
-            try:
-                connection.execute("PRAGMA journal_mode=DELETE")
-                page_size = int(connection.execute("PRAGMA page_size").fetchone()[0])
-                max_pages = available // page_size
-                if max_pages <= 0:
-                    raise VirtualDiskCapacityError(
-                        "metadata slot has no capacity for the cost index"
-                    )
-                connection.execute(f"PRAGMA max_page_count={max_pages}")
-                connection.execute(
-                    "CREATE TABLE IF NOT EXISTS costs "
-                    "(sample_id TEXT PRIMARY KEY, cost INTEGER NOT NULL)"
-                )
-                connection.execute(
-                    "INSERT INTO costs(sample_id, cost) VALUES (?, ?) "
-                    "ON CONFLICT(sample_id) DO UPDATE SET cost=excluded.cost",
-                    (sample_id, cost),
-                )
-                connection.commit()
-                after = _tree_bytes(db_path.parent)
-                if after > self.metadata_bytes:
-                    raise VirtualDiskCapacityError(
-                        f"cost metadata uses {after} bytes, exceeding metadata "
-                        f"quota {self.metadata_bytes}"
-                    )
-                success = True
-            except sqlite3.OperationalError as exc:
-                connection.rollback()
-                if "full" not in str(exc).lower():
-                    raise
-                raise VirtualDiskCapacityError(
-                    f"cost metadata exceeds metadata quota {self.metadata_bytes}"
-                ) from exc
-            except VirtualDiskCapacityError:
-                connection.close()
-                if existed:
-                    os.replace(backup, db_path)
-                    backup = None
-                raise
-            except BaseException:
-                connection.rollback()
-                raise
-            finally:
-                connection.close()
-                if backup is not None and backup.exists():
-                    backup.unlink()
-                if not success and not existed and db_path.exists():
-                    db_path.unlink()
-            metadata["bytes_used"] = after
-            self._write_state(state)
-
-    def get_cost(self, sample_id: str) -> int | None:
-        """Return a persisted cost, or ``None`` when it has not been computed."""
-
-        _validate_metadata_key(sample_id)
-        with self._state_lock() as state:
-            metadata = self._slot_for_role(state, VirtualDiskRole.METADATA.value)
-            db_path = self._metadata_db(int(metadata["slot_id"]))
-            if not db_path.exists():
-                return None
-            connection = sqlite3.connect(db_path)
-            try:
-                row = connection.execute(
-                    "SELECT cost FROM costs WHERE sample_id = ?", (sample_id,)
-                ).fetchone()
-            finally:
-                connection.close()
-            return None if row is None else int(row[0])
-
-    def open_cost_reader(self) -> VirtualDiskCostReader:
-        """Open a warm process-local reader for repeated ID lookups."""
-
-        self._ensure_open()
-        with self._state_lock() as state:
-            metadata = self._slot_for_role(state, VirtualDiskRole.METADATA.value)
-            return VirtualDiskCostReader(self._metadata_db(int(metadata["slot_id"])))
-
-    def open_cost_backend(
-        self,
-        identity: CostIdentity,
-        *,
-        namespace: str = "cost-manifest",
-    ) -> DurableCostBackend:
-        """Open the shared durable cost backend inside the fixed metadata slot.
-
-        The backend stores its immutable append-only segments and rebuildable
-        SQLite index below a fixed metadata directory; it is never placed in a
-        rotating payload slot.  ``identity`` must be a streaming
-        ``CostIdentity`` without a finite scope digest.
-        """
-
-        _validate_metadata_key(namespace)
-        from .dataset.cost.backend import DurableCostBackend
-
-        self._ensure_open()
-        with self._state_lock() as state:
-            metadata = self._slot_for_role(state, VirtualDiskRole.METADATA.value)
-            metadata_root = self._slot_path(int(metadata["slot_id"])) / _DATA_DIR
-            root = metadata_root / namespace
-            if _tree_bytes(metadata_root) >= self.metadata_bytes:
-                raise VirtualDiskCapacityError(
-                    "metadata slot has no capacity for the cost backend"
-                )
-        return DurableCostBackend(
-            root,
-            identity,
-            max_bytes=self.metadata_bytes,
-            quota_root=metadata_root,
-        )
-
     def _initialize(self) -> None:
         self.root.mkdir(parents=True, exist_ok=True)
         for slot_id in range(3):
@@ -943,9 +698,6 @@ class VirtualDisk:
     def _metadata_file(self, key: str, slot_id: int) -> Path:
         digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
         return self._slot_path(slot_id) / _DATA_DIR / f"metadata-{digest}.json"
-
-    def _metadata_db(self, slot_id: int) -> Path:
-        return self._slot_path(slot_id) / _DATA_DIR / "costs.sqlite3"
 
     def _slot_path(self, slot_id: int) -> Path:
         return self.root / f"slot-{slot_id}"
@@ -1085,5 +837,4 @@ __all__ = [
     "VirtualDiskError",
     "VirtualDiskRole",
     "VirtualDiskStatus",
-    "VirtualDiskCostReader",
 ]

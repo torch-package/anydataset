@@ -111,6 +111,11 @@ def _patch_item_metadata(
     if on_mismatch not in {"error", "skip", "overwrite"}:
         raise ValueError("on_mismatch must be 'error', 'skip', or 'overwrite'.")
     store = Path(root).expanduser().resolve()
+    if (store / "metadata").exists():
+        raise NotImplementedError(
+            "Item metadata patches require rebuilding this store's immutable mmap "
+            "metadata; rewrite with DatasetWriter and explicit metadata capture."
+        )
     path = samples_parquet_path(store)
     if not path.is_file():
         raise FileNotFoundError(path)

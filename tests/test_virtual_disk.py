@@ -9,7 +9,6 @@ from pathlib import Path
 import pytest
 
 from anydataset._io.locking import FileLock
-from anydataset.dataset.cost.types import CostIdentity
 from anydataset.virtual_disk import (
     VirtualDisk,
     VirtualDiskBusyError,
@@ -62,16 +61,16 @@ def test_active_lease_prevents_rotation_until_reader_closes(tmp_path: Path) -> N
     assert disk.rotate().active_chunk == "chunk-1"
 
 
-def test_metadata_and_costs_survive_reopen(tmp_path: Path) -> None:
+def test_metadata_survives_reopen(tmp_path: Path) -> None:
     root = tmp_path / "disk"
     disk = VirtualDisk(root, slot_bytes=64, metadata_bytes=100_000)
     disk.put_metadata("revision", {"source": "remote", "chunk": 3})
-    disk.put_cost("sample-0", 123)
+    disk.put_metadata("sample-0", {"num_samples": 123})
     disk.close()
 
     reopened = VirtualDisk(root, slot_bytes=64, metadata_bytes=100_000)
     assert reopened.get_metadata("revision") == {"source": "remote", "chunk": 3}
-    assert reopened.get_cost("sample-0") == 123
+    assert reopened.get_metadata("sample-0") == {"num_samples": 123}
     state = json.loads((root / "state.json").read_text(encoding="utf-8"))
     assert state["slots"][2]["role"] == "metadata"
     assert state["slots"][2]["chunk_id"] == "__metadata__"
@@ -114,43 +113,31 @@ def test_default_active_reader_waits_for_short_state_lock(tmp_path: Path) -> Non
     disk.close()
 
 
-def test_warm_cost_reader_supports_random_and_batch_lookup(tmp_path: Path) -> None:
+def test_metadata_slot_retains_mmap_facts_across_payload_rotation(
+    tmp_path: Path,
+) -> None:
+    import numpy as np
+    from anydataset.dataset.metadata import Field, Column
+    from anydataset.store._metadata import MetadataCatalog, MetadataCatalogWriter
+    from anydataset.types.item import Role, Modality, TextView
+
     disk = VirtualDisk(tmp_path / "disk", slot_bytes=64, metadata_bytes=100_000)
-    disk.put_cost("sample-0", 123)
-    disk.put_cost("sample-1", 456)
-
-    with disk.open_cost_reader() as reader:
-        assert reader.get("sample-0") == 123
-        assert reader.get("missing") is None
-        assert reader.get_many(["sample-1", "missing"]) == {"sample-1": 456}
-
-    with pytest.raises(RuntimeError, match="cost reader is closed"):
-        reader.get("sample-0")
-
-
-def test_metadata_slot_hosts_shared_streaming_cost_backend(tmp_path: Path) -> None:
-    root = tmp_path / "disk"
-    disk = VirtualDisk(root, slot_bytes=64, metadata_bytes=100_000)
-    identity = CostIdentity(
-        signature="stream-length",
-        dataset_revision="fixture-v1",
-        cost_fn_version="v1",
+    key = (Role.DEFAULT, Modality.TEXT, TextView.TEXT, "num_chars")
+    writer = MetadataCatalogWriter(
+        disk.metadata_path / "facts", (Field(key),), capacity=4
     )
-    backend = disk.open_cost_backend(identity)
-    backend.put_costs((("stable-0", 7), ("stable-1", 9)))
-    assert disk.status().metadata_bytes > 0
-    backend.close()
+    writer.write({key: Column(np.array([123, 456], dtype=np.int64))})
+    writer.seal()
+    writer.close()
+    for index in range(3):
+        disk.stage_chunk(f"chunk-{index}", lambda path: _write(path, b"payload"))
+        disk.rotate()
+    reader = MetadataCatalog(disk.metadata_path / "facts")
+    assert reader.read_many([1, 0, 1])[key].values.tolist() == [456, 123, 456]
+    reader.close()
+    with pytest.raises(RuntimeError, match="closed"):
+        reader[0]
     disk.close()
-
-    reopened = VirtualDisk(root, slot_bytes=64, metadata_bytes=100_000)
-    backend = reopened.open_cost_backend(identity)
-    assert backend.get_costs(("stable-0", "stable-1")) == {
-        "stable-0": 7,
-        "stable-1": 9,
-    }
-    assert str(reopened.metadata_path) in str(backend.path)
-    backend.close()
-    reopened.close()
 
 
 def test_prefetch_async_is_single_bounded_worker(tmp_path: Path) -> None:

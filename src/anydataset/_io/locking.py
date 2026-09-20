@@ -30,6 +30,27 @@ class FileLockError(RuntimeError):
 FileLeaseMode = Literal["shared", "exclusive"]
 
 
+def writer_active(path: str | Path) -> bool:
+    """Observe an exclusive writer without creating files or waiting.
+
+    The result is advisory and may change immediately. A shared probe avoids
+    conflicting with another observer or a shared reader lease.
+    """
+    try:
+        fd = os.open(Path(path), os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
+    except FileNotFoundError:
+        return False
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    finally:
+        os.close(fd)
+
+
 class FileLease:
     """Process-owned shared or exclusive advisory file lease.
 

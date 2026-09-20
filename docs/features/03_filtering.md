@@ -75,19 +75,23 @@ with decisions.select("review").open() as review:
 ```
 
 同步 workflow 可以把 `start()` / `wait()` 两行替换成参数相同的
-`produce()`。一次有界调用最多发布下一个缺失 window。`DecisionStatus` 的三个字段来自同一个
-catalog snapshot：
+`produce()`。一次有界调用最多发布下一个缺失 window。`DecisionStatus` 报告本次观察：
 
 - `total_samples`：本次观察到的 universe 长度；
 - `completed_samples`：已发布的连续前缀；
-- `counts`：该前缀全部 terminal labels 的不可变计数，与当前选择 labels 无关。
+- `counts`：该前缀全部 terminal labels 的不可变计数，与当前选择 labels 无关；
+- `sealed`：source 已 sealed 且 decision 完整覆盖；
+- `writer_active`：内核 producer 锁当前是否被独占，不以锁文件存在判断。
 
 pending 数量直接相减得到。增长 source 在 status 返回后仍可能追加，所以 status 不提供
-`complete` 或 `sealed`。
+`complete` 别名；未 sealed 且没有 writer 只表示当前空闲，并不表示失败。
 
 `open()` 固定本次打开时的已发布前缀；已经打开的 reader 不增长。`open_live()` 返回
-dataset 层统一的 `LiveMapStyleABC`，支持 `sealed`、`wait_until(count, timeout=...)`
-和 `close()`，同时跟随 source segment 与 decision publication。
+dataset 层统一的 `LiveMapStyleABC`，支持 `refresh()`、`sealed`、
+`wait_until(count, timeout=...)` 和 `close()`。refresh 同时推进 source segment 与
+decision publication；两次刷新之间，len、索引和 metadata 使用固定可见前缀。
+越界访问立即报错；只有显式 wait 接口会等待未来发布。各阶段独立 start，外部可以随时
+读取已发布中间结果或查询 status。
 
 一对一物化数据已经具备完整 payload、但原 source cache 只读时，用稳定的
 `DecisionSource` 直接定位已提交 decision catalog，再把 decision index 映射到物化

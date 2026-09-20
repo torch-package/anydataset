@@ -9,7 +9,7 @@ from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import TracebackType
-from typing import Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from .._io.files import StatFingerprint as _StatFingerprint
 from .._io.files import atomic_write_bytes, stat_fingerprint
@@ -63,6 +63,11 @@ from ._discovery import (
 )
 from ._discovery import read_store_views as read_store_views
 from .payload.archive import PayloadCache, read_payload_bytes
+from ._metadata import MetadataCatalog
+from .jsonio import read_json
+
+if TYPE_CHECKING:
+    from ..dataset.metadata import Metadata
 
 
 _VALIDATED_SAMPLE_INDEXES: set[tuple[str, int, _StatFingerprint]] = set()
@@ -115,6 +120,7 @@ _PayloadGroupCache = PayloadGroupCache
 @dataclass
 class _DatasetResourceState:
     closed: bool = False
+    metadata: MetadataCatalog | None = None
 
 
 class _ReaderLock:
@@ -189,6 +195,45 @@ class StoreDataset(MapStyleABC):
         compare=False,
         repr=False,
     )
+
+    @property
+    def metadata(self) -> Metadata:
+        with self._reader_lock_for_current_process():
+            self._ensure_open()
+            cached = self._resource_state.metadata
+            if cached is not None:
+                return cached
+            root = self.root / "metadata"
+            if not root.exists():
+                raise NotImplementedError(
+                    "This store has no mmap metadata; write it with explicit "
+                    "metadata_fields and metadata_fn. No payload fallback is performed."
+                )
+            binding = read_json(root / "store.json")
+            stat = (self.root / "samples.parquet").stat()
+            if stat_fingerprint(stat) != self.samples._fingerprint:
+                raise ValueError(
+                    "Store sample snapshot changed before metadata was opened."
+                )
+            expected = {
+                "version": 1,
+                "dataset_id": self.manifest.dataset_id,
+                "count": self.manifest.sample_count,
+                "samples_size": stat.st_size,
+                "samples_mtime_ns": stat.st_mtime_ns,
+            }
+            if binding != expected:
+                raise ValueError(
+                    "Store metadata no longer matches its sample manifest; rebuild explicitly."
+                )
+            reader = MetadataCatalog(root)
+            if not reader.sealed or len(reader) != len(self.samples):
+                reader.close()
+                raise ValueError(
+                    "Store metadata must cover the complete sealed sample range."
+                )
+            self._resource_state.metadata = reader
+            return reader
 
     @property
     def spec(self) -> Spec:
@@ -274,21 +319,6 @@ class StoreDataset(MapStyleABC):
                 self.views,
             )
 
-    def cost_row(self, index: int) -> SampleManifestEntry:
-        with self._reader_lock_for_current_process():
-            self._ensure_open()
-            return self.samples[_store_index(index, len(self))]
-
-    def cost_rows(self, indexes: Sequence[int]) -> tuple[SampleManifestEntry, ...]:
-        """Return one ordered cost-row batch while reading row groups in order."""
-
-        with self._reader_lock_for_current_process():
-            self._ensure_open()
-            length = len(self.samples)
-            normalized = tuple(_store_index(index, length) for index in indexes)
-            resolved = {index: self.samples[index] for index in sorted(set(normalized))}
-            return tuple(resolved[index] for index in normalized)
-
     def _shuffle(
         self,
         *,
@@ -369,6 +399,7 @@ class StoreDataset(MapStyleABC):
             self._resource_state.closed = True
             errors: list[Exception] = []
             for resource in (
+                self._resource_state.metadata,
                 self._payloads,
                 self._manifest_cache,
                 self._file_lease,

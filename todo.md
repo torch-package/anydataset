@@ -3,6 +3,17 @@
 只记录尚未完成的生产闭环。实验和性能验证继续放在
 `docs/experiments/todo.md`。
 
+## Dataset metadata
+
+- Add source/preset-specific canonical metadata projections where physical
+  columns already contain reusable facts. Keep source identity independent of
+  task semantics and avoid any payload fallback.
+- Implement explicit metadata-generation retention/reclamation under reader
+  leases; recovery currently preserves prior roots conservatively. Variable-
+  length metadata buffers are not part of the fixed-width implementation.
+- Shared filesystem, representative workloads and end-to-end training validation
+  remain in [experiment TODO](docs/experiments/todo.md).
+
 ## Grouped metadata selection
 
 - 在至少一个真实生产流程出现跨数据集复用需求后，再定义 grouped metadata

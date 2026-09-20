@@ -9,6 +9,7 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
 
+from ..dataset.metadata import Field, Row
 from ..dataset.cost.source import validate_cost_source
 from .._runtime.producer import start_producer
 from .._io.locking import FileLease
@@ -19,6 +20,7 @@ from ..dataset.batching import CostBatching
 from ..runtime import ProducerHandle, Runtime
 from ..permissions import WritePermissions
 from ..types import Role, Schema, View
+from ..types.item import Sample
 from ..types._enum import _StrEnum
 from ._identity import normalize_identity_ignore_keys
 from .config import DEFAULT_MAX_SHARD_BYTES, DEFAULT_MAX_SHARD_SAMPLES
@@ -33,6 +35,7 @@ from .payload.integrity import IntegrityLevel
 
 if TYPE_CHECKING:
     from ..dataset.cost.source import CostSource
+    from ..dataset._costs import CostFn
 
 
 _MaterializerT = TypeVar("_MaterializerT", bound=ViewMaterializer)
@@ -56,7 +59,7 @@ class ViewMaterializationOptions:
     max_shard_samples: int = DEFAULT_MAX_SHARD_SAMPLES
     max_shard_bytes: int | None = DEFAULT_MAX_SHARD_BYTES
     batch_size: int = 1
-    costs: CostSource | None = None
+    costs: CostSource | CostFn | None = None
     cost_name: str = "cost"
     max_batch_memory: int | None = None
     cost_batching: CostBatching = field(
@@ -65,6 +68,10 @@ class ViewMaterializationOptions:
     work_metrics: Mapping[str, Callable[[Any], int | float]] = field(
         default_factory=dict
     )
+    metadata_fields: tuple[Field, ...] | None = None
+    metadata_fn: Callable[[Sample], Row] | None = None
+    metadata_block_samples: int = 8192
+    inherit_metadata: bool = True
     fragment_samples: int | None = None
     num_workers: int = 2
     prefetch_factor: int | None = 4
@@ -186,6 +193,10 @@ class _MaterializedBinding:
             shuffle=selected.shuffle,
             seed=selected.seed,
             payload_integrity_level=selected.payload_integrity_level,
+            metadata_fields=selected.metadata_fields,
+            metadata_fn=selected.metadata_fn,
+            metadata_block_samples=selected.metadata_block_samples,
+            inherit_metadata=selected.inherit_metadata,
             fragment_samples=selected.fragment_samples,
             num_workers=selected.num_workers,
             prefetch_factor=selected.prefetch_factor,
@@ -242,10 +253,7 @@ class _MaterializedBinding:
     ) -> MaterializationStatus:
         if self.access is MaterializedViewAccess.READ:
             return self._materializer(options).status()
-        with self._lease():
-            return self._materializer(options).status(
-                dataset_factory=self.dataset_factory
-            )
+        return self._materializer(options).status(dataset_factory=self.dataset_factory)
 
     def produce(
         self,

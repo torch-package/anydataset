@@ -1,5 +1,10 @@
 # Cost Producer Design
 
+> Historical design, retired 2026-09-20. The runtime described below has been
+> removed. Current APIs and migration instructions are in
+> [dataset metadata and downstream cost functions](dataset_metadata_cost.md).
+
+
 Batch execution update: sorting, candidate selection and packing for explicit
 costs are now mandatory subprocess work; metadata joins remain read-side.
 See [process planning](process_planning.md) for the private runtime. The

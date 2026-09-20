@@ -185,7 +185,7 @@ class Planner:
                 kind, value = receive(connection, timeout=self.timeout)
                 if kind == "read":
                     # Propagate close() into store lock acquisition, including
-                    # sample-id resolution before CostReader polls its event.
+                    # sample-id resolution before the next cancellation check.
                     # Leave the scope before closing the source so cleanup is
                     # never interrupted by the cancellation it is handling.
                     with cancel_reads(cancelled):
@@ -260,5 +260,5 @@ class Planner:
             if thread.is_alive():
                 raise RuntimeError(
                     "batch planner cost reader did not stop within its deadline; "
-                    "use a bounded read-only CostReader"
+                    "use bounded metadata reads and cost functions"
                 )

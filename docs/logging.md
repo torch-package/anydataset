@@ -108,14 +108,6 @@ operations; totals remain exact. This lets downstream consumers distinguish
 cost-readiness wait, DDP synchronization, and planner work
 without replaying every span.
 
-Training-side callable costs are rejected; the former `planner_cost_row_*`
-and `planner_cost_fn_*` fields are removed. Background reader waits are
-reported by the reader and are not credited as foreground cost work.
-Standalone `CostProducer` runs retain their cumulative `stage_metrics`;
-every threshold-triggered `cost_producer_slow` stage warning now includes that
-complete snapshot, so consumers do not need to wait for producer completion to
-compare `cost_row`, `cost_fn`, publish, and scheduling time.
-
 `plan_sync_start` is emitted after rank-local planning and immediately before
 the count collective. Its `planning_ms` field reports the preceding local work;
 terminal `latency_ms` equals `plan_sync_ms` and therefore measures only the
@@ -133,42 +125,14 @@ also stays a promotable `RuntimeWarning`, so a caller can turn data loss into a
 hard failure; the durable writers swallow their own errors so a broken log path
 cannot change the collective route on a single rank.
 
-Cost-planner retention diagnostics are emitted even when the audit sink is not
-configured. `cost_iterable_cache_enabled` identifies a one-pass iterable cost
-source whose consumed prefix is retained in a temporary SQLite spool for later
-index lookups; `cost_iterable_cache_growth` records geometric retained-prefix
-milestones. Both carry `retention_bounded=true` for the in-process footprint,
-`disk_retention_bounded=false` (the disk prefix still grows with the dataset),
-`memory_retention_bounded=true`, `retention_scope="disk"`, `cost_cache_backend`,
-`retained_cost_count`, the dataset-length upper bound, and
-`process_max_rss_bytes` when the host exposes peak RSS. The
-`planner_iterator_opened` audit event repeats the cost-cache kind, backend and
-memory bound so the retention policy is visible alongside each planner
-operation. The temporary spool is removed when the adapter is explicitly
-closed or garbage-collected. A spool allocation/read/write failure emits
-`cost_iterable_cache_error` before the original error is re-raised.
+Planner diagnostics report bounded window retention and metadata evaluation
+latency. `planner_iterator_opened` identifies `cost_cache_kind="metadata_reader"`
+for explicit costs; the adapter owns no persistent derived-cost cache.
 
-Length-bucket and readiness guards expose their own bounded-memory contracts.
-`cost_bucket_buffer_config` is emitted once per bucket iterator and records
-`pool_size`, the prefetched-pool limit, and a conservative upper bound on
-resident pool-entry references. `cost_readiness_tracking_enabled` is emitted
-once per manifest handle when exact readiness checking first spills duplicate
-IDs to a SQLite temporary table; geometric
-`cost_readiness_tracking_growth` events then report the on-disk ID count,
-fixed Python query-chunk limit, and peak process RSS. These events never carry
-the full pool or sample-ID stream. Their `disk_retention_bounded=false` field
-means the temporary table may grow to the readiness request size, while
-`memory_retention_bounded=true` describes the process heap.
-
-`cost_producer_failure_retention_growth` reports the in-memory per-index
-failure-detail preview. The preview is bounded to 128 entries by default (or
-the configured `failure_detail_limit`); complete failure rows remain
-authoritative in SQLite. When the cap is crossed,
-`cost_producer_failure_retention_truncated` records the first eviction.
-`CostProducerStatus.errors_truncated` and `retained_error_count` expose the
-same state to in-process callers. `process_max_rss_bytes` is a peak,
-process-wide counter rather than an allocation delta, and is `null` when
-unavailable.
+Length-bucket retention is bounded by `pool_size` and the prefetch limit.
+`cost_bucket_buffer_config` reports this bound. Metadata formulas run over
+existing columns; retired producer/readiness-table events are no longer emitted.
+`process_max_rss_bytes` is process-wide peak RSS, not an allocation delta.
 
 Explicit `distributed_plan_sync="epoch"` serializes every rank-local plan to a
 temporary framed pickle spool before yielding the first batch. Pickles stream

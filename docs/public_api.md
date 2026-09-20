@@ -38,9 +38,8 @@ Use these paths for application code:
   and `LiveMapStyleABC`, plus `DatasetGrowth`, the `LoadingPlan` builder and immutable `CostBatching`
   planner configuration, index selection, explicit-order `OrderedIndexView`,
   ordered lineage lookup through `select_sample_ids(...)` /
-  `MissingSampleIdsError`, `CostContext`, `CostManifest`,
-  and the read-only `ManifestCostSource` / detached `CostReader` contract (with
-  `CostBucketError` for pool join/sort failures); generic collate
+  `MissingSampleIdsError`, batched downstream `CostFn` callbacks and indexed
+  `CostSource` lookup contracts (`CostBucketError` reports pool failures); collate
   helpers, fixed `SelectionView`, and morphology
   collate/view contracts, plus `SegmentedDataset` / `DatasetSegment` for
   composing immutable dense segment prefixes. Focused universe and selection
@@ -66,12 +65,11 @@ Use these paths for application code:
   context; it closes rows but does not delete directories or impose a hard quota.
   Scoped datasets are process-local and cannot reopen after close. `VirtualDisk` publishes complete
   prefetched chunks, leases active readers, rotates roles atomically, and
-  persists reusable metadata/cost values. Import it from this focused module
+  persists reusable dataset metadata. Import it from this focused module
   rather than from the top-level facade.
-- `anydataset.dataset.cost`: `StreamingCostAdapter` and
-  `StreamingMapWindow` provide the bounded pseudo-map cost surface for
-  unknown-length iterable sources. Use them instead of fabricating a complete
-  `LocalShardScope`.
+- `anydataset.dataset.metadata`: typed immutable numeric facts, owned batch
+  reads and bounded in-memory column snapshots. Streaming consumers provide
+  metadata for their own active map-style windows.
 - `pack_materialization_segments()` and `pack_materializer_fragments()` create a
   new packed root from materialization segments or private resume fragments.
   Segment packing captures the catalog under the source producer lock, releases
@@ -127,101 +125,41 @@ Use these paths for application code:
 - `anydataset.quality`: quality rule-building utilities for text,
   translation, and speech filters.
 
-Cost-aware loading accepts only read-only `CostSource.get(index)` readers
-(or `None` for unit costs). Callbacks, `CostSpec`, sequences and iterables are
-rejected at configuration time, including materialization and translation
-options. Both `CostSpec` domains are producer-only. Use a persistent manifest
-and an optional dedicated cache root:
+The focused `anydataset.dataset.metadata` module defines `Field`, `Column`,
+`Metadata`, `Key`, `Row` and `Indexes`. Fields identify `(Role, Modality, View,
+name)` with dtype, fixed shape, units and nullability. `read_many` returns owned
+arrays in caller order. Missing metadata raises; payload decoding is never a
+planning fallback.
+
+`DatasetWriter.write(metadata_fields=..., metadata_fn=...,
+metadata_block_samples=8192)` captures facts during serial or parallel payload
+writing. `ViewMaterializationOptions` has the same options plus
+`inherit_metadata=True`. Derived views retain explicitly mapped parent facts
+and add their own fields. Raw merge/pack preserves the columns. Dynamic
+materialization publishes metadata and samples together; old snapshots remain
+pinned. Content changes require a new projection or revision.
+
+Loading accepts a downstream batched function:
 
 ```python
-from anydataset import CostContext, CostManifest, ManifestCostSource
-from anydataset import anydataset_cost_home
+length = (Role.DEFAULT, Modality.TEXT, TextView.TEXT, "num_chars")
 
-manifest = CostManifest(
-    anydataset_cost_home() / "my-manifest",
-    CostContext(signature="my-cost-v1", universe_id="dataset-revision"),
-)
+def cost_fn(columns):
+    return columns[length].values + 1
+
+loader = dataset.loading("cost_aware").costs(
+    cost_fn, max_batch_memory=4096,
+).build()
 ```
 
-`anydataset_cost_home()` reads `ANYDATASET_COST_HOME` when set and otherwise
-uses the cost subdirectory under `ANYDATASET_HOME`; all DDP ranks sharing a
-manifest must use the same override. Cost production runs in one standalone
-`anydataset-cost-producer` process per rank-local whole-shard scope. Training
-uses only the read-only `ManifestCostSource` facade; it does not construct or
-own producer state. Durable rows can be reused across epochs and runs when the
-cost identity is unchanged. The producer batches rank-local publication by
-default (`publish_batch_size=256`) and flushes a partial batch at
-`publish_interval=0.25` seconds; lower limits reduce first-result visibility
-latency at the cost of more JSONL flushes and SQLite transactions.
-For callback-heavy costs, pass `compute_workers > 1` to run `cost_row` and
-`cost_fn` concurrently in a bounded FIFO window. Only those user callbacks
-run in the pool: lookup, durable failure records, publication, session
-markers, and producer counters remain on the producer process. Results are
-consumed and committed in local-shard order, even when later callbacks finish
-first. At most `compute_workers` callback futures are admitted at once, while
-the separate publication buffer remains bounded by `publish_batch_size`. The
-default is `compute_workers=1`, preserving the historical synchronous
-callback path; values above the bounded worker limit are rejected. Callbacks
-used with multiple workers must be thread-safe and reentrant. Multiple workers
-primarily benefit blocking I/O or native operations that release the Python
-GIL; cheap or pure-Python CPU callbacks can be slower and should remain at the
-default until benchmarked. `cancel()` may
-return while an already-running callback finishes; `close(drain=False)` joins
-that work before the caller closes the manifest, and callback results that
-lose the cancellation race are discarded rather than persisted.
-`CostReaderStatus` exposes non-lossy wait counters plus a bounded tuple of
-`CostReaderWaitEvent` diagnostics; event eviction is counted separately, so
-the event tuple must not be used as the acceptance counter.
-`LengthBucketTelemetry` is a loader-local collector that can be passed through
-`LoadingPlan.batching(length_bucket_telemetry=...)` when callers need stable
-before/after snapshots. `LengthBucketStatus` separates executor work from the
-foreground delivery edge with monotonic demand, ready-at-demand,
-blocked-at-demand, failed-demand, cancelled-demand, demand-wait, and join/sort
-stage counters. Ready, blocked, failed, and cancelled are mutually exclusive
-outcomes whose sum equals the demand count. The built loader also exposes
-`length_bucket_status()`; it returns `None` when length bucketing is disabled.
-`LoadingPlan.effective_config()` reports this ownership as `loader_local` or
-`injected` (and `None` when bucketing is disabled).
-Reader waits remain useful publication-latency diagnostics; bucket read-ahead
-does not prove that a bucket blocked the caller.
+The function receives metadata columns and returns positive int64-range values
+shaped `[N]`. Computation stays inside bounded planner windows and is not
+persisted. Indexed application-owned `CostSource` implementations remain
+supported. There is no cost producer, CLI, manifest, polling session, or raw
+`cost_row` fallback. The CPU sorting/packing planner remains separate from
+sample reading. See [metadata architecture and migration](dataset_metadata_cost.md).
 
-Training-side cost APIs are consumer-only. `CostReader` and
-`ManifestCostSource` poll durable rows and never construct, attach, or spawn a
-producer. Run `anydataset-cost-producer` (equivalently
-`python -m anydataset.dataset.cost.produce`) as a separate supervised process;
-it resolves callbacks by dotted import path and exits `0` only on `COMPLETED`.
-This keeps DataLoader worker creation independent from cost production. Its
-`--publish-batch-size` and `--publish-interval` options bound durable commit
-size and first-visible publication latency independently.
-
-An unresolved durable per-index failure makes the producer terminally
-`FAILED` by default; this prevents a successful marker from hiding missing
-costs. Callers that intentionally accept sparse coverage must pass
-`allow_degraded=True` and inspect `status.degraded`; readers still surface the
-typed failure for each affected index.
-
-`get()` is a consumer-only point lookup: on a miss it waits up to
-`wait_timeout` for a durable producer publication and never computes in the
-planner or worker process. Producer session state is a bounded durable
-rank-local startup/terminal snapshot; cost rows remain the reusable data plane.
-Planner control messages are limited to scope/epoch declarations, batched
-bucket-pool requests, exact consumed-index reports, and `cancel`/`close`; a
-an external coordinator may also report a proven contiguous
-consumption prefix. Exact and prefix reports form a monotonic set union. There is no
-implicit producer startup or per-index
-request-on-read path. An incomplete manifest preserves the requested shuffle
-and ordering semantics and either waits within the configured bound or fails
-explicitly; it does not silently enter an ordered warmup. Wait, stage, and
-rank-lag diagnostics remain in the persistent run logs under
-`$ANYDATASET_HOME/logs`.
-
-Direct `CostManifest.lookup()`, `refresh()`, and `len()` calls remain blocking
-maintenance/read APIs and may replay an unindexed suffix; keep them off a
-latency-sensitive training path. Explicit legacy-log migration may also opt
-into a full replay with `allow_scan=True`; do not use that mode on a
-foreground training path.
-
-Inspect a published canonical store without opening its sample payloads:
+Inspect a canonical store without exposing its private manifest reader:
 
 ```python
 from anydataset.store import inspect_store
@@ -341,7 +279,10 @@ worker, or move a model.
 same domain status as synchronous `produce()`; `cancel()` terminates the producer
 while preserving already committed publications; and `close()` releases process resources,
 cancelling first when still active. On POSIX, producer descendants share its cancellation process
-group. A wait timeout does not cancel implicitly.
+group. A wait timeout does not cancel implicitly. Each stage starts independently;
+there is no shared background scheduler. Binding/decision `status()` reports
+committed coverage, `sealed`, and an advisory `writer_active` lock observation.
+A remaining lock file alone does not indicate a running producer or an error.
 
 Canonical item payloads remain passive mappings so dataset construction and
 field selection do not scan unused tensors. Consumers that cross a payload
@@ -401,9 +342,10 @@ selection:
 prefix and sets its maximum committed window size. Each `produce()` call
 atomically publishes at most the next missing sample window. `DecisionView.open()`
 pins and joins the longest contiguous published decision prefix (fixed view);
-`DecisionView.open_live()` returns a growing prefix that re-checks publications
-before each access, warns and blocks when indexing past the published watermark
-(optional timeout), and supports `wait_until(count, timeout=None)`. A reader never
+`DecisionView.open_live()` returns a growing reader that installs publications
+on explicit `refresh()`. Between refreshes, length and random access use the same
+visible prefix; an out-of-range index raises `IndexError`. Explicit
+`wait_until(count, timeout=None)` refreshes and waits for a requested prefix. A reader never
 sees the private writer tail, and an already opened fixed view never grows; a
 later `open()` sees a newer committed watermark. Every published window preserves
 input count, order, and `sample_id`; selection is terminal and may return fewer
@@ -444,7 +386,13 @@ view for full-universe decision production and reapplies the upstream selection
 only when opening the final reader.
 
 `DecisionStatus` reports one catalog observation as `total_samples`,
-`completed_samples`, and immutable all-label `counts`. It intentionally has no
+`completed_samples`, immutable all-label `counts`, `sealed`, and `writer_active`.
+`sealed` requires a complete source snapshot and complete decision coverage.
+A fixed segment snapshot is complete for its reader even if its physical
+catalog can still grow; a live source must report that it is sealed.
+`writer_active` probes the actual exclusive producer lock without waiting or
+creating files. It is advisory; an idle incomplete catalog may be resumed.
+It intentionally has no
 `complete` or `pending_samples` aliases because a growing source may append
 after the observation.
 
@@ -485,11 +433,11 @@ constructing a provider, writer, or lease. Reopen at an epoch boundary to see
 later publications; an opened dataset has stable length. With `input_id_factory`,
 only the input identity object is constructed to validate provenance, and a
 selection is projected by stable `sample_id` onto the published subset.
-The READ binding's `open_live()` is the growing consumer entrance: `len()` returns
-the current committed length and grows as the producer commits new segments;
-indexing past the committed watermark emits a `RuntimeWarning` and blocks until
-the producer commits that position (optional `timeout`), and `wait_until(count,
-timeout=None)` waits explicitly. The WRITE binding's `produce()` is the separate
+The READ binding's `open_live()` is the growing consumer entrance. `refresh()`
+installs the latest committed payload/index/metadata prefix without waiting for
+future rows; `len()`, identities, metadata and scalar/batch access then stay on
+that snapshot. Out-of-range access raises `IndexError`.
+`wait_until(count, timeout=None)` explicitly refreshes and waits. The WRITE binding's `produce()` is the separate
 producer entrance; `start()` runs the same bounded operation in a background
 process and returns a `ProducerHandle`. Both own the
 provider/device for one bounded call and atomically append a durable dense

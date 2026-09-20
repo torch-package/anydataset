@@ -30,6 +30,8 @@ from ..._runtime.resume import (
 from ..._runtime.sharding import validate_shard
 from ..._validation import optional_positive_int, positive_int
 from ...types.item import Modality, Role, View
+from .._metadata_merge import merge_metadata
+from .._metadata_capture import sync_tree
 from .._refs import validate_entry_ref, view_path
 from ..config import DEFAULT_MAX_SHARD_SAMPLES
 from ..payload.integrity import IntegrityLevel, validate_store_payloads
@@ -1113,7 +1115,18 @@ def _commit_roots_to_tmp(
         sample_count=sample_count,
         provenance=provenance,
     )
+    has_metadata = merge_metadata(
+        root,
+        stores,
+        offsets,
+        dataset_id=dataset_id,
+        start=sample_start,
+        stop=sample_start + sample_count if dense else None,
+        count=sample_count,
+    )
     touch(dataset_ready_path(root))
+    if has_metadata:
+        sync_tree(root)
     return root
 
 

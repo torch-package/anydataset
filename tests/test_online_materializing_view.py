@@ -826,6 +826,7 @@ def test_each_durable_fragment_publishes_its_dense_prefix(tmp_path: Path) -> Non
     try:
         publisher.record((0, 2))
         publisher.publish()
+        live.refresh()
         assert len(live) == 1
         assert _codes(live[0]) == 10
         # The fragment crosses the first segment boundary, so GC must retain
@@ -835,6 +836,7 @@ def test_each_durable_fragment_publishes_its_dense_prefix(tmp_path: Path) -> Non
         write_fragment("odd", (1, 3))
         publisher.record((1, 3))
         publisher.publish()
+        live.refresh()
         assert len(live) == 4
         assert [_codes(live[index]) for index in range(4)] == [10, 11, 12, 13]
         assert not (fragments / "even").exists()
@@ -1445,6 +1447,7 @@ def test_reopen_observes_commits_before_producer_returns(tmp_path: Path) -> None
                 pytest.fail("publisher did not commit while the provider was blocked")
             time.sleep(0.005)
 
+        assert materializer.status().writer_active
         committed = materializer.open(dataset_factory=_fail_factory)
         assert len(initial) == 0
         assert len(committed) == 1
@@ -1458,6 +1461,7 @@ def test_reopen_observes_commits_before_producer_returns(tmp_path: Path) -> None
 
     assert not thread.is_alive()
     assert errors == []
+    assert not materializer.status().writer_active
     complete = materializer.open(dataset_factory=_fail_factory)
     try:
         assert len(complete) == 2
@@ -1541,6 +1545,7 @@ def test_open_live_projects_selection_onto_growing_commits(tmp_path: Path) -> No
             max_new_samples=2,
         )
 
+        live.refresh()
         assert [_codes(sample) for sample in live] == [10, 12, 14]
         assert live.sealed
         assert provider_state.samples == [0, 1, 2, 3, 4]
@@ -1756,6 +1761,8 @@ def test_open_live_grows_with_producer_commits(tmp_path: Path) -> None:
             provider_factory=provider,
             max_new_samples=2,
         )
+        assert len(live) == 0
+        live.refresh()
         assert len(live) == 2
         first_segment_ids = tuple(segment.segment_id for segment in physical.segments)
         assert sum(segment.sample_count for segment in physical.segments) == 2
@@ -1773,6 +1780,8 @@ def test_open_live_grows_with_producer_commits(tmp_path: Path) -> None:
             provider_factory=provider,
             max_new_samples=2,
         )
+        assert len(live) == 2
+        live.refresh()
         assert len(live) == 5
         assert (
             tuple(
@@ -1790,7 +1799,7 @@ def test_open_live_grows_with_producer_commits(tmp_path: Path) -> None:
         live.close()
 
 
-def test_open_live_warns_and_times_out_on_uncommitted_position(
+def test_open_live_rejects_uncommitted_position_and_explicit_wait_times_out(
     tmp_path: Path,
 ) -> None:
     source_state = _SourceState(3, sealed=False)
@@ -1808,14 +1817,15 @@ def test_open_live_warns_and_times_out_on_uncommitted_position(
     )
     try:
         assert len(live) == 1
-        with pytest.warns(RuntimeWarning, match="not committed yet"):
-            with pytest.raises(TimeoutError):
-                live[2]
+        with pytest.raises(IndexError):
+            live[2]
+        with pytest.raises(TimeoutError):
+            live.wait_until(3, timeout=0.2)
     finally:
         live.close()
 
 
-def test_open_live_warns_and_waits_until_commit(tmp_path: Path) -> None:
+def test_open_live_explicitly_waits_until_commit(tmp_path: Path) -> None:
     blocking = _BlockingProviderState(
         second_started=threading.Event(),
         release=threading.Event(),
@@ -1844,8 +1854,8 @@ def test_open_live_warns_and_waits_until_commit(tmp_path: Path) -> None:
 
         release_thread = threading.Thread(target=delayed_release)
         release_thread.start()
-        with pytest.warns(RuntimeWarning, match="not committed yet"):
-            sample = live[2]
+        live.wait_until(3, timeout=10)
+        sample = live[2]
         assert _codes(sample) == 12
         release_thread.join()
     finally:

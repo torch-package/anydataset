@@ -1024,7 +1024,7 @@ def test_aligned_source_free_mapping_rejects_unresolved_target_shrink(
         state.segments[0] = ("target", (0, 1, 2))
 
         with pytest.raises(ValueError, match="target sample universe shrank"):
-            selection.contains(0)
+            selection.refresh()
     finally:
         selection.close()
 
@@ -1289,6 +1289,8 @@ def test_open_live_reuses_unchanged_catalog_snapshot(
         assert loads == 1
 
         view.produce(device="cpu", write_workers=0)
+        assert len(live) == 2
+        live.refresh()
         assert len(live) == 3
         assert loads == 2
     finally:
@@ -1424,6 +1426,7 @@ def test_fixed_mapping_freezes_while_live_mapping_follows_resumed_decisions(
         observable[0] = False
 
         assert fixed.indices == (1,)
+        live.refresh()
         assert live.indices == (1, 2)
     finally:
         fixed.close()
@@ -1787,9 +1790,13 @@ def test_open_live_grows_with_publications(
     try:
         assert len(live) == 0
         view.produce(device="cpu")
+        assert len(live) == 0
+        live.refresh()
         assert len(live) == 2
         assert [_value(sample) for sample in live] == [0, 2]
         view.produce(device="cpu")
+        assert len(live) == 2
+        live.refresh()
         assert len(live) == 3
         assert _value(live[2]) == 4
         assert live.sealed
@@ -1814,12 +1821,14 @@ def test_open_live_follows_new_source_segments(
         state.segments.append(("first", (0, 1, 2)))
         first = view.produce(device="cpu", write_workers=0)
         assert (first.total_samples, first.completed_samples) == (3, 3)
+        live.refresh()
         assert [_value(sample) for sample in live] == [0, 2]
         assert not live.sealed
 
         state.segments.append(("second", (3, 4)))
         second = view.produce(device="cpu", write_workers=0)
         assert (second.total_samples, second.completed_samples) == (5, 5)
+        live.refresh()
         assert [_value(sample) for sample in live] == [0, 2, 4]
         assert not live.sealed
 
@@ -1831,6 +1840,7 @@ def test_open_live_follows_new_source_segments(
         final = view.produce(device="cpu", write_workers=0)
         assert final.completed_samples == final.total_samples
         assert (final.total_samples, final.completed_samples) == (7, 7)
+        live.refresh()
         assert [_value(sample) for sample in live] == [0, 2, 4, 6]
         assert live.sealed
     finally:
@@ -1863,6 +1873,7 @@ def test_explicit_source_keeps_empty_to_published_catalog_binding_stable(
         published = view.produce(device="cpu", write_workers=0)
 
         assert (published.total_samples, published.completed_samples) == (3, 3)
+        live.refresh()
         assert [_value(sample) for sample in live] == [0, 2]
         assert live.sealed
         catalogs = tuple((tmp_path / "home/cache/decisions").glob("*/catalog.json"))
@@ -1888,7 +1899,7 @@ def test_open_live_rejects_source_segment_prefix_mutation(
     try:
         state.segments[0] = ("replacement", (0, 1))
         with pytest.raises(ValueError, match="segment prefix changed"):
-            len(live)
+            live.refresh()
     finally:
         live.close()
 
@@ -1925,6 +1936,7 @@ def test_open_live_chains_growing_cross_stage_filters(
         speech_first = speech.produce(device="cpu", write_workers=0)
 
         assert speech_first.completed_samples == 4
+        final.refresh()
         assert [_value(sample) for sample in final] == [2]
         assert not final.sealed
 
@@ -1941,6 +1953,7 @@ def test_open_live_chains_growing_cross_stage_filters(
         speech_final = speech.produce(device="cpu", write_workers=0)
         assert speech_final.completed_samples == speech_final.total_samples
         assert speech_final.completed_samples == 6
+        final.refresh()
         assert [_value(sample) for sample in final] == [2, 4]
         identity = cast(SampleIdentity, final)
         assert [identity.sample_id(index) for index in range(len(final))] == [
@@ -1952,7 +1965,7 @@ def test_open_live_chains_growing_cross_stage_filters(
         final.close()
 
 
-def test_open_live_warns_and_times_out_on_unpublished_position(
+def test_open_live_rejects_unpublished_position_and_explicit_wait_times_out(
     tmp_path: Path,
     monkeypatch,
 ) -> None:
@@ -1963,14 +1976,15 @@ def test_open_live_warns_and_times_out_on_unpublished_position(
     live = view.open_live(timeout=0.2, poll_interval=0.01)
     try:
         assert len(live) == 2
-        with pytest.warns(RuntimeWarning, match="not committed yet"):
-            with pytest.raises(TimeoutError):
-                live[2]
+        with pytest.raises(IndexError):
+            live[2]
+        with pytest.raises(TimeoutError):
+            live.wait_until(3, timeout=0.2)
     finally:
         live.close()
 
 
-def test_open_live_warns_and_waits_until_publication(
+def test_open_live_explicitly_waits_until_publication(
     tmp_path: Path,
     monkeypatch,
 ) -> None:
@@ -1988,9 +2002,110 @@ def test_open_live_warns_and_waits_until_publication(
     thread = threading.Thread(target=publish)
     thread.start()
     try:
-        with pytest.warns(RuntimeWarning, match="not committed yet"):
-            sample = live[2]
+        live.wait_until(3, timeout=10)
+        sample = live[2]
         assert _value(sample) == 4
     finally:
         thread.join()
+        live.close()
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_status_observes_active_producer_and_released_lease(
+    tmp_path, monkeypatch, fail
+):
+    monkeypatch.setenv("ANYDATASET_HOME", str(tmp_path / "home"))
+    entered, release = threading.Event(), threading.Event()
+    errors = []
+
+    def decide(sample):
+        entered.set()
+        assert release.wait(10)
+        if fail:
+            raise ValueError("decision failed")
+        return _value(sample) % 2 == 0
+
+    view = FilterRule("observed-writer", lambda: decide).bind(dataset_factory=_source)
+    initial = view.status()
+    assert not initial.writer_active and not initial.sealed
+    assert not (tmp_path / "home").exists()
+
+    def produce():
+        try:
+            view.produce(device="cpu", num_workers=0, write_workers=0)
+        except BaseException as error:
+            errors.append(error)
+
+    thread = threading.Thread(target=produce)
+    thread.start()
+    try:
+        assert entered.wait(10)
+        for _ in range(2):
+            running = view.status()
+            assert running.writer_active
+            assert running.completed_samples == 0
+            assert not running.sealed
+            assert pickle.loads(pickle.dumps(running)) == running
+    finally:
+        release.set()
+        thread.join(15)
+    assert not thread.is_alive()
+    stopped = view.status()
+    assert not stopped.writer_active
+    assert not stopped.sealed
+    if fail:
+        assert len(errors) == 1
+        assert stopped.completed_samples == 0
+    else:
+        assert not errors
+        assert stopped.completed_samples == 3
+        view.produce(device="cpu", num_workers=0, write_workers=0)
+        assert view.status().sealed
+
+
+@pytest.mark.parametrize("selection_only", [False, True])
+def test_wait_complete_accepts_already_published_seal_with_zero_timeout(
+    tmp_path, monkeypatch, selection_only
+):
+    monkeypatch.setenv("ANYDATASET_HOME", str(tmp_path / "home"))
+    view = FilterRule("wait-seal", _rule_factory).bind(dataset_factory=_source)
+    live = view.open_live(timeout=0)
+    try:
+        view.produce(device="cpu", num_workers=0, write_workers=0)
+        view.produce(device="cpu", num_workers=0, write_workers=0)
+        target = live.selections[0] if selection_only else live
+        assert not target.sealed
+        target.wait_complete()
+        assert target.sealed
+    finally:
+        live.close()
+
+
+def test_unsegmented_source_sealed_state_is_observed_without_new_decisions(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("ANYDATASET_HOME", str(tmp_path / "home"))
+    sealed = False
+
+    class Rows(_Rows):
+        @property
+        def sealed(self):
+            return sealed
+
+    view = FilterRule("unsealed-rows", _rule_factory).bind(
+        dataset_factory=lambda: Rows("stable", range(2))
+    )
+    produced = view.produce(device="cpu", num_workers=0, write_workers=0)
+    assert produced.completed_samples == produced.total_samples == 2
+    assert not produced.sealed
+    live = view.open_live()
+    try:
+        assert not live.sealed
+        assert not view.status().sealed
+        sealed = True
+        assert not live.sealed
+        live.refresh()
+        assert live.sealed
+        assert view.status().sealed
+    finally:
         live.close()

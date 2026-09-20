@@ -1,5 +1,9 @@
 # Migrating to anydataset 3.0
 
+> Historical record: cost producer/manifest/reader APIs described below have
+> been removed. See [dataset metadata and cost functions](dataset_metadata_cost.md)
+> for the current contract and migration.
+
 anydataset 3.0 tightens correctness defaults: identity that can silently
 misalign, unbounded waits, and unsafe local IPC defaults now fail closed. The
 release is intentionally breaking at the behavioral boundary; it does not add

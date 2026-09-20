@@ -28,6 +28,7 @@ from .cost.source import validate_cost_source
 if TYPE_CHECKING:
     from .reader_session import Reader, ReaderLoader, ReaderSession
     from .cost import CostSource
+    from ._costs import CostFn
     from torch.utils.data import DataLoader, Sampler
 
 
@@ -54,7 +55,7 @@ class LoadingPlan:
 
     dataset: _BatchDataset
     preset: LoadingPreset
-    cost_source: CostSource | None = None
+    cost_source: CostSource | CostFn | None = None
     max_batch_memory: int | None = None
     cost_batching: CostBatching = field(default_factory=CostBatching)
     shuffle: bool = False
@@ -130,11 +131,16 @@ class LoadingPlan:
 
     def costs(
         self,
-        costs: CostSource,
+        costs: CostSource | CostFn,
         *,
         max_batch_memory: int | None = None,
     ) -> LoadingPlan:
-        """Use a read-only source of independently produced sample costs."""
+        """Evaluate a downstream cost_fn over batched dataset metadata.
+
+        The callable receives a mapping of metadata keys to columns and returns
+        one positive integer per row. No payload or cost producer is involved.
+        Indexed CostSource implementations are also accepted.
+        """
 
         return replace(
             self,
@@ -319,14 +325,22 @@ class LoadingPlan:
         if (session is None) != (reader_factory is None):
             raise ValueError("session and reader_factory must be supplied together")
         if session is not None:
-            supported = {"num_workers", "pin_memory", "collate_fn", "generator", "audit_name"}
+            supported = {
+                "num_workers",
+                "pin_memory",
+                "collate_fn",
+                "generator",
+                "audit_name",
+            }
             if set(self.loader_kwargs) - supported:
                 raise ValueError(
                     "reader session does not support these DataLoader runtime kwargs: "
                     + str(sorted(set(self.loader_kwargs) - supported))
                 )
             if self.loader_kwargs.get("num_workers", 0) != 0:
-                raise ValueError("reader session owns workers; runtime num_workers must be zero")
+                raise ValueError(
+                    "reader session owns workers; runtime num_workers must be zero"
+                )
 
         if self.max_batch_memory is None:
             raise ValueError(

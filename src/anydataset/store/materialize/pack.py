@@ -19,6 +19,10 @@ from dataclasses import asdict, dataclass
 from heapq import heappop, heappush, merge
 from pathlib import Path
 from typing import Literal, cast
+from uuid import uuid4
+
+from .._metadata import MetadataCatalog, MetadataCatalogWriter
+from .._metadata_capture import bind_store, open_store
 
 from ..._io.atomic import cleanup_dir, replace_dir, validate_empty_target
 from ..._io.files import fsync_directory
@@ -1649,6 +1653,12 @@ def _copy_tree(source: Path, target: Path) -> None:
         except OSError:
             shutil.copy2(child, destination)
 
+    if (source / "metadata" / "store.json").is_file():
+        manifest = read_store_manifest(source)
+        reader = open_store(source, manifest.dataset_id, manifest.sample_count)
+        reader.close()
+        bind_store(target, manifest.dataset_id, manifest.sample_count)
+
 
 def _prepare_segment_staging(
     output: Path,
@@ -1880,6 +1890,7 @@ def _pack_segments_to(
     return _pack_segment_units_to(
         output_root,
         catalog,
+        metadata_source=source_root,
         policy=policy,
         units=units,
         output_entries=output_entries,
@@ -1891,6 +1902,7 @@ def _pack_segment_units_to(
     output_root: Path,
     catalog: SegmentCatalog,
     *,
+    metadata_source: Path,
     policy: _SegmentPackPolicy,
     units: Sequence[_SegmentPackUnit],
     output_entries: list[SegmentEntry] | None = None,
@@ -1950,6 +1962,22 @@ def _pack_segment_units_to(
                 source_entries=sum(item.source_entries for item in group),
             )
         )
+    metadata_path = None
+    if catalog.metadata_path is not None:
+        snapshot = metadata_source / catalog.metadata_path
+        reader = MetadataCatalog(snapshot.parent, snapshot=snapshot.name)
+        try:
+            writer = MetadataCatalogWriter.fork(
+                output_root / "metadata" / uuid4().hex, reader
+            )
+            try:
+                if catalog.sealed:
+                    writer.seal()
+                metadata_path = str(writer.snapshot().relative_to(output_root))
+            finally:
+                writer.close()
+        finally:
+            reader.close()
     write_catalog(
         output_root,
         SegmentCatalog(
@@ -1958,6 +1986,7 @@ def _pack_segment_units_to(
             provenance=normalize_provenance(catalog.provenance),
             entries=tuple(output_entries),
             sealed=catalog.sealed,
+            metadata_path=metadata_path,
         ),
     )
     open_tail = False
@@ -2062,6 +2091,7 @@ def _pack_segments_from_base(
     return _pack_segment_units_to(
         output_root,
         catalog,
+        metadata_source=source_root,
         policy=policy,
         units=units,
         output_entries=output_entries,

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Union
@@ -11,6 +11,8 @@ from ..._io.timing import iterate, measure
 from ..._runtime.sharding import validate_shard
 from ..._validation import optional_positive_int, positive_int, validate_path_segment
 from ...types.item import Modality, Role, Sample, View
+from ...dataset.metadata import Column, Field, Key, Row
+from .._metadata_capture import Capture, sync_tree, validate_capture
 from .._refs import view_path
 from ..config import DEFAULT_MAX_SHARD_BYTES, DEFAULT_MAX_SHARD_SAMPLES
 from .sample_write import (
@@ -51,7 +53,18 @@ def write_sample_records(
     max_shard_bytes: int | None = None,
     provenance: Mapping[str, str],
     shard_prefix: str = "",
+    metadata_fields: tuple[Field, ...] | None = None,
+    metadata_fn: Callable[[Sample], Row] | None = None,
+    metadata_block_samples: int = 8192,
+    metadata_columns: Mapping[Key, Column] | None = None,
 ) -> tuple[int, tuple[tuple[Role, Modality, View], ...]]:
+    if metadata_columns is None:
+        validate_capture(metadata_fields, metadata_fn)
+    capture = None
+    if metadata_fields is not None:
+        capture = Capture(
+            root, metadata_fields, metadata_fn, metadata_block_samples, metadata_columns
+        )
     sinks: dict[tuple[Role, Modality, View], ViewWriter] = {}
     sample_views: dict[tuple[Role, Modality], frozenset[View]] = {}
     with measure("sample_manifest_open"):
@@ -76,6 +89,8 @@ def write_sample_records(
             )
             sample_ids.add(current_sample_id)
             validate_sample(sample)
+            if capture is not None:
+                capture.add(sample)
             selected = views if views is not None else sample_view_refs(sample)
             if not selected:
                 raise ValueError(f"Sample {current_sample_id} has no views.")
@@ -118,6 +133,8 @@ def write_sample_records(
             sample_manifest.close()
         for sink in sinks.values():
             sink.close()
+        if capture is not None:
+            capture.finish(dataset_id, sample_count)
         return sample_count, tuple(sinks)
     except Exception:
         sample_manifest.abort()
@@ -126,6 +143,8 @@ def write_sample_records(
         raise
     finally:
         sample_ids.close()
+        if capture is not None:
+            capture.close()
 
 
 def write_dataset_part(
@@ -141,6 +160,10 @@ def write_dataset_part(
     shard_id: int,
     num_shards: int,
     shard_prefix: str,
+    metadata_fields: tuple[Field, ...] | None = None,
+    metadata_fn: Callable[[Sample], Row] | None = None,
+    metadata_block_samples: int = 8192,
+    metadata_columns: Mapping[Key, Column] | None = None,
 ) -> tuple[int, tuple[tuple[Role, Modality, View], ...]]:
     result = write_sample_records(
         root,
@@ -152,6 +175,10 @@ def write_dataset_part(
         max_shard_bytes=max_shard_bytes,
         provenance=provenance,
         shard_prefix=shard_prefix,
+        metadata_fields=metadata_fields,
+        metadata_fn=metadata_fn,
+        metadata_block_samples=metadata_block_samples,
+        metadata_columns=metadata_columns,
     )
     sample_count, _written_views = result
     write_json(
@@ -179,6 +206,9 @@ class DatasetPartWriter:
     max_shard_bytes: int | None = DEFAULT_MAX_SHARD_BYTES
     shard_prefix: str | None = None
     provenance: Mapping[str, str] | None = None
+    metadata_fields: tuple[Field, ...] | None = None
+    metadata_fn: Callable[[Sample], Row] | None = None
+    metadata_block_samples: int = 8192
 
     def __post_init__(self) -> None:
         self.output_dir = Path(self.output_dir)
@@ -212,11 +242,16 @@ class DatasetPartWriter:
             max_shard_samples=self.max_shard_samples,
             max_shard_bytes=self.max_shard_bytes,
             provenance=provenance,
+            metadata_fields=self.metadata_fields,
+            metadata_fn=self.metadata_fn,
+            metadata_block_samples=self.metadata_block_samples,
             shard_id=self.shard_id,
             num_shards=self.num_shards,
             shard_prefix=self._shard_prefix(),
         )
         touch(dataset_ready_path(root))
+        if self.metadata_fields is not None:
+            sync_tree(root)
         return root
 
     def _shard_prefix(self) -> str:
@@ -234,6 +269,10 @@ class DatasetFragmentWriter:
     max_shard_samples: int = DEFAULT_MAX_SHARD_SAMPLES
     max_shard_bytes: int | None = DEFAULT_MAX_SHARD_BYTES
     provenance: Mapping[str, str] | None = None
+    metadata_fields: tuple[Field, ...] | None = None
+    metadata_fn: Callable[[Sample], Row] | None = None
+    metadata_block_samples: int = 8192
+    metadata_columns: Mapping[Key, Column] | None = None
 
     def __post_init__(self) -> None:
         self.output_dir = Path(self.output_dir)
@@ -278,6 +317,10 @@ class DatasetFragmentWriter:
             max_shard_samples=self.max_shard_samples,
             max_shard_bytes=self.max_shard_bytes,
             provenance=provenance,
+            metadata_fields=self.metadata_fields,
+            metadata_fn=self.metadata_fn,
+            metadata_block_samples=self.metadata_block_samples,
+            metadata_columns=self.metadata_columns,
             shard_id=0,
             num_shards=1,
             shard_prefix=f"fragment-{self.fragment_id}-",
@@ -293,6 +336,8 @@ class DatasetFragmentWriter:
             },
         )
         touch(dataset_ready_path(root))
+        if self.metadata_fields is not None:
+            sync_tree(root)
         return root
 
 

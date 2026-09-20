@@ -23,22 +23,6 @@ def anydataset_home() -> Path:
     return Path("~/.cache/anydataset").expanduser()
 
 
-def anydataset_cost_home() -> Path:
-    """Return the root used for persistent cost manifests.
-
-    Cost metadata can be placed on a faster local volume without moving the
-    source/store/filter caches that share ``ANYDATASET_HOME``.  The override is
-    intentionally a separate root so deployments can keep immutable source
-    caches on shared storage while putting the lock-heavy cost index on local
-    storage.  Callers should set it before starting every DDP rank.
-    """
-
-    configured = os.environ.get("ANYDATASET_COST_HOME")
-    if configured:
-        return Path(configured).expanduser()
-    return anydataset_home() / "cache" / "costs"
-
-
 def _cache_dir() -> Path:
     return anydataset_home() / "cache"
 

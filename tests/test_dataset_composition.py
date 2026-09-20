@@ -29,6 +29,12 @@ from anydataset.types import (
 )
 
 
+import numpy as np
+from anydataset.dataset.metadata import Column, Field, Metadata
+
+KEY = (Role.SOURCE, Modality.AUDIO, AudioView.FILE, "num_bytes")
+
+
 class _Dataset(MapStyleABC):
     def __init__(
         self,
@@ -40,6 +46,10 @@ class _Dataset(MapStyleABC):
         self._sealed = sealed
         self.batch_reads: list[tuple[int, ...]] = []
         self.close_calls = 0
+
+    @property
+    def metadata(self):
+        return Metadata.from_columns((Field(KEY),), {KEY: Column(np.arange(len(self)))})
 
     def __len__(self) -> int:
         return len(self.sample_ids)
@@ -65,9 +75,6 @@ class _Dataset(MapStyleABC):
 
     def universe_id(self) -> str:
         return "source-v1"
-
-    def cost_row(self, index: int) -> tuple[str, int]:
-        return "cost", index
 
     def _planning_length(self) -> int:
         return max(0, len(self) - 1)
@@ -180,10 +187,6 @@ class _GrowingAudioDataset(MapStyleABC):
         _segment_id, dataset, position = self._locate(index)
         return dataset.sample_id(position)
 
-    def cost_row(self, index: int) -> tuple[str, int]:
-        _segment_id, dataset, position = self._locate(index)
-        return dataset.cost_row(position)
-
     def universe_id(self) -> str:
         return "growing-audio"
 
@@ -208,7 +211,7 @@ def test_namespaced_concat_routes_payload_batch_identity_cost_and_close() -> Non
     assert dataset.sample_id(0) == "left:same"
     assert dataset.sample_id(-1) == "right:same"
     assert dataset.global_index(-1) == 2
-    assert dataset.cost_row(2) == ("cost", 0)
+    assert dataset.metadata[2][KEY] == 0
     assert not dataset.sealed
     assert dataset.__getitems__((2, 0, 1, 2)) == [right[0], left[0], left[1], right[0]]
     assert left.batch_reads == [(0, 1)]
@@ -274,7 +277,8 @@ def test_audio_waveform_view_decodes_selected_roles_and_preserves_contracts() ->
     assert dataset.sample_id(1) == "row-1"
     assert dataset.global_index(1) == 101
     assert dataset.universe_id() == "source-v1"
-    assert dataset.cost_row(1) == ("cost", 1)
+    with pytest.raises(NotImplementedError):
+        _ = dataset.metadata
     assert dataset._planning_length() == 1
     assert tuple(
         dataset._shuffle(
@@ -321,48 +325,6 @@ def test_segmented_dataset_preserves_child_shuffle_and_fixed_prefix() -> None:
         frozenset({0, 1}),
         frozenset({2}),
     }
-
-
-def test_segmented_dataset_cost_rows_batches_per_segment() -> None:
-    class _BatchCostRowsSource(_Dataset):
-        def __init__(self, sample_ids: Sequence[str]) -> None:
-            super().__init__(sample_ids)
-            self.cost_rows_calls: list[tuple[int, ...]] = []
-            self.cost_row_calls: list[int] = []
-
-        def cost_row(self, index: int) -> str:
-            self.cost_row_calls.append(index)
-            return f"row-{self.sample_ids[index]}"
-
-        def cost_rows(self, indexes: Sequence[int]) -> tuple[str, ...]:
-            self.cost_rows_calls.append(tuple(indexes))
-            return tuple(f"row-{self.sample_ids[index]}" for index in indexes)
-
-    class _PerRowCostRowSource(_Dataset):
-        def __init__(self, sample_ids: Sequence[str]) -> None:
-            super().__init__(sample_ids)
-            self.cost_row_calls: list[int] = []
-
-        def cost_row(self, index: int) -> str:
-            self.cost_row_calls.append(index)
-            return f"row-{self.sample_ids[index]}"
-
-    first = _BatchCostRowsSource(("a", "b"))
-    second = _PerRowCostRowSource(("c", "d"))
-    dataset = SegmentedDataset(
-        (
-            DatasetSegment("first", 0, 2, first),
-            DatasetSegment("second", 2, 2, second),
-        ),
-        sealed=True,
-    )
-
-    rows = dataset.cost_rows((3, 0, -1))
-
-    assert rows == ("row-d", "row-a", "row-d")
-    assert first.cost_rows_calls == [(0,)]
-    assert first.cost_row_calls == []
-    assert second.cost_row_calls == [1, 1]
 
 
 def test_segmented_dataset_shuffle_rejects_closed_dataset() -> None:
@@ -594,8 +556,6 @@ def test_audio_waveform_segments_follow_parent_lifecycle() -> None:
         segment.sample_id(0)
     with pytest.raises(RuntimeError, match="closed"):
         segment.global_index(0)
-    with pytest.raises(RuntimeError, match="closed"):
-        segment.cost_row(0)
 
 
 def test_audio_waveform_view_validates_missing_audio_and_duration() -> None:

@@ -46,6 +46,7 @@ from .loading import LoadingPlan
 if TYPE_CHECKING:
     from ..cache import CacheManager
     from ..types.item import Sample, Schema, Transforms
+    from .metadata import Metadata
     from .source.protocol import DatasetSource, DirectDatasetSource
 
 
@@ -405,10 +406,23 @@ class MapStyleABC(_DatasetOperations, Dataset, ABC):
         raise NotImplementedError
 
     @property
+    def metadata(self) -> Metadata:
+        """Immutable sample facts supplied explicitly by this dataset.
+
+        Implementations must preserve their sample/view semantics and cannot
+        fall back to sample decoding. Physical-source metadata is not blindly
+        inherited through arbitrary parsers or transforms.
+        """
+        raise NotImplementedError(
+            f"{type(self).__qualname__} does not provide metadata; "
+            "prepare it explicitly or implement the dataset metadata capability"
+        )
+
+    @property
     def sample_identity_stable(self) -> bool:
         """Whether ``sample_id`` values are stable source-native lineage keys.
 
-        Durable artifacts (decision catalogs, cost manifests) reject datasets
+        Durable artifacts (decision and materialization catalogs) reject datasets
         whose identity can silently change; override this to report ``False``
         when ``sample_id()`` may degrade to positional keys.
         """
@@ -420,23 +434,12 @@ class MapStyleABC(_DatasetOperations, Dataset, ABC):
 
         return LoadingPlan.create(self, preset=preset)
 
-    def cost_row(self, index: int) -> Any:
-        """Return the lightweight row passed to callable dataloader costs.
-
-        A cost row is an explicit capability.  Falling back to ``self[index]``
-        here is unsafe because ``__getitem__`` may decode a large payload (and
-        can even have side effects).  Dataset implementations that want
-        callable costs must provide a cheap, stable row accessor explicitly.
-        """
-
-        del index
-        raise NotImplementedError(
-            f"{type(self).__qualname__} does not provide cost_row(); "
-            "implement cost_row() or use an explicit indexed CostSource"
-        )
-
     def refresh(self) -> DatasetGrowth | None:
-        """Refresh a dataset view before planning, returning append-only growth."""
+        """Install published growth without waiting for future rows.
+
+        Fixed datasets do nothing. Live readers retain their visible prefix
+        between explicit refresh or wait calls.
+        """
 
         return None
 
@@ -545,9 +548,6 @@ class AppendOnlyMapStyleABC(MapStyleABC, ABC):
     def _position(self, index: int) -> int:
         position = operator.index(index)
         length = len(self)
-        if position >= length:
-            self.refresh()
-            length = len(self)
         return _map_position(position, length)
 
     @abstractmethod
@@ -625,6 +625,21 @@ class LiveMapStyleABC(AppendOnlyMapStyleABC, ABC):
 
 
 class AnyDataset(_Base, MapStyleABC):
+    @property
+    def metadata(self) -> Metadata:
+        if (
+            self.spec.source != Source.STORE
+            or self.parse_fn is not _identity_sample
+            or self.transforms
+        ):
+            raise NotImplementedError(
+                "Metadata requires an explicit projection for this source/parser/transform."
+            )
+        dataset = self.dataset
+        if not isinstance(dataset, MapStyleABC):
+            raise TypeError("Store source does not expose canonical metadata.")
+        return dataset.metadata
+
     @contextmanager
     def prepared(
         self, cache_dir: str | Path, *, max_bytes: int | None = None
@@ -983,36 +998,6 @@ class AnyDataset(_Base, MapStyleABC):
         if value is not None and (not isinstance(value, str) or not value):
             raise ValueError("universe_id() must return a non-empty string or None.")
         return value
-
-    def cost_row(self, index: int) -> Any:
-        """Return the cheap cost-planning row without parsing.
-
-        A physical source without a dedicated ``cost_row`` still exposes its
-        unparsed row: running ``parse_fn`` here materializes large tensors
-        and was a UniST / HF warm bottleneck, so the fallback deliberately
-        returns the raw physical row instead.
-        """
-
-        dataset = self.dataset
-        cost_row = getattr(dataset, "cost_row", None)
-        if callable(cost_row):
-            return cost_row(index)
-        return dataset[index]
-
-    def cost_rows(self, indexes: Sequence[int]) -> tuple[Any, ...]:
-        """Batch form of :meth:`cost_row` for windowed cost production.
-
-        Forwards to the physical source's batch accessor when it has one
-        (store readers read row groups in order); otherwise degrades to the
-        per-row ``cost_row`` contract without parsing.
-        """
-
-        dataset = self.dataset
-        batch = getattr(dataset, "cost_rows", None)
-        if callable(batch):
-            read_rows = cast(Callable[[Sequence[int]], Iterable[Any]], batch)
-            return tuple(read_rows(indexes))
-        return tuple(self.cost_row(index) for index in indexes)
 
     def refresh(self) -> DatasetGrowth | None:
         dataset = self.dataset

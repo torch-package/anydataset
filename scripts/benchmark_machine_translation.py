@@ -75,9 +75,6 @@ class ParallelTextDataset(MapStyleABC):
     def universe_id(self) -> str:
         return f"machine-translation-benchmark-v1:{self.count}"
 
-    def cost_row(self, index: int) -> int:
-        return len(_text(self[index], Role.SOURCE))
-
 
 @dataclass(frozen=True)
 class ParallelTextFactory:

@@ -2,7 +2,7 @@
 
 ## Contract
 
-All explicit-cost `LoadingPlan` loaders (read-only cost readers) perform sorting, candidate selection and batch packing
+All explicit-cost `LoadingPlan` loaders (metadata cost functions or application-owned indexed costs) perform sorting, candidate selection and batch packing
 in a required CPU subprocess. There is no in-process planning switch or error
 fallback. Unit-cost fixed batching remains local because it performs no
 duration-dependent cost search.
@@ -13,7 +13,7 @@ plans. That observer intentionally runs in the training rank; its PID is not
 a way to identify where candidate selection ran.
 
 Only bounded `(index, cost)` metadata crosses a private inherited socket.
-Neither dataset/model objects, waveform payloads, live SQLite readers nor
+Neither dataset/model objects, waveform payloads, mmap readers nor
 process groups are pickled. A parent-side transport thread services metadata
 reads; this is not a CPU sorting thread. Optional length-bucket joins keep their
 existing bounded read-ahead thread, but their sorting has a separate CPU child.
@@ -48,8 +48,7 @@ independent; use spawn/forkserver when other parent threads are already live.
   a partially consumed worker stream.
 - Built-in readers receive a cancellation event. Custom readers retain their
   timeout protocol and must implement bounded reads. Arbitrary Python callbacks
-  cannot be forcibly interrupted in the transport thread; prefer precomputed
-  costs or a detached CostReader. Loader teardown explicitly errors if such a
+  cannot be forcibly interrupted in the transport thread; keep metadata reads and cost functions bounded. Loader teardown explicitly errors if such a
   reader does not exit within the deadline.
 - Normal producer completion, process crash, malformed costs, dropped-oversize
   warnings, and reader errors propagate to the parent. DDP error agreement
@@ -58,10 +57,11 @@ independent; use spawn/forkserver when other parent threads are already live.
   epoch snapshot. Use the default `"window"` for low-latency live feeds; the
   model orchestrator must supply its separate planner group.
 
-Cost production remains a separate lifecycle. This change does not add
-request-on-read production, scan source payloads, or require a new cost manifest.
-Callable costs, `CostSpec`, sequences and iterables are rejected before any
-reader I/O. There is no training-side callback or temporary iterable spool.
+The dataset owns immutable metadata. The parent-side transport reads one
+bounded column batch and evaluates the downstream `cost_fn` before sending
+integers to the CPU planner. No independent cost producer or persistent cost
+cache is involved. Missing facts fail explicitly without payload access.
+See [metadata and cost functions](dataset_metadata_cost.md).
 
 ## Timing boundaries
 

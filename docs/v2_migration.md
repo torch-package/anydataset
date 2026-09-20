@@ -1,5 +1,9 @@
 # Migrating to anydataset 2.0
 
+> Historical record: cost producer/manifest/reader APIs described below have
+> been removed. See [dataset metadata and cost functions](dataset_metadata_cost.md)
+> for the current contract and migration.
+
 anydataset 2.0 removes overlapping public entrances and task-specific wrappers.
 The release is intentionally breaking at the Python API boundary. It does not
 silently add compatibility aliases for the removed names.

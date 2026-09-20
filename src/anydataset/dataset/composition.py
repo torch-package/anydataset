@@ -3,7 +3,8 @@
 ``NamespacedConcatDataset`` joins fixed map-style branches without allowing
 their sample identities to collide. ``AudioWaveformView`` decodes selected
 canonical audio items only when samples are read while preserving dataset
-lineage, cost rows, ordering, and lifecycle.
+lineage, ordering, and lifecycle. Content-changing views require explicit
+metadata projection.
 """
 
 from __future__ import annotations
@@ -20,6 +21,7 @@ from ..types import AudioItem, AudioMeta, AudioView, Modality, Role, Sample
 from ._identity import SampleIdentity, resolve_sample_ids
 from ._segment import DatasetSegment, GrowingSegmentPartitioned, SegmentPartitioned
 from .abc import DatasetGrowth, MapStyleABC
+from .metadata import Metadata, concatenate
 from ._guards import require_prepared
 from .morphology import AudioLoader, load_audio_file, prepare_audio
 
@@ -96,6 +98,10 @@ class NamespacedConcatDataset(MapStyleABC):
         self._require_ready()
         return self._sample_count
 
+    @property
+    def metadata(self) -> Metadata:
+        return concatenate(tuple(dataset.metadata for _name, dataset in self.branches))
+
     def __getitem__(self, index: int) -> Sample:
         self._require_ready()
         _namespace, dataset, local_index = self._locate(index)
@@ -165,11 +171,6 @@ class NamespacedConcatDataset(MapStyleABC):
     def global_index(self, index: int) -> int:
         self._require_ready()
         return _position(index, len(self))
-
-    def cost_row(self, index: int) -> Any:
-        self._require_ready()
-        _namespace, dataset, local_index = self._locate(index)
-        return dataset.cost_row(local_index)
 
     @property
     def sealed(self) -> bool:
@@ -373,10 +374,6 @@ class AudioWaveformView(MapStyleABC):
         if value is not None and (not isinstance(value, str) or not value):
             raise ValueError("universe_id() must return a non-empty string or None.")
         return value
-
-    def cost_row(self, index: int) -> Any:
-        self._require_ready()
-        return self.dataset.cost_row(_position(index, len(self)))
 
     def refresh(self) -> DatasetGrowth | None:
         self._ensure_open()
@@ -596,11 +593,6 @@ class _AudioWaveformSegment(MapStyleABC):
         self._view._ensure_open()
         self._view._require_ready()
         return _position(index, len(self))
-
-    def cost_row(self, index: int) -> Any:
-        self._view._ensure_open()
-        self._view._require_ready()
-        return self._dataset.cost_row(_position(index, len(self)))
 
 
 def _waveform_channels(waveform: Any) -> int:

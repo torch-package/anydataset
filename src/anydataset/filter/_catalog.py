@@ -6,6 +6,7 @@ import hashlib
 import json
 import operator
 import os
+from ..dataset.metadata import Metadata
 from collections.abc import Iterable, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -16,7 +17,11 @@ from typing import Any, cast
 from .._io.files import StatFingerprint, stat_fingerprint
 from .._io.locking import FileLock
 from ..cache import anydataset_home
-from ..dataset._segment import DatasetSegment, GrowingSegmentPartitioned
+from ..dataset._segment import (
+    DatasetSegment,
+    GrowingSegmentPartitioned,
+    SegmentPartitioned,
+)
 from ..dataset._segment import dataset_segments as owned_dataset_segments
 from ..dataset.abc import MapStyleABC
 from ..dataset._guards import require_prepared
@@ -256,6 +261,10 @@ class _SegmentWindow(MapStyleABC):
     def __len__(self) -> int:
         return self.sample_count
 
+    @property
+    def metadata(self) -> Metadata:
+        return self.dataset.metadata.select(range(self.start, self.start + len(self)))
+
     def __getitem__(self, index: int) -> Sample:
         return self.dataset[self.start + _position(index, len(self))]
 
@@ -280,9 +289,6 @@ class _SegmentWindow(MapStyleABC):
 
     def global_index(self, index: int) -> int:
         return _position(index, len(self))
-
-    def cost_row(self, index: int) -> Any:
-        return self.dataset.cost_row(self.start + _position(index, len(self)))
 
 
 def _segments(
@@ -349,7 +355,12 @@ def _validate_segment_prefix(
 
 def _source_is_sealed(dataset: MapStyleABC) -> bool:
     if not isinstance(dataset, GrowingSegmentPartitioned):
-        return True
+        if isinstance(dataset, SegmentPartitioned):
+            return True
+        sealed = getattr(dataset, "sealed", True)
+        if type(sealed) is not bool:
+            raise TypeError("source sealed must be a boolean.")
+        return sealed
     follows_growth = dataset.follows_segment_growth
     if type(follows_growth) is not bool:
         raise TypeError("source follows_segment_growth must be a boolean.")

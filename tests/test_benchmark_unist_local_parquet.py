@@ -251,3 +251,34 @@ def test_local_unist_selection_close_is_idempotent_and_releases_tables(
     assert not dataset._tables
     with pytest.raises(RuntimeError, match="closed"):
         dataset._raw(0)
+
+
+def test_metadata_projects_numeric_columns_without_parsing_payload(
+    tmp_path, monkeypatch
+):
+    from anydataset.types import Role, Modality, AudioView
+
+    snapshot = tmp_path / "snapshot"
+    snapshot.mkdir()
+    rows = [_row(i) for i in range(4)]
+    for i, row in enumerate(rows):
+        row["source_glm_len"] = i + 10
+    parquet.write_table(pa.Table.from_pylist(rows), snapshot / "train-00000.parquet")
+    selection = tmp_path / "indices.u32"
+    selection.write_bytes(struct.pack("<3I", 0, 2, 3))
+    dataset = LocalUnistSelection(snapshot=snapshot, selection_index=selection)
+    monkeypatch.setattr(dataset, "_raw", lambda *_: pytest.fail("payload read"))
+    key = (Role.SOURCE, Modality.AUDIO, AudioView.GLM4, "num_frames")
+    try:
+        facts = dataset.metadata.read_many([2, 0, 1, 2], fields=[key])
+        assert facts[key].values.tolist() == [13, 10, 12, 13]
+        assert not facts[key].values.flags.writeable
+        assert not dataset._tables
+        assert all(
+            name.endswith("_len")
+            for table in dataset._metadata_tables.values()
+            for name in table.column_names
+        )
+    finally:
+        dataset.close()
+    assert facts[key].values.tolist() == [13, 10, 12, 13]

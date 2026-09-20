@@ -90,21 +90,20 @@ A quick dataflow example: define a schema, plan cost-aware dynamic batches, and
 collate them into a `SchemaBatch`:
 
 ```python
-from anydataset import AnyDataset, CostContext, CostManifest, ManifestCostSource
-from anydataset import anydataset_cost_home
+from anydataset import AnyDataset
 from anydataset.dataset import SchemaBatch, collate_fn
 from anydataset.types import AudioReq, AudioView, Modality, Role
 
-dataset = AnyDataset.preset("fleurs", split="train")
-# Start anydataset-cost-producer separately with this manifest and context.
-manifest = CostManifest(
-    anydataset_cost_home() / "fleurs-frames-v1",
-    CostContext("frames-v1", universe_id="fleurs-train-revision"),
-)
-cost_reader = ManifestCostSource(manifest, dataset.sample_id)
+# Prepared once with DatasetWriter metadata capture.
+dataset = AnyDataset.from_store("prepared-audio")
+length = (Role.DEFAULT, Modality.AUDIO, AudioView.WAVEFORM, "num_samples")
+
+def cost_fn(columns):
+    return columns[length].values
+
 dataloader = (
     dataset.loading("cost_aware")
-    .costs(cost_reader, max_batch_memory=64_000)
+    .costs(cost_fn, max_batch_memory=64_000)
     .batching(shuffle=True)
     .runtime(
         collate_fn=collate_fn(
@@ -121,10 +120,10 @@ dataloader = (
 batch: SchemaBatch = next(iter(dataloader))
 ```
 
-Explicit costs must be read-only `CostSource` readers. Callbacks, sequences and
-iterables are rejected; compute costs in the standalone producer. See
-[the cost contract](docs/cost_manifest.md). Close the loader, reader and manifest
-when retiring them; closing a reader does not stop the producer.
+`cost_fn` reads batches of immutable metadata and returns one positive integer
+per row. It never needs a separate producer or cost manifest. Missing facts
+require explicit dataset preparation; planning does not decode payloads. See
+[metadata capture, inheritance and migration](docs/dataset_metadata_cost.md).
 
 Use `anydataset.runtime.resolve_devices(...)` when an application must freeze
 `"auto"` to the devices visible in the current process before handing work to
@@ -180,7 +179,7 @@ generate-while-read semantics where applicable.
 | Module | Scope |
 | --- | --- |
 | [1. Dataset & cost-aware dataloader](docs/features/01_dataset_dataloader.md) | Core data model (`Spec`/`Source`/`Preset`/`Sample`/`Schema`/`View`/`Meta`), `DatasetUniverse` and `SelectionView`, source registration, cost-aware dynamic batching, DDP plan synchronization, schema collation. |
-| [2. Materialization](docs/features/02_materialization.md) | Store format and writing, permission-bound view/sample/modality materialization, speaker conditioning, resumable fragment pipelines, and generate-while-read via two aligned read views: `open()` (fixed prefix) and `open_live()` (growing prefix, warn-and-wait). |
+| [2. Materialization](docs/features/02_materialization.md) | Store format and writing, permission-bound view/sample/modality materialization, speaker conditioning, resumable fragment pipelines, and generate-while-read via two aligned read views: `open()` (fixed prefix) and `open_live()` (growing prefix, explicit refresh). |
 | [3. Filtering](docs/features/03_filtering.md) | Predicate contract, filter entrances (`apply` / `bind`+`produce` with `open()` / `open_live()`), decision cache identity and generations, quality rules, and generate-while-read aligned with materialization plus `RejectReplaceDataset`. |
 
 Additional focused documents:

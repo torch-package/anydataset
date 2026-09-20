@@ -1,5 +1,17 @@
 # Pending Validation
 
+## Metadata mmap blocks
+
+- Validate fixed-capacity mmap append visibility, crash recovery and durable
+  commit ordering on the target shared filesystem, including actual process
+  restart on separate nodes. Local process-exit tests do not establish NFS
+  durability or cache-coherence guarantees.
+- Benchmark real store/preset metadata, multiple workers/ranks, inherited
+  columns, variable block sizes and long-running descriptor/retention bounds
+  after writer integration. Local synthetic evidence is in
+  [metadata blocks](results/006_metadata_blocks.md); it does not establish
+  end-to-end training throughput or a universal mmap-over-buffered advantage.
+
 ## Segment pack staging on NFS
 
 - Validate process-kill recovery, checkpoint visibility and destination locking

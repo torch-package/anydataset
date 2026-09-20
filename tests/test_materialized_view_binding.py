@@ -390,7 +390,7 @@ def test_read_binding_uses_ready_manifest_identity_for_compatibility_hash(
         assert dataset.universe_id() == expected_universe_id
 
 
-def test_compatible_live_reader_waits_for_observed_identity(
+def test_compatible_live_reader_refreshes_observed_identity(
     tmp_path: Path,
 ) -> None:
     write = _reader_binding(tmp_path, access=MaterializedViewAccess.WRITE)
@@ -411,6 +411,8 @@ def test_compatible_live_reader_waits_for_observed_identity(
             max_new_samples=1,
         )
 
+        assert len(dataset) == 0
+        dataset.refresh()
         assert len(dataset) == 1
         assert dataset.segment_catalog_id() == write.segment_catalog_id()
         with _reader_binding(
@@ -535,6 +537,7 @@ def test_segment_reader_pickle_migrates_legacy_strict_state(
         state = dataset.__getstate__()
         state.pop("identity_ignore_keys")
         state.pop("catalog_identity")
+        state.pop("snapshot")
         restored = FixedSegmentDataset.__new__(FixedSegmentDataset)
         restored.__setstate__(state)
         try:
@@ -561,6 +564,7 @@ def test_segment_reader_rejects_compatibility_pickle_without_observed_identity(
     try:
         state = dataset.__getstate__()
         state.pop("catalog_identity")
+        state.pop("snapshot")
         restored = FixedSegmentDataset.__new__(FixedSegmentDataset)
         with pytest.raises(ValueError, match="missing its observed catalog identity"):
             restored.__setstate__(state)
@@ -1291,3 +1295,19 @@ def test_missing_read_status_does_not_create_parent_directory(tmp_path: Path) ->
 
     assert status.completed_samples == 0
     assert not parent.exists()
+
+
+def test_write_status_observes_locked_producer_without_taking_access_lease(tmp_path):
+    from anydataset.store.materialize.segments import producer_lock_path
+
+    binding = _reader_binding(tmp_path, access=MaterializedViewAccess.WRITE)
+    access = _access_lock_path(binding.output_dir, MaterializedViewAccess.WRITE)
+    with FileLease(access, mode="exclusive"):
+        with FileLease(producer_lock_path(binding.output_dir), mode="exclusive"):
+            status = binding.status()
+            assert status.writer_active
+            assert status.completed_samples == 0
+            assert not status.sealed
+        assert not binding.status().writer_active
+    assert producer_lock_path(binding.output_dir).exists()
+    assert not binding.status().writer_active

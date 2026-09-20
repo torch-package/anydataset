@@ -13,7 +13,7 @@ import logging
 import sys
 import time
 import traceback
-from collections import OrderedDict, deque
+from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 from contextvars import ContextVar
@@ -74,42 +74,28 @@ from .audit import (
     _use_audit_sink,
     audit_event,
     audit_flush,
-    validate_dataloader_cost_producer_fork,
 )
 from .cost import (
     CostBucketError,
-    CostContext,
-    CostIdentity,
-    CostManifest,
-    LocalShardScope,
-    CostProducerCancelled,
-    CostSpec,
 )
 
 from .cost._cost_limits import (
-    _CONSUMER_REPORT_RECENT_ENTRIES,
-    _MAX_CONSUMER_REPORT_NO_PROGRESS_CHUNKS,
-    _MAX_CONSUMER_REPORT_SCAN_ENTRIES,
     _MAX_COST_BATCH_ENTRIES,
     _MAX_COST_BUCKET_RESIDENT_ENTRIES,
     _bounded_cost_integer,
     _materialize_cost_batch,
 )
 
-from .cost._storage import (
-    _planner_group_identity,
-)
-
-from .cost._core import (
-    _write_cost_diagnostic,
-)
+from .cost._cost_limits import _write_cost_diagnostic
 from .cost.source import validate_cost_source
+from ._costs import MetadataCosts, MetadataInput
 from .._runtime.logging import process_max_rss_bytes, write_info, write_warning
 from .._runtime.sharding import validate_distributed_shard_override
 
 
 if TYPE_CHECKING:
     from .cost import CostSource
+    from ._costs import CostFn
 
 
 # Keep the historical qualified name for public configuration/telemetry
@@ -143,14 +129,6 @@ _MAX_COST_SLICE_ENTRIES = _MAX_COST_BATCH_ENTRIES
 # callers/tests retain their historical shape; larger pools expose only this
 # preview plus an explicit count.
 _MAX_BUCKET_INDEX_PREVIEW = 64
-# Telemetry keys are normally a tiny fixed vocabulary, but ``reason`` and
-# ``stage`` are supplied by integrations.  Keep a malformed/custom stream of
-# unique warning keys from becoming a long-lived dictionary retention leak.
-# Forward exact-consumption telemetry in bounded chunks.  The producer-side
-# implementation uses the same order of magnitude, while custom reader
-# implementations still cannot force this adapter to materialize an unbounded
-# caller-owned iterable.
-_CONSUMED_INDEX_REPORT_BATCH_SIZE = 1024
 # A planner batch may spend part of its foreground time waiting for durable
 # costs.  Keep this tiny context-local accumulator so the surrounding batch
 # span can report wait/compute fractions without coupling the cost reader to a
@@ -559,12 +537,6 @@ class _ReaderCosts(Sequence[int]):
         self._sample_count = len(dataset)
         self._lock = RLock()
         self._wait_seconds_total = 0.0
-        # A CostReader is deliberately not bound to the dataset.  Binding a
-        # ``cost_row`` callback here used to create a loader-owned producer;
-        # the standalone producer process owns that callback and may outlive any
-        # number of loaders.  Keep all reader interaction on the read-only
-        # methods below.
-        self._consumed_watermark = -1
 
     def __len__(self) -> int:
         return self._sample_count
@@ -601,10 +573,9 @@ class _ReaderCosts(Sequence[int]):
         timeout: float | None = None,
         cancel_event: Event | None = None,
     ) -> dict[int, int] | None:
-        """Wait for a batch of durable costs and reuse returned values when available.
+        """Read a batch of costs and reuse returned values when available.
 
-        A reader may implement ``wait_for`` to coalesce manifest polling or an
-        IPC completion notification.  The method is intentionally called once
+        A source may implement ``wait_for`` to batch metadata reads and formulas.  The method is intentionally called once
         per planner window (or bucket pool), never once per index.
         """
 
@@ -631,7 +602,7 @@ class _ReaderCosts(Sequence[int]):
                 self._record_wait_total(elapsed)
             return None
         typed_wait = cast(Callable[..., object], wait_for)
-        # Built-in manifest readers expose a private cancel-aware hook.  Keep
+        # The metadata adapter exposes a private cancel-aware hook.  Keep
         # the public compatibility protocol permissive for third-party
         # readers that only accept ``timeout``.
         cancelable = getattr(self.source, "_wait_for_cancelable", None)
@@ -647,7 +618,7 @@ class _ReaderCosts(Sequence[int]):
             elif cancel_event is not None:
                 raise TypeError(
                     "asynchronous length bucketing requires a cancel-aware cost "
-                    "reader; use CostReader/ManifestCostSource or provide "
+                    "reader; provide "
                     "_wait_for_cancelable(indexes, timeout=..., cancel_event=...)"
                 )
             else:
@@ -730,158 +701,6 @@ class _ReaderCosts(Sequence[int]):
                 "cost reader wait_for result must cover exactly the requested indexes."
             )
         return published
-
-    def declare_epoch(self, epoch: int, *, order_id: str, seed: int) -> None:
-        """Declare read-side epoch/order state when the reader supports it."""
-
-        declare = getattr(self.source, "declare_epoch", None)
-        if not callable(declare):
-            return
-        typed_declare = cast(Callable[..., object], declare)
-        typed_declare(epoch, order_id=order_id, seed=seed)
-
-    def report_consumed(self, watermark: int) -> None:
-        """Forward optional coordinator telemetry through this private adapter."""
-
-        resolved = _bounded_cost_integer(watermark, name="consumed watermark")
-        if resolved < self._consumed_watermark:
-            return
-        report = getattr(self.source, "report_consumed", None)
-        if callable(report):
-            typed_report = cast(Callable[[int], object], report)
-            typed_report(resolved)
-        self._consumed_watermark = resolved
-
-    def report_consumed_indexes(self, indexes: Iterable[int]) -> None:
-        """Report exact indexes handed to the DataLoader.
-
-        Shuffled and bucketed plans are not contiguous prefixes. Older reader
-        implementations retain the historical high-water fallback. Forward
-        exact reports in bounded chunks so a large caller-owned iterable is
-        never materialized in this adapter.
-        """
-
-        report_indexes = getattr(self.source, "report_consumed_indexes", None)
-        typed_report = (
-            cast(Callable[[Iterable[int]], object], report_indexes)
-            if callable(report_indexes)
-            else None
-        )
-        iterator: Iterator[object] | None = iter(indexes)
-        # Keep only a bounded recent window for no-progress detection. The
-        # adapter cannot know how a custom reader represents coverage, so a
-        # repeated stream is recognized conservatively from values seen in
-        # this window and from the hard total scan ceiling below.
-        recent: OrderedDict[int, None] = OrderedDict()
-        reported = 0
-        no_progress_chunks = 0
-        try:
-            while True:
-                active_iterator = iterator
-                if active_iterator is None:
-                    break
-                values_list: list[int] = []
-                exhausted = False
-                try:
-                    for _ in range(_CONSUMED_INDEX_REPORT_BATCH_SIZE):
-                        try:
-                            raw_index = next(active_iterator)
-                        except StopIteration:
-                            exhausted = True
-                            break
-                        values_list.append(
-                            _bounded_cost_integer(raw_index, name="consumed index")
-                        )
-                finally:
-                    raw_index = None
-                if not values_list:
-                    break
-                next_reported = reported + len(values_list)
-                if next_reported > _MAX_CONSUMER_REPORT_SCAN_ENTRIES:
-                    _write_planner_diagnostic(
-                        write_warning,
-                        "custom consumed-index reporting exceeded its bounded scan limit",
-                        event="cost_consumer_tracking_limit_rejected",
-                        fields={
-                            "reported_index_count": next_reported,
-                            "scan_entry_limit": _MAX_CONSUMER_REPORT_SCAN_ENTRIES,
-                            "report_batch_size": _CONSUMED_INDEX_REPORT_BATCH_SIZE,
-                            "retention_bounded": True,
-                            "memory_retention_bounded": True,
-                            "disk_retention_bounded": True,
-                            "reader_mode": "custom_adapter",
-                            "exact_api_available": typed_report is not None,
-                            "process_max_rss_bytes": _planner_rss(),
-                        },
-                    )
-                    raise ValueError(
-                        "consumed-index reporting exceeded the bounded scan limit "
-                        f"of {_MAX_CONSUMER_REPORT_SCAN_ENTRIES} entries."
-                    )
-                values = tuple(values_list)
-                if typed_report is not None:
-                    typed_report(values)
-
-                progress = 0
-                for index in values:
-                    if index not in recent:
-                        progress += 1
-                    recent[index] = None
-                    recent.move_to_end(index)
-                    while len(recent) > _CONSUMER_REPORT_RECENT_ENTRIES:
-                        recent.popitem(last=False)
-                reported = next_reported
-                if progress == 0:
-                    no_progress_chunks += 1
-                else:
-                    no_progress_chunks = 0
-                if no_progress_chunks >= _MAX_CONSUMER_REPORT_NO_PROGRESS_CHUNKS:
-                    _write_planner_diagnostic(
-                        write_warning,
-                        "custom consumed-index reporting made no coverage progress",
-                        event="cost_consumer_tracking_no_progress",
-                        fields={
-                            "reported_index_count": reported,
-                            "no_progress_chunks": no_progress_chunks,
-                            "no_progress_chunk_limit": (
-                                _MAX_CONSUMER_REPORT_NO_PROGRESS_CHUNKS
-                            ),
-                            "report_batch_size": _CONSUMED_INDEX_REPORT_BATCH_SIZE,
-                            "retention_bounded": True,
-                            "memory_retention_bounded": True,
-                            "disk_retention_bounded": True,
-                            "reader_mode": "custom_adapter",
-                            "exact_api_available": typed_report is not None,
-                            "process_max_rss_bytes": _planner_rss(),
-                        },
-                    )
-                    raise ValueError(
-                        "consumed-index reporting made no coverage progress "
-                        f"for {_MAX_CONSUMER_REPORT_NO_PROGRESS_CHUNKS} chunks; "
-                        "stop reporting duplicate indexes."
-                    )
-                if exhausted or len(values) < _CONSUMED_INDEX_REPORT_BATCH_SIZE:
-                    break
-        finally:
-            active_iterator = iterator
-            iterator = None
-            # ``indexes`` may be a suspended generator retaining a caller
-            # graph. Close it on normal completion and every rejection path.
-            if active_iterator is not None:
-                try:
-                    close = getattr(active_iterator, "close", None)
-                except BaseException:
-                    close = None
-                if callable(close):
-                    try:
-                        close()
-                    except BaseException:
-                        pass
-            active_iterator = None
-            recent.clear()
-            indexes = ()
-        # Exact shuffled/bucketed indexes do not prove a contiguous prefix.
-        # Do not synthesize legacy watermark telemetry from their maximum.
 
     def _reader_get(self, index: int, *, timeout: float | None = None) -> int:
         """Read one cost from a consumer-only indexed source."""
@@ -1079,227 +898,6 @@ def _direct_member(value: object, name: str) -> object:
     return _IDENTITY_MISSING
 
 
-def _declared_member(value: object, name: str, *, include_live: bool) -> object:
-    """Read known live declarations only after planner setup has completed."""
-
-    direct = _direct_member(value, name)
-    if direct is not _IDENTITY_MISSING:
-        return direct
-    if not include_live or name not in {"identity", "scope", "manifest", "producer"}:
-        return _IDENTITY_MISSING
-    try:
-        return getattr(value, name)
-    except AttributeError:
-        return _IDENTITY_MISSING
-
-
-def _related_cost_objects(source: object, *, include_live: bool) -> tuple[object, ...]:
-    """Collect a bounded declaration graph without invoking arbitrary methods."""
-
-    result: list[object] = []
-    pending: list[tuple[object, int]] = [(source, 0)]
-    seen: set[int] = set()
-    while pending:
-        value, depth = pending.pop(0)
-        marker = id(value)
-        if marker in seen:
-            continue
-        seen.add(marker)
-        result.append(value)
-        if depth >= 2:
-            continue
-        for name in ("producer", "reader", "manifest"):
-            child = _declared_member(value, name, include_live=include_live)
-            if child is _IDENTITY_MISSING or child is None or callable(child):
-                continue
-            pending.append((child, depth + 1))
-    return tuple(result)
-
-
-def _scope_projection(scope: LocalShardScope) -> dict[str, object]:
-    """Return only rank-invariant fields from a complete local scope."""
-
-    return {
-        "world_size": scope.world_size,
-        "dataset_revision": scope.dataset_revision,
-        "sharding_version": scope.sharding_version,
-    }
-
-
-def _json_unique(values: Iterable[Mapping[str, object]]) -> list[dict[str, object]]:
-    """Deduplicate JSON-compatible declarations while keeping deterministic order."""
-
-    encoded: dict[str, dict[str, object]] = {}
-    for value in values:
-        key = json.dumps(
-            value,
-            ensure_ascii=True,
-            sort_keys=True,
-            separators=(",", ":"),
-        )
-        encoded[key] = dict(value)
-    return [encoded[key] for key in sorted(encoded)]
-
-
-def _drop_redundant_identity_projections(
-    values: list[dict[str, object]],
-) -> list[dict[str, object]]:
-    """Drop declarations superseded by a richer projection.
-
-    A reader often retains both the context supplied before producer startup
-    and the complete identity published by that producer.  They describe one
-    group, with the latter filling optional version fields.  Keep the richer
-    declaration while preserving genuinely conflicting non-null fields so the
-    DDP handshake still reports a mismatch.
-    """
-
-    def supersedes(richer: Mapping[str, object], partial: Mapping[str, object]) -> bool:
-        if set(richer) != set(partial):
-            return False
-        has_extra = False
-        for key, partial_value in partial.items():
-            richer_value = richer.get(key)
-            if partial_value is None and richer_value is not None:
-                has_extra = True
-            elif richer_value != partial_value:
-                return False
-        return has_extra
-
-    return [
-        value
-        for value in values
-        if not any(other is not value and supersedes(other, value) for other in values)
-    ]
-
-
-def _cost_identity_fields(
-    source: object,
-    *,
-    include_live: bool,
-    planner_world_size: int | None,
-) -> tuple[
-    list[dict[str, object]],
-    list[dict[str, object]],
-    list[dict[str, object]],
-]:
-    """Collect group, scope, and CostSpec declarations from one cost source."""
-
-    objects = _related_cost_objects(source, include_live=include_live)
-    scopes: list[LocalShardScope] = []
-    identities: list[CostIdentity | CostContext] = []
-    specs: list[CostSpec] = []
-    for value in objects:
-        if isinstance(value, CostSpec):
-            specs.append(value)
-        for name in ("identity", "initial_identity"):
-            candidate = _declared_member(value, name, include_live=include_live)
-            if isinstance(candidate, (CostIdentity, CostContext)):
-                identities.append(candidate)
-        for name in ("scope", "initial_scope"):
-            candidate = _declared_member(value, name, include_live=include_live)
-            if isinstance(candidate, LocalShardScope):
-                scopes.append(candidate)
-
-        # A live manifest group header is the authoritative declaration once a
-        # producer has committed it. Reading it is intentionally deferred until
-        # setup has completed so construction remains free of foreground I/O.
-        if include_live and isinstance(value, CostManifest):
-            group = value._read_group_identity()
-            if group is not None:
-                identities.append(
-                    CostIdentity(
-                        signature=group.signature,
-                        universe_id=group.universe_id,
-                        world_size=group.world_size,
-                        dataset_revision=group.dataset_revision,
-                        sharding_version=group.sharding_version,
-                        cost_row_version=group.cost_row_version,
-                        cost_fn_version=group.cost_fn_version,
-                        metadata=dict(group.metadata),
-                    )
-                )
-            else:
-                context = _direct_member(value, "context")
-                if isinstance(context, CostContext):
-                    identities.append(context)
-
-        # Producers may carry the CostSpec separately from the reader facade.
-        candidate_spec = _declared_member(
-            value,
-            "cost_spec",
-            include_live=include_live,
-        )
-        if isinstance(candidate_spec, CostSpec):
-            specs.append(candidate_spec)
-
-    scope_values = _json_unique(_scope_projection(scope) for scope in scopes)
-    group_values: list[dict[str, object]] = []
-    for identity in identities:
-        matching_scope = next(
-            (
-                scope
-                for scope in scopes
-                if (
-                    isinstance(identity, CostIdentity)
-                    and scope.world_size == identity.world_size
-                )
-                or not isinstance(identity, CostIdentity)
-            ),
-            scopes[0] if scopes else None,
-        )
-        if isinstance(identity, CostIdentity):
-            projection_world_size = (
-                planner_world_size if include_live else identity.world_size
-            )
-        else:
-            projection_world_size = (
-                planner_world_size
-                if planner_world_size is not None and planner_world_size > 1
-                else (
-                    matching_scope.world_size
-                    if matching_scope is not None
-                    else planner_world_size
-                )
-            )
-        group_values.append(
-            cast(
-                dict[str, object],
-                _planner_group_identity(
-                    identity,
-                    # A full CostIdentity already commits its topology. Keep
-                    # it during pre-setup identity construction; live setup
-                    # validates it against the actual process-group size.
-                    world_size=projection_world_size,
-                    dataset_revision=(
-                        None
-                        if matching_scope is None
-                        or (isinstance(identity, CostIdentity) and not include_live)
-                        else matching_scope.dataset_revision
-                    ),
-                    sharding_version=(
-                        None
-                        if matching_scope is None
-                        or (isinstance(identity, CostIdentity) and not include_live)
-                        else matching_scope.sharding_version
-                    ),
-                ),
-            )
-        )
-    group_values = _drop_redundant_identity_projections(_json_unique(group_values))
-
-    spec_values = _json_unique(
-        {
-            "provider": _qualified_identity(spec.provider),
-            "domain": spec.domain,
-            "version": spec.version,
-            "metadata": dict(sorted(spec.metadata.items())),
-            "dependencies": list(spec.dependencies),
-        }
-        for spec in specs
-    )
-    return group_values, scope_values, spec_values
-
-
 def _dataset_identity_fields(
     dataset: object,
     *,
@@ -1308,7 +906,7 @@ def _dataset_identity_fields(
 ) -> dict[str, object]:
     """Collect stable dataset identity without preparing it on the early path."""
 
-    objects = _related_cost_objects(dataset, include_live=False)
+    objects = (dataset,)
     spec_id: str | None = None
     spec_version: str | None = None
     dataset_revision: str | None = None
@@ -1348,18 +946,6 @@ def _dataset_identity_fields(
                     "dataset universe_id() must return a non-empty string or None."
                 )
             universe_id = candidate
-
-        # A reader's public ``identity`` property may synchronize a deferred
-        # producer declaration back onto its source.  Include that declaration
-        # in the live projection even when the source graph only exposed the
-        # direct reader object before setup.
-        live_identity = _declared_member(dataset, "identity", include_live=True)
-        if isinstance(live_identity, (CostIdentity, CostContext)):
-            identity = live_identity
-            if isinstance(identity, CostIdentity):
-                dataset_revision = identity.dataset_revision or dataset_revision
-                sharding_version = identity.sharding_version
-            universe_id = identity.universe_id or universe_id
 
     fields: dict[str, object] = {}
     if spec_id is not None:
@@ -1409,9 +995,8 @@ def _planner_identity(
     """Serialize the rank-invariant inputs that define one loader plan.
 
     This value is hashed by ``synchronized_plans`` and is intentionally kept
-    free of rank, process, object-address, and live-source state.  Cost
-    manifest identity is validated by the reader itself; this handshake only
-    prevents ranks from entering a different planner epoch/configuration.
+    free of rank, process, object-address, and live-source state.  Metadata formula identity participates in this handshake, which prevents
+    ranks from entering different planner epochs or configurations.
     """
 
     validate_distributed_shard_override()
@@ -1495,26 +1080,8 @@ def _planner_identity(
         if isinstance(costs, _ReaderCosts)
         else costs
     )
-    if source is not None:
-        group_values, scope_values, spec_values = _cost_identity_fields(
-            source,
-            include_live=include_live,
-            planner_world_size=world_size,
-        )
-        if group_values:
-            payload["cost_group_identity"] = (
-                group_values[0] if len(group_values) == 1 else group_values
-            )
-        elif include_live or (world_size is not None and world_size > 1):
-            payload["cost_group_identity"] = None
-        if scope_values:
-            payload["cost_scope"] = (
-                scope_values[0] if len(scope_values) == 1 else scope_values
-            )
-        if spec_values:
-            payload["cost_spec"] = (
-                spec_values[0] if len(spec_values) == 1 else spec_values
-            )
+    if isinstance(source, MetadataCosts):
+        payload["cost_fn"] = source.plan_identity()
 
     dataset_fields = _dataset_identity_fields(
         sampler.dataset,
@@ -1540,7 +1107,7 @@ class _BatchSampler(Sampler[list[int]]):
         self,
         dataset: _BatchDataset,
         *,
-        costs: CostSource | None,
+        costs: CostSource | CostFn | None,
         max_batch_memory: int,
         cost_aggregation: CostAggregation = "sum",
         sampler: Sampler[int] | None,
@@ -1612,11 +1179,11 @@ class _BatchSampler(Sampler[list[int]]):
             if not self.costs.reader_supported:
                 raise TypeError(
                     "length_bucket requires batch reads via wait_for(); "
-                    "use CostReader or ManifestCostSource"
+                    "use a metadata cost_fn or a batch-capable CostSource"
                 )
             if not self.costs.cancelable_reader_supported:
                 raise TypeError(
-                    "length_bucket requires a cancel-aware CostReader so closing "
+                    "length_bucket requires a cancel-aware cost source so closing "
                     "the bucket cannot block on an uninterruptible reader wait"
                 )
         self.length_bucket = length_bucket
@@ -1793,10 +1360,6 @@ class _BatchSampler(Sampler[list[int]]):
                                     "lengths."
                                 )
                             self._advance_costs(sample_count)
-                            # Epoch/order declarations are read-side metadata.  A
-                            # CostProducer is started by the orchestrator and is
-                            # intentionally never created or nudged here.
-                            self._declare_cost_epoch()
                             plan_audit_fields["sample_count"] = sample_count
                             return True
 
@@ -2119,24 +1682,11 @@ class _BatchSampler(Sampler[list[int]]):
         """The planner reads costs without retaining a second cost cache."""
 
         return {
-            "cost_cache_kind": "unit_cost" if self.costs is None else "durable_reader",
+            "cost_cache_kind": "unit_cost" if self.costs is None else "metadata_reader",
             "cost_cache_retention_bounded": True,
             "retained_cost_count": 0,
             "retained_cost_limit": 0,
         }
-
-    def _declare_cost_epoch(self) -> None:
-        costs = self.costs
-        if not isinstance(costs, _ReaderCosts):
-            return
-        costs.declare_epoch(
-            self.epoch,
-            order_id=(
-                f"{self.audit_name or type(self.dataset).__qualname__}:"
-                f"seed:{self.seed}:shuffle:{int(self.shuffle)}"
-            ),
-            seed=self.seed,
-        )
 
     def _iter_plans(self, *, iteration: int) -> Iterator[_Plan]:
         costs = self.costs
@@ -2307,7 +1857,7 @@ def _records(
     # window into one bounded wait, then perform cheap point lookups from the
     # durable manifest. In particular, do not call any per-index demand API:
     # production is an explicit whole-shard
-    # CostProducer lifecycle owned by the orchestrator.
+    # dataset lifetime owned by the caller.
     source = iter(indexes)
     try:
         if isinstance(costs, _ReaderCosts) and costs.reader_supported:
@@ -2490,7 +2040,7 @@ def _length_bucket_records(
             cancelled = False
             try:
                 records = future.result()
-            except (CancelledError, CostProducerCancelled):
+            except CancelledError:
                 cancelled = True
                 raise
             except BaseException:
@@ -2536,7 +2086,7 @@ def _length_bucket_records(
             submit_next()
     finally:
         # Wake a pool currently blocked in a reader wait before asking the
-        # executor to join.  The shared CostProducer/CostReader remains owned
+        # executor to join.  The metadata source remains owned
         # by the orchestrator and is intentionally not closed here.
         cancel_event.set()
         to_settle: list[Future[tuple[_Record, ...]]] = []
@@ -2609,33 +2159,7 @@ def _bucket_scope_fields(costs: _Costs) -> dict[str, object]:
         world_size, rank_id = rank()
     except (TypeError, ValueError, RuntimeError):
         world_size = rank_id = None
-    if not isinstance(costs, _ReaderCosts):
-        return {
-            "rank": rank_id,
-            "rank_id": rank_id,
-            "world_size": world_size,
-            "scope_digest": None,
-        }
-    source = costs.source
-    manifest = getattr(source, "manifest", None)
-    source_rank_id = getattr(source, "rank_id", None)
-    if source_rank_id is None and manifest is not None:
-        source_rank_id = getattr(manifest, "rank", None)
-    if source_rank_id is not None:
-        rank_id = source_rank_id
-    scope = getattr(source, "scope", None)
-    if scope is None:
-        scope = getattr(source, "_scope", None)
-    scope_world_size = getattr(scope, "world_size", None)
-    if scope_world_size is not None:
-        world_size = scope_world_size
-    fields: dict[str, object] = {
-        "rank": rank_id,
-        "rank_id": rank_id,
-        "world_size": world_size,
-        "scope_digest": getattr(scope, "digest", None),
-    }
-    return fields
+    return {"rank": rank_id, "rank_id": rank_id, "world_size": world_size}
 
 
 def _bucket_pool_id(
@@ -2653,7 +2177,7 @@ def _bucket_pool_id(
 
     scope = _bucket_scope_fields(costs)
     return (
-        f"rank={scope.get('rank_id')}/scope={scope.get('scope_digest')}/"
+        f"rank={scope.get('rank_id')}/"
         f"consumer={consumer_id}/"
         f"epoch={epoch}/iteration={iteration}/seed={seed}/"
         f"stream={stream_number}/pool={pool_number}/"
@@ -2663,17 +2187,12 @@ def _bucket_pool_id(
 
 
 def _bucket_warn_after(costs: _Costs) -> float:
-    """Return the producer/read-side warning budget for bucket work."""
+    """Return the source warning budget for bucket work."""
 
     if not isinstance(costs, _ReaderCosts):
         return 0.0
     source = costs.source
-    producer = getattr(source, "producer", None)
-    if producer is None:
-        producer = getattr(source, "producer_session", None)
-    value = getattr(producer, "warn_after", None)
-    if value is None:
-        value = getattr(source, "warn_after", None)
+    value = getattr(source, "warn_after", None)
     if value is None:
         return 0.0
     try:
@@ -2885,7 +2404,7 @@ def _sort_length_bucket(
             )
         else:
             records = list(_records(costs, indexes, planning_window=0))
-    except CostProducerCancelled:
+    except CancelledError:
         # Producer/session cancellation is a lifecycle signal, not a bucket
         # derivation failure. Preserve the typed exception so teardown can
         # distinguish it from a join timeout or malformed pool.
@@ -2965,7 +2484,7 @@ def _sort_length_bucket(
         finally:
             if sort_worker is None:
                 worker.close()
-    except CostProducerCancelled:
+    except CancelledError:
         # Do not turn producer cancellation into a misleading sort failure.
         if telemetry is not None:
             telemetry._record_stage("sort", time.monotonic() - sort_started)
@@ -3031,7 +2550,7 @@ class _DataLoader(AuditedDataLoader):
         self,
         dataset: _BatchDataset,
         *,
-        costs: CostSource | None,
+        costs: CostSource | CostFn | None,
         max_batch_memory: int,
         cost_aggregation: CostAggregation = "sum",
         shuffle: bool = False,
@@ -3060,10 +2579,6 @@ class _DataLoader(AuditedDataLoader):
         wait_recorder: Callable[[object, float], None] | None = None,
         **loader_kwargs: Any,
     ) -> None:
-        validate_dataloader_cost_producer_fork(
-            num_workers=loader_kwargs.get("num_workers", 0),
-            multiprocessing_context=loader_kwargs.get("multiprocessing_context"),
-        )
         conflicts = {"batch_sampler", "batch_size", "drop_last"} & loader_kwargs.keys()
         if conflicts:
             names = ", ".join(sorted(conflicts))
@@ -3360,11 +2875,13 @@ def _distributed_plan_sync(value: object) -> _DistributedPlanSync:
 
 
 def _costs(
-    costs: CostSource | None,
+    costs: CostSource | CostFn | None,
     *,
     dataset: _BatchDataset,
 ) -> _Costs:
     validate_cost_source(costs)
+    if callable(costs):
+        costs = MetadataCosts(cast(MetadataInput, dataset), costs)
     return None if costs is None else _ReaderCosts(dataset, costs)
 
 

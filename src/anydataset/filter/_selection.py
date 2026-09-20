@@ -1584,11 +1584,14 @@ class _ReferencedDecisionSelection:
             )
         return fixed
 
+    def refresh(self) -> None:
+        self._ensure_open()
+        self.universe.refresh()
+        self._refresh()
+
     def contains(self, universe_index: int) -> bool | None:
         self._ensure_open()
         position = _position(universe_index, self._target_count())
-        if self._follow:
-            self._refresh()
         if self._mapping_mode == "aligned":
             self._check_alignment_until(position + 1)
             if position >= min(self._covered, len(self.universe)):
@@ -1602,8 +1605,6 @@ class _ReferencedDecisionSelection:
 
     def selected_index(self, position: int) -> int:
         self._ensure_open()
-        if self._follow:
-            self._refresh()
         target_count = self._target_count()
         if self._mapping_mode == "aligned":
             self._require_complete_alignment(target_count)
@@ -1612,8 +1613,6 @@ class _ReferencedDecisionSelection:
 
     def __len__(self) -> int:
         self._ensure_open()
-        if self._follow:
-            self._refresh()
         target_count = self._target_count()
         if self._mapping_mode == "aligned":
             self._require_complete_alignment(target_count)
@@ -1622,8 +1621,6 @@ class _ReferencedDecisionSelection:
 
     def resolved_length(self) -> int:
         self._ensure_open()
-        if self._follow:
-            self._refresh()
         target_count = self._target_count()
         if self._mapping_mode == "aligned":
             if not self._alignment_deferred and (
@@ -1725,7 +1722,6 @@ class _ReferencedDecisionSelection:
             return len(self._target_source_positions) >= self._target_count() and all(
                 position is not None for position in self._target_source_positions
             )
-        self._refresh()
         source = self.universe.dataset
         source_sealed = getattr(source, "sealed", True)
         if type(source_sealed) is not bool:
@@ -1749,6 +1745,7 @@ class _ReferencedDecisionSelection:
         position = _position(universe_index, self._target_count())
         deadline = None if self._timeout is None else time.monotonic() + self._timeout
         while True:
+            self.refresh()
             state = self.contains(position)
             if state is not None:
                 return state
@@ -1772,6 +1769,9 @@ class _ReferencedDecisionSelection:
     def wait_complete(self) -> None:
         deadline = None if self._timeout is None else time.monotonic() + self._timeout
         while not self.sealed:
+            self.refresh()
+            if self.sealed:
+                return
             if deadline is not None and time.monotonic() >= deadline:
                 raise TimeoutError("Decision selection did not seal within timeout.")
             time.sleep(self._poll_interval)
@@ -2108,13 +2108,19 @@ class _LiveDecisionSelection:
                 )
         return catalog
 
+    def refresh(self) -> None:
+        self._ensure_open()
+        self._decision_input.refresh()
+        if self._decision_input is not self.universe.dataset:
+            self.universe.refresh()
+        self._refresh()
+
     def contains(self, universe_index: int) -> bool | None:
         self._ensure_open()
         position = operator.index(universe_index)
         if 0 <= position < self._covered:
             return self._index.contains(position)
         position = _position(position, len(self.universe))
-        self._refresh()
         if position >= self._covered:
             return None
         return self._index.contains(position)
@@ -2123,6 +2129,7 @@ class _LiveDecisionSelection:
         position = _position(universe_index, len(self.universe))
         deadline = None if self._timeout is None else time.monotonic() + self._timeout
         while True:
+            self.refresh()
             state = self.contains(position)
             if state is not None:
                 return state
@@ -2140,6 +2147,9 @@ class _LiveDecisionSelection:
     def wait_complete(self) -> None:
         deadline = None if self._timeout is None else time.monotonic() + self._timeout
         while not self.sealed:
+            self.refresh()
+            if self.sealed:
+                return
             if deadline is not None and time.monotonic() >= deadline:
                 raise TimeoutError("Decision selection did not seal within timeout.")
             time.sleep(self._poll_interval)
@@ -2149,7 +2159,6 @@ class _LiveDecisionSelection:
 
     def __len__(self) -> int:
         self._ensure_open()
-        self._refresh()
         return len(self._index)
 
     def resolved_length(self) -> int:
@@ -2161,7 +2170,6 @@ class _LiveDecisionSelection:
     @property
     def sealed(self) -> bool:
         self._ensure_open()
-        self._refresh()
         return self._sealed
 
     def close(self) -> None:

@@ -4,7 +4,6 @@ from ..virtual_disk import (
     ActiveChunk,
     StagingChunk,
     VirtualDisk,
-    VirtualDiskCostReader,
     VirtualDiskCapacityError,
     VirtualDiskBusyError,
     VirtualDiskEmptyError,
@@ -23,5 +22,4 @@ __all__ = [
     "VirtualDiskError",
     "VirtualDiskRole",
     "VirtualDiskStatus",
-    "VirtualDiskCostReader",
 ]

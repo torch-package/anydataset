@@ -37,7 +37,8 @@ from ..._runtime.parallel import (
 )
 from .commit import commit_store_parts
 from .writer import DatasetPartWriter, SampleRecord, sample_record
-from ...types.item import Modality, Role, View
+from ...types.item import Modality, Role, Sample, View
+from ...dataset.metadata import Field, Row
 
 DatasetFactory = Callable[[], Any]
 _PRIVATE_PERMISSIONS = WritePermissions(file=0o600, directory=0o700)
@@ -57,6 +58,9 @@ def write_dataset_parts(
     provenance: Mapping[str, str],
     dataset_factory: DatasetFactory,
     permissions: WritePermissions | None = None,
+    metadata_fields: tuple[Field, ...] | None = None,
+    metadata_fn: Callable[[Sample], Row] | None = None,
+    metadata_block_samples: int = 8192,
 ) -> Path:
     permissions = validate_permissions(permissions)
     with use_permissions(permissions):
@@ -73,6 +77,9 @@ def write_dataset_parts(
             provenance=provenance,
             dataset_factory=dataset_factory,
             permissions=permissions,
+            metadata_fields=metadata_fields,
+            metadata_fn=metadata_fn,
+            metadata_block_samples=metadata_block_samples,
         )
 
 
@@ -90,12 +97,19 @@ def _write_dataset_parts(
     provenance: Mapping[str, str],
     dataset_factory: DatasetFactory,
     permissions: WritePermissions | None,
+    metadata_fields: tuple[Field, ...] | None,
+    metadata_fn: Callable[[Sample], Row] | None,
+    metadata_block_samples: int,
 ) -> Path:
     validate_spawn_value(
         "dataset_factory",
         dataset_factory,
         context="parallel dataset write",
     )
+    if metadata_fn is not None:
+        validate_spawn_value(
+            "metadata_fn", metadata_fn, context="parallel dataset write"
+        )
     output = Path(output_dir).expanduser()
     validate_empty_target(output)
     make_directory(output, exist_ok=True)
@@ -119,6 +133,9 @@ def _write_dataset_parts(
             provenance=provenance,
             dataset_factory=dataset_factory,
             permissions=_PRIVATE_PERMISSIONS,
+            metadata_fields=metadata_fields,
+            metadata_fn=metadata_fn,
+            metadata_block_samples=metadata_block_samples,
         )
         return commit_store_parts(
             output,
@@ -143,6 +160,9 @@ def _run_parts(
     provenance: Mapping[str, str],
     dataset_factory: DatasetFactory,
     permissions: WritePermissions | None = None,
+    metadata_fields: tuple[Field, ...] | None = None,
+    metadata_fn: Callable[[Sample], Row] | None = None,
+    metadata_block_samples: int = 8192,
 ) -> None:
     context = multiprocessing_context()
     progress = context.Queue()
@@ -168,6 +188,9 @@ def _run_parts(
                         master_addr=master_addr,
                         master_port=master_port,
                         permissions=permissions,
+                        metadata_fields=metadata_fields,
+                        metadata_fn=metadata_fn,
+                        metadata_block_samples=metadata_block_samples,
                     ),
                     dataset_factory,
                     progress,
@@ -243,6 +266,9 @@ class _WorkerConfig:
     master_addr: str
     master_port: str
     permissions: WritePermissions | None
+    metadata_fields: tuple[Field, ...] | None
+    metadata_fn: Callable[[Sample], Row] | None
+    metadata_block_samples: int
 
 
 def _write_worker(
@@ -272,6 +298,9 @@ def _write_worker(
                 max_shard_samples=config.max_shard_samples,
                 max_shard_bytes=config.max_shard_bytes,
                 provenance=config.provenance,
+                metadata_fields=config.metadata_fields,
+                metadata_fn=config.metadata_fn,
+                metadata_block_samples=config.metadata_block_samples,
             )
             writer.write(
                 iter_with_progress(

@@ -273,7 +273,7 @@ def test_open_reader_keeps_one_manifest_snapshot_across_metadata_patch(
     dataset_ready_path(store).touch()
     opened = read_store_dataset(store, views=())
     try:
-        first = opened.cost_row(0).item(ref)
+        first = opened.samples[0].item(ref)
         assert first is not None and "revision" not in first[1]
 
         patch_item_metadata(
@@ -284,14 +284,14 @@ def test_open_reader_keeps_one_manifest_snapshot_across_metadata_patch(
             ),
         )
 
-        last = opened.cost_row(4096).item(ref)
+        last = opened.samples[4096].item(ref)
         assert last is not None and "revision" not in last[1]
     finally:
         opened.close()
 
     with read_store_dataset(store, views=()) as reopened:
-        first = reopened.cost_row(0).item(ref)
-        last = reopened.cost_row(4096).item(ref)
+        first = reopened.samples[0].item(ref)
+        last = reopened.samples[4096].item(ref)
         assert first is not None and first[1]["revision"] == 1
         assert last is not None and last[1]["revision"] == 1
 

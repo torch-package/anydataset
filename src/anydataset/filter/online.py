@@ -14,7 +14,7 @@ import time
 from collections import deque
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
-from typing import Any, cast
+from typing import cast
 
 from ..dataset.abc import DatasetGrowth, MapStyleABC
 from ..dataset._guards import require_prepared
@@ -270,17 +270,6 @@ class RejectReplaceDataset(MapStyleABC):
     def __len__(self) -> int:
         self._require_ready()
         return len(self._dataset)
-
-    def cost_row(self, index: int) -> Any:
-        self._require_ready()
-        method = getattr(self._dataset, "cost_row", None)
-        if callable(method):
-            return method(index)
-        raise NotImplementedError(
-            f"{type(self).__qualname__} cannot provide cost_row() because "
-            f"wrapped dataset {type(self._dataset).__qualname__} has no "
-            "explicit cost_row capability"
-        )
 
     def refresh(self) -> DatasetGrowth | None:
         self._require_ready()

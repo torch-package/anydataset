@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from types import TracebackType
+
 import time
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from collections import deque
@@ -8,6 +10,8 @@ from itertools import islice
 from pathlib import Path
 from typing import Protocol
 
+from ...dataset.metadata import Column, Field, Key, Row
+from .._metadata_capture import inheritance
 from ..._runtime.parallel import StartMethod
 from ..._runtime.performance import PipelineWorkerStats
 from ..._runtime.progress import Progress, ProgressWriter, put_progress
@@ -16,7 +20,7 @@ from ..._runtime.write_pipeline import BackgroundWriteSink
 from ..._validation import non_negative_int
 from ..._io.permissions import use_permissions
 from ...permissions import WritePermissions
-from ...types.item import Sample
+from ...types.item import Modality, Role, Sample, View
 from .batch import validate_batch_outputs
 from .types import MaterializerProvider
 from ..part.writer import DatasetFragmentWriter, SampleRecord, sample_records
@@ -55,6 +59,11 @@ class FragmentBatchConfig:
     write_workers: int
     write_prefetch: int | None
     writer_start_method: StartMethod
+    metadata_fields: tuple[Field, ...] | None = None
+    metadata_fn: Callable[[Sample], Row] | None = None
+    metadata_block_samples: int = 8192
+    inherit_metadata: bool = True
+    metadata_replaced_views: tuple[tuple[Role, Modality, View], ...] = ()
     permissions: WritePermissions | None = None
 
 
@@ -128,7 +137,12 @@ class FragmentOutputSink:
         self._background.__enter__()
         return self
 
-    def __exit__(self, exc_type, exc, tb) -> None:
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
         if exc_type is None:
             self.close()
             return
@@ -214,6 +228,13 @@ class FragmentOutputSink:
         pending = tuple(islice(self._pending_outputs, count))
         samples = tuple(sorted(pending, key=lambda item: item[0]))
         indexes = tuple(record[0] for record in samples)
+        fields, parent = inheritance(
+            self.sample_identity,
+            self.config.metadata_fields,
+            self.config.inherit_metadata,
+            self.config.metadata_replaced_views,
+        )
+        inherited = None if parent is None else dict(parent.read_many(indexes))
         job = FragmentWriteJob(
             fragments_dir=self.fragments_dir,
             dataset_id=self.config.dataset_id,
@@ -223,6 +244,10 @@ class FragmentOutputSink:
             max_shard_bytes=self.config.max_shard_bytes,
             indexes=indexes,
             samples=samples,
+            metadata_fields=fields,
+            metadata_columns=inherited,
+            metadata_fn=self.config.metadata_fn,
+            metadata_block_samples=self.config.metadata_block_samples,
             permissions=self.config.permissions,
         )
         self._background.submit(job)
@@ -411,6 +436,10 @@ class FragmentWriteJob:
     indexes: tuple[int, ...]
     samples: tuple[SampleRecord, ...]
     permissions: WritePermissions | None
+    metadata_fields: tuple[Field, ...] | None = None
+    metadata_fn: Callable[[Sample], Row] | None = None
+    metadata_block_samples: int = 8192
+    metadata_columns: Mapping[Key, Column] | None = None
 
 
 def write_fragment(job: FragmentWriteJob) -> None:
@@ -424,6 +453,10 @@ def write_fragment(job: FragmentWriteJob) -> None:
             provenance=job.provenance,
             max_shard_samples=job.max_shard_samples,
             max_shard_bytes=job.max_shard_bytes,
+            metadata_fields=job.metadata_fields,
+            metadata_fn=job.metadata_fn,
+            metadata_block_samples=job.metadata_block_samples,
+            metadata_columns=job.metadata_columns,
         ).write(job.samples)
 
 

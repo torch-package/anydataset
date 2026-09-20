@@ -9,11 +9,9 @@ import sqlite3
 import threading
 import time
 from collections.abc import Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import CancelledError, ThreadPoolExecutor
 from dataclasses import asdict
-from pathlib import Path
-from threading import Event, Lock
-from time import sleep
+from threading import Event
 from typing import Any
 from unittest import mock
 
@@ -24,7 +22,6 @@ import anydataset
 import anydataset.dataset
 import anydataset.dataset._ddp as dataset_ddp
 import anydataset.dataset.batching as batching_module
-import anydataset.dataset.cost._cost_limits as cost_cost_limits
 from anydataset import AnyDataset, Source, Spec
 from anydataset.dataset import (
     AppendOnlyMapStyleABC,
@@ -47,16 +44,7 @@ from anydataset.dataset.batching import (
     _records,
     _sort_length_bucket,
 )
-from anydataset.dataset.cost import (
-    CostBucketError,
-    CostContext,
-    CostManifest,
-    CostProducerCancelled,
-    CostProducerPhase,
-    LocalShardScope,
-)
-from anydataset.dataset.cost._core import CostProducer
-from anydataset.dataset.cost._storage import _planner_group_identity
+from anydataset.dataset.cost import CostBucketError
 
 
 _PLANNER_GROUP = object()
@@ -134,16 +122,6 @@ def test_loading_plan_is_public() -> None:
     assert parameters["locality_window"].default is None
     assert parameters["max_batch_samples"].default is None
     assert parameters["length_bucket"].default is None
-
-
-@pytest.mark.parametrize("world_size", [0, -1])
-def test_planner_group_identity_rejects_invalid_world_size_metadata(
-    world_size: int,
-) -> None:
-    with pytest.raises((ValueError, TypeError), match="world_size"):
-        _planner_group_identity(
-            CostContext("v1", metadata={"world_size": str(world_size)})
-        )
 
 
 def test_loading_build_rejects_cold_dataset_without_preparing() -> None:
@@ -554,523 +532,6 @@ def test_local_plans_closes_caller_owned_iterator_on_early_close() -> None:
     assert plans.closed is True
 
 
-def test_explicit_producer_advances_the_complete_scope_without_loader_requests(
-    tmp_path: Path,
-) -> None:
-    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
-    dataset = _CostRowDataset(list(range(100)))
-    scope = LocalShardScope(range(100), rank_id=0, world_size=1)
-    producer = CostProducer(
-        manifest,
-        lambda row: row["cost"] + 1,
-        lambda index: f"sample-{index}",
-        dataset.cost_row,
-        scope=scope,
-        wait_timeout=1.0,
-        poll_interval=0.001,
-    ).start()
-    costs = _ReaderCosts(dataset, producer.reader())
-
-    records = _records(costs, range(100), planning_window=2)
-
-    try:
-        first = next(records)
-        status = producer.wait(timeout=2.0)
-    finally:
-        producer.close(drain=False)
-
-    assert first.index == 0
-    assert first.cost == 1
-    assert status.phase is CostProducerPhase.COMPLETED
-    assert dataset.cost_rows == list(range(100))
-    assert manifest.lookup("sample-0") == 1
-
-
-def test_manifest_shuffle_uses_explicit_producer_from_first_epoch(
-    tmp_path: Path,
-) -> None:
-    class WarmupDataset(_CostRowDataset):
-        def __init__(self) -> None:
-            super().__init__([100, 1, 1, 1])
-            self.shuffle_calls: list[tuple[bool, int]] = []
-
-        def __getitem__(self, index: int) -> int:
-            return index
-
-        def _shuffle(
-            self,
-            *,
-            shuffle: bool,
-            seed: int,
-            epoch: int,
-            num_replicas: int,
-            rank: int,
-        ):
-            del seed, num_replicas, rank
-            self.shuffle_calls.append((shuffle, epoch))
-            yield [3, 2, 1, 0] if shuffle else [0, 1, 2, 3]
-
-    dataset = WarmupDataset()
-    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
-    producer = CostProducer(
-        manifest,
-        lambda row: row["cost"],
-        lambda index: f"sample-{index}",
-        dataset.cost_row,
-        scope=LocalShardScope(range(4), rank_id=0, world_size=1),
-        wait_timeout=1.0,
-        poll_interval=0.001,
-    ).start()
-    source = producer.reader()
-    loader = (
-        dataset.loading("cost_aware")
-        .costs(source, max_batch_memory=101)
-        .batching(
-            shuffle=True,
-            planning_window=4,
-            max_batch_samples=2,
-            max_padding_ratio=1.0,
-        )
-        .build()
-    )
-
-    try:
-        assert list(loader.batch_sampler) == [[1, 0], [3, 2]]
-        assert dataset.shuffle_calls == [(True, 0)]
-        assert len(manifest) == 4
-
-        loader.set_epoch(1)
-        assert list(loader.batch_sampler) == [[1, 0], [3, 2]]
-        assert dataset.shuffle_calls[-1] == (True, 1)
-    finally:
-        producer.close(drain=False)
-
-    event_paths = list((tmp_path / "anydataset-home" / "logs").glob("*/events.jsonl"))
-    assert len(event_paths) == 1
-    events = [
-        json.loads(line)
-        for line in event_paths[0].read_text(encoding="utf-8").splitlines()
-    ]
-    assert not any(event["event"] == "cost_ordered_warmup" for event in events)
-    assert not any(event["event"] == "cost_shuffle_restored" for event in events)
-
-
-def test_manifest_producer_covers_contiguous_rank_block_in_order(
-    tmp_path: Path,
-) -> None:
-    dataset = _CostRowDataset(list(range(10)))
-    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=1)
-    producer = CostProducer(
-        manifest,
-        lambda _row: 1,
-        lambda index: f"sample-{index}",
-        dataset.cost_row,
-        scope=LocalShardScope((4, 5, 6, 7), rank_id=1, world_size=3),
-        wait_timeout=1.0,
-        poll_interval=0.001,
-    ).start()
-    source = producer.reader()
-    loader = (
-        dataset.loading("cost_aware")
-        .costs(source, max_batch_memory=10)
-        .batching(
-            shuffle=False,
-            planning_window=2,
-            max_batch_samples=2,
-        )
-        .build()
-    )
-
-    try:
-        with mock.patch.object(batching_module, "rank", return_value=(3, 1)):
-            assert list(loader.batch_sampler) == [[4, 5], [6, 7]]
-    finally:
-        producer.close(drain=False)
-
-    assert dataset.cost_rows == [4, 5, 6, 7]
-
-
-def test_manifest_producer_executes_cost_rows_serially_in_rank_order(
-    tmp_path: Path,
-) -> None:
-    class ObservedDataset(_CostRowDataset):
-        def __init__(self) -> None:
-            super().__init__(list(range(10)))
-            self.active = 0
-            self.max_active = 0
-            self.execution_order: list[int] = []
-            self.lock = Lock()
-
-        def cost_row(self, index: int):
-            with self.lock:
-                self.active += 1
-                self.max_active = max(self.max_active, self.active)
-                self.execution_order.append(index)
-            try:
-                # Release the GIL long enough for a multi-worker regression to
-                # overlap row reads instead of passing this assertion by luck.
-                sleep(0.01)
-                return {"cost": 1}
-            finally:
-                with self.lock:
-                    self.active -= 1
-
-    dataset = ObservedDataset()
-    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=1)
-    producer = CostProducer(
-        manifest,
-        lambda row: row["cost"],
-        lambda index: f"sample-{index}",
-        dataset.cost_row,
-        scope=LocalShardScope((4, 5, 6, 7), rank_id=1, world_size=3),
-        wait_timeout=1.0,
-        poll_interval=0.001,
-    ).start()
-    source = producer.reader()
-    loader = (
-        dataset.loading("cost_aware")
-        .costs(source, max_batch_memory=10)
-        .batching(
-            shuffle=False,
-            planning_window=2,
-            max_batch_samples=2,
-        )
-        .build()
-    )
-
-    try:
-        with mock.patch.object(batching_module, "rank", return_value=(3, 1)):
-            assert list(loader.batch_sampler) == [[4, 5], [6, 7]]
-    finally:
-        producer.close(drain=False)
-
-    assert dataset.execution_order == [4, 5, 6, 7]
-    assert dataset.max_active == 1
-
-
-def test_manifest_producer_parallelizes_callbacks_but_serializes_publication(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    active = 0
-    max_active = 0
-    callback_threads: set[str] = set()
-    publish_calls: list[tuple[str, tuple[str, ...]]] = []
-    lock = Lock()
-
-    def cost_row(index: int) -> dict[str, int]:
-        nonlocal active, max_active
-        with lock:
-            active += 1
-            max_active = max(max_active, active)
-            callback_threads.add(threading.current_thread().name)
-        try:
-            # Ensure all admitted workers overlap instead of relying on
-            # scheduler timing to demonstrate that the opt-in path is real.
-            sleep(0.01)
-            return {"cost": index + 1}
-        finally:
-            with lock:
-                active -= 1
-
-    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
-    original_publish = manifest._publish_local_many
-
-    def record_publish(
-        costs: Any,
-        *,
-        blocking: bool = True,
-    ) -> dict[str, int]:
-        publish_calls.append(
-            (
-                threading.current_thread().name,
-                tuple(sample_id for sample_id, _cost in costs),
-            )
-        )
-        return original_publish(costs, blocking=blocking)
-
-    monkeypatch.setattr(manifest, "_publish_local_many", record_publish)
-    producer = CostProducer(
-        manifest,
-        lambda row: row["cost"],
-        lambda index: f"sample-{index}",
-        cost_row,
-        scope=LocalShardScope(range(12), rank_id=0, world_size=1),
-        publish_batch_size=4,
-        compute_workers=4,
-        wait_timeout=1.0,
-        poll_interval=0.001,
-    ).start()
-
-    try:
-        status = producer.wait(timeout=3.0)
-        assert status.phase is CostProducerPhase.COMPLETED
-        assert status.published_count == 12
-        assert status.queue_depth == 0
-        assert max_active > 1
-        assert callback_threads
-        assert all(
-            name.startswith("anydataset-cost-compute") for name in callback_threads
-        )
-        assert publish_calls
-        assert {name for name, _costs in publish_calls} == {"anydataset-cost-producer"}
-        assert [sample_id for _name, costs in publish_calls for sample_id in costs] == [
-            f"sample-{index}" for index in range(12)
-        ]
-    finally:
-        producer.close(drain=False)
-        manifest.close()
-
-
-def test_parallel_producer_keeps_warm_terminal_lookups_batched(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
-    scope = LocalShardScope(range(25), rank_id=0, world_size=1)
-    warm = CostProducer(
-        manifest,
-        lambda row: row + 1,
-        lambda index: f"sample-{index}",
-        lambda index: index,
-        scope=scope,
-        publish_batch_size=8,
-        poll_interval=0.001,
-    ).start()
-    assert warm.wait(timeout=3.0).phase is CostProducerPhase.COMPLETED
-    warm.close()
-
-    lookup_batches: list[tuple[str, ...]] = []
-    original_lookup = manifest._lookup_local_result_many
-
-    def count_batches(
-        sample_ids: Sequence[str], *, blocking: bool
-    ) -> dict[str, tuple[int | None, Any]]:
-        lookup_batches.append(tuple(sample_ids))
-        return original_lookup(sample_ids, blocking=blocking)
-
-    monkeypatch.setattr(manifest, "_lookup_local_result_many", count_batches)
-
-    def reject_callback(_index: int) -> int:
-        raise AssertionError("warm cached costs must not invoke cost_row")
-
-    producer = CostProducer(
-        manifest,
-        lambda row: row,
-        lambda index: f"sample-{index}",
-        reject_callback,
-        scope=scope,
-        publish_batch_size=8,
-        compute_workers=4,
-        poll_interval=0.001,
-    ).start()
-    try:
-        assert producer.wait(timeout=3.0).phase is CostProducerPhase.COMPLETED
-        assert tuple(map(len, lookup_batches)) == (8, 8, 8, 1)
-    finally:
-        producer.close(drain=False)
-        manifest.close()
-
-
-def test_parallel_callback_slow_log_keeps_worker_index(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    head_started = Event()
-    later_started = Event()
-    release_head = Event()
-    release_later = Event()
-    later_logged = Event()
-    logged_indexes: list[int | None] = []
-    slow_fields: list[Mapping[str, object]] = []
-    log_lock = Lock()
-
-    def capture(
-        _writer: Any,
-        _message: str,
-        *,
-        event: str,
-        fields: Mapping[str, object],
-    ) -> None:
-        if (
-            event != "cost_producer_slow"
-            or fields.get("reason") != "stage_latency"
-            or fields.get("stage") != "cost_row"
-        ):
-            return
-        index = fields.get("index")
-        with log_lock:
-            logged_indexes.append(index if isinstance(index, int) else None)
-            slow_fields.append(dict(fields))
-        if index == 1:
-            later_logged.set()
-
-    monkeypatch.setattr(cost_cost_limits, "_write_cost_diagnostic", capture)
-
-    def cost_row(index: int) -> int:
-        if index == 0:
-            head_started.set()
-            assert release_head.wait(timeout=2.0)
-        elif index == 1:
-            later_started.set()
-            assert release_later.wait(timeout=2.0)
-        return index + 1
-
-    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
-    producer = CostProducer(
-        manifest,
-        lambda row: row,
-        lambda index: f"sample-{index}",
-        cost_row,
-        scope=LocalShardScope(range(2), rank_id=0, world_size=1),
-        publish_batch_size=2,
-        compute_workers=2,
-        warn_after=0.001,
-        poll_interval=0.001,
-    ).start()
-    try:
-        assert head_started.wait(timeout=1.0)
-        assert later_started.wait(timeout=1.0)
-        sleep(0.01)
-        release_later.set()
-        assert later_logged.wait(timeout=1.0)
-        release_head.set()
-        assert producer.wait(timeout=3.0).phase is CostProducerPhase.COMPLETED
-        assert 1 in logged_indexes
-        assert all(fields["diagnostic_schema_version"] == 1 for fields in slow_fields)
-        assert all("stage_metrics" in fields for fields in slow_fields)
-    finally:
-        release_later.set()
-        release_head.set()
-        producer.close(drain=False)
-        manifest.close()
-
-
-def test_parallel_producer_persists_callback_failures_on_producer_thread(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
-    original_record = manifest._record_failure_if_unpublished
-    failure_writer_threads: list[str] = []
-
-    def record_failure(*args: Any, **kwargs: Any) -> Any:
-        failure_writer_threads.append(threading.current_thread().name)
-        return original_record(*args, **kwargs)
-
-    monkeypatch.setattr(manifest, "_record_failure_if_unpublished", record_failure)
-
-    def cost_fn(row: int) -> int:
-        if row == 2:
-            raise ValueError("bad cost")
-        return row + 1
-
-    producer = CostProducer(
-        manifest,
-        cost_fn,
-        lambda index: f"sample-{index}",
-        lambda index: index,
-        scope=LocalShardScope(range(6), rank_id=0, world_size=1),
-        compute_workers=3,
-        allow_degraded=True,
-        publish_batch_size=3,
-        wait_timeout=1.0,
-        poll_interval=0.001,
-    ).start()
-    try:
-        status = producer.wait(timeout=3.0)
-        assert status.phase is CostProducerPhase.COMPLETED
-        assert status.failed_count == 1
-        assert failure_writer_threads == ["anydataset-cost-producer"]
-        assert manifest._lookup_local("sample-2", blocking=True) is None
-    finally:
-        producer.close(drain=False)
-        manifest.close()
-
-
-def test_parallel_producer_cancellation_discards_inflight_results(
-    tmp_path: Path,
-) -> None:
-    callback_started = Event()
-    release_callback = Event()
-
-    def cost_row(index: int) -> int:
-        if index == 0:
-            callback_started.set()
-            assert release_callback.wait(timeout=2.0)
-        return index + 1
-
-    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
-    producer = CostProducer(
-        manifest,
-        lambda row: row,
-        lambda index: f"sample-{index}",
-        cost_row,
-        scope=LocalShardScope(range(8), rank_id=0, world_size=1),
-        publish_batch_size=4,
-        compute_workers=3,
-        poll_interval=0.001,
-    ).start()
-
-    try:
-        assert callback_started.wait(timeout=1.0)
-        producer.cancel()
-        release_callback.set()
-        with pytest.raises(CostProducerCancelled):
-            producer.wait(timeout=3.0)
-        status = producer.status()
-        assert status.phase is CostProducerPhase.CANCELLED
-        assert status.queue_depth == 0
-        assert status.processed_count == 0
-        assert manifest._lookup_local("sample-0", blocking=True) is None
-    finally:
-        release_callback.set()
-        producer.close(drain=False)
-        manifest.close()
-
-
-def test_manifest_shuffle_does_not_depend_on_warmup_logging(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    dataset = _CostRowDataset([100, 1, 1, 1])
-    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
-    producer = CostProducer(
-        manifest,
-        lambda row: row["cost"],
-        lambda index: f"sample-{index}",
-        dataset.cost_row,
-        scope=LocalShardScope(range(4), rank_id=0, world_size=1),
-        wait_timeout=1.0,
-        poll_interval=0.001,
-    ).start()
-    source = producer.reader()
-    loader = (
-        dataset.loading("cost_aware")
-        .costs(source, max_batch_memory=101)
-        .batching(
-            shuffle=True,
-            planning_window=4,
-            max_batch_samples=2,
-            max_padding_ratio=1.0,
-        )
-        .build()
-    )
-
-    def fail_log(*_args: object, **_kwargs: object) -> None:
-        raise OSError("run log is not writable")
-
-    monkeypatch.setattr(batching_module, "write_warning", fail_log)
-    try:
-        batches = list(loader.batch_sampler)
-        assert sum(len(batch) for batch in batches) == len(dataset)
-
-        loader.set_epoch(1)
-        batches = list(loader.batch_sampler)
-        assert sum(len(batch) for batch in batches) == len(dataset)
-    finally:
-        producer.close(drain=False)
-
-
 def test_append_only_planning_uses_shortest_rank_visible_prefix(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1190,7 +651,7 @@ def test_requires_supported_cost_aggregation(cost_aggregation: object) -> None:
 def test_requires_supported_costs() -> None:
     dataset = _dataset([1])
 
-    with pytest.raises(TypeError, match="read-only CostSource"):
+    with pytest.raises(TypeError, match="indexed CostSource"):
         (
             dataset.loading("cost_aware")
             .costs(object(), max_batch_memory=1)  # type: ignore[arg-type]
@@ -1211,7 +672,7 @@ def test_none_costs_use_unit_cost() -> None:
 
 
 def test_rejects_integer_costs() -> None:
-    with pytest.raises(TypeError, match="read-only CostSource"):
+    with pytest.raises(TypeError, match="indexed CostSource"):
         (
             _dataset([1])
             .loading("cost_aware")
@@ -1443,82 +904,6 @@ def test_reader_planner_does_not_report_consumption_for_sparse_order() -> None:
 
     assert list(loader.batch_sampler) == [[3], [0]]
     assert reader.consumed == []
-
-
-def test_reader_cost_consumption_reports_are_forwarded_in_bounded_chunks() -> None:
-    class Reader:
-        cost_row_required = False
-
-        def __init__(self) -> None:
-            self.chunks: list[tuple[int, ...]] = []
-            self.source_counts_at_report: list[int] = []
-
-        def report_consumed_indexes(self, indexes) -> None:
-            self.chunks.append(tuple(indexes))
-            self.source_counts_at_report.append(len(source_values))
-
-    batch_size = batching_module._CONSUMED_INDEX_REPORT_BATCH_SIZE
-    source_values: list[int] = []
-
-    def indexes():
-        for index in range(batch_size * 2 + 1):
-            source_values.append(index)
-            yield index
-
-    reader = Reader()
-    costs = _ReaderCosts(_CostRowDataset([]), reader)
-    costs.report_consumed_indexes(indexes())
-
-    assert [len(chunk) for chunk in reader.chunks] == [batch_size, batch_size, 1]
-    assert reader.source_counts_at_report == [
-        batch_size,
-        batch_size * 2,
-        batch_size * 2 + 1,
-    ]
-    assert tuple(index for chunk in reader.chunks for index in chunk) == tuple(
-        range(batch_size * 2 + 1)
-    )
-
-
-def test_reader_cost_consumption_rejects_infinite_duplicate_source_and_closes(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    diagnostics: list[dict[str, object]] = []
-
-    def capture(_writer, _message, *, event, fields) -> None:
-        diagnostics.append({"event": event, **dict(fields)})
-
-    class Reader:
-        cost_row_required = False
-
-        def report_consumed_indexes(self, indexes) -> None:
-            # The adapter must pass finite chunks even when the caller source
-            # itself never terminates.
-            tuple(indexes)
-
-    closed = False
-
-    def indexes():
-        nonlocal closed
-        try:
-            while True:
-                yield 5
-        finally:
-            closed = True
-
-    monkeypatch.setattr(batching_module, "_write_cost_diagnostic", capture)
-    monkeypatch.setattr(batching_module, "_CONSUMED_INDEX_REPORT_BATCH_SIZE", 8)
-    monkeypatch.setattr(batching_module, "_MAX_CONSUMER_REPORT_NO_PROGRESS_CHUNKS", 2)
-    costs = _ReaderCosts(_CostRowDataset([]), Reader())
-
-    with pytest.raises(ValueError, match="no coverage progress"):
-        costs.report_consumed_indexes(indexes())
-
-    assert closed is True
-    assert any(
-        record["event"] == "cost_consumer_tracking_no_progress"
-        for record in diagnostics
-    )
 
 
 def test_reader_costs_wait_for_planning_window_once() -> None:
@@ -1817,31 +1202,6 @@ def test_length_bucket_error_bounds_exception_slot_payload() -> None:
 
     assert error.cause is cause
     assert cause.payload == "<list>"
-
-
-def test_length_bucket_producer_cancellation_is_not_wrapped() -> None:
-    class Reader:
-        cost_row_required = False
-
-        def wait_for(self, indexes, *, timeout=None) -> None:
-            del indexes, timeout
-            raise CostProducerCancelled("producer session cancelled")
-
-        def get(self, index: int, *, timeout=None) -> int:
-            del index, timeout
-            raise AssertionError("get should not run after cancellation")
-
-    costs = _ReaderCosts(_CostRowDataset([1, 1]), Reader())
-    with pytest.raises(CostProducerCancelled, match="producer session cancelled"):
-        _sort_length_bucket(
-            costs,
-            (0, 1),
-            shuffle_ties=False,
-            seed=11,
-            epoch=4,
-            pool_number=0,
-            pool_id="rank=0/epoch=4/pool=0",
-        )
 
 
 def test_length_bucket_rejects_duplicate_indexes() -> None:
@@ -2259,57 +1619,6 @@ def test_length_bucket_audit_failure_preserves_original_bucket_error() -> None:
     assert demand_events[0]["blocks_train_loop"] is False
 
 
-def test_length_bucket_cancelled_future_has_distinct_demand_outcome() -> None:
-    class Reader:
-        cost_row_required = False
-
-        def wait_for(self, indexes, *, timeout=None):
-            del indexes, timeout
-            raise CostProducerCancelled("producer stopped")
-
-        def _wait_for_cancelable(self, indexes, *, timeout=None, cancel_event=None):
-            del cancel_event
-            return self.wait_for(indexes, timeout=timeout)
-
-        def get(self, index: int, *, timeout=None) -> int:
-            del index, timeout
-            raise AssertionError("get should not run after cancellation")
-
-    sink = _RecordingAuditSink()
-    telemetry = LengthBucketTelemetry()
-    records = _length_bucket_records(
-        _ReaderCosts(_CostRowDataset([0, 1]), Reader()),
-        range(2),
-        order=LengthBucketOrder(pool_size=2),
-        seed=7,
-        epoch=3,
-        telemetry=telemetry,
-    )
-
-    with batching_module._use_audit_sink(sink):
-        with pytest.raises(CostProducerCancelled, match="producer stopped"):
-            next(records)
-    records.close()
-
-    status = telemetry.status()
-    assert status.demand_count == 1
-    assert status.ready_at_demand_count == 0
-    assert status.blocked_at_demand_count == 0
-    assert status.failed_demand_count == 0
-    assert status.cancelled_demand_count == 1
-    demand_event = next(
-        record
-        for record in sink.records
-        if record["event"] == "bucket_pool_demand_done"
-    )
-    assert demand_event["status"] == "cancelled"
-    assert demand_event["ready_at_demand"] is False
-    assert demand_event["blocked_at_demand"] is False
-    assert demand_event["failed_at_demand"] is False
-    assert demand_event["cancelled_at_demand"] is True
-    assert demand_event["blocks_train_loop"] is False
-
-
 def test_length_bucket_error_and_demand_audit_share_pool_id(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2660,190 +1969,6 @@ def test_length_bucket_telemetry_requires_bucket_order() -> None:
         )
 
 
-def test_cost_reader_wait_for_cancel_event_interrupts_large_poll_interval(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A bucket cancellation hook must wake a reader condition wait promptly."""
-
-    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
-    callback_started = threading.Event()
-    release = threading.Event()
-
-    def cost_row(index: int) -> int:
-        del index
-        callback_started.set()
-        assert release.wait(timeout=2.0)
-        return 7
-
-    producer = CostProducer(
-        manifest,
-        lambda row: row,
-        lambda index: f"sample-{index}",
-        cost_row,
-        scope=LocalShardScope((0,), rank_id=0, world_size=1),
-        wait_timeout=5.0,
-        poll_interval=5.0,
-    ).start()
-    reader = producer.reader()
-    wait_entered = threading.Event()
-    original_wait_once = reader._wait_once
-
-    def wrapped_wait_once(*args: object, **kwargs: object) -> None:
-        wait_entered.set()
-        original_wait_once(*args, **kwargs)
-
-    monkeypatch.setattr(reader, "_wait_once", wrapped_wait_once)
-    cancel_event = threading.Event()
-    outcome: list[BaseException] = []
-
-    def wait_for_cost() -> None:
-        try:
-            reader.wait_for((0,), timeout=5.0, cancel_event=cancel_event)
-        except BaseException as error:
-            outcome.append(error)
-
-    waiter = threading.Thread(target=wait_for_cost)
-    waiter.start()
-    try:
-        assert callback_started.wait(timeout=1.0)
-        assert wait_entered.wait(timeout=1.0)
-        started = time.monotonic()
-        cancel_event.set()
-        waiter.join(timeout=0.5)
-        elapsed = time.monotonic() - started
-        assert not waiter.is_alive()
-        assert elapsed < 0.5
-        assert len(outcome) == 1
-        assert isinstance(outcome[0], CostProducerCancelled)
-    finally:
-        release.set()
-        waiter.join(timeout=1.0)
-        producer.close(drain=False)
-        manifest.close()
-
-
-def test_cost_reader_close_wakes_active_wait_without_cancelling_producer(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Closing a view interrupts its wait but leaves the producer running."""
-
-    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
-    callback_started = threading.Event()
-    release = threading.Event()
-
-    def cost_row(index: int) -> int:
-        del index
-        callback_started.set()
-        assert release.wait(timeout=2.0)
-        return 7
-
-    producer = CostProducer(
-        manifest,
-        lambda row: row,
-        lambda index: f"sample-{index}",
-        cost_row,
-        scope=LocalShardScope((0,), rank_id=0, world_size=1),
-        wait_timeout=5.0,
-        poll_interval=5.0,
-    ).start()
-    reader = producer.reader()
-    wait_entered = threading.Event()
-    original_wait_once = reader._wait_once
-
-    def wrapped_wait_once(*args: object, **kwargs: object) -> None:
-        wait_entered.set()
-        original_wait_once(*args, **kwargs)
-
-    monkeypatch.setattr(reader, "_wait_once", wrapped_wait_once)
-    outcome: list[BaseException] = []
-
-    def get_cost() -> None:
-        try:
-            reader.get(0, timeout=5.0)
-        except BaseException as error:
-            outcome.append(error)
-
-    waiter = threading.Thread(target=get_cost)
-    waiter.start()
-    try:
-        assert callback_started.wait(timeout=1.0)
-        assert wait_entered.wait(timeout=1.0)
-        started = time.monotonic()
-        reader.close()
-        waiter.join(timeout=0.5)
-        elapsed = time.monotonic() - started
-        assert not waiter.is_alive()
-        assert elapsed < 0.5
-        assert len(outcome) == 1
-        assert isinstance(outcome[0], RuntimeError)
-        assert "CostReader is closed" in str(outcome[0])
-        assert producer.status().phase is CostProducerPhase.RUNNING
-        assert not producer.status().cancel_requested
-    finally:
-        release.set()
-        waiter.join(timeout=1.0)
-        producer.close(drain=False)
-        manifest.close()
-
-
-def test_length_bucket_close_cancels_pool_without_closing_shared_producer(
-    tmp_path: Path,
-) -> None:
-    """Closing a bucket stream only stops bucket work, never its producer."""
-
-    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
-    callback_started = threading.Event()
-    release = threading.Event()
-
-    def cost_row(index: int) -> int:
-        if index == 2:
-            callback_started.set()
-            assert release.wait(timeout=2.0)
-        return index + 1
-
-    producer = CostProducer(
-        manifest,
-        lambda row: row,
-        lambda index: f"sample-{index}",
-        cost_row,
-        scope=LocalShardScope((0, 1, 2, 3), rank_id=0, world_size=1),
-        publish_batch_size=2,
-        wait_timeout=5.0,
-        poll_interval=5.0,
-    ).start()
-    reader = producer.reader()
-    costs = _ReaderCosts(_CostRowDataset([0, 1, 2, 3]), reader)
-    records = _length_bucket_records(
-        costs,
-        range(4),
-        order=LengthBucketOrder(pool_size=2, prefetch_pools=1),
-        seed=7,
-        epoch=3,
-    )
-    try:
-        assert next(records).index in {0, 1}
-        assert callback_started.wait(timeout=1.0)
-        started = time.monotonic()
-        records.close()
-        elapsed = time.monotonic() - started
-        assert elapsed < 0.5
-        # The bucket owns only its executor and cancellation event.  The
-        # reader and producer remain usable until the orchestrator closes them.
-        assert reader.get(0, timeout=0.5) == 1
-        assert producer.status().phase is CostProducerPhase.RUNNING
-        assert not any(
-            thread.name.startswith("anydataset-length-bucket")
-            for thread in threading.enumerate()
-        )
-    finally:
-        release.set()
-        assert producer.wait(timeout=2.0).phase is CostProducerPhase.COMPLETED
-        producer.close(drain=False)
-        manifest.close()
-
-
 def test_reader_costs_remain_lazy_with_bounded_planning() -> None:
     dataset = _CostRowDataset([1] * 100)
     loader = (
@@ -2994,76 +2119,6 @@ def test_close_planner_iterator_returns_cleanup_failure() -> None:
     assert str(error) == "close failed"
 
 
-def test_batch_sampler_close_cancels_nested_bucket_wait(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
-    callback_started = threading.Event()
-    release = threading.Event()
-
-    def cost_row(index: int) -> int:
-        if index == 2:
-            callback_started.set()
-            assert release.wait(timeout=2.0)
-        return index + 1
-
-    producer = CostProducer(
-        manifest,
-        lambda row: row,
-        lambda index: f"sample-{index}",
-        cost_row,
-        scope=LocalShardScope((0, 1, 2, 3), rank_id=0, world_size=1),
-        publish_batch_size=2,
-        wait_timeout=5.0,
-        poll_interval=5.0,
-    ).start()
-    reader = producer.reader()
-    bucket_wait_entered = threading.Event()
-    original_wait_once = reader._wait_once
-
-    def observe_wait(*args: object, **kwargs: object) -> None:
-        if kwargs.get("cancel_event") is not None:
-            bucket_wait_entered.set()
-        original_wait_once(*args, **kwargs)
-
-    monkeypatch.setattr(reader, "_wait_once", observe_wait)
-    sampler = batching_module._BatchSampler(
-        _CostRowDataset([0, 1, 2, 3]),
-        costs=reader,
-        max_batch_memory=10,
-        sampler=None,
-        shuffle=False,
-        seed=7,
-        epoch=3,
-        planning_window=1,
-        max_batch_samples=1,
-        length_bucket=LengthBucketOrder(pool_size=2, prefetch_pools=1),
-    )
-    iterator = iter(sampler)
-    try:
-        assert next(iterator) in ([0], [1])
-        assert callback_started.wait(timeout=1.0)
-        assert bucket_wait_entered.wait(timeout=1.0)
-
-        started = time.monotonic()
-        iterator.close()
-
-        assert time.monotonic() - started < 0.5
-        assert not any(
-            thread.name.startswith("anydataset-length-bucket")
-            for thread in threading.enumerate()
-        )
-        assert reader.get(0, timeout=0.5) == 1
-        assert producer.status().phase is CostProducerPhase.RUNNING
-    finally:
-        release.set()
-        iterator.close()
-        assert producer.wait(timeout=2.0).phase is CostProducerPhase.COMPLETED
-        producer.close(drain=False)
-        manifest.close()
-
-
 def test_bucket_planner_selects_sorted_length_window() -> None:
     loader = (
         _dataset([100, 1, 100, 1, 100, 1])
@@ -3139,187 +2194,6 @@ def test_length_bucket_sync_reads_only_the_first_pool_for_first_batch() -> None:
     assert 4 <= len(measured) <= 8
     assert dataset.cost_rows == []
     iterator.close()
-
-
-def test_length_bucket_real_reader_first_batch_is_bounded_and_consumer_only(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    class TrackingSampler:
-        def __init__(self, sample_count: int) -> None:
-            self.sample_count = sample_count
-            self.consumed: list[int] = []
-
-        def __iter__(self):
-            for index in range(self.sample_count):
-                self.consumed.append(index)
-                yield index
-
-    sample_count = 100
-    dataset = _CostRowDataset(list(range(sample_count)))
-    sampler = TrackingSampler(sample_count)
-    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
-    producer_rows: list[int] = []
-    cost_fn_threads: list[str] = []
-    next_row_entered = Event()
-    release_producer = Event()
-
-    def producer_cost_row(index: int) -> int:
-        producer_rows.append(index)
-        if index == 4:
-            next_row_entered.set()
-            assert release_producer.wait(timeout=5.0)
-        return index
-
-    def producer_cost_fn(row: int) -> int:
-        cost_fn_threads.append(threading.current_thread().name)
-        return row + 1
-
-    producer = CostProducer(
-        manifest,
-        producer_cost_fn,
-        lambda index: f"sample-{index}",
-        producer_cost_row,
-        scope=LocalShardScope(range(sample_count), rank_id=0, world_size=1),
-        publish_batch_size=4,
-        wait_timeout=1.0,
-        poll_interval=0.001,
-    ).start()
-    reader = producer.reader()
-    completed_waits: list[tuple[int, ...]] = []
-    original_wait = reader._wait_for_cancelable
-
-    def record_wait(
-        indexes,
-        *,
-        timeout=None,
-        cancel_event,
-    ) -> dict[int, int]:
-        values = tuple(indexes)
-        published = original_wait(
-            values,
-            timeout=timeout,
-            cancel_event=cancel_event,
-        )
-        completed_waits.append(values)
-        return published
-
-    monkeypatch.setattr(reader, "_wait_for_cancelable", record_wait)
-    assert next_row_entered.wait(timeout=1.0)
-    before = producer.status()
-    loader = (
-        dataset.loading("cost_aware")
-        .costs(reader, max_batch_memory=100)
-        .batching(
-            sampler=sampler,
-            planning_window=1,
-            max_batch_samples=1,
-            length_bucket=LengthBucketOrder(
-                pool_size=4,
-                shuffle_ties=False,
-                prefetch_pools=1,
-            ),
-        )
-        .build()
-    )
-    iterator = iter(loader.batch_sampler)
-
-    try:
-        assert next(iterator) == [3]
-        after = producer.status()
-        assert completed_waits == [(0, 1, 2, 3)]
-        # One asynchronous sibling pool may be queued, but the sampler never
-        # scans the remaining local shard to produce the first batch.
-        assert sampler.consumed == list(range(8))
-        assert before.processed_count == after.processed_count == 4
-        assert before.current_index == after.current_index == 4
-        assert producer_rows == [0, 1, 2, 3, 4]
-        assert cost_fn_threads == ["anydataset-cost-producer"] * 4
-        assert dataset.cost_rows == []
-    finally:
-        iterator.close()
-        release_producer.set()
-        producer.close(drain=False)
-        manifest.close()
-
-
-def test_length_bucket_real_reader_unpublished_pool_fails_within_deadline(
-    tmp_path: Path,
-) -> None:
-    class TrackingSampler:
-        def __init__(self, sample_count: int) -> None:
-            self.sample_count = sample_count
-            self.consumed: list[int] = []
-
-        def __iter__(self):
-            for index in range(self.sample_count):
-                self.consumed.append(index)
-                yield index
-
-    sample_count = 100
-    dataset = _CostRowDataset(list(range(sample_count)))
-    sampler = TrackingSampler(sample_count)
-    manifest = CostManifest(tmp_path / "costs", CostContext("v1"), rank=0)
-    producer_rows: list[int] = []
-    cost_fn_calls: list[int] = []
-    first_row_entered = Event()
-    release_producer = Event()
-
-    def producer_cost_row(index: int) -> int:
-        producer_rows.append(index)
-        first_row_entered.set()
-        assert release_producer.wait(timeout=5.0)
-        return index
-
-    producer = CostProducer(
-        manifest,
-        lambda row: cost_fn_calls.append(row) or row + 1,
-        lambda index: f"sample-{index}",
-        producer_cost_row,
-        scope=LocalShardScope(range(sample_count), rank_id=0, world_size=1),
-        wait_timeout=0.05,
-        poll_interval=0.001,
-    ).start()
-    reader = producer.reader()
-    assert first_row_entered.wait(timeout=1.0)
-    loader = (
-        dataset.loading("cost_aware")
-        .costs(reader, max_batch_memory=100)
-        .batching(
-            sampler=sampler,
-            planning_window=1,
-            max_batch_samples=1,
-            length_bucket=LengthBucketOrder(
-                pool_size=4,
-                shuffle_ties=False,
-                prefetch_pools=1,
-            ),
-        )
-        .build()
-    )
-    started = time.monotonic()
-
-    try:
-        with pytest.raises(CostBucketError) as raised:
-            next(iter(loader.batch_sampler))
-        elapsed = time.monotonic() - started
-        error = raised.value
-        assert elapsed < 1.0
-        assert error.stage == "join"
-        assert error.indexes == (0, 1, 2, 3)
-        assert isinstance(error.cause, TimeoutError)
-        assert error.__cause__ is error.cause
-        assert sampler.consumed == list(range(8))
-        status = producer.status()
-        assert status.processed_count == 0
-        assert status.current_index == 0
-        assert producer_rows == [0]
-        assert cost_fn_calls == []
-        assert dataset.cost_rows == []
-    finally:
-        release_producer.set()
-        producer.close(drain=False)
-        manifest.close()
 
 
 def test_length_bucket_prefetch_stays_bounded() -> None:
@@ -5127,7 +4001,7 @@ def test_batch_sampler_audit_emit_and_flush_failures_preserve_planner_error() ->
     assert "planner_batch_error" in sink.events
 
 
-@pytest.mark.parametrize("failure_stage", ["refresh", "advance", "declare"])
+@pytest.mark.parametrize("failure_stage", ["refresh", "advance"])
 def test_batch_sampler_synchronizes_setup_failure_before_planning(
     failure_stage: str,
 ) -> None:
@@ -5793,3 +4667,54 @@ class _GroupedDataset(MapStyleABC):
         self.calls.append((shuffle, seed, epoch, num_replicas, rank))
         yield [1, 0]
         yield [3, 2]
+
+
+def test_length_bucket_cancelled_future_has_distinct_demand_outcome() -> None:
+    class Reader:
+        cost_row_required = False
+
+        def wait_for(self, indexes, *, timeout=None):
+            del indexes, timeout
+            raise CancelledError("producer stopped")
+
+        def _wait_for_cancelable(self, indexes, *, timeout=None, cancel_event=None):
+            del cancel_event
+            return self.wait_for(indexes, timeout=timeout)
+
+        def get(self, index: int, *, timeout=None) -> int:
+            del index, timeout
+            raise AssertionError("get should not run after cancellation")
+
+    sink = _RecordingAuditSink()
+    telemetry = LengthBucketTelemetry()
+    records = _length_bucket_records(
+        _ReaderCosts(_CostRowDataset([0, 1]), Reader()),
+        range(2),
+        order=LengthBucketOrder(pool_size=2),
+        seed=7,
+        epoch=3,
+        telemetry=telemetry,
+    )
+
+    with batching_module._use_audit_sink(sink):
+        with pytest.raises(CancelledError, match="producer stopped"):
+            next(records)
+    records.close()
+
+    status = telemetry.status()
+    assert status.demand_count == 1
+    assert status.ready_at_demand_count == 0
+    assert status.blocked_at_demand_count == 0
+    assert status.failed_demand_count == 0
+    assert status.cancelled_demand_count == 1
+    demand_event = next(
+        record
+        for record in sink.records
+        if record["event"] == "bucket_pool_demand_done"
+    )
+    assert demand_event["status"] == "cancelled"
+    assert demand_event["ready_at_demand"] is False
+    assert demand_event["blocked_at_demand"] is False
+    assert demand_event["failed_at_demand"] is False
+    assert demand_event["cancelled_at_demand"] is True
+    assert demand_event["blocks_train_loop"] is False

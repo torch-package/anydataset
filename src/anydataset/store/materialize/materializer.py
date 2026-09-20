@@ -13,6 +13,8 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 
 from torch.utils.data import DataLoader
 
+from ...dataset.metadata import Field, Row
+from .._metadata_capture import inheritance, validate_capture
 from ...dataset.cost.source import validate_cost_source
 from ..._runtime.devices import Devices, resolve_devices
 from ..._runtime.logging import run_logs_dir, write_info, write_report, write_warning
@@ -61,7 +63,7 @@ from ..._validation import (
     optional_positive_int,
     positive_int,
 )
-from ..._io.locking import FileLock
+from ..._io.locking import FileLock, writer_active
 from ..._io.permissions import (
     permissions_value,
     use_permissions,
@@ -142,6 +144,7 @@ from ..writer import DatasetWriter
 
 if TYPE_CHECKING:
     from ...dataset.cost.source import CostSource
+    from ...dataset._costs import CostFn
 
 
 DatasetFactory = Callable[[], Any]
@@ -245,12 +248,13 @@ def _run_work_units(value: object, elapsed: float) -> dict[str, object]:
 
 @dataclass(frozen=True)
 class MaterializationStatus:
-    """Sample coverage visible to a materialization caller."""
+    """Committed sample coverage and an advisory writer-lock observation."""
 
     output_dir: Path
     expected_samples: int | None
     completed_samples: int
     sealed: bool = False
+    writer_active: bool = False
 
     @property
     def pending_samples(self) -> int | None:
@@ -267,6 +271,7 @@ class MaterializationStatus:
             "completed_samples": self.completed_samples,
             "pending_samples": self.pending_samples,
             "sealed": self.sealed,
+            "writer_active": self.writer_active,
         }
 
 
@@ -277,7 +282,7 @@ class ViewMaterializer:
     max_shard_samples: int = DEFAULT_MAX_SHARD_SAMPLES
     max_shard_bytes: int | None = DEFAULT_MAX_SHARD_BYTES
     batch_size: int = 1
-    costs: CostSource | None = None
+    costs: CostSource | CostFn | None = None
     cost_name: str = "cost"
     max_batch_memory: int | None = None
     cost_batching: CostBatching = field(
@@ -286,6 +291,10 @@ class ViewMaterializer:
     work_metrics: Mapping[str, Callable[[Any], int | float]] = field(
         default_factory=dict
     )
+    metadata_fields: tuple[Field, ...] | None = None
+    metadata_fn: Callable[[Sample], Row] | None = None
+    metadata_block_samples: int = 8192
+    inherit_metadata: bool = True
     fragment_samples: int | None = None
     num_workers: int = 0
     prefetch_factor: int | None = None
@@ -311,6 +320,14 @@ class ViewMaterializer:
 
     def __post_init__(self) -> None:
         validate_cost_source(self.costs)
+        validate_capture(self.metadata_fields, self.metadata_fn)
+        if type(self.inherit_metadata) is not bool:
+            raise TypeError("inherit_metadata must be a boolean.")
+        if self.metadata_fields is not None:
+            self.metadata_fields = tuple(self.metadata_fields)
+        self.metadata_block_samples = positive_int(
+            "metadata_block_samples", self.metadata_block_samples
+        )
         self.max_shard_samples = positive_int(
             "max_shard_samples",
             self.max_shard_samples,
@@ -631,6 +648,8 @@ class ViewMaterializer:
                 expected_samples=expected,
                 completed_samples=count,
                 sealed=finalized,
+                writer_active=writer_active(producer_lock_path(self.output_dir))
+                or writer_active(materializer_lock_path(self.output_dir)),
             )
         finally:
             _close_resource(dataset)
@@ -881,6 +900,13 @@ class ViewMaterializer:
                 # snapshot so the constructor can GC that prefix before the
                 # remaining staging fragments are compacted below.
                 completed=(),
+                metadata_fields=inheritance(
+                    dataset,
+                    self.metadata_fields,
+                    self.inherit_metadata,
+                    self._metadata_replaced_views(),
+                )[0],
+                metadata_block_samples=self.metadata_block_samples,
                 cache_permissions=self.cache_permissions,
                 permissions=self.permissions,
                 payload_integrity_level=self.payload_integrity_level,
@@ -2181,13 +2207,17 @@ class ViewMaterializer:
             )
         identity_input = _materialization_identity_input(dataset)
         return {
-            "schema_version": 8,
+            "schema_version": 9,
             "materializer": {
                 "mode": self._materializer_mode,
                 "dataset_id": self._dataset_id,
                 "split": self.split,
                 "max_shard_samples": self.max_shard_samples,
                 "max_shard_bytes": self.max_shard_bytes,
+                "metadata_fields": metadata_value(self.metadata_fields),
+                "metadata_fn": metadata_value(self.metadata_fn),
+                "metadata_block_samples": self.metadata_block_samples,
+                "inherit_metadata": self.inherit_metadata,
                 "keep_schema": metadata_value(self.keep_schema),
                 "output": metadata_value(self.output),
                 "schema": metadata_value(self.schema),
@@ -2261,6 +2291,27 @@ class ViewMaterializer:
         )
         writer.write(batches)
 
+    def _metadata_replaced_views(self) -> tuple[tuple[Role, Modality, View], ...]:
+        kept = (
+            set()
+            if self.keep_schema is None
+            else {
+                (*ref, view)
+                for ref, requirement in self.keep_schema.items()
+                for view in requirement.views
+            }
+        )
+        return (
+            ()
+            if self.schema is None
+            else tuple(
+                (*ref, view)
+                for ref, requirement in self.schema.items()
+                for view in requirement.views
+                if (*ref, view) not in kept
+            )
+        )
+
     def _fragment_config(self) -> FragmentBatchConfig:
         fragment_samples = self.fragment_samples
         if fragment_samples is None:
@@ -2271,6 +2322,11 @@ class ViewMaterializer:
             provenance=self._provenance,
             max_shard_samples=self.max_shard_samples,
             max_shard_bytes=self.max_shard_bytes,
+            metadata_fields=self.metadata_fields,
+            metadata_fn=self.metadata_fn,
+            metadata_block_samples=self.metadata_block_samples,
+            inherit_metadata=self.inherit_metadata,
+            metadata_replaced_views=self._metadata_replaced_views(),
             fragment_samples=fragment_samples,
             write_workers=self.write_workers,
             write_prefetch=self.write_prefetch,

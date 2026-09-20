@@ -11,12 +11,14 @@ from ..dataset import DatasetUniverse, SelectionView
 from ..dataset._guards import require_prepared
 from ..dataset._identity import resolve_sample_ids
 from ..dataset.abc import DatasetGrowth, MapStyleABC
+from ..dataset.metadata import Metadata
 from ..dataset.universe import SampleIdentity
 from ..provider import translation_request
 from ..types import Lang, Modality, Role, Sample, TextItem, TextMeta, TextView
 
 if TYPE_CHECKING:
     from ..dataset.cost.source import CostSource
+    from ..dataset._costs import CostFn
 
 
 DatasetFactory = Callable[[], Any]
@@ -42,6 +44,10 @@ class DatasetAdapter(MapStyleABC):
         self._ensure_open()
         self._require_ready()
         return self._dataset
+
+    @property
+    def metadata(self) -> Metadata:
+        return self.dataset.metadata
 
     def __len__(self) -> int:
         return len(self.dataset)
@@ -82,9 +88,6 @@ class DatasetAdapter(MapStyleABC):
         if type(value) is not int:
             raise TypeError("global_index() must return an integer.")
         return value
-
-    def cost_row(self, index: int) -> Any:
-        return self.dataset.cost_row(_position(index, len(self)))
 
     def refresh(self) -> DatasetGrowth | None:
         return self.dataset.refresh()
@@ -229,7 +232,7 @@ class BranchConfig:
     target_role: Role
     target_language: Lang
     selection_factory: DatasetFactory | None = field(default=None, repr=False)
-    costs: CostSource | None = field(default=None, repr=False)
+    costs: CostSource | CostFn | None = field(default=None, repr=False)
     cost_name: str = "cost"
     max_batch_memory: int | None = None
     work_metrics: Mapping[str, WorkMetric] = field(default_factory=dict, repr=False)

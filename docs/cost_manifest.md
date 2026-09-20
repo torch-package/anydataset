@@ -1,5 +1,10 @@
 # Persistent Cost Sources
 
+> Historical design, retired 2026-09-20. The runtime described below has been
+> removed. Current APIs and migration instructions are in
+> [dataset metadata and downstream cost functions](dataset_metadata_cost.md).
+
+
 CostContext names one immutable cost universe. It includes the dataset revision,
 stable sample identity, rank-local shard identity, and an explicit cost/schema
 version (plus any model, codec, tokenizer, or runtime identity that changes the

@@ -1,17 +1,16 @@
 #!/usr/bin/env python3
-"""Run the cost benchmark against a cached UniST snapshot.
+"""Read existing numeric metadata from a cached UniST snapshot.
 
 This adapter is for disconnected benchmark hosts whose Hugging Face cache has
 Parquet or Arrow IPC stream shards but not the dataset-builder source file. It
-preserves the published all-fields-nonempty selection and delegates every
-measurement to ``benchmark_cost_producer_ddp``.
+preserves the published all-fields-nonempty selection. Metadata reads project
+existing length columns and never construct canonical samples.
 """
 
 from __future__ import annotations
 
 import json
 import mmap
-import os
 import re
 import struct
 from bisect import bisect_right
@@ -27,12 +26,12 @@ from torch.utils.data import Dataset
 
 from anydataset.presets.unist import UniST
 
-try:
-    from .benchmark_cost_producer_ddp import main
-    from . import benchmark_cost_producer_ddp as benchmark
-except ImportError:
-    from benchmark_cost_producer_ddp import main
-    import benchmark_cost_producer_ddp as benchmark
+import argparse
+import time
+import numpy as np
+from collections.abc import Mapping, Sequence
+from anydataset.dataset.metadata import Metadata, Field, Column, Key, Indexes
+from anydataset.types.item import Role, Modality, AudioView
 
 
 _COLUMN_NAMES = (
@@ -222,6 +221,7 @@ class LocalUnistSelection(Dataset[Any]):
             self._shard_starts = tuple(starts)
             self._source_row_count = starts[-1]
             self._tables: OrderedDict[int, Any] = OrderedDict()
+            self._metadata_tables: OrderedDict[int, Any] = OrderedDict()
             self._parse = UniST(split="train").parse_fn
             self.spec = SimpleNamespace(id=_SOURCE_SPEC_ID)
             self._closed = False
@@ -233,6 +233,10 @@ class LocalUnistSelection(Dataset[Any]):
                 indexes.close()
             self._index_file.close()
             raise
+
+    @property
+    def metadata(self) -> Metadata:
+        return _UnistMetadata(self)
 
     def __len__(self) -> int:
         return self._accepted_row_count
@@ -337,6 +341,7 @@ class LocalUnistSelection(Dataset[Any]):
             return
         self._closed = True
         self._tables.clear()
+        self._metadata_tables.clear()
         try:
             if not self._indexes.closed:
                 self._indexes.close()
@@ -345,29 +350,108 @@ class LocalUnistSelection(Dataset[Any]):
                 self._index_file.close()
 
 
-def _factory(*, snapshot: Path, selection_index: Path):
-    def create(*, split: str) -> LocalUnistSelection:
-        if split != "train":
-            raise ValueError("local UniST benchmark adapter only supports train")
-        return LocalUnistSelection(
-            snapshot=snapshot,
-            selection_index=selection_index,
-        )
+_COLUMNS: dict[Key, str] = {
+    (role, Modality.AUDIO, view, "num_frames"): f"{side}_{code}_len"
+    for role, side in ((Role.SOURCE, "source"), (Role.TARGET, "target"))
+    for view, code in ((AudioView.GLM4, "glm"), (AudioView.BICODEC, "bicodec"))
+}
 
-    return create
+
+class _UnistMetadata(Metadata):
+    def __init__(self, dataset: LocalUnistSelection) -> None:
+        self.dataset = dataset
+
+    @property
+    def fields(self) -> tuple[Field, ...]:
+        return tuple(Field(key, unit="frames") for key in _COLUMNS)
+
+    def __len__(self) -> int:
+        return len(self.dataset)
+
+    def read_many(
+        self, indexes: Indexes, *, fields: Sequence[Key] | None = None
+    ) -> Mapping[Key, Column]:
+        selected = tuple(_COLUMNS) if fields is None else tuple(fields)
+        for key in selected:
+            if key not in _COLUMNS:
+                raise KeyError(key)
+        sources = [self.dataset._source_index(int(index)) for index in indexes]
+        result = {
+            key: Column(np.empty(len(sources), dtype=np.int64)) for key in selected
+        }
+        groups: dict[int, list[tuple[int, int]]] = {}
+        for slot, source in enumerate(sources):
+            shard = bisect_right(self.dataset._shard_starts, source) - 1
+            groups.setdefault(shard, []).append(
+                (slot, source - self.dataset._shard_starts[shard])
+            )
+        for shard, positions in groups.items():
+            tables = self.dataset._metadata_tables
+            table = tables.get(shard)
+            if table is None:
+                path = self.dataset._shards[shard]
+                if self.dataset._format == ".parquet":
+                    with parquet.ParquetFile(path) as file:
+                        table = file.read(columns=list(_COLUMNS.values()))
+                else:
+                    with pa.memory_map(str(path), "r") as source:
+                        with ipc.open_stream(source) as reader:
+                            table = reader.read_all().select(list(_COLUMNS.values()))
+                tables[shard] = table
+                while len(tables) > _TABLE_CACHE_SIZE:
+                    tables.popitem(last=False)
+            tables.move_to_end(shard)
+            slots, rows = zip(*positions, strict=True)
+            batch = table.take(pa.array(rows))
+            for key in selected:
+                values = batch[_COLUMNS[key]]
+                if values.null_count:
+                    raise ValueError(
+                        "UniST length metadata is missing; prepare it explicitly."
+                    )
+                result[key].values[list(slots)] = values.to_numpy()
+        for column in result.values():
+            column.values.flags.writeable = False
+        return result
 
 
 def run() -> int:
-    snapshot_value = os.environ.get("UNIST_SNAPSHOT")
-    if snapshot_value is None:
-        snapshot_value = os.environ["UNIST_PARQUET_SNAPSHOT"]
-    snapshot = Path(snapshot_value).expanduser()
-    selection_index = Path(os.environ["UNIST_SELECTION_INDEX"]).expanduser()
-    benchmark.factory_from_path = lambda _path: _factory(
-        snapshot=snapshot,
-        selection_index=selection_index,
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--snapshot", type=Path, required=True)
+    parser.add_argument("--selection-index", type=Path, required=True)
+    parser.add_argument("--reads", type=int, default=4096)
+    parser.add_argument("--batch-size", type=int, default=512)
+    args = parser.parse_args()
+    if args.reads <= 0 or args.batch_size <= 0:
+        parser.error("reads and batch-size must be positive")
+    dataset = LocalUnistSelection(
+        snapshot=args.snapshot, selection_index=args.selection_index
     )
-    return main()
+    try:
+        indexes = np.random.default_rng(20260920).integers(
+            0, len(dataset), size=args.reads
+        )
+        metadata = dataset.metadata
+        elapsed = []
+        for _ in range(2):
+            started = time.perf_counter()
+            for start in range(0, len(indexes), args.batch_size):
+                metadata.read_many(indexes[start : start + args.batch_size])
+            elapsed.append(time.perf_counter() - started)
+        print(
+            json.dumps(
+                {
+                    "rows": len(dataset),
+                    "reads": args.reads,
+                    "batch_size": args.batch_size,
+                    "first_seconds": elapsed[0],
+                    "warm_seconds": elapsed[1],
+                }
+            )
+        )
+    finally:
+        dataset.close()
+    return 0
 
 
 if __name__ == "__main__":

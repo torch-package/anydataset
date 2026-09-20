@@ -3,7 +3,7 @@ from __future__ import annotations
 import time
 from collections.abc import Iterator, Mapping, Sequence, Sized
 from contextlib import nullcontext
-from typing import Any, Callable, cast
+from typing import TYPE_CHECKING, Callable, cast
 
 from torch.utils.data import Dataset
 
@@ -14,6 +14,9 @@ from ._selection import selected_index_groups
 from ._shuffle import active_shuffle_prefix, planned_shuffle_length, shuffle_prefix
 from .abc import AnyDataset, MapStyleABC
 from ._guards import require_prepared, unprepared_anydataset
+
+if TYPE_CHECKING:
+    from .metadata import Metadata
 
 
 # A forward ``sample_id`` implementation cannot answer an arbitrary ID query
@@ -75,6 +78,15 @@ class OrderedIndexView(MapStyleABC):
         self._closed = False
 
     @property
+    def metadata(self) -> Metadata:
+        self._require_ready()
+        if not isinstance(self.dataset, MapStyleABC):
+            raise NotImplementedError(
+                "Wrapped dataset has no explicit metadata capability."
+            )
+        return self.dataset.metadata.select(self._indices)
+
+    @property
     def dataset(self) -> Dataset[Sample]:
         self._ensure_open()
         return self._dataset
@@ -105,18 +117,6 @@ class OrderedIndexView(MapStyleABC):
         if len(samples) != len(positions):
             raise ValueError("dataset batch read returned the wrong sample count.")
         return samples
-
-    def cost_row(self, index: int) -> Any:
-        self._require_ready()
-        position = self._indices[index]
-        method = getattr(self.dataset, "cost_row", None)
-        if not callable(method):
-            raise NotImplementedError(
-                f"{type(self).__qualname__} cannot provide cost_row() because "
-                f"wrapped dataset {type(self.dataset).__qualname__} has no "
-                "explicit cost_row capability"
-            )
-        return cast(Callable[[int], Any], method)(position)
 
     def global_index(self, index: int) -> int:
         self._require_ready()

@@ -59,6 +59,7 @@ from .types import (
 
 if TYPE_CHECKING:
     from .dataset.cost import CostSource
+    from .dataset._costs import CostFn
 
 
 @dataclass(frozen=True)
@@ -287,7 +288,7 @@ class TranslationSource:
         into: Role = Role.TARGET,
         branch_id: str | None = None,
         selection_factory: DatasetFactory | None = None,
-        costs: CostSource | None = None,
+        costs: CostSource | CostFn | None = None,
         cost_name: str = "cost",
         max_batch_memory: int | None = None,
         work_metrics: Mapping[str, WorkMetric] | None = None,

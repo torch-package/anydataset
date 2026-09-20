@@ -8,7 +8,7 @@ version = "3.0.0"
 description = "PyTorch-first canonical datasets, cached filters, and materialized views."
 readme = "README.md"
 requires-python = ">=3.12"
-dependencies = ["torch>=2.0", "pyarrow>=14.0", "typing_extensions>=4.0"]
+dependencies = ["torch>=2.0", "pyarrow>=14.0", "numpy>=1.26", "typing_extensions>=4.0"]
 license = "MIT"
 license-files = ["LICENSE"]
 authors = [
@@ -42,7 +42,6 @@ Repository = "https://github.com/rookiejune/anydataset"
 Issues = "https://github.com/rookiejune/anydataset/issues"
 
 [project.scripts]
-anydataset-cost-producer = "anydataset.dataset.cost.produce:main"
 anydataset-store = "anydataset.store.maintenance:main"
 
 [tool.setuptools.packages.find]

@@ -1,5 +1,9 @@
 # Module Cleanup Discussion
 
+> Historical record: cost producer/manifest/reader APIs described below have
+> been removed. See [dataset metadata and cost functions](dataset_metadata_cost.md)
+> for the current contract and migration.
+
 Status: implemented for 2.0. This document retains the accepted rationale,
 proposal-time alternatives, and migration gates that guided the work. The
 section status paragraphs record the implementation outcome; this discussion is

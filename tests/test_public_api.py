@@ -44,39 +44,16 @@ def test_top_level_public_api_boundary() -> None:
             "AuditedCollate",
             "AuditedMapDataset",
             "CostBucketError",
-            "CostContext",
             "CostFailure",
-            "CostIdentity",
-            "CostManifest",
-            "CostManifestMismatch",
-            "CostProducerCancelled",
-            "CostProducerError",
-            "CostProducerPhase",
-            "CostProducerStatus",
-            "CostProductionError",
-            "CostReader",
-            "CostReaderStatus",
-            "CostReaderWaitEvent",
-            "CostReuse",
-            "CostSpec",
-            "CostScopeError",
             "CostSource",
+            "CostFn",
             "CostStageStats",
             "FilterRule",
             "IterableAnyDataset",
             "Lang",
             "LengthBucketStatus",
             "LengthBucketTelemetry",
-            "ManifestCostSource",
-            "StreamingCostAdapter",
-            "StreamingCostError",
-            "StreamingCostFailure",
-            "StreamingCostStatus",
-            "StreamingMapWindow",
-            "StreamingQueueFull",
-            "StreamingSampleExpired",
             "PlanShortfall",
-            "LocalShardScope",
             "JsonlAuditSink",
             "audit_close",
             "MachineTranslation",
@@ -86,7 +63,6 @@ def test_top_level_public_api_boundary() -> None:
             "TranslationBranch",
             "TranslationSource",
             "__version__",
-            "anydataset_cost_home",
             "anydataset_home",
             "audit_collate",
             "audit_collective",
@@ -279,23 +255,9 @@ def test_dataset_public_api_boundary() -> None:
             "BatchSampleIdentity",
             "CostBatching",
             "CostBucketError",
-            "CostContext",
             "CostFailure",
-            "CostIdentity",
-            "CostManifest",
-            "CostManifestMismatch",
-            "CostProducerCancelled",
-            "CostProducerError",
-            "CostProducerPhase",
-            "CostProducerStatus",
-            "CostProductionError",
-            "CostReader",
-            "CostReaderStatus",
-            "CostReaderWaitEvent",
-            "CostReuse",
-            "CostSpec",
-            "CostScopeError",
             "CostSource",
+            "CostFn",
             "CostStageStats",
             "DatasetUniverse",
             "DatasetGrowth",
@@ -330,16 +292,7 @@ def test_dataset_public_api_boundary() -> None:
             "audit_worker_init",
             "set_audit_step",
             "LiveMapStyleABC",
-            "LocalShardScope",
             "MapStyleABC",
-            "ManifestCostSource",
-            "StreamingCostAdapter",
-            "StreamingCostError",
-            "StreamingCostFailure",
-            "StreamingCostStatus",
-            "StreamingMapWindow",
-            "StreamingQueueFull",
-            "StreamingSampleExpired",
             "MissingSampleIdsError",
             "SampleIdLookupUnavailableError",
             "NamespacedConcatDataset",
@@ -629,3 +582,29 @@ def test_provider_service_public_api_boundary() -> None:
             "_accept_connection",
         ],
     )
+
+
+def test_standalone_cost_production_api_and_cli_are_removed():
+    import importlib.util
+    import tomllib
+    from pathlib import Path
+    import anydataset
+    import anydataset.dataset as dataset
+
+    for name in (
+        "CostProducer",
+        "CostReader",
+        "CostManifest",
+        "CostSpec",
+        "CostContext",
+        "StreamingCostAdapter",
+    ):
+        assert not hasattr(anydataset, name)
+        assert not hasattr(dataset, name)
+    assert not hasattr(dataset.MapStyleABC, "cost_row")
+    assert not hasattr(anydataset.AnyDataset, "cost_rows")
+    assert importlib.util.find_spec("anydataset.dataset.cost.produce") is None
+    configuration = tomllib.loads(
+        (Path(__file__).parents[1] / "pyproject.toml").read_text()
+    )
+    assert "anydataset-cost-producer" not in configuration["project"]["scripts"]

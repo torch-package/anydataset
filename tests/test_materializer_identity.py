@@ -136,7 +136,7 @@ class MaterializerIdentityTest(unittest.TestCase):
             use_map_style_loader=True,
         )
 
-        self.assertEqual(metadata["schema_version"], 8)
+        self.assertEqual(metadata["schema_version"], 9)
         self.assertIsNone(metadata["materializer"]["max_shard_bytes"])
         self.assertIsNone(metadata["materializer"]["permissions"])
         self.assertEqual(metadata["input"]["semantic_id"], "input-v2")

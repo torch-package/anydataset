@@ -169,7 +169,6 @@ def test_close_cancels_store_sample_id_lock_wait(
 ):
     import anydataset._runtime.cancellation as cancellation
     import anydataset.store.reader as store_reader
-    from anydataset.dataset import CostContext, CostManifest, CostReader
     from anydataset.store import DatasetWriter
     from anydataset.store.reader import read_store_dataset
     from anydataset.types import Modality, Role, TextItem, TextView
@@ -179,9 +178,6 @@ def test_close_cancels_store_sample_id_lock_wait(
         [{(Role.DEFAULT, Modality.TEXT): TextItem(views={TextView.TEXT: "row"})}] * 32
     )
     dataset = read_store_dataset(root)
-    manifest = CostManifest(tmp_path / "costs", CostContext("cancel-lock"), rank=0)
-    for index in range(len(dataset)):
-        manifest.put(dataset.sample_id(index), 1)
     entered = threading.Event()
     proceed = threading.Event()
     released = threading.Event()
@@ -192,14 +188,14 @@ def test_close_cancels_store_sample_id_lock_wait(
             assert proceed.wait(3)
         return dataset.sample_id(index)
 
-    reader = CostReader(manifest, sample_id)
     cancel = threading.Event()
 
     def records():
         try:
             for start in range(0, len(dataset), 8):
-                costs = reader.wait_for(range(start, start + 8), cancel_event=cancel)
-                yield from (_Record(index, cost) for index, cost in costs.items())
+                for index in range(start, start + 8):
+                    sample_id(index)
+                    yield _Record(index, 1)
         finally:
             released.set()
 
@@ -247,8 +243,6 @@ def test_close_cancels_store_sample_id_lock_wait(
             worker._thread.join(2)
         iterator.close()
         worker.close()
-        reader.close()
-        manifest.close()
         dataset.close()
 
 
@@ -269,8 +263,11 @@ def test_child_crash_is_explicit_and_reaped():
         worker.close()
 
 
-def test_store_sequential_groups_allow_planner_cost_reads(tmp_path):
-    from anydataset.dataset import CostContext, CostManifest, CostReader
+def test_store_sequential_groups_allow_planner_metadata_reads(tmp_path):
+    from anydataset.dataset.metadata import Field
+    from anydataset.types import Modality, Role, TextView
+
+    KEY = (Role.DEFAULT, Modality.TEXT, TextView.TEXT, "num_chars")
     from anydataset.store import DatasetWriter
     from anydataset.store.reader import read_store_dataset
     from anydataset.types import Modality, Role, TextItem, TextView
@@ -279,16 +276,14 @@ def test_store_sequential_groups_allow_planner_cost_reads(tmp_path):
     DatasetWriter(
         root, dataset_id="sequential-planner", split="train", max_shard_samples=2
     ).write(
-        [{(Role.DEFAULT, Modality.TEXT): TextItem(views={TextView.TEXT: "row"})}] * 8
+        [{(Role.DEFAULT, Modality.TEXT): TextItem(views={TextView.TEXT: "row"})}] * 8,
+        metadata_fields=(Field(KEY),),
+        metadata_fn=lambda sample: {KEY: 1},
     )
     dataset = read_store_dataset(root)
-    manifest = CostManifest(tmp_path / "costs", CostContext("sequential"), rank=0)
-    for index in range(len(dataset)):
-        manifest.put(dataset.sample_id(index), 1)
-    reader = CostReader(manifest, dataset.sample_id, wait_timeout=1)
     loader = (
         dataset.loading("cost_aware")
-        .costs(reader, max_batch_memory=2)
+        .costs(lambda columns: columns[KEY].values, max_batch_memory=2)
         .batching(planning_window=2, max_batch_samples=2, shuffle=False)
         .build()
     )
@@ -298,8 +293,6 @@ def test_store_sequential_groups_allow_planner_cost_reads(tmp_path):
         assert list(sampler) == [[0, 1], [2, 3], [4, 5], [6, 7]]
     finally:
         sampler.close()
-        reader.close()
-        manifest.close()
         dataset.close()
 
 

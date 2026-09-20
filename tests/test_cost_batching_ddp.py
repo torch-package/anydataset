@@ -3,8 +3,6 @@ from __future__ import annotations
 from collections.abc import Sequence
 from datetime import timedelta
 from pathlib import Path
-from threading import Event, Thread
-import time
 from typing import Any
 import warnings
 
@@ -15,9 +13,7 @@ import torch.multiprocessing as mp
 import anydataset.dataset._ddp as ddp_module
 
 from anydataset.dataset import (
-    AuditSink,
     LengthBucketOrder,
-    LengthBucketTelemetry,
     MapStyleABC,
 )
 from anydataset.dataset._ddp import (
@@ -26,474 +22,10 @@ from anydataset.dataset._ddp import (
     synchronized_plans,
 )
 from anydataset.dataset.batching import _BatchSampler
-from anydataset.dataset.cost import (
-    CostContext,
-    CostManifest,
-    CostProducerError,
-    LocalShardScope,
-)
-from anydataset.dataset.cost._core import CostProducer
 
 
 _BUCKET_SAMPLE_COUNT = 8
 _BUCKET_LOCAL_COUNT = _BUCKET_SAMPLE_COUNT // 2
-
-
-def _bucket_cost(row: int) -> int:
-    return row
-
-
-def _bucket_sample_id(index: int) -> str:
-    return f"ddp-bucket-sample-{index}"
-
-
-class _BucketDataset(MapStyleABC):
-    def __init__(
-        self,
-        rank: int,
-        *,
-        producer_blocked: Event | None = None,
-        producer_release: Event | None = None,
-        fail_rank_zero: bool = False,
-    ) -> None:
-        self.rank = rank
-        self.producer_blocked = producer_blocked
-        self.producer_release = producer_release
-        self.fail_rank_zero = fail_rank_zero
-
-    def __len__(self) -> int:
-        return _BUCKET_SAMPLE_COUNT
-
-    def __getitem__(self, index: int) -> int:
-        return index
-
-    def cost_row(self, index: int) -> int:
-        if self.fail_rank_zero and self.rank == 0 and index == 0:
-            raise ValueError("rank 0 cost row failed")
-        if self.rank == 1 and index == _BUCKET_LOCAL_COUNT:
-            blocked = self.producer_blocked
-            release = self.producer_release
-            if blocked is not None and release is not None:
-                blocked.set()
-                if not release.wait(timeout=10.0):
-                    raise TimeoutError("rank 1 cost producer was not released")
-        return index + 1
-
-
-class _BucketAuditSink(AuditSink):
-    def __init__(self) -> None:
-        self.records: list[dict[str, object]] = []
-
-    def emit(self, event: str, **fields: object) -> None:
-        if event == "bucket_pool_demand_done":
-            self.records.append({"event": event, **fields})
-
-
-class _SignalingBucketReader:
-    """Delegate to a real CostReader while exposing its blocking edge."""
-
-    def __init__(self, reader: Any, wait_entered: Event | None) -> None:
-        self._reader = reader
-        self._wait_entered = wait_entered
-
-    def get(self, index: int, *, timeout: float | None = None) -> int:
-        if timeout is None:
-            return self._reader.get(index)
-        return self._reader.get(index, timeout=timeout)
-
-    def wait_for(
-        self,
-        indexes: Any,
-        *,
-        timeout: float | None = None,
-    ) -> Any:
-        return self._reader.wait_for(indexes, timeout=timeout)
-
-    def _wait_for_cancelable(
-        self,
-        indexes: Any,
-        *,
-        timeout: float | None = None,
-        cancel_event: Event,
-    ) -> Any:
-        if self._wait_entered is not None:
-            self._wait_entered.set()
-        return self._reader._wait_for_cancelable(
-            indexes,
-            timeout=timeout,
-            cancel_event=cancel_event,
-        )
-
-    def __getattr__(self, name: str) -> Any:
-        # Preserve the CostReader's manifest/producer/scope/identity
-        # declarations so the planner's live identity handshake still sees the
-        # real rank-local cost universe.
-        return getattr(self._reader, name)
-
-
-class _RankLocalBucketSampler:
-    def __init__(self, rank: int) -> None:
-        self.rank = rank
-
-    def __iter__(self):
-        start = self.rank * _BUCKET_LOCAL_COUNT
-        for offset in range(_BUCKET_LOCAL_COUNT):
-            yield start + offset
-
-    def index_groups(self):
-        yield tuple(self)
-
-    def planner_identity(self) -> str:
-        return "ddp-rank-local-length-bucket-v1"
-
-
-def _make_bucket_producer(
-    rank: int,
-    manifest_root: str,
-    dataset: _BucketDataset,
-) -> tuple[CostManifest, CostProducer]:
-    manifest = CostManifest(
-        Path(manifest_root),
-        CostContext(
-            "ddp-length-bucket-cost-v1",
-            universe_id="ddp-length-bucket-dataset-v1",
-        ),
-        rank=rank,
-    )
-    scope = LocalShardScope.contiguous(
-        _BUCKET_SAMPLE_COUNT,
-        rank_id=rank,
-        world_size=2,
-        dataset_revision="ddp-length-bucket-v1",
-    )
-    producer = CostProducer(
-        manifest,
-        _bucket_cost,
-        _bucket_sample_id,
-        dataset.cost_row,
-        scope=scope,
-        retries=0,
-        publish_retries=0,
-        publish_batch_size=1,
-        wait_timeout=5.0,
-        poll_interval=0.001,
-    ).start()
-    return manifest, producer
-
-
-def _make_bucket_sampler(
-    dataset: _BucketDataset,
-    rank: int,
-    reader: Any,
-    telemetry: LengthBucketTelemetry,
-    planner_group: Any,
-    sink: _BucketAuditSink,
-) -> _BatchSampler:
-    return _BatchSampler(
-        dataset,
-        costs=reader,
-        max_batch_memory=100,
-        sampler=_RankLocalBucketSampler(rank),
-        sampler_identity="ddp-rank-local-length-bucket-v1",
-        shuffle=False,
-        seed=19,
-        epoch=0,
-        planning_window=2,
-        distributed_plan_window=2,
-        distributed_plan_sync="window",
-        planner_process_group=planner_group,
-        max_batch_samples=2,
-        length_bucket=LengthBucketOrder(
-            pool_size=2,
-            shuffle_ties=False,
-            prefetch_pools=1,
-        ),
-        length_bucket_telemetry=telemetry,
-        audit_sink=sink,
-    )
-
-
-def _length_bucket_readiness_worker(
-    rank: int,
-    world_size: int,
-    init_method: str,
-    manifest_root: str,
-    rank_zero_ready: Any,
-    rank_one_blocked: Any,
-    begin_planning: Any,
-    rank_one_wait_entered: Any,
-    release_rank_one: Any,
-    result_queue: Any,
-) -> None:
-    dist.init_process_group(
-        "gloo",
-        rank=rank,
-        world_size=world_size,
-        init_method=init_method,
-        timeout=timedelta(seconds=15),
-    )
-    planner_group = dist.new_group(backend="gloo")
-    manifest: CostManifest | None = None
-    producer: CostProducer | None = None
-    try:
-        dataset = _BucketDataset(
-            rank,
-            producer_blocked=rank_one_blocked if rank == 1 else None,
-            producer_release=release_rank_one if rank == 1 else None,
-        )
-        manifest, producer = _make_bucket_producer(rank, manifest_root, dataset)
-        reader = _SignalingBucketReader(
-            producer.reader(),
-            rank_one_wait_entered if rank == 1 else None,
-        )
-        telemetry = LengthBucketTelemetry()
-        sink = _BucketAuditSink()
-        sampler = _make_bucket_sampler(
-            dataset,
-            rank,
-            reader,
-            telemetry,
-            planner_group,
-            sink,
-        )
-
-        if rank == 0:
-            producer.wait(timeout=5.0)
-            rank_zero_ready.set()
-        else:
-            if not rank_zero_ready.wait(timeout=10.0):
-                raise TimeoutError("rank 0 producer did not become ready")
-            if not rank_one_blocked.wait(timeout=10.0):
-                raise TimeoutError("rank 1 producer did not enter its blocked row")
-            begin_planning.set()
-        if not begin_planning.wait(timeout=10.0):
-            raise TimeoutError("DDP bucket planning rendezvous timed out")
-
-        releaser: Thread | None = None
-        if rank == 1:
-
-            def release_after_demand() -> None:
-                if rank_one_wait_entered.wait(timeout=10.0):
-                    # Keep the demand observably blocked long enough for the
-                    # rank-local telemetry to record a meaningful wait.
-                    time.sleep(0.05)
-                    release_rank_one.set()
-
-            releaser = Thread(target=release_after_demand, daemon=True)
-            releaser.start()
-
-        batches = tuple(tuple(batch) for batch in sampler)
-        if releaser is not None:
-            releaser.join(timeout=10.0)
-            if releaser.is_alive():
-                raise TimeoutError("rank 1 demand release thread did not finish")
-        status = telemetry.status()
-        result_queue.put(
-            (
-                rank,
-                "ok",
-                batches,
-                status,
-                tuple(sink.records),
-            )
-        )
-    except BaseException as error:
-        result_queue.put((rank, type(error).__name__, str(error)))
-    finally:
-        release_rank_one.set()
-        if producer is not None:
-            producer.close(drain=False)
-        if manifest is not None:
-            manifest.close()
-        dist.destroy_process_group(planner_group)
-        dist.destroy_process_group()
-
-
-def _length_bucket_failure_worker(
-    rank: int,
-    world_size: int,
-    init_method: str,
-    manifest_root: str,
-    terminal_events: Any,
-    begin_planning: Any,
-    result_queue: Any,
-) -> None:
-    dist.init_process_group(
-        "gloo",
-        rank=rank,
-        world_size=world_size,
-        init_method=init_method,
-        timeout=timedelta(seconds=15),
-    )
-    planner_group = dist.new_group(backend="gloo")
-    manifest: CostManifest | None = None
-    producer: CostProducer | None = None
-    try:
-        dataset = _BucketDataset(rank, fail_rank_zero=True)
-        manifest, producer = _make_bucket_producer(rank, manifest_root, dataset)
-        reader = producer.reader()
-        telemetry = LengthBucketTelemetry()
-        sink = _BucketAuditSink()
-        sampler = _make_bucket_sampler(
-            dataset,
-            rank,
-            reader,
-            telemetry,
-            planner_group,
-            sink,
-        )
-        try:
-            producer.wait(timeout=5.0)
-        except CostProducerError:
-            pass
-        terminal_events[rank].set()
-        if rank == 0:
-            if not terminal_events[1].wait(timeout=10.0):
-                raise TimeoutError("rank 1 producer did not reach terminal state")
-            begin_planning.set()
-        if not begin_planning.wait(timeout=10.0):
-            raise TimeoutError("DDP bucket failure rendezvous timed out")
-        try:
-            tuple(sampler)
-        except BaseException as error:
-            status = telemetry.status()
-            result_queue.put(
-                (
-                    rank,
-                    type(error).__name__,
-                    str(error),
-                    status,
-                )
-            )
-        else:
-            result_queue.put((rank, "ok", telemetry.status()))
-    except BaseException as error:
-        result_queue.put((rank, type(error).__name__, str(error)))
-    finally:
-        if producer is not None:
-            producer.close(drain=False)
-        if manifest is not None:
-            manifest.close()
-        dist.destroy_process_group(planner_group)
-        dist.destroy_process_group()
-
-
-@pytest.mark.skipif(
-    not dist.is_available() or not dist.is_gloo_available(),
-    reason="Gloo distributed backend is unavailable.",
-)
-def test_ddp_length_bucket_telemetry_is_rank_local_with_asymmetric_readiness(
-    tmp_path: Path,
-) -> None:
-    """Different local producer readiness must not change DDP step counts."""
-
-    context = mp.get_context("spawn")
-    result_queue = context.Queue()
-    rank_zero_ready = context.Event()
-    rank_one_blocked = context.Event()
-    begin_planning = context.Event()
-    rank_one_wait_entered = context.Event()
-    release_rank_one = context.Event()
-    init_method = f"file://{tmp_path / 'ddp-length-bucket-readiness-init'}"
-
-    mp.spawn(
-        _length_bucket_readiness_worker,
-        args=(
-            2,
-            init_method,
-            str(tmp_path / "costs"),
-            rank_zero_ready,
-            rank_one_blocked,
-            begin_planning,
-            rank_one_wait_entered,
-            release_rank_one,
-            result_queue,
-        ),
-        nprocs=2,
-        join=True,
-    )
-
-    results = sorted(result_queue.get(timeout=5.0) for _ in range(2))
-    assert all(result[1] == "ok" for result in results), results
-    by_rank = {result[0]: result for result in results}
-    assert set(by_rank) == {0, 1}
-
-    for rank, result in by_rank.items():
-        batches = result[2]
-        status = result[3]
-        events = result[4]
-        assert len(batches) == 2
-        assert all(len(batch) == 2 for batch in batches)
-        assert sorted(index for batch in batches for index in batch) == list(
-            range(rank * _BUCKET_LOCAL_COUNT, (rank + 1) * _BUCKET_LOCAL_COUNT)
-        )
-        assert status.demand_count == 2
-        assert status.failed_demand_count == 0
-        assert status.cancelled_demand_count == 0
-        assert (
-            status.ready_at_demand_count + status.blocked_at_demand_count
-            == status.demand_count
-        )
-        assert len(events) == status.demand_count
-        assert all(event["rank_id"] == rank for event in events)
-        # Pool demand happens in the plan-prefetch transport thread. Its wait
-        # is rank-local, but can overlap a plan already consumed by training.
-        assert all(event["execution_scope"] == "background" for event in events)
-        assert all(event["blocks_train_loop"] is False for event in events)
-
-    rank_zero_status = by_rank[0][3]
-    rank_one_status = by_rank[1][3]
-    # Rank 1's first pool is deliberately demanded while its producer callback
-    # is blocked; rank 0 has already completed its whole local shard.  The
-    # wait counters therefore prove that telemetry is local to each consumer.
-    assert rank_one_status.blocked_at_demand_count >= 1
-    assert rank_one_status.demand_wait_total_seconds >= 0.03
-    assert (
-        rank_one_status.demand_wait_total_seconds
-        > rank_zero_status.demand_wait_total_seconds
-    )
-
-
-@pytest.mark.skipif(
-    not dist.is_available() or not dist.is_gloo_available(),
-    reason="Gloo distributed backend is unavailable.",
-)
-def test_ddp_length_bucket_failure_propagates_without_stranding_peer(
-    tmp_path: Path,
-) -> None:
-    """A rank-local bucket error must become a peer-visible DDP failure."""
-
-    context = mp.get_context("spawn")
-    result_queue = context.Queue()
-    terminal_events = (context.Event(), context.Event())
-    begin_planning = context.Event()
-    init_method = f"file://{tmp_path / 'ddp-length-bucket-failure-init'}"
-
-    mp.spawn(
-        _length_bucket_failure_worker,
-        args=(
-            2,
-            init_method,
-            str(tmp_path / "costs"),
-            terminal_events,
-            begin_planning,
-            result_queue,
-        ),
-        nprocs=2,
-        join=True,
-    )
-
-    results = sorted(result_queue.get(timeout=5.0) for _ in range(2))
-    assert [result[0] for result in results] == [0, 1]
-    rank_zero, rank_one = results
-    assert rank_zero[1] == "CostBucketError"
-    assert "rank 0 cost row failed" in rank_zero[2]
-    assert rank_zero[3].failed_demand_count >= 1
-    assert rank_zero[3].demand_count >= rank_zero[3].failed_demand_count
-    assert rank_one[1] == "RuntimeError"
-    assert "remote planning failure" in rank_one[2]
-    assert rank_one[3].failed_demand_count == 0
-    assert rank_one[3].cancelled_demand_count == 0
 
 
 class _RefreshCollectiveDataset(MapStyleABC):
@@ -1859,3 +1391,115 @@ def test_training_collective_cannot_interleave_with_late_plan_collective(
         nprocs=2,
         join=True,
     )
+
+
+class _MetadataDataset(MapStyleABC):
+    def __init__(self, rank, failure):
+        self.rank, self.failure = rank, failure
+
+    def __len__(self):
+        return 8
+
+    def __getitem__(self, index):
+        raise AssertionError("planner read payload")
+
+    @property
+    def metadata(self):
+        import numpy as np
+        from anydataset.dataset.metadata import Column, Field, Metadata
+        from anydataset.types import Modality, Role, TextView
+
+        key = (Role.DEFAULT, Modality.TEXT, TextView.TEXT, "num_chars")
+        if self.failure and self.rank == 0:
+            raise ValueError("rank zero metadata failure")
+        return Metadata.from_columns((Field(key),), {key: Column(np.arange(1, 9))})
+
+
+def _metadata_cost(columns):
+    return next(iter(columns.values())).values
+
+
+def _different_metadata_cost(columns):
+    return next(iter(columns.values())).values * 2
+
+
+def _metadata_planner_worker(rank, init_method, scenario, bucket, result_queue):
+    dist.init_process_group(
+        "gloo",
+        rank=rank,
+        world_size=2,
+        init_method=init_method,
+        timeout=timedelta(seconds=15),
+    )
+    group = dist.new_group(backend="gloo")
+    dataset = _MetadataDataset(rank, scenario == "failure")
+    cost_fn = (
+        _different_metadata_cost
+        if scenario == "mismatch" and rank == 1
+        else _metadata_cost
+    )
+    options = dict(
+        shuffle=False,
+        planning_window=4,
+        max_batch_samples=2,
+        distributed_plan_sync="window",
+        planner_process_group=group,
+    )
+    if bucket:
+        options["length_bucket"] = LengthBucketOrder(pool_size=4, prefetch_pools=1)
+    sampler = (
+        dataset.loading()
+        .costs(cost_fn, max_batch_memory=32)
+        .batching(**options)
+        .build()
+        .batch_sampler
+    )
+    try:
+        try:
+            plans = list(sampler)
+        except Exception as error:
+            result_queue.put((rank, type(error).__name__, str(error)))
+        else:
+            result_queue.put((rank, "ok", plans))
+    finally:
+        sampler.close()
+        dist.destroy_process_group(group)
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(
+    not dist.is_available() or not dist.is_gloo_available(), reason="Gloo unavailable"
+)
+@pytest.mark.parametrize("scenario", ["success", "mismatch", "failure"])
+@pytest.mark.parametrize("bucket", [False, True])
+def test_metadata_cost_ddp_agreement_and_failure_propagation(
+    tmp_path, scenario, bucket
+):
+    context = mp.get_context("spawn")
+    queue = context.Queue()
+    mp.spawn(
+        _metadata_planner_worker,
+        args=(f"file://{tmp_path / 'init'}", scenario, bucket, queue),
+        nprocs=2,
+        join=True,
+    )
+    results = sorted(queue.get(timeout=2) for _ in range(2))
+    queue.close()
+    if scenario == "success":
+        assert all(result[1] == "ok" for result in results)
+        rows = [[index for batch in result[2] for index in batch] for result in results]
+        assert set(rows[0]).isdisjoint(rows[1])
+        assert sorted(rows[0] + rows[1]) == list(range(8))
+    else:
+        assert all(result[1] != "ok" for result in results)
+        assert (
+            all(
+                "metadata failure" in result[2] or "remote" in result[2]
+                for result in results
+            )
+            if scenario == "failure"
+            else all(
+                "identity" in result[2] or "configuration" in result[2]
+                for result in results
+            )
+        )

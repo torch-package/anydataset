@@ -40,8 +40,9 @@ from torch.utils.data import DataLoader, Dataset, IterableDataset, Sampler
 
 from ..dataset._map_style import _BatchDataset, _Growth
 from ..dataset._shuffle import shuffle_prefix
-from ..dataset.audit import validate_no_fork_with_active_cost_producer
 from ..dataset.batching import CostBatching, _DataLoader
+from ..dataset.metadata import Metadata
+from ..dataset._costs import MetadataInput
 from .logging import run_logs_dir, set_run_logs_dir
 from .resume import CompactIndexes, ComplementIndexes
 from .sharding import (
@@ -55,6 +56,7 @@ from .sharding import (
 
 if TYPE_CHECKING:
     from ..dataset.cost.source import CostSource
+    from ..dataset._costs import CostFn
 
 
 DatasetFactory = Callable[[], Any]
@@ -272,11 +274,17 @@ class CostAwareSampleIndexDataset(Dataset):
             return self.sample_count
         return len(self.dataset)
 
+    @property
+    def metadata(self) -> Metadata:
+        metadata = cast(MetadataInput, self.dataset).metadata
+        return (
+            metadata
+            if self.sample_count is None
+            else metadata.select(range(self.sample_count))
+        )
+
     def __getitem__(self, index: int) -> Any:
         return index, self.dataset[index]
-
-    def cost_row(self, index: int) -> Any:
-        return self.dataset.cost_row(index)
 
     def refresh(self) -> _Growth | None:
         if self._dataset is None and self.sample_count is not None:
@@ -1147,7 +1155,7 @@ def sample_index_loader(
 def cost_aware_sample_index_loader(
     dataset_factory: DatasetFactory,
     *,
-    costs: CostSource | None,
+    costs: CostSource | CostFn | None,
     max_batch_memory: int,
     max_batch_samples: int | None,
     cost_batching: CostBatching | None = None,
@@ -1305,10 +1313,6 @@ def worker_configs(
 
 
 def multiprocessing_context(start_method: StartMethod = "spawn") -> ProcessContext:
-    validate_no_fork_with_active_cost_producer(
-        start_method,
-        num_workers=1,
-    )
     if start_method == "fork" and threading.active_count() > 1:
         raise RuntimeError(
             "fork is not allowed when multiple threads are active; use spawn "

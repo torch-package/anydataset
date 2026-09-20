@@ -1,5 +1,9 @@
 # 整仓评估（2026-09-18）
 
+> Historical record: cost producer/manifest/reader APIs described below have
+> been removed. See [dataset metadata and cost functions](dataset_metadata_cost.md)
+> for the current contract and migration.
+
 结论：保留现有公共模型和存储格式，按明确边界整理内部实现。Provider 超时、
 校验门禁、cost 依赖方向及 selection 能力边界已完成本轮实施；暂不重写整个
 dataset/store。

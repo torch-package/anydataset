@@ -16,7 +16,6 @@ from anydataset._io.permissions import (
     use_permissions,
 )
 from anydataset._translation.catalog import CatalogStore
-from anydataset.dataset.cost import CostContext, CostManifest
 from anydataset.permissions import WritePermissions
 from anydataset.store.materialize.segments import SegmentCatalog, write_catalog
 from anydataset.store.manifest.io import read_view_manifest
@@ -68,20 +67,6 @@ class WritePermissionsIOTest(unittest.TestCase):
                 _mode(translation / "sources.json"),
                 permissions.file & ~umask,
             )
-
-    def test_cost_manifest_metadata_follows_umask(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            root = Path(tmpdir) / "costs"
-            umask = 0o002
-            previous_umask = os.umask(umask)
-            try:
-                manifest = CostManifest(root, CostContext("toy"), rank=0)
-                manifest.put("sample", 1)
-                manifest.close()
-            finally:
-                os.umask(previous_umask)
-
-            self.assertEqual(_mode(root / "metadata.json"), 0o666 & ~umask)
 
     def test_catalog_without_permissions_still_follows_umask(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -239,3 +224,23 @@ def _mode(path: Path) -> int:
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_mmap_metadata_creation_respects_permissions_and_umask(tmp_path):
+    from anydataset.dataset.metadata import Field
+    from anydataset.store import DatasetWriter
+    from anydataset.types import TextItem, TextView
+
+    key = (Role.DEFAULT, Modality.TEXT, TextView.TEXT, "num_chars")
+    permissions = WritePermissions(file=0o664, directory=0o775)
+    previous_umask = os.umask(0o027)
+    try:
+        root = DatasetWriter(tmp_path / "store", permissions=permissions).write(
+            [{(Role.DEFAULT, Modality.TEXT): TextItem(views={TextView.TEXT: "abc"})}],
+            metadata_fields=(Field(key),),
+            metadata_fn=lambda sample: {key: 3},
+        )
+    finally:
+        os.umask(previous_umask)
+    for path in (root / "metadata").rglob("*"):
+        assert _mode(path) == (0o750 if path.is_dir() else 0o640)

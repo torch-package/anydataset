@@ -427,6 +427,7 @@ class ViewMaterializerTest(unittest.TestCase):
                 "completed_samples": 3,
                 "pending_samples": 4,
                 "sealed": False,
+                "writer_active": False,
             },
         )
 
