@@ -7,7 +7,8 @@
   restart on separate nodes. Local process-exit tests do not establish NFS
   durability or cache-coherence guarantees.
 - Benchmark real store/preset metadata, multiple workers/ranks, inherited
-  columns, variable block sizes and long-running descriptor/retention bounds
+  columns, UTF-8/variable-list distributions, metadata extension validation
+  at large row counts, variable block sizes and long-running descriptor/retention bounds
   after writer integration. Local synthetic evidence is in
   [metadata blocks](results/006_metadata_blocks.md); it does not establish
   end-to-end training throughput or a universal mmap-over-buffered advantage.

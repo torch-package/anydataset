@@ -39,9 +39,13 @@ from .materialize.pack import (
 from .payload.files import StoreFilesInUseError, cleanup_store_files, lease_store_files
 from .payload.integrity import validate_store_payloads, validate_store_view_payloads
 from .writer import DatasetWriter
+from .metadata_binding import MetadataBinding, MetadataDataset, MetadataStatus
 
 __all__ = [
     "DatasetWriter",
+    "MetadataBinding",
+    "MetadataDataset",
+    "MetadataStatus",
     "BatchModalityProvider",
     "BatchModalityTransform",
     "BatchOutput",

@@ -167,10 +167,21 @@ def main() -> None:
         action="store_true",
         help="Measure the real DatasetWriter/store path.",
     )
+    parser.add_argument(
+        "--variable",
+        action="store_true",
+        help="Measure mixed numeric/hotword-pair metadata.",
+    )
     args = parser.parse_args()
     if min(args.samples, args.reads, *args.batch_sizes) <= 0:
         parser.error("samples, reads and batch sizes must be positive")
-    run = benchmark_store if args.store else benchmark
+    run = (
+        benchmark_variable
+        if args.variable
+        else benchmark_store
+        if args.store
+        else benchmark
+    )
     print(json.dumps(run(args.samples, args.reads, args.batch_sizes), indent=2))
 
 
@@ -240,6 +251,97 @@ def benchmark_store(
         "write_seconds": write_seconds,
         "measurements": measurements,
         "scope": "local synthetic text payloads; static store publication; OS cache not evicted",
+    }
+
+
+def benchmark_variable(
+    samples: int, reads: int, batch_sizes: list[int]
+) -> dict[str, object]:
+    """Mixed-schema column gathers; payload and generation costs are excluded."""
+    from anydataset.store._metadata import MetadataCatalog, MetadataCatalogWriter
+    from anydataset.store._metadata_capture import columns
+
+    number = (Role.DEFAULT, Modality.TEXT, TextView.TEXT, "length")
+    pairs = (Role.DEFAULT, Modality.TEXT, TextView.TEXT, "hotwords")
+    fields = (Field(number), Field(pairs, dtype="utf8", shape=(None, 2)))
+    indexes = np.random.default_rng(20260921).integers(0, samples, size=reads)
+    results = []
+    with TemporaryDirectory(prefix="anydataset-variable-") as temporary:
+        root = Path(temporary)
+        writer = MetadataCatalogWriter(root / "metadata", fields, capacity=1024)
+        started = time.perf_counter()
+        try:
+            for offset in range(0, samples, 512):
+                writer.write(
+                    columns(
+                        fields,
+                        [
+                            {
+                                number: i,
+                                pairs: tuple(
+                                    (f"术语-{j}", f"term-{j}") for j in range(i % 5)
+                                ),
+                            }
+                            for i in range(offset, min(samples, offset + 512))
+                        ],
+                    )
+                )
+                writer.commit()
+            writer.seal()
+        finally:
+            writer.close()
+        write_seconds = time.perf_counter() - started
+        for key in (number, pairs):
+            for batch_size in batch_sizes:
+                reader = MetadataCatalog(root / "metadata")
+                try:
+                    timings = []
+                    for _ in range(2):
+                        result = []
+                        started = time.perf_counter()
+                        for offset in range(0, reads, batch_size):
+                            result.extend(
+                                reader.read_many(
+                                    indexes[offset : offset + batch_size], fields=(key,)
+                                )[key].values.tolist()
+                            )
+                        timings.append((time.perf_counter() - started) * 1000)
+                        expected = (
+                            indexes.tolist()
+                            if key == number
+                            else [
+                                tuple(
+                                    (f"术语-{j}", f"term-{j}")
+                                    for j in range(int(i) % 5)
+                                )
+                                for i in indexes
+                            ]
+                        )
+                        assert result == expected
+                    results.append(
+                        {
+                            "field": key[-1],
+                            "batch_size": batch_size,
+                            "initial_ms": timings[0],
+                            "warm_ms": timings[1],
+                        }
+                    )
+                finally:
+                    reader.close()
+        storage_bytes = sum(
+            path.stat().st_size for path in root.rglob("*") if path.is_file()
+        )
+    return {
+        "platform": platform.platform(),
+        "python": sys.version.split()[0],
+        "samples": samples,
+        "reads": reads,
+        "block_capacity": 1024,
+        "commit_samples": 512,
+        "write_seconds": write_seconds,
+        "storage_bytes": storage_bytes,
+        "measurements": results,
+        "scope": "local synthetic numeric and UTF-8 pair lists, warm OS cache; no payload I/O",
     }
 
 

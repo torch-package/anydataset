@@ -12,7 +12,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
 import operator
-from typing import Any, TypeAlias
+from typing import Any, TypeAlias, cast
 
 import numpy as np
 from numpy.typing import NDArray
@@ -25,7 +25,8 @@ Array: TypeAlias = np.ndarray[tuple[int, ...], np.dtype[Any]]
 Indexes: TypeAlias = (
     Sequence[int] | np.ndarray[tuple[int, ...], np.dtype[np.integer[Any]]]
 )
-Row: TypeAlias = Mapping[Key, int | float | bool | Array | None]
+Value: TypeAlias = int | float | bool | str | Array | Sequence["Value"] | None
+Row: TypeAlias = Mapping[Key, Value]
 
 _DTYPES = frozenset(
     {
@@ -46,11 +47,11 @@ _DTYPES = frozenset(
 
 @dataclass(frozen=True)
 class Field:
-    """One fixed-width fact, with explicit view identity and value semantics."""
+    """One typed fact; None shape dimensions denote variable-length lists."""
 
     key: Key
     dtype: str = "int64"
-    shape: tuple[int, ...] = ()
+    shape: tuple[int | None, ...] = ()
     unit: str | None = None
     nullable: bool = False
 
@@ -64,21 +65,84 @@ class Field:
             raise TypeError("Metadata field view does not match its modality.")
         if not isinstance(name, str) or not name:
             raise ValueError("Metadata field name must be non-empty.")
-        if not isinstance(self.dtype, str) or self.dtype not in _DTYPES:
-            raise ValueError("Metadata dtype must be a supported fixed-width number.")
+        if not isinstance(self.dtype, str) or self.dtype not in _DTYPES | {"utf8"}:
+            raise ValueError("Metadata dtype must be a supported number or utf8.")
         if not isinstance(self.shape, tuple) or any(
-            type(size) is not int or size <= 0 for size in self.shape
+            size is not None and (type(size) is not int or size <= 0)
+            for size in self.shape
         ):
-            raise ValueError("Metadata shape must be a tuple of positive integers.")
+            raise ValueError(
+                "Metadata shape dimensions must be positive integers or None."
+            )
         if self.unit is not None and (not isinstance(self.unit, str) or not self.unit):
             raise ValueError("Metadata unit must be a non-empty string or None.")
         if type(self.nullable) is not bool:
             raise TypeError("Metadata nullable must be a boolean.")
 
+    @property
+    def variable(self) -> bool:
+        """Whether values require offsets instead of a fixed numeric slot."""
+        return self.dtype == "utf8" or None in self.shape
+
+    def empty(self, count: int) -> Array:
+        """Allocate an owned batch; variable rows use immutable Python values."""
+        if self.variable:
+            return np.empty(count, dtype=object)
+        return np.empty((count, *cast(tuple[int, ...], self.shape)), dtype=self.dtype)
+
+    def value(self, value: Value) -> Value:
+        """Validate shape/type and freeze a variable row in its declared dtype."""
+
+        def freeze(item: Value, depth: int) -> Value:
+            if depth < len(self.shape):
+                if isinstance(item, (str, bytes)) or not isinstance(
+                    item, (Sequence, np.ndarray)
+                ):
+                    raise ValueError("Metadata value does not match its shape.")
+                size = self.shape[depth]
+                if size is not None and len(item) != size:
+                    raise ValueError("Metadata value does not match its shape.")
+                return tuple(freeze(child, depth + 1) for child in item)
+            if self.dtype == "utf8":
+                if not isinstance(item, str):
+                    raise ValueError("UTF-8 metadata requires strings.")
+                item.encode("utf-8")
+                return item
+            array = np.asarray(item)
+            dtype = np.dtype(self.dtype)
+            if array.shape != ():
+                raise ValueError("Metadata value does not match its dtype.")
+            if dtype.kind in "iu":
+                limits = np.iinfo(dtype)
+                if (
+                    array.dtype.kind not in "iu"
+                    or not limits.min <= int(array) <= limits.max
+                ):
+                    raise ValueError("Metadata integer is outside its declared dtype.")
+            elif dtype.kind == "b":
+                if array.dtype.kind != "b":
+                    raise ValueError("Boolean metadata requires boolean values.")
+            elif array.dtype.kind not in "iuf":
+                raise ValueError("Floating metadata requires numeric values.")
+            with np.errstate(over="ignore"):
+                converted = array.astype(dtype)
+            if dtype.kind == "f" and np.isfinite(array) and not np.isfinite(converted):
+                raise ValueError("Metadata float is outside its declared dtype.")
+            return converted.item()
+
+        if value is None:
+            if not self.nullable:
+                raise ValueError("Non-nullable metadata value is missing.")
+            return None
+        return freeze(value, 0)
+
 
 @dataclass(frozen=True)
 class Column:
-    """Values shaped [N, *field.shape], with optional per-row validity [N].
+    """Numeric values shaped [N, *field.shape], with per-row validity [N].
+
+    Variable fields use an object array [N] of strings or immutable nested tuples.
+    Object arrays are a decoded batch interface, never the persisted format.
 
     Invalid rows have no semantic value; callers must consult ``valid``.
     Output arrays cannot mutate persistent metadata, even if callers change
@@ -113,12 +177,13 @@ class Metadata(ABC):
         """
 
     def __getitem__(self, index: int) -> Row:
-        result: dict[Key, int | float | bool | Array | None] = {}
+        result: dict[Key, Value] = {}
         for key, column in self.read_many((index,)).items():
             if column.valid is not None and not column.valid[0]:
                 result[key] = None
             elif column.values.ndim == 1:
-                result[key] = column.values[0].item()
+                value = column.values[0]
+                result[key] = value.item() if isinstance(value, np.generic) else value
             else:
                 result[key] = column.values[0].copy()
         return MappingProxyType(result)
@@ -127,7 +192,7 @@ class Metadata(ABC):
     def from_columns(
         fields: Sequence[Field], columns: Mapping[Key, Column]
     ) -> Metadata:
-        """Own immutable numeric facts for a bounded in-memory dataset/window."""
+        """Own immutable facts for a bounded in-memory dataset/window."""
         return _Columns(tuple(fields), columns)
 
     def select(self, indexes: Sequence[int]) -> Metadata:
@@ -209,12 +274,19 @@ class _Columns(Metadata):
         for field in fields:
             column = columns[field.key]
             values = np.asarray(column.values)
-            if values.ndim != 1 + len(field.shape) or values.shape[1:] != field.shape:
+            if (field.variable and values.ndim != 1) or (
+                not field.variable
+                and (
+                    values.ndim != 1 + len(field.shape)
+                    or values.shape[1:] != field.shape
+                )
+            ):
                 raise ValueError("Metadata column shape does not match its field.")
             if count is None:
                 count = len(values)
-            if len(values) != count or not np.can_cast(
-                values.dtype, field.dtype, casting="safe"
+            if len(values) != count or (
+                not field.variable
+                and not np.can_cast(values.dtype, field.dtype, casting="safe")
             ):
                 raise ValueError(
                     "Metadata columns must have aligned rows and safely matching dtypes."
@@ -234,7 +306,17 @@ class _Columns(Metadata):
             elif field.nullable:
                 valid = np.ones(count, dtype=np.bool_)
                 valid.flags.writeable = False
-            values = values.astype(field.dtype, copy=True)
+            if field.variable:
+                copied = field.empty(count)
+                for index, value in enumerate(values):
+                    if value is None and (valid is None or valid[index]):
+                        raise ValueError("Null metadata rows require false validity.")
+                    copied[index] = field.value(
+                        None if valid is not None and not valid[index] else value
+                    )
+                values = copied
+            else:
+                values = values.astype(field.dtype, copy=True)
             values.flags.writeable = False
             self._columns[field.key] = Column(values, valid)
         self._length = 0 if count is None else count
@@ -291,7 +373,7 @@ class _Concatenation(Metadata):
         selected = tuple(by_key) if fields is None else tuple(fields)
         result = {
             key: Column(
-                np.empty((len(positions), *by_key[key].shape), dtype=by_key[key].dtype),
+                by_key[key].empty(len(positions)),
                 np.empty(len(positions), dtype=np.bool_)
                 if by_key[key].nullable
                 else None,
@@ -317,4 +399,4 @@ class _Concatenation(Metadata):
         return MappingProxyType(result)
 
 
-__all__ = ["Column", "Field", "Indexes", "Key", "Metadata", "Row"]
+__all__ = ["Column", "Field", "Indexes", "Key", "Metadata", "Row", "Value"]

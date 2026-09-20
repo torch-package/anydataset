@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import CancelledError
 from dataclasses import dataclass
 from threading import Event
@@ -58,7 +58,7 @@ class MetadataCosts:
         if not positions:
             return {}
         metadata = self.dataset.metadata
-        columns = metadata.read_many(positions)
+        columns = _CostColumns(metadata, positions)
         values = np.asarray(self.cost_fn(columns))
         if values.shape != (len(positions),) or values.dtype.kind not in {"i", "u"}:
             raise ValueError(
@@ -71,3 +71,29 @@ class MetadataCosts:
         if cancel_event is not None and cancel_event.is_set():
             raise CancelledError("Metadata cost evaluation cancelled.")
         return dict(zip(positions, map(int, values), strict=True))
+
+
+class _CostColumns(Mapping[Key, Column]):
+    """Keep optional variable facts off the numeric planning path."""
+
+    def __init__(self, metadata: Metadata, positions: tuple[int, ...]) -> None:
+        self._metadata = metadata
+        self._positions = positions
+        self._keys = tuple(field.key for field in metadata.fields)
+        numeric = tuple(field.key for field in metadata.fields if not field.variable)
+        self._columns = dict(metadata.read_many(positions, fields=numeric))
+
+    def __getitem__(self, key: Key) -> Column:
+        if key not in self._columns:
+            if key not in self._keys:
+                raise KeyError(key)
+            self._columns[key] = self._metadata.read_many(
+                self._positions, fields=(key,)
+            )[key]
+        return self._columns[key]
+
+    def __iter__(self) -> Iterator[Key]:
+        return iter(self._keys)
+
+    def __len__(self) -> int:
+        return len(self._keys)

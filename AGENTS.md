@@ -14,7 +14,8 @@
   内置 preset 默认保持 map-style；需要流式读取时使用其显式 typed streaming 入口。
 - store 的公开入口是 `DatasetWriter`，view / modality / complete-sample 三类
   `Materialized*Binding`、`MaterializedViewAccess`、provider 类型，
-  `MaterializationStatus`，migration / integrity / retained-file maintenance facade
+  `MaterializationStatus`，`MetadataBinding` / `MetadataDataset` / `MetadataStatus`
+  元信息扩展入口，migration / integrity / retained-file maintenance facade
   和 `Source.STORE`。part、fragment、manifest、
   payload 读写与 commit helper 都是内部实现。
 - `dataset.morphology` 提供跨下游复用的 audio 样本形态契约：`audio` / `speech` /

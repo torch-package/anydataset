@@ -67,7 +67,7 @@ def merge_metadata(
             while batch := tuple(islice(ordered, 512)):
                 columns = {
                     field.key: Column(
-                        np.empty((len(batch), *field.shape), dtype=field.dtype),
+                        field.empty(len(batch)),
                         np.empty(len(batch), dtype=np.bool_)
                         if field.nullable
                         else None,

@@ -103,6 +103,22 @@ def sync_tree(root: Path) -> None:
         fsync_directory(directory)
 
 
+def freeze_row(fields: tuple[Field, ...], row: Row) -> Row:
+    if not isinstance(row, Mapping) or set(row) != {field.key for field in fields}:
+        raise ValueError("metadata_fn must return exactly the declared fields.")
+    result = {}
+    for field in fields:
+        value = row[field.key]
+        result[field.key] = (
+            field.value(value)
+            if field.variable
+            else value.copy()
+            if isinstance(value, np.ndarray)
+            else value
+        )
+    return result
+
+
 class Capture:
     def __init__(
         self,
@@ -137,12 +153,7 @@ class Capture:
         }
         row = {**inherited, **row}
         self.position += 1
-        self.pending.append(
-            {
-                key: value.copy() if isinstance(value, np.ndarray) else value
-                for key, value in row.items()
-            }
-        )
+        self.pending.append(freeze_row(self.fields, row))
         if len(self.pending) >= min(self.capacity, 512):
             self.flush()
 
@@ -164,8 +175,8 @@ class Capture:
 def columns(fields: tuple[Field, ...], rows: Sequence[Row]) -> dict[Key, Column]:
     result = {}
     for field in fields:
-        dtype = np.dtype(field.dtype)
-        values = np.zeros((len(rows), *field.shape), dtype=dtype)
+        values = field.empty(len(rows))
+        values[:] = None if field.variable else 0
         valid = np.ones(len(rows), dtype=np.bool_) if field.nullable else None
         for index, row in enumerate(rows):
             value = row[field.key]
@@ -176,10 +187,13 @@ def columns(fields: tuple[Field, ...], rows: Sequence[Row]) -> dict[Key, Column]
                     )
                 valid[index] = False
                 continue
+            if field.variable:
+                values[index] = field.value(value)
+                continue
             array = np.asarray(value)
             if array.shape != field.shape:
                 raise ValueError(f"Metadata value has the wrong shape: {field.key}")
-            if not np.can_cast(array.dtype, dtype, casting="safe"):
+            if not np.can_cast(array.dtype, field.dtype, casting="safe"):
                 raise ValueError(
                     f"Metadata value cannot be safely stored as {field.dtype}: {field.key}"
                 )

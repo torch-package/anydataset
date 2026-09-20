@@ -23,10 +23,12 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType, TracebackType
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, cast
 from uuid import uuid4
 
 import numpy as np
+import pyarrow as pa
+import pyarrow.ipc as ipc
 from numpy.typing import NDArray
 
 from .._io.atomic import replace_dir
@@ -100,7 +102,16 @@ def _field_dict(field: Field) -> dict[str, Any]:
 
 
 def _dtype(field: Field) -> np.dtype[Any]:
-    return np.dtype(field.dtype).newbyteorder("<")
+    return (
+        np.dtype("<i8") if field.variable else np.dtype(field.dtype).newbyteorder("<")
+    )
+
+
+def _arrow_type(field: Field) -> pa.DataType:
+    value = pa.string() if field.dtype == "utf8" else pa.from_numpy_dtype(field.dtype)
+    for size in reversed(field.shape):
+        value = pa.list_(value) if size is None else pa.list_(value, size)
+    return value
 
 
 @dataclass(frozen=True)
@@ -121,7 +132,11 @@ def _layout(
     for field in fields:
         offset = (offset + 63) // 64 * 64
         start = offset
-        offset += capacity * math.prod(field.shape) * _dtype(field).itemsize
+        offset += (
+            capacity
+            * (2 if field.variable else math.prod(cast(tuple[int, ...], field.shape)))
+            * _dtype(field).itemsize
+        )
         valid = offset if field.nullable else None
         if field.nullable:
             offset += capacity  # Independent bytes across arbitrary commit boundaries.
@@ -176,13 +191,18 @@ class _Allocation:
             {"version", "generation", "start", "capacity", "fields", "parent"},
         )
         desc = self.descriptor
-        if type(desc["version"]) is not int or desc["version"] != _VERSION:
+        if type(desc["version"]) is not int or desc["version"] not in {1, 2}:
             raise ValueError(
                 "Unsupported metadata block version; explicit migration required."
             )
         generation = desc["generation"]
         if not isinstance(generation, str) or not generation:
             raise ValueError("Invalid metadata block generation.")
+        if desc["version"] == 1 and any(
+            f.get("dtype") == "utf8" or None in f.get("shape", [])
+            for f in desc["fields"]
+        ):
+            raise ValueError("Variable metadata requires block schema version 2.")
         self.generation = generation
         self.start = _integer(desc["start"], "start")
         self.capacity = _integer(desc["capacity"], "capacity", 1)
@@ -215,8 +235,70 @@ class _Allocation:
             self.mapping,
             dtype=_dtype(field),
             offset=layout.offset,
-            count=self.capacity * math.prod(field.shape),
-        ).reshape((self.capacity, *field.shape))
+            count=self.capacity
+            * (2 if field.variable else math.prod(cast(tuple[int, ...], field.shape))),
+        ).reshape(
+            (
+                self.capacity,
+                *((2,) if field.variable else cast(tuple[int, ...], field.shape)),
+            )
+        )
+
+    def write_chunk(
+        self,
+        columns: Sequence[tuple[_Layout, Array, NDArray[np.bool_] | None]],
+        count: int,
+    ) -> int:
+        # Each immutable IPC allocation has its own offsets and byte extent.
+        # No reader mapping is ever resized when later rows are published.
+        number = int(uuid4().hex[:15], 16)
+        names, arrays = [], []
+        for layout, values, valid in columns:
+            field = layout.field
+            names.append(str(self.fields.index(field)))
+            if any(
+                value is None and (valid is None or valid[i])
+                for i, value in enumerate(values)
+            ):
+                raise ValueError("Null metadata rows require false validity.")
+            rows = [
+                field.value(None if valid is not None and not valid[i] else values[i])
+                for i in range(count)
+            ]
+            arrays.append(pa.array(rows, type=_arrow_type(field)))
+        table = pa.Table.from_arrays(arrays, names=names)
+        sink = pa.BufferOutputStream()
+        with ipc.new_file(sink, table.schema) as writer:
+            writer.write_table(table)
+        atomic_write_bytes(
+            self.root / f"values-{number:015x}.arrow", sink.getvalue().to_pybytes()
+        )
+        return number
+
+    def read(self, layout: _Layout, rows: NDArray[np.int64]) -> Array:
+        field = layout.field
+        if not field.variable:
+            return self.array(layout)[rows]
+        references = self.array(layout)[rows]
+        result = field.empty(len(rows))
+        for chunk in np.unique(references[:, 0]):
+            slots = np.flatnonzero(references[:, 0] == chunk)
+            path = self.root / f"values-{int(chunk):015x}.arrow"
+            with pa.memory_map(str(path), "r") as source:
+                table = ipc.open_file(source).read_all()
+                column = table.column(str(self.fields.index(field)))
+                if column.type != _arrow_type(field):
+                    raise ValueError(
+                        "Variable metadata schema does not match its block."
+                    )
+                indexes = references[slots, 1]
+                if np.any(indexes < 0) or np.any(indexes >= len(column)):
+                    raise ValueError("Variable metadata row reference is out of range.")
+                for slot, value in zip(
+                    slots, column.take(pa.array(indexes)).to_pylist(), strict=True
+                ):
+                    result[slot] = field.value(value)
+        return result
 
     def validity(self, layout: _Layout) -> NDArray[np.bool_] | None:
         if layout.valid_offset is None:
@@ -399,7 +481,7 @@ class MetadataBlock(Metadata):
                 rows = positions
                 for allocation in binding.maps:
                     rows = allocation.rows()[rows]
-                values = binding.allocation.array(binding.layout)[rows]
+                values = binding.allocation.read(binding.layout, rows)
                 valid_source = binding.allocation.validity(binding.layout)
                 valid = None if valid_source is None else valid_source[rows]
                 values.flags.writeable = False
@@ -429,8 +511,13 @@ class MetadataBlock(Metadata):
                 if fields is None
                 else tuple((key, self._bindings[key]) for key in fields)
             )
-            if any(binding.maps for _key, binding in selected):
-                raise ValueError("Inherited columns require read_many, not borrow.")
+            if any(
+                binding.maps or binding.layout.field.variable
+                for _key, binding in selected
+            ):
+                raise ValueError(
+                    "Inherited or variable columns require read_many, not borrow."
+                )
             result = {}
             for key, binding in selected:
                 values = binding.allocation.array(binding.layout)[start:stop]
@@ -527,7 +614,7 @@ class MetadataBlockWriter:
             raise ValueError("A derived field cannot overwrite inherited metadata.")
         reference = None if parent is None else parent._reference(root)
         descriptor = {
-            "version": _VERSION,
+            "version": 2 if any(field.variable for field in declared) else _VERSION,
             "generation": uuid4().hex,
             "start": start,
             "capacity": capacity,
@@ -630,12 +717,15 @@ class MetadataBlockWriter:
                         "Metadata writes require Column values backed by arrays."
                     )
                 values = column.values
-                if (
-                    values.ndim != len(field.shape) + 1
-                    or values.shape[1:] != field.shape
+                if (field.variable and values.ndim != 1) or (
+                    not field.variable
+                    and (
+                        values.ndim != len(field.shape) + 1
+                        or values.shape[1:] != field.shape
+                    )
                 ):
                     raise ValueError("Metadata values do not match the field shape.")
-                if (
+                if not field.variable and (
                     values.dtype.kind != _dtype(field).kind
                     or values.dtype.itemsize != _dtype(field).itemsize
                 ):
@@ -679,8 +769,21 @@ class MetadataBlockWriter:
                 raise ValueError("Metadata write exceeds the claimed block capacity.")
             window = slice(self._pending, stop)
             try:
+                variable = [
+                    (layout, values, valid)
+                    for layout, values, valid in prepared
+                    if layout.field.variable
+                ]
+                chunk = None
+                if variable:
+                    chunk = allocation.write_chunk(variable, count)
                 for layout, values, valid in prepared:
-                    allocation.array(layout)[window] = values
+                    if layout.field.variable:
+                        allocation.array(layout)[window] = np.column_stack(
+                            (np.full(count, chunk), np.arange(count))
+                        )
+                    else:
+                        allocation.array(layout)[window] = values
                     validity = allocation.validity(layout)
                     if validity is not None:
                         validity[window] = True if valid is None else valid
@@ -791,7 +894,10 @@ class MetadataCatalog(Metadata):
         self._initialize()
 
     def _load(self, descriptor: dict[str, Any]) -> None:
-        if type(descriptor["version"]) is not int or descriptor["version"] != 1:
+        if type(descriptor["version"]) is not int or descriptor["version"] not in {
+            1,
+            2,
+        }:
             raise ValueError(
                 "Unsupported metadata catalog version; migrate explicitly."
             )
@@ -809,6 +915,8 @@ class MetadataCatalog(Metadata):
         if not isinstance(descriptor["fields"], list):
             raise ValueError("Metadata catalog fields must be a list.")
         fields = tuple(_field(value) for value in descriptor["fields"])
+        if descriptor["version"] == 1 and any(field.variable for field in fields):
+            raise ValueError("Variable metadata requires catalog schema version 2.")
         if len({field.key for field in fields}) != len(fields):
             raise ValueError("Duplicate metadata catalog fields.")
         stops = []
@@ -904,9 +1012,7 @@ class MetadataCatalog(Metadata):
             selected = tuple(by_key) if fields is None else tuple(fields)
             result = {
                 key: Column(
-                    np.empty(
-                        (len(positions), *by_key[key].shape), dtype=_dtype(by_key[key])
-                    ),
+                    by_key[key].empty(len(positions)),
                     np.empty(len(positions), dtype=np.bool_)
                     if by_key[key].nullable
                     else None,
@@ -1024,7 +1130,7 @@ class MetadataCatalogWriter:
         self._failed = False
         self._pid = os.getpid()
         self._descriptor: dict[str, Any] = {
-            "version": 1,
+            "version": 2 if any(field.variable for field in self.fields) else 1,
             "generation": uuid4().hex,
             "fields": [_field_dict(field) for field in self.fields],
             "capacity": capacity,

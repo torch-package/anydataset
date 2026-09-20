@@ -67,7 +67,7 @@ Use these paths for application code:
   prefetched chunks, leases active readers, rotates roles atomically, and
   persists reusable dataset metadata. Import it from this focused module
   rather than from the top-level facade.
-- `anydataset.dataset.metadata`: typed immutable numeric facts, owned batch
+- `anydataset.dataset.metadata`: typed immutable numeric/string/list facts, owned batch
   reads and bounded in-memory column snapshots. Streaming consumers provide
   metadata for their own active map-style windows.
 - `pack_materialization_segments()` and `pack_materializer_fragments()` create a
@@ -127,7 +127,8 @@ Use these paths for application code:
 
 The focused `anydataset.dataset.metadata` module defines `Field`, `Column`,
 `Metadata`, `Key`, `Row` and `Indexes`. Fields identify `(Role, Modality, View,
-name)` with dtype, fixed shape, units and nullability. `read_many` returns owned
+name)` with dtype, shape, units and nullability. `dtype="utf8"` stores strings;
+`None` shape dimensions store variable lists, e.g. `(None, 2)` for hotword pairs. `read_many` returns owned
 arrays in caller order. Missing metadata raises; payload decoding is never a
 planning fallback.
 
@@ -138,6 +139,15 @@ writing. `ViewMaterializationOptions` has the same options plus
 and add their own fields. Raw merge/pack preserves the columns. Dynamic
 materialization publishes metadata and samples together; old snapshots remain
 pinned. Content changes require a new projection or revision.
+
+`anydataset.store.MetadataBinding` publishes post-hoc fields independently of
+payloads. It accepts an owned `dataset_factory`, explicit `input_id` and
+`metadata_id`, `fields`, and an optional producer-only `metadata_fn`.
+`produce()`/`start()` publish bounded windows; `open()`/`open_live()` return a
+`MetadataDataset` joining inherited and new facts. `MetadataStatus` reports
+coverage, sealing and writer-lock activity. Stable sample IDs are validated on
+open/resume; changed identities or inherited field collisions are errors.
+See [hotword pairs and extension lifecycle](dataset_metadata_cost.md#strings-variable-lists-and-post-hoc-fields).
 
 Loading accepts a downstream batched function:
 

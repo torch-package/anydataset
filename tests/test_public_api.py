@@ -429,6 +429,9 @@ def test_store_public_api_boundary() -> None:
         store,
         [
             "DatasetWriter",
+            "MetadataBinding",
+            "MetadataDataset",
+            "MetadataStatus",
             "BatchModalityProvider",
             "BatchModalityTransform",
             "BatchOutput",

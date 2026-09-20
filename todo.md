@@ -9,8 +9,8 @@
   columns already contain reusable facts. Keep source identity independent of
   task semantics and avoid any payload fallback.
 - Implement explicit metadata-generation retention/reclamation under reader
-  leases; recovery currently preserves prior roots conservatively. Variable-
-  length metadata buffers are not part of the fixed-width implementation.
+  leases; recovery currently preserves prior roots and abandoned variable-data
+  chunks conservatively.
 - Shared filesystem, representative workloads and end-to-end training validation
   remain in [experiment TODO](docs/experiments/todo.md).
 

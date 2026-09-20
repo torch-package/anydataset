@@ -1,5 +1,11 @@
 # Verified conclusions
 
+- UTF-8/list metadata and independently published fields support translation
+  hotword pairs without rewriting source payloads. Local tests cover snapshot
+  publication, lineage checks, recovery and numeric-only planning isolation;
+  [variable metadata results](results/007_variable_metadata.md#L37) document
+  validation and the synthetic batched-read benchmark.
+
 - Dataset metadata now supports joint growing materialization, snapshot recovery,
   inherited facts and downstream batched cost functions without an independent
   cost producer. Local correctness, DDP failure agreement and benchmark scope
