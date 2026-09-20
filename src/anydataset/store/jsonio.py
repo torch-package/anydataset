@@ -17,8 +17,10 @@ def write_json(
     path: str | Path,
     data: Mapping[str, Any],
     *,
-    default_mode: int = 0o600,
+    default_mode: int = 0o666,
 ) -> None:
+    # Store and catalog payloads are published artifacts read across users and
+    # task containers; the process umask still narrows the requested mode.
     target = Path(path)
     atomic_write_text(
         target,
