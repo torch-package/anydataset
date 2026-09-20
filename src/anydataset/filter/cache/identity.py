@@ -135,6 +135,7 @@ def metadata(
             rule.rule_id,
             rule.version,
             rule.content_id,
+            rule.oom_reject_limit,
         ),
     }
     if identity.get("kind") == "physical":
@@ -158,6 +159,7 @@ def filter_path(
             rule.rule_id,
             rule.version,
             rule.content_id,
+            rule.oom_reject_limit,
         )
     )
 

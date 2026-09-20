@@ -51,19 +51,14 @@ def rule_cache_key(
     rule_id: str | None = None,
     version: str | None = None,
     content_id: str | None = None,
+    oom_reject_limit: int | None = None,
 ) -> str:
     """Return the stable key for a rule's declared semantic identity."""
 
-    if (rule_id is None or rule_id == name) and version is None and content_id is None:
+    identity = rule_identity(name, rule_id, version, content_id, oom_reject_limit)
+    if identity == {"name": name}:
         return hashlib.sha256(name.encode("utf-8")).hexdigest()[:16]
 
-    identity = {"name": name}
-    if rule_id is not None and rule_id != name:
-        identity["rule_id"] = rule_id
-    if version is not None:
-        identity["version"] = version
-    if content_id is not None:
-        identity["content_id"] = content_id
     payload = json.dumps(
         identity,
         ensure_ascii=True,
@@ -78,17 +73,20 @@ def rule_identity(
     rule_id: str | None = None,
     version: str | None = None,
     content_id: str | None = None,
-) -> dict[str, str]:
+    oom_reject_limit: int | None = None,
+) -> dict[str, str | int]:
     """Return the persisted metadata identity for a rule."""
 
     normalized_id = name if rule_id is None else rule_id
-    identity = {"name": name}
+    identity: dict[str, str | int] = {"name": name}
     if normalized_id != name:
         identity["rule_id"] = normalized_id
     if version is not None:
         identity["version"] = version
     if content_id is not None:
         identity["content_id"] = content_id
+    if oom_reject_limit is not None:
+        identity["oom_reject_limit"] = oom_reject_limit
     return identity
 
 
@@ -100,6 +98,7 @@ def selection_id(
     *,
     input_id: str,
     labels: Sequence[str],
+    oom_reject_limit: int | None = None,
 ) -> str:
     """Return one stable identity for a terminal filter selection."""
 
@@ -116,7 +115,7 @@ def selection_id(
         {
             "schema": "anydataset-filter-selection-v1",
             "input_id": input_id,
-            "rule": rule_identity(name, rule_id, version, content_id),
+            "rule": rule_identity(name, rule_id, version, content_id, oom_reject_limit),
             "labels": normalized,
         },
         ensure_ascii=True,

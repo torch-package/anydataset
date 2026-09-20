@@ -287,6 +287,13 @@ provider 可选择性实现 `call_batch(batch)` 做模型侧 batching，参数�
 mapping。batch provider 遇到 OOM 时，materializer 清理缓存并按原顺序递归二分 batch
 重试；单样本仍 OOM 时原样抛出。
 
+最终单样本 OOM 保留异常类型，并在异常 note 与 `materializer_singleton_oom` 日志中记录
+输入 `sample_index`、可获得的 stable `sample_id`、worker、provider 阶段和 staging 位置。
+不跳过样本、不写占位输出，也不自动截断或切分单样本。已经 durable 的 fragments / segments
+保留；修复显存问题后以同一 binding / identity 重跑，复用已完成覆盖。尚未提交的当前批次
+可能重算。模型特定的低内存或分块推理由 provider 实现；若必须丢弃样本，通过显式 filter /
+selection 改变输入集合，并使用新的 selection identity 物化。
+
 ### 完整 sample 物化
 
 `MaterializedSampleBinding` 把完整输出 sample 委托给 `SampleProvider`。当相关字段必须一起

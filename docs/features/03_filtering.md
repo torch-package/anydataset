@@ -237,6 +237,26 @@ selection labels、选中数量与上游 filter generation 不进入 identity。
 predicate 可实现 `call_batch(samples)`。返回值必须是有序 sequence，长度与输入完全一致。
 predicate OOM 会递归拆 batch 并保持输入顺序；非 OOM 异常直接向上暴露。
 
+默认单条仍 OOM 时终止。允许排除无法评估的样本时，在规则上显式配置：
+
+```python
+rule = FilterRule("quality", predicate_factory, oom_reject_limit=8)
+decisions = rule.bind(dataset_factory=dataset_factory, input_id="source-v1")
+```
+
+`oom_reject_limit=N` 允许每个 predicate worker 连续拒绝最多 N 条单样本 OOM；
+第 N+1 条仍抛出原 OOM，不写拒绝决定。任意成功的 predicate 计算会重置连续计数，
+worker 重建也会重置，因此这是单次 worker 执行的保护，不是跨重启的失败预算。
+批量先二分到单条；scalar、batch、prepared 推理回退均支持该策略。模型 factory 初始化、
+数据读取、独立 preparation、非 OOM 异常及进程崩溃不转成 reject。
+
+启用后 `bind()` / `apply()` 自动保存 metrics；拒绝记录的 label 为 `reject`，metrics
+包含 `reason="oom"` 和 `error_type`。`iter_metrics()` 可读取 stable sample ID 与原因；
+成功返回的普通 bool/label 补空 metrics，已有 `FilterDecision.metrics` 保持原值。
+直接构造 `DecisionView` 时必须设置 `metrics=True`。已提交的拒绝与其他 decisions 一样
+参与断点恢复和缓存复用。阈值进入 rule/cache/selection identity；改变阈值不会复用旧决定，
+省略参数保持原来的严格行为与 cache identity。换设备重新评估已拒绝样本时，更新 rule version。
+
 模型-backed predicate 还可以实现可选的 prepare_batch(samples) 和
 score_prepared(prepared)。过滤 worker 会在当前批次执行 score_prepared() 时，
 用一个有界后台线程准备下一批；这只把 predicate 明确暴露的 CPU 准备阶段与当前

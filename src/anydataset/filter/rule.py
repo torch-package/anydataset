@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING
 
 from .._runtime.devices import Devices
 from .._io.permissions import validate_permissions
+from .._validation import positive_int
 from ..dataset._guards import require_prepared
 from ..dataset.abc import MapStyleABC
 from ..dataset.view import SelectionView
@@ -19,14 +20,25 @@ if TYPE_CHECKING:
 _DEFAULT_RUNTIME = Runtime()
 _MAX_BLOCKING_APPLY_SAMPLES = 4096
 _FILTER_RULE_PICKLE_FIELDS = frozenset(
-    {"_content_id", "_factory", "_name", "_rule_id", "_version"}
+    {"_content_id", "_factory", "_name", "_rule_id", "_version", "_oom_reject_limit"}
 )
 
 
 class FilterRule:
-    """Immutable predicate identity and worker-safe predicate factory."""
+    """Immutable predicate identity and worker-safe predicate factory.
 
-    __slots__ = ("_content_id", "_factory", "_name", "_rule_id", "_version")
+    ``oom_reject_limit`` opts into audited singleton OOM rejection and limits
+    consecutive rejections per worker. ``None`` keeps OOM failures fatal.
+    """
+
+    __slots__ = (
+        "_content_id",
+        "_factory",
+        "_name",
+        "_rule_id",
+        "_version",
+        "_oom_reject_limit",
+    )
 
     def __init__(
         self,
@@ -36,6 +48,7 @@ class FilterRule:
         rule_id: str | None = None,
         version: str | None = None,
         content_id: str | None = None,
+        oom_reject_limit: int | None = None,
     ) -> None:
         validate_string("name", name)
         if not callable(factory):
@@ -46,6 +59,9 @@ class FilterRule:
             validate_string("version", version)
         if content_id is not None:
             validate_string("content_id", content_id)
+        if oom_reject_limit is not None:
+            oom_reject_limit = positive_int("oom_reject_limit", oom_reject_limit)
+        self._oom_reject_limit = oom_reject_limit
         self._name = name
         self._factory = factory
         self._rule_id = name if rule_id is None else rule_id
@@ -60,6 +76,8 @@ class FilterRule:
             fields.append(f"version={self.version!r}")
         if self.content_id is not None:
             fields.append(f"content_id={self.content_id!r}")
+        if self.oom_reject_limit is not None:
+            fields.append(f"oom_reject_limit={self.oom_reject_limit!r}")
         return f"FilterRule({', '.join(fields)})"
 
     def __eq__(self, other: object) -> bool:
@@ -70,10 +88,19 @@ class FilterRule:
             and self.rule_id == other.rule_id
             and self.version == other.version
             and self.content_id == other.content_id
+            and self.oom_reject_limit == other.oom_reject_limit
         )
 
     def __hash__(self) -> int:
-        return hash((self.name, self.rule_id, self.version, self.content_id))
+        return hash(
+            (
+                self.name,
+                self.rule_id,
+                self.version,
+                self.content_id,
+                self.oom_reject_limit,
+            )
+        )
 
     def __setstate__(self, state: object) -> None:
         if not isinstance(state, tuple) or len(state) != 2:
@@ -99,6 +126,7 @@ class FilterRule:
             rule_id=slots.get("_rule_id"),
             version=slots.get("_version"),
             content_id=slots.get("_content_id"),
+            oom_reject_limit=slots.get("_oom_reject_limit"),
         )
 
     @property
@@ -107,6 +135,10 @@ class FilterRule:
 
     @property
     def factory(self) -> FilterFactory:
+        if self.oom_reject_limit is not None:
+            from ._oom import OomFilterFactory
+
+            return OomFilterFactory(self._factory, self.oom_reject_limit)
         return self._factory
 
     @property
@@ -120,6 +152,10 @@ class FilterRule:
     @property
     def content_id(self) -> str | None:
         return self._content_id
+
+    @property
+    def oom_reject_limit(self) -> int | None:
+        return self._oom_reject_limit
 
     def selection_id(
         self,
@@ -137,6 +173,7 @@ class FilterRule:
             self.content_id,
             input_id=input_id,
             labels=selected,
+            oom_reject_limit=self.oom_reject_limit,
         )
 
     def apply(
@@ -252,7 +289,11 @@ class FilterRule:
             dataset_factory=dataset_factory,
             labels=selected,
             input_id=input_id,
-            metrics=metrics,
+            metrics=(
+                True
+                if metrics is False and self.oom_reject_limit is not None
+                else metrics
+            ),
             max_new_samples=max_new_samples,
             permissions=validate_permissions(permissions),
             source=source,

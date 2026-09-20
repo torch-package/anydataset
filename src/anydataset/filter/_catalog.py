@@ -761,12 +761,14 @@ def _decision_contract_from_source(
             rule.rule_id,
             rule.version,
             rule.content_id,
+            rule.oom_reject_limit,
         ),
         "rule_key": rule_cache_key(
             rule.name,
             rule.rule_id,
             rule.version,
             rule.content_id,
+            rule.oom_reject_limit,
         ),
         "metrics": metrics,
         "max_new_samples": max_new_samples,
@@ -1515,6 +1517,7 @@ def _validate_catalog_prefix(
                 rule.rule_id,
                 rule.version,
                 rule.content_id,
+                rule.oom_reject_limit,
             )
         ):
             raise ValueError("Decision catalog prefix changed between reads.")
@@ -1539,6 +1542,7 @@ def _validate_referenced_catalog(
         rule.rule_id,
         rule.version,
         rule.content_id,
+        rule.oom_reject_limit,
     )
     validated_samples = 0
     for entry in entries:

@@ -67,6 +67,7 @@ class FilterExecutionSession:
         self._rule_id = rule.rule_id
         self._version = rule.version
         self._content_id = rule.content_id
+        self._oom_reject_limit = rule.oom_reject_limit
         self._pid = os.getpid()
         self._lock = threading.Lock()
         self._predicates: dict[str, FilterPredicate] = {}
@@ -76,6 +77,7 @@ class FilterExecutionSession:
             rule_id=rule.rule_id,
             version=rule.version,
             content_id=rule.content_id,
+            oom_reject_limit=rule.oom_reject_limit,
         )
 
     @property
@@ -109,6 +111,7 @@ class FilterExecutionSession:
             "rule_id": self._rule_id,
             "version": self._version,
             "content_id": self._content_id,
+            "oom_reject_limit": self._oom_reject_limit,
         }
 
     def __setstate__(self, state: dict[str, Any]) -> None:
@@ -119,6 +122,7 @@ class FilterExecutionSession:
                 rule_id=state["rule_id"],
                 version=state["version"],
                 content_id=state["content_id"],
+                oom_reject_limit=state.get("oom_reject_limit"),
             )
         )
 

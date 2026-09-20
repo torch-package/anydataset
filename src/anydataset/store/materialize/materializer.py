@@ -2466,14 +2466,12 @@ class _FragmentStrategy:
         *,
         worker_id: int,
         performance: PipelineWorkerStats | None,
-    ) -> Sequence[Sample]:
-        return tuple(
-            self.materializer._resilient_samples_with_batch_provider(
-                samples,
-                provider,
-                worker_id=worker_id,
-                performance=performance,
-            )
+    ) -> Iterator[Sample]:
+        yield from self.materializer._resilient_samples_with_batch_provider(
+            samples,
+            provider,
+            worker_id=worker_id,
+            performance=performance,
         )
 
 

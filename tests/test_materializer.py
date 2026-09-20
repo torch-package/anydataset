@@ -3733,3 +3733,78 @@ def _events(home: Path) -> list[dict[str, object]]:
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class _TerminalOomProvider(_BatchProvider):
+    def __init__(self):
+        super().__init__()
+        self.fail = True
+        self.values = []
+
+    def __call__(self, views):
+        waveform, _ = views[AudioView.WAVEFORM]
+        value = int(waveform[0, 0])
+        self.values.append(value)
+        if self.fail and value == 3:
+            raise torch.OutOfMemoryError("CUDA out of memory")
+        return {"semantic_codes": waveform.to(torch.int64)}
+
+    def call_batch(self, batch):
+        waveform, _ = batch.sample[Role.DEFAULT, Modality.AUDIO].views[
+            AudioView.WAVEFORM
+        ]
+        return [self({AudioView.WAVEFORM: (row, 4)}) for row in waveform]
+
+
+def test_terminal_oom_identifies_sample_and_resumes(tmp_path, monkeypatch):
+    import pytest
+
+    home = tmp_path / "home"
+    monkeypatch.setenv("ANYDATASET_HOME", str(home))
+    for batch_size in (1, 2, 4):
+        root = tmp_path / str(batch_size)
+        dataset = _source_dataset(
+            root / "source",
+            root,
+            [_audio_sample(torch.tensor([[float(i)]])) for i in range(1, 5)],
+        )
+        provider = _TerminalOomProvider()
+        materializer = ViewMaterializer(
+            root / "output",
+            batch_size=batch_size,
+            fragment_samples=2,
+            num_workers=0,
+            write_workers=0,
+            provider_id="terminal-oom-v1",
+            input_id="terminal-input-v1",
+        )
+        with pytest.raises(torch.OutOfMemoryError) as error:
+            materializer.write(
+                dataset_factory=_DatasetFactory(dataset),
+                provider_factory=_StaticProviderFactory(provider),
+                devices="cpu",
+            )
+        notes = "\n".join(error.value.__notes__)
+        assert "sample_index=2" in notes
+        assert dataset.sample_id(2) in notes
+        assert "remain resumable" in notes
+        events = [
+            event
+            for event in _events(home)
+            if event["event"] == "materializer_singleton_oom"
+        ]
+        assert events[-1]["fields"]["sample_index"] == 2
+        assert events[-1]["fields"]["sample_id"] == dataset.sample_id(2)
+        assert not (root / "output" / ".ready").exists()
+        provider.fail = False
+        provider.values.clear()
+        materializer.write(
+            dataset_factory=_DatasetFactory(dataset),
+            provider_factory=_StaticProviderFactory(provider),
+            devices="cpu",
+        )
+        if batch_size < 4:
+            assert provider.values == [3, 4]
+        with read_store_dataset(root / "output") as result:
+            assert len(result) == 4
+            assert result.sample_id(2) == dataset.sample_id(2)

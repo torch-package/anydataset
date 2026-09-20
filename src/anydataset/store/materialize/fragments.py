@@ -3,7 +3,7 @@ from __future__ import annotations
 from types import TracebackType
 
 import time
-from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from collections import deque
 from dataclasses import dataclass, field
 from itertools import islice
@@ -13,6 +13,9 @@ from typing import Protocol
 from ...dataset.metadata import Column, Field, Key, Row
 from .._metadata_capture import inheritance
 from ..._runtime.parallel import StartMethod
+from ..._runtime.oom import is_oom_error
+from ..._runtime.logging import write_warning
+from ..part.sample_write import inherited_sample_id
 from ..._runtime.performance import PipelineWorkerStats
 from ..._runtime.progress import Progress, ProgressWriter, put_progress
 from ..._runtime.resume import index_batch_id
@@ -45,7 +48,7 @@ class FragmentStrategy(Protocol):
         *,
         worker_id: int,
         performance: PipelineWorkerStats | None,
-    ) -> Sequence[Sample]: ...
+    ) -> Iterator[Sample]: ...
 
 
 @dataclass(frozen=True)
@@ -389,6 +392,9 @@ class FragmentBatchWriter:
                 started = time.perf_counter()
                 try:
                     output = self.strategy.materialize_sample(sample, self.provider)
+                except Exception as exc:
+                    self._report_oom(index, exc)
+                    raise
                 finally:
                     if self.performance is not None:
                         self.performance.record_scalar_operations(
@@ -400,16 +406,57 @@ class FragmentBatchWriter:
 
         indexes = tuple(index for index, _sample in batch)
         samples = tuple(sample for _index, sample in batch)
-        materialized = tuple(
-            self.strategy.materialize_batch(
+        materialized: list[Sample] = []
+        try:
+            for output in self.strategy.materialize_batch(
                 samples,
                 self.provider,
                 worker_id=self.worker_id,
                 performance=self.performance,
-            )
-        )
+            ):
+                materialized.append(output)
+        except Exception as exc:
+            # The ordered OOM splitter yields all successful left branches;
+            # the next position is the singleton that exhausted recovery.
+            if len(materialized) < len(indexes):
+                self._report_oom(indexes[len(materialized)], exc)
+            raise
         validate_batch_outputs(materialized, len(samples))
         return tuple(zip(indexes, materialized, strict=True))
+
+    def _report_oom(self, index: int, exc: Exception) -> None:
+        if not is_oom_error(exc):
+            return
+        sample_id: str | None = None
+        try:
+            sample_id = inherited_sample_id(self.sample_identity, index)
+        except Exception as identity_error:
+            exc.add_note(
+                f"Could not resolve sample ID: {type(identity_error).__name__}."
+            )
+        message = (
+            f"Materializer singleton OOM: sample_index={index}, sample_id={sample_id!r}, "
+            f"worker={self.worker_id}, stage=provider, staging_dir={self.fragments_dir}. "
+            "No sample was skipped. Durable fragments/segments remain resumable; "
+            "rerun the same binding and identity after resolving memory pressure."
+        )
+        exc.add_note(message)
+        try:
+            write_warning(
+                "materializer",
+                message,
+                event="materializer_singleton_oom",
+                fields={
+                    "sample_index": index,
+                    "sample_id": sample_id,
+                    "worker": self.worker_id,
+                    "stage": "provider",
+                    "provider": type(self.provider).__name__,
+                    "staging_dir": str(self.fragments_dir),
+                },
+            )
+        except Exception as log_error:
+            exc.add_note(f"OOM diagnostic logging failed: {type(log_error).__name__}.")
 
     def _output_sink(self) -> FragmentOutputSink:
         return FragmentOutputSink(

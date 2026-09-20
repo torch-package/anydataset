@@ -222,6 +222,10 @@ class DecisionView:
             raise ValueError("input_id must be non-empty or None.")
         if type(self.metrics) is not bool:
             raise TypeError("metrics must be a boolean.")
+        if self.rule.oom_reject_limit is not None and not self.metrics:
+            raise ValueError(
+                "OOM rejection requires metrics=True for decision auditing."
+            )
         if isinstance(self.max_new_samples, bool) or not isinstance(
             self.max_new_samples,
             int,
@@ -266,6 +270,7 @@ class DecisionView:
             self.rule.content_id,
             input_id=self.input_id,
             labels=self.labels,
+            oom_reject_limit=self.rule.oom_reject_limit,
         )
 
     def _catalog_source(self) -> Mapping[str, str | None] | None:

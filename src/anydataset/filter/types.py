@@ -98,6 +98,9 @@ class _Rule(Protocol):
     @property
     def content_id(self) -> str | None: ...
 
+    @property
+    def oom_reject_limit(self) -> int | None: ...
+
 
 @dataclass(frozen=True)
 class _RuleValue:
@@ -106,6 +109,7 @@ class _RuleValue:
     rule_id: str
     version: str | None = None
     content_id: str | None = None
+    oom_reject_limit: int | None = None
 
 
 @runtime_checkable

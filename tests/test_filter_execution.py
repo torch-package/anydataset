@@ -788,3 +788,162 @@ def test_map_style_default_shuffle_stays_available() -> None:
     )
 
     assert tuple(tuple(group) for group in groups) == ((0, 1, 2),)
+
+
+class _SingletonOom:
+    def __init__(self) -> None:
+        self.calls: list[int] = []
+
+    def __call__(self, sample):
+        value = _value(sample)
+        self.calls.append(value)
+        if value % 2:
+            raise torch.OutOfMemoryError("CUDA out of memory")
+        return True
+
+
+class _SingletonBatchOom(_SingletonOom):
+    def call_batch(self, samples):
+        return tuple(self(sample) for sample in samples)
+
+
+class _SingletonPreparedOom(_SingletonBatchOom):
+    def prepare_batch(self, samples):
+        return samples
+
+    def score_prepared(self, prepared):
+        return self.call_batch(prepared)
+
+
+@pytest.mark.parametrize(
+    "predicate_type", [_SingletonOom, _SingletonBatchOom, _SingletonPreparedOom]
+)
+def test_singleton_oom_reject_is_audited_and_cached(
+    tmp_path, monkeypatch, predicate_type
+):
+    monkeypatch.setenv("ANYDATASET_HOME", str(tmp_path / "home"))
+    predicate = predicate_type()
+    rule = FilterRule("oom-reject", lambda: predicate, oom_reject_limit=1)
+    decisions = rule.bind(
+        dataset_factory=_RowsFactory((0, 1, 2, 3), "oom-reject"),
+        input_id="oom-reject-v1",
+    )
+    assert decisions.metrics
+    _complete(decisions, device="cpu", batch_size=4, num_workers=0, write_workers=0)
+    with decisions.open() as selected:
+        assert selected.indices == (0, 2)
+    records = list(decisions.iter_metrics())
+    rejected = [row for row in records if row.label == "reject"]
+    assert [row.sample_id for row in rejected] == ["oom-reject:1", "oom-reject:3"]
+    assert all(
+        row.metrics == {"reason": "oom", "error_type": "OutOfMemoryError"}
+        for row in rejected
+    )
+    calls = list(predicate.calls)
+    _complete(decisions, device="cpu", batch_size=4, num_workers=0, write_workers=0)
+    assert predicate.calls == calls
+    strict = FilterRule("oom-reject", lambda: predicate)
+    assert strict.selection_id(input_id="oom-reject-v1") != decisions.selection_id
+    with pytest.raises(torch.OutOfMemoryError):
+        strict.bind(dataset_factory=_RowsFactory((0, 1), "strict")).produce(
+            device="cpu", batch_size=2, num_workers=0, write_workers=0
+        )
+
+
+@pytest.mark.parametrize("batch_size", [1, 4])
+def test_singleton_oom_limit_stops_systemic_failures(tmp_path, monkeypatch, batch_size):
+    monkeypatch.setenv("ANYDATASET_HOME", str(tmp_path / "home"))
+    view = FilterRule("oom-limit", _SingletonBatchOom, oom_reject_limit=1).bind(
+        dataset_factory=_RowsFactory((1, 3, 5, 7), "oom-limit"),
+    )
+    with pytest.raises(torch.OutOfMemoryError) as error:
+        view.produce(
+            device="cpu", batch_size=batch_size, num_workers=0, write_workers=0
+        )
+    assert any("oom_reject_limit=1" in note for note in error.value.__notes__)
+    assert not view.status().sealed
+
+
+def test_oom_rule_identity_pickle_and_non_oom_errors():
+    from anydataset.filter.cache.identity import filter_path
+
+    strict = FilterRule("oom", _SingletonOom)
+    reject = FilterRule("oom", _SingletonOom, oom_reject_limit=2)
+    different_limit = FilterRule("oom", _SingletonOom, oom_reject_limit=3)
+    identity = {"kind": "logical", "input_id": "x"}
+    assert (
+        len({filter_path(rule, identity) for rule in (strict, reject, different_limit)})
+        == 3
+    )
+    restored = pickle.loads(pickle.dumps(reject))
+    assert restored == reject
+    assert restored.oom_reject_limit == 2
+    assert restored.factory()(_Rows((1,), "x")[0]).metrics["reason"] == "oom"
+    for invalid in (0, -1, True, "reject"):
+        with pytest.raises((TypeError, ValueError)):
+            FilterRule("oom", _SingletonOom, oom_reject_limit=invalid)
+
+    def broken(sample):
+        raise ValueError("bad input")
+
+    with pytest.raises(ValueError, match="bad input"):
+        FilterRule("bad", lambda: broken, oom_reject_limit=1).factory()({})
+
+
+def test_oom_factory_initialization_is_not_rejected():
+    def broken():
+        raise torch.OutOfMemoryError("model out of memory")
+
+    with pytest.raises(torch.OutOfMemoryError):
+        FilterRule("setup", broken, oom_reject_limit=1).factory()
+
+
+def test_singleton_oom_reject_with_spawn_workers(tmp_path, monkeypatch):
+    monkeypatch.setenv("ANYDATASET_HOME", str(tmp_path / "home"))
+    decisions = FilterRule("spawn-oom", _SingletonBatchOom, oom_reject_limit=4).bind(
+        dataset_factory=_RowsFactory(tuple(range(6)), "spawn-oom")
+    )
+    status = _complete(
+        decisions,
+        device=("cpu:0", "cpu:1"),
+        batch_size=3,
+        num_workers=0,
+        write_workers=0,
+        runtime=Runtime(process_start_method="spawn"),
+    )
+    assert status.counts == {"accept": 3, "reject": 3}
+    assert [
+        row.sample_id for row in decisions.iter_metrics() if row.label == "reject"
+    ] == [
+        "spawn-oom:1",
+        "spawn-oom:3",
+        "spawn-oom:5",
+    ]
+
+
+def test_oom_reject_resume_keeps_durable_rejections(tmp_path, monkeypatch):
+    monkeypatch.setenv("ANYDATASET_HOME", str(tmp_path / "home"))
+    calls = []
+    fail = True
+
+    def predicate(sample):
+        value = _value(sample)
+        calls.append(value)
+        if value == 2 and fail:
+            raise ValueError("stop after durable reject")
+        if value == 1:
+            raise torch.OutOfMemoryError("CUDA out of memory")
+        return True
+
+    view = FilterRule("resume-oom", lambda: predicate, oom_reject_limit=1).bind(
+        dataset_factory=_RowsFactory((0, 1, 2, 3), "resume-oom")
+    )
+    with pytest.raises(ValueError, match="stop after durable reject"):
+        view.produce(device="cpu", num_workers=0, write_workers=0, commit_samples=2)
+    fail = False
+    view.produce(device="cpu", num_workers=0, write_workers=0, commit_samples=2)
+    assert calls == [0, 1, 2, 2, 3]
+    rejected = [row for row in view.iter_metrics() if row.label == "reject"]
+    assert len(rejected) == 1
+    assert rejected[0].sample_id == "resume-oom:1"
+    assert rejected[0].metrics["reason"] == "oom"
