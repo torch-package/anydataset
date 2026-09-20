@@ -7,9 +7,15 @@ import sys
 import traceback
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
+from itertools import groupby
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+from torch.utils.data import DataLoader, IterableDataset, Sampler
+
+if TYPE_CHECKING:
+    from multiprocessing.sharedctypes import Synchronized
 
 from ..._io.permissions import (
     make_directory,
@@ -26,12 +32,15 @@ from ..._runtime.progress import (
 from ..._io.atomic import validate_empty_target
 from ..._runtime.parallel import (
     DeviceWorker,
+    MapStyleSampleIndexDataset,
     ProcessHandle,
+    can_select_indexes,
     free_port,
     runtime_sample_index_loader,
     iter_ordered_samples,
     multiprocessing_context,
     restore_environment,
+    set_isolated_worker_environment,
     set_worker_environment,
     validate_spawn_value,
 )
@@ -113,8 +122,7 @@ def _write_dataset_parts(
     output = Path(output_dir).expanduser()
     validate_empty_target(output)
     make_directory(output, exist_ok=True)
-    if num_workers > 0:
-        _prepare_loader_dataset(dataset_factory)
+    sample_count = _prepare_loader_dataset(dataset_factory)
     with TemporaryDirectory(
         prefix=f".{output.name}-parts-",
         dir=str(output.parent),
@@ -136,6 +144,7 @@ def _write_dataset_parts(
             metadata_fields=metadata_fields,
             metadata_fn=metadata_fn,
             metadata_block_samples=metadata_block_samples,
+            sample_count=sample_count,
         )
         return commit_store_parts(
             output,
@@ -143,6 +152,10 @@ def _write_dataset_parts(
             dataset_id=dataset_id,
             split=split,
             provenance=provenance,
+            # Native iterable sharding retains its modulo contract. Restore
+            # contiguous physical layout without decoding payloads again.
+            max_shard_samples=max_shard_samples if sample_count is None else None,
+            max_shard_bytes=max_shard_bytes if sample_count is None else None,
         )
 
 
@@ -163,12 +176,22 @@ def _run_parts(
     metadata_fields: tuple[Field, ...] | None = None,
     metadata_fn: Callable[[Sample], Row] | None = None,
     metadata_block_samples: int = 8192,
+    sample_count: int | None = None,
 ) -> None:
     context = multiprocessing_context()
     progress = context.Queue()
     try:
+        claim = context.Value("q", 0) if sample_count is not None else None
+        worker_count = (
+            min(
+                num_shards,
+                max(1, (sample_count + max_shard_samples - 1) // max_shard_samples),
+            )
+            if sample_count is not None
+            else num_shards
+        )
         master_addr = "127.0.0.1"
-        master_port = free_port()
+        master_port = free_port() if sample_count is None else "0"
         workers = [
             context.Process(
                 target=_write_worker,
@@ -191,13 +214,15 @@ def _run_parts(
                         metadata_fields=metadata_fields,
                         metadata_fn=metadata_fn,
                         metadata_block_samples=metadata_block_samples,
+                        sample_count=sample_count,
                     ),
                     dataset_factory,
                     progress,
+                    claim,
                 ),
                 name=f"anydataset-write-{shard_id}",
             )
-            for shard_id in range(num_shards)
+            for shard_id in range(worker_count)
         ]
         started: list[ProcessHandle] = []
         completed = False
@@ -243,11 +268,21 @@ def _close_queue(progress: Any, *, suppress_errors: bool) -> None:
         raise error
 
 
-def _prepare_loader_dataset(dataset_factory: DatasetFactory) -> None:
+def _prepare_loader_dataset(dataset_factory: DatasetFactory) -> int | None:
     dataset = dataset_factory()
-    prepare = getattr(dataset, "prepare", None)
-    if callable(prepare):
-        prepare()
+    try:
+        prepare = getattr(dataset, "prepare", None)
+        if callable(prepare):
+            prepare()
+        return (
+            len(dataset)
+            if not isinstance(dataset, IterableDataset) and can_select_indexes(dataset)
+            else None
+        )
+    finally:
+        close = getattr(dataset, "close", None)
+        if callable(close):
+            close()
 
 
 @dataclass(frozen=True)
@@ -269,18 +304,22 @@ class _WorkerConfig:
     metadata_fields: tuple[Field, ...] | None
     metadata_fn: Callable[[Sample], Row] | None
     metadata_block_samples: int
+    sample_count: int | None = None
 
 
 def _write_worker(
     config: _WorkerConfig,
     dataset_factory: DatasetFactory,
     progress: multiprocessing.Queue,
+    claim: Synchronized | None = None,
 ) -> None:
-    env = set_worker_environment(
+    block_mode = config.sample_count is not None
+    setup = set_isolated_worker_environment if block_mode else set_worker_environment
+    env = setup(
         DeviceWorker(
             device=str(config.shard_id),
-            rank=config.shard_id,
-            world_size=config.num_shards,
+            rank=0 if block_mode else config.shard_id,
+            world_size=1 if block_mode else config.num_shards,
             master_addr=config.master_addr,
             master_port=config.master_port,
         ),
@@ -288,6 +327,11 @@ def _write_worker(
     )
     try:
         with use_permissions(config.permissions):
+            if config.sample_count is not None:
+                assert claim is not None
+                _write_blocks(config, dataset_factory, progress, claim)
+                put_progress(progress, Progress(config.shard_id, 0, True, None))
+                return
             writer = DatasetPartWriter(
                 config.parts_dir / f"part-{config.shard_id:05d}",
                 dataset_id=config.dataset_id,
@@ -322,6 +366,91 @@ def _write_worker(
     finally:
         restore_environment(env)
     put_progress(progress, Progress(config.shard_id, 0, True, None))
+
+
+@dataclass
+class _BlockSampler(Sampler[int]):
+    sample_count: int
+    block_samples: int
+    claim: Synchronized
+
+    def __iter__(self) -> Iterator[int]:
+        while True:
+            with self.claim.get_lock():
+                start = self.claim.value
+                if start >= self.sample_count:
+                    return
+                self.claim.value = min(start + self.block_samples, self.sample_count)
+            yield from range(start, min(start + self.block_samples, self.sample_count))
+
+
+def _indexed_batch(batch: list[tuple[int, Sample]]) -> list[tuple[int, Sample]]:
+    return batch
+
+
+def _write_blocks(
+    config: _WorkerConfig,
+    dataset_factory: DatasetFactory,
+    progress: multiprocessing.Queue,
+    claim: Synchronized,
+) -> None:
+    """Claim bounded contiguous ranges; payload names depend on range, not worker."""
+    assert config.sample_count is not None
+    source = dataset_factory()
+    try:
+        count = config.sample_count
+        block_samples = config.max_shard_samples
+        block_count = max(1, (count + block_samples - 1) // block_samples)
+        loader = DataLoader(
+            MapStyleSampleIndexDataset(dataset_factory, source, sample_count=count),
+            sampler=_BlockSampler(count, block_samples, claim),
+            batch_size=1,
+            collate_fn=_indexed_batch,
+            num_workers=config.num_workers,
+            multiprocessing_context=(
+                multiprocessing_context() if config.num_workers else None
+            ),
+            prefetch_factor=(
+                config.prefetch_factor or 2 if config.num_workers else None
+            ),
+        )
+        records = (
+            sample_record(source, index, sample)
+            for batch in loader
+            for index, sample in batch
+        )
+        try:
+            blocks = (
+                groupby(records, key=lambda row: row[0] // block_samples)
+                if count
+                else ((0, iter(())),)
+            )
+            for block_id, rows in blocks:
+                writer = DatasetPartWriter(
+                    config.parts_dir / f"part-{block_id:05d}",
+                    dataset_id=config.dataset_id,
+                    split=config.split,
+                    shard_id=block_id,
+                    num_shards=block_count,
+                    views=config.views,
+                    max_shard_samples=config.max_shard_samples,
+                    max_shard_bytes=config.max_shard_bytes,
+                    provenance=config.provenance,
+                    metadata_fields=config.metadata_fields,
+                    metadata_fn=config.metadata_fn,
+                    metadata_block_samples=config.metadata_block_samples,
+                )
+                writer.write(
+                    iter_with_progress(
+                        rows, worker_id=config.shard_id, progress=progress
+                    )
+                )
+        finally:
+            records.close()
+    finally:
+        close = getattr(source, "close", None)
+        if callable(close):
+            close()
 
 
 def _sample_records(

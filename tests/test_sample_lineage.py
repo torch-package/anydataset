@@ -200,9 +200,10 @@ def test_parallel_store_writer_rejects_cross_part_duplicate_ids(
             tmp_path / "store",
             dataset_id="derived",
             num_shards=2,
+            max_shard_samples=2,
         ).write(
             dataset_factory=_StableFactory(
-                ("duplicate", "duplicate", "source-c", "source-d")
+                ("duplicate", "source-b", "duplicate", "source-d")
             )
         )
 

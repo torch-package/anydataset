@@ -70,6 +70,10 @@ Use these paths for application code:
 - `anydataset.dataset.metadata`: typed immutable numeric/string/list facts, owned batch
   reads and bounded in-memory column snapshots. Streaming consumers provide
   metadata for their own active map-style windows.
+- `pack_store()` rewrites a canonical store into a new root in sample order,
+  copying encoded payload bytes and preserving sample IDs, metadata and
+  provenance. Use it to repair old interleaved parallel-writer layouts; see
+  [store layout](store_block_layout.md).
 - `pack_materialization_segments()` and `pack_materializer_fragments()` create a
   new packed root from materialization segments or private resume fragments.
   Segment packing captures the catalog under the source producer lock, releases

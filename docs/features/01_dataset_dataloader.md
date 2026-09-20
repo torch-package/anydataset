@@ -371,6 +371,11 @@ tail-drop 所有权。
 与 rank 块求交后再打散；sidecar bucket 的排列即使交错，也不会改变 rank ownership。跨 rank
 只裁剪 rank 块边界上的 payload group，planned batch 仍保持 shard-local。
 
+注意 `shuffle=False` 保留逻辑顺序，交错 payload 布局可能导致大量 singleton group；
+组内的 `ordered=False` 或更大的 planning window 不会合并这些边界。
+并行 writer 的连续 block 分配、旧 store 的 `pack_store()` 修复和规划告警见
+[store layout](../store_block_layout.md)。
+
 `distributed_plan_sync="window"` 是多 rank 的默认流式模式：每个 iterator 按
 `distributed_plan_window` 分块生成 rank-local plans，在 planner process group 上做 count、
 tail 对齐和每个 window 都必须进入的 preflight。preflight 即使没有 observer 也会执行，

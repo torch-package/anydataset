@@ -2273,6 +2273,7 @@ class StoreSourceTest(unittest.TestCase):
                 dataset_id="parallel",
                 split="train",
                 num_shards=2,
+                max_shard_samples=2,
                 num_workers=2,
                 provenance=provenance,
             ).write(
@@ -2328,6 +2329,7 @@ class StoreSourceTest(unittest.TestCase):
             writer = DatasetWriter(
                 Path(tmpdir) / "output",
                 num_shards=2,
+                max_shard_samples=1,
             )
 
             with (
@@ -2341,7 +2343,7 @@ class StoreSourceTest(unittest.TestCase):
                 ),
             ):
                 with self.assertRaisesRegex(RuntimeError, "start failed"):
-                    writer.write(dataset_factory=_RangeAudioFactory(1))
+                    writer.write(dataset_factory=_RangeAudioFactory(2))
 
             first.terminate.assert_called_once_with()
             first.join.assert_called_once_with()

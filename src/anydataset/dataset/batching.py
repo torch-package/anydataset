@@ -1799,6 +1799,14 @@ class _BatchSampler(Sampler[list[int]]):
             num_replicas=num_replicas,
             rank=rank_id,
         )
+        if (
+            not effective_shuffle
+            and self.max_batch_samples != 1
+            and self.max_batch_memory > 1
+            and self.planning_window > 1
+            and self.locality_window != 1
+        ):
+            groups = self._diagnose_singleton_groups(groups)
         if debug_plans_enabled():
             yield from self._debug_dataset_index_groups(
                 groups,
@@ -1808,6 +1816,28 @@ class _BatchSampler(Sampler[list[int]]):
             )
             return
         yield from groups
+
+    def _diagnose_singleton_groups(
+        self, groups: Iterator[Sequence[int]]
+    ) -> Iterator[Sequence[int]]:
+        consecutive = 0
+        warned = False
+        try:
+            for indexes in groups:
+                consecutive = consecutive + 1 if len(indexes) == 1 else 0
+                if consecutive == 128 and not warned:
+                    warned = True
+                    _LOGGER.warning(
+                        "shuffle=False source returned 128 consecutive singleton groups; "
+                        "group boundaries limit batches to one sample regardless of "
+                        "available cost budget or ordered=False. For stores, check "
+                        "payload layout and repack in canonical sample order."
+                    )
+                yield indexes
+        finally:
+            close = getattr(groups, "close", None)
+            if callable(close):
+                close()
 
     def _debug_dataset_index_groups(
         self,

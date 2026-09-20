@@ -456,6 +456,7 @@ def test_store_public_api_boundary() -> None:
             "migrate_store",
             "patch_item_metadata",
             "pack_materialization_segments",
+            "pack_store",
             "pack_materializer_fragments",
             "ModalityProvider",
             "ModalityTransform",

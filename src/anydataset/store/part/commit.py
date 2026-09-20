@@ -166,6 +166,8 @@ def commit_store_parts(
     split: str | None = None,
     provenance: Mapping[str, str] | None = None,
     progress: CommitProgress | None = None,
+    max_shard_samples: int | None = None,
+    max_shard_bytes: int | None = None,
 ) -> Path:
     part_infos = _part_infos(parts_dir)
     _put_progress(progress, "scan", len(part_infos))
@@ -199,6 +201,8 @@ def commit_store_parts(
                 views=views,
                 provenance=commit_provenance,
                 progress=progress,
+                repack_max_shard_samples=max_shard_samples,
+                repack_max_shard_bytes=max_shard_bytes,
             ),
         )
 

@@ -55,6 +55,8 @@ from ..part.commit import StoreSlice, commit_store_roots, commit_store_slices
 from ..manifest.schema import normalize_provenance
 from ..manifest.io import sample_manifest_row_count
 from ..paths import view_shards_dir
+from ..payload.files import lease_store_files
+from ..payload.integrity import validate_store_payloads
 from .segments import (
     SegmentCatalog,
     SegmentEntry,
@@ -445,6 +447,46 @@ def _pack_group_index_value(index: int) -> None:
         )
         raise ValueError(
             "Materialization fragment indexes must fit a signed 64-bit integer."
+        )
+
+
+def pack_store(
+    source: str | Path,
+    output: str | Path,
+    *,
+    max_shard_samples: int = DEFAULT_MAX_SHARD_SAMPLES,
+    max_shard_bytes: int | None = None,
+    permissions: WritePermissions | None = None,
+    cache_permissions: WritePermissions | None = None,
+) -> Path:
+    """Repack a canonical store in sample order into a new independent root.
+
+    Copy encoded payload bytes without decoding samples. Preserve sample IDs,
+    metadata and provenance; readers of the source remain valid.
+    """
+    max_shard_samples = positive_int("max_shard_samples", max_shard_samples)
+    max_shard_bytes = optional_positive_int("max_shard_bytes", max_shard_bytes)
+    permissions = validate_permissions(permissions)
+    cache_permissions = validate_permissions(cache_permissions)
+    source_path = Path(source).expanduser().resolve()
+    output_path = Path(output).expanduser().resolve()
+    _validate_pack_paths(source_path, output_path)
+    validate_empty_target(output_path)
+    with (
+        use_permissions(permissions),
+        lease_store_files(source_path, cache_permissions=cache_permissions),
+    ):
+        manifest = read_store_manifest(source_path, legacy_policy="reject")
+        validate_store_payloads((source_path,))
+        return commit_store_roots(
+            output_path,
+            (source_path,),
+            dataset_id=manifest.dataset_id,
+            split=manifest.split,
+            provenance=manifest.provenance,
+            expected_sample_count=manifest.sample_count,
+            max_shard_samples=max_shard_samples,
+            max_shard_bytes=max_shard_bytes,
         )
 
 
@@ -2450,4 +2492,4 @@ def _cleanup_source(source: Path) -> None:
         ) from exc
 
 
-__all__ = ["pack_materialization_segments", "pack_materializer_fragments"]
+__all__ = ["pack_store", "pack_materialization_segments", "pack_materializer_fragments"]

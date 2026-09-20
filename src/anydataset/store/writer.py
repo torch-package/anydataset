@@ -157,9 +157,13 @@ class DatasetWriter:
 
         metadata_fields + metadata_fn capture immutable facts in this same
         sample traversal, including parallel parts. The callback returns
-        a row of declared scalar/fixed-shape values, never a cost. Metadata
+        a row of declared numeric/string/list values, never a cost. Metadata
         block capacity is independent of payload shard capacity. This path
         atomically publishes a complete store, not a live materialization.
+
+        Parallel indexed sources claim contiguous max_shard_samples blocks;
+        num_shards controls worker concurrency, not sample-stride ownership.
+        Native iterable shards are raw-repacked in sample order at commit.
         """
         if not isinstance(profile, bool):
             raise TypeError("profile must be a bool.")

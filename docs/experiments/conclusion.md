@@ -1,5 +1,11 @@
 # Verified conclusions
 
+- Parallel indexed writes now claim contiguous blocks. In the local 4096-row
+  probe, non-shuffled planning produces 128 batches instead of the old
+  strided layout's 4096; raw `pack_store()` repair also restores 128 batches.
+  Shuffled plans produce 128 in all four measured layouts. See
+  [store layout results](results/008_store_block_layout.md#L35).
+
 - UTF-8/list metadata and independently published fields support translation
   hotword pairs without rewriting source payloads. Local tests cover snapshot
   publication, lineage checks, recovery and numeric-only planning isolation;

@@ -33,6 +33,7 @@ from .metadata import (
 )
 from .migration import migrate_store
 from .materialize.pack import (
+    pack_store,
     pack_materialization_segments,
     pack_materializer_fragments,
 )
@@ -70,6 +71,7 @@ __all__ = [
     "migrate_store",
     "patch_item_metadata",
     "pack_materialization_segments",
+    "pack_store",
     "pack_materializer_fragments",
     "ModalityProvider",
     "ModalityTransform",

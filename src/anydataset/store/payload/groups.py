@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import heapq
 import json
+import logging
 import mmap
 import os
 import threading
@@ -125,7 +126,7 @@ def write_payload_groups(
 
     cache = ManifestParquetCache(max_open_files=max(16, len(views) + 1))
     try:
-        groups = _manifest_groups(root, views, sample_count, cache=cache)
+        groups = _manifest_groups(root, views, sample_count, cache=cache, report=True)
     finally:
         cache.close()
     encoded = [
@@ -974,6 +975,7 @@ def _manifest_groups(
     sample_count: int,
     *,
     cache: ManifestParquetCache,
+    report: bool = False,
 ) -> PayloadGroups:
     if sample_count == 0:
         return ()
@@ -986,6 +988,8 @@ def _manifest_groups(
     current = {view: next(iterator, None) for view, iterator in iterators.items()}
     runs: dict[PayloadKey, list[list[int]]] = {}
     actual_count = 0
+    previous_key: PayloadKey | None = None
+    run_length = run_count = singletons = 0
     for sample in read_samples_manifest(root, cache=cache):
         if sample.sample_index != actual_count:
             raise ValueError("Sample manifest indexes must be dense and increasing.")
@@ -1012,13 +1016,44 @@ def _manifest_groups(
             raise ValueError(
                 f"Store sample_index {sample.sample_index} has no payload shard."
             )
-        _append_index(runs.setdefault(tuple(key), []), sample.sample_index)
+        current_key = tuple(key)
+        if current_key != previous_key:
+            singletons += int(run_length == 1)
+            run_count += 1
+            run_length = 0
+        run_length += 1
+        previous_key = current_key
+        _append_index(runs.setdefault(current_key, []), sample.sample_index)
         actual_count += 1
 
     if actual_count != sample_count:
         raise ValueError("Sample manifest row count does not match sample_count.")
     if any(entry is not None for entry in current.values()):
         raise ValueError("View manifest contains sample indexes outside the dataset.")
+    if report:
+        singletons += int(run_length == 1)
+        logger = logging.getLogger(__name__)
+        logger.info(
+            "payload layout: samples=%d contiguous_runs=%d mean_run_samples=%.2f "
+            "singleton_runs=%d payload_keys=%d",
+            sample_count,
+            run_count,
+            sample_count / run_count,
+            singletons,
+            len(runs),
+        )
+        if (
+            run_count >= 128
+            and singletons >= run_count * 0.9
+            and len(runs) * 2 < run_count
+        ):
+            logger.warning(
+                "Interleaved payload layout: %d/%d contiguous runs are singletons; "
+                "shuffle=False planning cannot batch across these runs. "
+                "Repack the store in canonical sample order.",
+                singletons,
+                run_count,
+            )
     return _group_runs(runs)
 
 

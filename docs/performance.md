@@ -37,6 +37,13 @@
 
 ## Metadata 与分桶边界
 
+并行 `DatasetWriter` 的 indexed source 现在按连续 `max_shard_samples` block
+领取工作，`num_shards` 只控制并发；原生 iterable source 在提交时按逻辑顺序重打包。
+旧的逐样本轮转布局可能让 `shuffle=False` 规划退化为单样本批，增大
+`planning_window` 或设置 `ordered=False` 无法跨过 payload group 边界。
+修复已有 store 使用 `pack_store(source, output)`；参数取舍、告警和复现方法见
+[parallel store layout](store_block_layout.md)。
+
 数据集保存不可变数值元信息；下游 `cost_fn` 按有界窗口计算整数 cost。
 不再有独立 cost producer、持久 cost manifest 或等待发布的轮询过程。
 metadata 按 block 预分配 mmap，提交大小与 block 容量独立；优先使用批量列读取。

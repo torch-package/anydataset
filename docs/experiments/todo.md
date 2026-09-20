@@ -1,5 +1,13 @@
 # Pending Validation
 
+## Parallel store blocks
+
+- Measure block-size, writer/reader concurrency and byte-cap tradeoffs on real
+  audio/translation stores, including source-native iterable repacking I/O and
+  peak temporary disk space. Local synthetic evidence is in
+  [store block layout](results/008_store_block_layout.md); distributed storage
+  and end-to-end accelerator utilization remain unmeasured.
+
 ## Metadata mmap blocks
 
 - Validate fixed-capacity mmap append visibility, crash recovery and durable
