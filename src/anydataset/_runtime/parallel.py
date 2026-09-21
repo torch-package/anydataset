@@ -286,6 +286,17 @@ class CostAwareSampleIndexDataset(Dataset):
     def __getitem__(self, index: int) -> Any:
         return index, self.dataset[index]
 
+    def __getitems__(self, indexes: Sequence[int]) -> list[tuple[int, Any]]:
+        positions = tuple(indexes)
+        getitems = getattr(self.dataset, "__getitems__", None)
+        if callable(getitems):
+            values = list(cast(Iterable[Any], getitems(positions)))
+        else:
+            values = [self.dataset[index] for index in positions]
+        if len(values) != len(positions):
+            raise ValueError("dataset batch read returned the wrong count.")
+        return list(zip(positions, values, strict=True))
+
     def refresh(self) -> _Growth | None:
         if self._dataset is None and self.sample_count is not None:
             return None
