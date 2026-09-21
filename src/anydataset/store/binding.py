@@ -72,6 +72,12 @@ class ViewMaterializationOptions:
     metadata_fn: Callable[[Sample], Row] | None = None
     metadata_block_samples: int = 8192
     inherit_metadata: bool = True
+    # Resume onto a catalog committed without capture: backfill the prefix
+    # metadata by re-reading committed payloads before live capture. Without
+    # it, resuming a declared schema over a metadata-less catalog fails.
+    metadata_backfill: bool = False
+    # Rebind even when a catalog snapshot already exists (stale or wrong facts).
+    metadata_backfill_replace: bool = False
     fragment_samples: int | None = None
     num_workers: int = 2
     prefetch_factor: int | None = 4
@@ -197,6 +203,8 @@ class _MaterializedBinding:
             metadata_fn=selected.metadata_fn,
             metadata_block_samples=selected.metadata_block_samples,
             inherit_metadata=selected.inherit_metadata,
+            metadata_backfill=selected.metadata_backfill,
+            metadata_backfill_replace=selected.metadata_backfill_replace,
             fragment_samples=selected.fragment_samples,
             num_workers=selected.num_workers,
             prefetch_factor=selected.prefetch_factor,

@@ -119,6 +119,7 @@ from .resume import (
 )
 from .segments import (
     SegmentPublisher,
+    backfill_catalog_metadata,
     load_catalog,
     open_live_segmented_dataset,
     open_segmented_dataset,
@@ -295,6 +296,13 @@ class ViewMaterializer:
     metadata_fn: Callable[[Sample], Row] | None = None
     metadata_block_samples: int = 8192
     inherit_metadata: bool = True
+    # Resume onto a catalog committed without capture: re-read committed
+    # payloads once on CPU and publish the prefix catalog so live capture
+    # can cover the complete watermark. Off by default; without it the
+    # publisher rejects the changed capture configuration explicitly.
+    metadata_backfill: bool = False
+    # Replace an existing catalog whose captured facts are stale or wrong.
+    metadata_backfill_replace: bool = False
     fragment_samples: int | None = None
     num_workers: int = 0
     prefetch_factor: int | None = None
@@ -886,6 +894,44 @@ class ViewMaterializer:
             fragment_samples = self.fragment_samples
             if fragment_samples is None:
                 raise RuntimeError("materializer fragment_samples was not initialized.")
+            effective_metadata_fields, parent_metadata = inheritance(
+                dataset,
+                self.metadata_fields,
+                self.inherit_metadata,
+                self._metadata_replaced_views(),
+            )
+            if (
+                self.metadata_backfill
+                and effective_metadata_fields is not None
+                and self.metadata_fn is not None
+            ):
+                # Facts must be captured over the committed OUTPUT rows (the
+                # same samples live capture sees), never over the input.
+                committed = open_segmented_dataset(
+                    Path(self.output_dir).expanduser(),
+                    dataset_id=self._dataset_id,
+                    split=self.split,
+                    provenance=self._provenance,
+                    schema=schema,
+                    cache_permissions=self.cache_permissions,
+                    identity_ignore_keys=self.identity_ignore_keys,
+                )
+                try:
+                    backfill_catalog_metadata(
+                        root=Path(self.output_dir).expanduser(),
+                        dataset=committed,
+                        dataset_id=self._dataset_id,
+                        split=self.split,
+                        provenance=self._provenance,
+                        fields=effective_metadata_fields,
+                        metadata_fn=self.metadata_fn,
+                        parent=parent_metadata,
+                        block_samples=self.metadata_block_samples,
+                        permissions=self.cache_permissions,
+                        replace=self.metadata_backfill_replace,
+                    )
+                finally:
+                    committed.close()
             publisher = SegmentPublisher(
                 self.output_dir,
                 fragments_dir,
@@ -900,12 +946,7 @@ class ViewMaterializer:
                 # snapshot so the constructor can GC that prefix before the
                 # remaining staging fragments are compacted below.
                 completed=(),
-                metadata_fields=inheritance(
-                    dataset,
-                    self.metadata_fields,
-                    self.inherit_metadata,
-                    self._metadata_replaced_views(),
-                )[0],
+                metadata_fields=effective_metadata_fields,
                 metadata_block_samples=self.metadata_block_samples,
                 cache_permissions=self.cache_permissions,
                 permissions=self.permissions,
