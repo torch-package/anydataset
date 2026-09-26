@@ -471,6 +471,85 @@ class VirtualDisk:
         finally:
             prefetch_lease.close()
 
+    def reconstruct(
+        self,
+        chunk_id: str,
+        producer: Callable[[Path], Any],
+        *,
+        generation: int,
+        identity: str,
+        validate: Callable[[Path], None],
+    ) -> VirtualDiskStatus:
+        """Rebuild one verified active chunk in an unused replacement ring."""
+        self._ensure_open()
+        _validate_chunk_id(chunk_id)
+        generation = positive_int("generation", generation)
+        if (
+            not isinstance(identity, str)
+            or len(identity) != 64
+            or any(character not in "0123456789abcdef" for character in identity)
+        ):
+            raise ValueError("reconstruction identity must be a lowercase SHA256")
+        if not callable(producer) or not callable(validate):
+            raise TypeError("reconstruction producer and validator must be callable")
+        with self._state_lock() as state, ExitStack() as leases:
+            if state != _new_state(self.slot_bytes, self.metadata_bytes):
+                raise VirtualDiskBusyError("reconstruction requires an unused ring")
+            for slot_id in range(3):
+                if any((self._slot_path(slot_id) / _DATA_DIR).iterdir()):
+                    raise VirtualDiskBusyError("reconstruction requires empty payloads")
+            for slot_id, name in ((0, ".active.lease"), (1, ".prefetch.lease")):
+                lease = FileLease(
+                    self._slot_path(slot_id) / name,
+                    mode="exclusive",
+                    wait_timeout=0.01,
+                    poll_interval=0.001,
+                )
+                try:
+                    lease.acquire()
+                except (TimeoutError, FileLockError, OSError) as exc:
+                    raise VirtualDiskBusyError("replacement ring is in use") from exc
+                leases.callback(lease.close)
+            path = self._slot_path(1) / _DATA_DIR
+            scope = StagingChunk(path, self.slot_bytes)
+            try:
+                producer(path)
+                scope._ensure_open()
+            finally:
+                scope._close()
+            scope._measure()
+            validate(path)
+            # The validator is caller code and may inspect or touch the tree.
+            # Recheck quota and path integrity at the actual publication edge.
+            size = scope._measure()
+            for entry in path.rglob("*"):
+                if entry.is_file():
+                    with entry.open("rb") as stream:
+                        os.fsync(stream.fileno())
+            directories = sorted(
+                (entry for entry in path.rglob("*") if entry.is_dir()),
+                key=lambda entry: len(entry.parts),
+                reverse=True,
+            )
+            for directory in directories:
+                _fsync_directory_strict(directory)
+            _fsync_directory_strict(path)
+            _fsync_directory_strict(path.parent)
+            active = self._slot_for_role(state, VirtualDiskRole.ACTIVE.value)
+            prefetch = self._slot_for_role(state, VirtualDiskRole.PREFETCH.value)
+            active.update(role="prefetch")
+            prefetch.update(
+                role="active", state="active", chunk_id=chunk_id, bytes_used=size
+            )
+            state["generation"] = generation
+            state["reconstruction"] = {
+                "identity": identity,
+                "chunk_id": chunk_id,
+                "generation": generation,
+            }
+            self._write_state(state)
+            return self._status_from_state(state)
+
     def prefetch_async(
         self,
         chunk_id: str,
@@ -816,6 +895,18 @@ def _tree_bytes(path: Path) -> int:
         if entry.is_file():
             total += entry.stat().st_size
     return total
+
+
+def _fsync_directory_strict(path: Path) -> None:
+    """Fsync a directory and propagate errors before durable publication."""
+    directory_flag = getattr(os, "O_DIRECTORY", None)
+    if directory_flag is None:
+        raise VirtualDiskError("strict directory fsync is unavailable on this platform")
+    descriptor = os.open(path, os.O_RDONLY | directory_flag)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
 
 
 def _clear_directory(path: Path) -> None:

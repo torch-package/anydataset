@@ -81,6 +81,23 @@ or silently evict an active reader. A source adapter can use
 `status().active_path` as its `Source.STORE` path, while the orchestration layer
 decides when a chunk is complete and when to rotate.
 
+## Explicit bounded reconstruction
+
+`reconstruct()` is an offline operation for a fresh, unused replacement ring.
+The caller supplies one chunk producer, its saved logical generation, a
+lowercase SHA-256 identity and a validator. The validator runs before
+publication; the payload quota is measured again after it returns. Regular
+files and directories are fsynced, and any fsync error prevents the atomic
+state update. A failed attempt keeps its payload for inspection and does not
+publish an active chunk, so retry with a fresh ring.
+
+This primitive treats the identity as opaque. The caller owns checkpoint,
+recipe, feed and cursor validation and must stop or fence previous owners before
+reconstruction. The replacement ring's leases do not fence another node or
+establish a distributed owner. Filesystem and power-loss guarantees still
+require testing on the deployment filesystem; this API does not atomically
+couple model-checkpoint saving with ring rotation.
+
 ## Leased physical-source preparation
 
 Use `staging()` when a producer also needs disposable raw-source and Arrow

@@ -65,8 +65,10 @@ Use these paths for application code:
   context; it closes rows but does not delete directories or impose a hard quota.
   Scoped datasets are process-local and cannot reopen after close. `VirtualDisk` publishes complete
   prefetched chunks, leases active readers, rotates roles atomically, and
-  persists reusable dataset metadata. Import it from this focused module
-  rather than from the top-level facade.
+  persists reusable dataset metadata. Its explicit `reconstruct()` operation
+  validates one chunk in an unused replacement ring before publishing a caller-
+  supplied logical generation and identity. Import it
+  from this focused module rather than from the top-level facade.
 - `anydataset.dataset.metadata`: typed immutable numeric/string/list facts, owned batch
   reads and bounded in-memory column snapshots. Streaming consumers provide
   metadata for their own active map-style windows.

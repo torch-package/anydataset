@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+import anydataset.virtual_disk as virtual_disk_module
 from anydataset._io.locking import FileLock
 from anydataset.virtual_disk import (
     VirtualDisk,
@@ -165,3 +166,92 @@ def test_chunk_quota_is_enforced_before_publish(tmp_path: Path) -> None:
         disk.stage_chunk("too-large", lambda path: _write(path, b"12345"))
     assert not disk.status().prefetch_ready
     assert disk.status().prefetch_chunk is None
+
+
+def test_reconstruct_fsyncs_the_verified_tree_before_publishing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    disk = VirtualDisk(tmp_path / "disk", slot_bytes=64)
+    synced: list[Path] = []
+    fsync_directory = virtual_disk_module._fsync_directory_strict
+
+    def record(path: Path) -> None:
+        synced.append(path)
+        fsync_directory(path)
+
+    monkeypatch.setattr(virtual_disk_module, "_fsync_directory_strict", record)
+    identity = "ab" * 32
+
+    def produce(path: Path) -> None:
+        nested = path / "nested"
+        nested.mkdir()
+        _write(nested, b"payload")
+
+    def validate(path: Path) -> None:
+        assert path.joinpath("nested", "payload.bin").read_bytes() == b"payload"
+
+    result = disk.reconstruct(
+        "chunk-rebuilt",
+        produce,
+        generation=100_001,
+        identity=identity,
+        validate=validate,
+    )
+
+    assert synced == [
+        result.active_path / "nested",
+        result.active_path,
+        result.active_path.parent,
+    ]
+    assert result.generation == 100_001
+    assert result.active_chunk == "chunk-rebuilt"
+    assert (
+        result.active_path.joinpath("nested", "payload.bin").read_bytes() == b"payload"
+    )
+    state = json.loads((disk.root / "state.json").read_text(encoding="utf-8"))
+    assert state["reconstruction"] == {
+        "identity": identity,
+        "chunk_id": "chunk-rebuilt",
+        "generation": 100_001,
+    }
+
+
+def test_reconstruct_rechecks_quota_after_validation(tmp_path: Path) -> None:
+    disk = VirtualDisk(tmp_path / "disk", slot_bytes=4)
+
+    def validate(path: Path) -> None:
+        _write(path, b"12345")
+
+    with pytest.raises(VirtualDiskCapacityError):
+        disk.reconstruct(
+            "chunk-too-large",
+            lambda path: _write(path, b"1234"),
+            generation=1,
+            identity="cd" * 32,
+            validate=validate,
+        )
+
+    assert disk.status().generation == 0
+    assert disk.status().active_chunk is None
+
+
+def test_reconstruct_does_not_publish_when_directory_fsync_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    disk = VirtualDisk(tmp_path / "disk", slot_bytes=64)
+
+    def fail(path: Path) -> None:
+        raise OSError(f"directory fsync failed: {path}")
+
+    monkeypatch.setattr(virtual_disk_module, "_fsync_directory_strict", fail)
+    with pytest.raises(OSError, match="directory fsync failed"):
+        disk.reconstruct(
+            "chunk-not-durable",
+            lambda path: _write(path, b"payload"),
+            generation=1,
+            identity="ef" * 32,
+            validate=lambda path: None,
+        )
+
+    assert disk.status().generation == 0
+    assert disk.status().active_chunk is None
