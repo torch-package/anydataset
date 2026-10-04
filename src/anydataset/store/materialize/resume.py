@@ -60,11 +60,21 @@ def prepare_materializer_resume_dir(
             raise ValueError(
                 "Materializer permissions do not match the existing resume state."
             )
-        if not invalid_stored and allow_input_growth:
+        if (
+            not invalid_stored
+            and stored is not None
+            and allow_input_growth
+            and stored.get("provider") != expected.get("provider")
+        ):
             raise ValueError(
-                "Materializer identity does not match the existing growing-input "
-                "staging state."
+                "Materializer provider identity does not match the existing "
+                "growing-input staging state."
             )
+        # Remaining growing-input drift is input-side only (the source snapshot
+        # moved between an interrupted run and its reopen). That is
+        # recoverable: the committed catalog is the source of truth and the
+        # uncommitted staged batches are redone, so quarantine the stale
+        # staging below instead of failing the whole campaign reopen.
         stale = _quarantine_materializer_dir(
             output_dir,
             staging_dir=staging_dir,
