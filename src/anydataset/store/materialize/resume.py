@@ -48,7 +48,7 @@ def prepare_materializer_resume_dir(
     compatible_growth = (
         allow_input_growth
         and stored is not None
-        and _growing_input_metadata(stored, expected)
+        and _input_count_drift(stored, expected) in (0, 1)
     )
     incompatible = path.exists() and (invalid_stored or stored != expected)
     if incompatible and not compatible_growth:
@@ -70,8 +70,18 @@ def prepare_materializer_resume_dir(
                 "Materializer provider identity does not match the existing "
                 "growing-input staging state."
             )
-        # Remaining growing-input drift is input-side only (the source snapshot
-        # moved between an interrupted run and its reopen). That is
+        if (
+            not invalid_stored
+            and stored is not None
+            and allow_input_growth
+            and _input_count_drift(stored, expected) == -1
+        ):
+            raise ValueError(
+                "Materializer input snapshot shrank below the existing "
+                "growing-input staging state."
+            )
+        # Remaining growing-input drift is forward growth of the source snapshot
+        # between an interrupted run and its reopen. That is
         # recoverable: the committed catalog is the source of truth and the
         # uncommitted staged batches are redone, so quarantine the stale
         # staging below instead of failing the whole campaign reopen.
@@ -116,28 +126,34 @@ def _permissions_changed(
     )
 
 
-def _growing_input_metadata(
+def _input_count_drift(
     stored: Mapping[str, object],
     expected: Mapping[str, object],
-) -> bool:
+) -> int | None:
+    """Signed input sample-count drift when all other resume metadata matches."""
     stored_copy = dict(stored)
     expected_copy = dict(expected)
     stored_input = stored_copy.get("input")
     expected_input = expected_copy.get("input")
     if not isinstance(stored_input, Mapping) or not isinstance(expected_input, Mapping):
-        return False
+        return None
     stored_input_copy = dict(stored_input)
     expected_input_copy = dict(expected_input)
     stored_count = stored_input_copy.pop("sample_count", None)
     expected_count = expected_input_copy.pop("sample_count", None)
     stored_copy["input"] = stored_input_copy
     expected_copy["input"] = expected_input_copy
-    return (
-        type(stored_count) is int
-        and type(expected_count) is int
-        and stored_count <= expected_count
-        and stored_copy == expected_copy
-    )
+    if (
+        type(stored_count) is not int
+        or type(expected_count) is not int
+        or stored_copy != expected_copy
+    ):
+        return None
+    if stored_count < expected_count:
+        return 1
+    if stored_count > expected_count:
+        return -1
+    return 0
 
 
 def materializer_fragments_dir(
