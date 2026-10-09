@@ -194,25 +194,16 @@ class HuggingFaceDatasetTest(unittest.TestCase):
                         ):
                             dataset.prepare()
 
-    def test_streaming_source_uses_modulo_native_shards(self):
+    def test_streaming_source_rejects_non_native_shards(self):
         fake_datasets = types.ModuleType("datasets")
 
         class FakeStream:
             def __iter__(self):
-                return iter({"value": index} for index in range(7))
+                return iter({"value": index} for index in (0, 1, 2, 6, 7, 8))
 
             def shard(self, num_shards, index, contiguous=False):
-                assert contiguous is False
-                return FakeStreamShard(num_shards, index)
-
-        class FakeStreamShard:
-            def __init__(self, num_shards, index):
-                self.num_shards = num_shards
-                self.index = index
-
-            def __iter__(self):
-                return iter(
-                    {"value": value} for value in range(self.index, 7, self.num_shards)
+                raise AssertionError(
+                    "Hugging Face streaming shard must not be treated as native"
                 )
 
         fake_datasets.load_dataset = lambda *args, **kwargs: FakeStream()
@@ -227,7 +218,40 @@ class HuggingFaceDatasetTest(unittest.TestCase):
                 parse_fn=lambda row: row["value"],
             )
             with mock.patch.dict(sys.modules, {"datasets": fake_datasets}):
-                self.assertEqual(list(dataset.iter_shard(3, 1)), [(1, 1), (4, 4)])
+                with self.assertRaisesRegex(
+                    RuntimeError,
+                    "requires a source-native shard",
+                ):
+                    list(dataset.iter_shard(3, 1))
+
+    def test_streaming_source_explicit_scan_fallback_preserves_global_indexes(self):
+        fake_datasets = types.ModuleType("datasets")
+
+        class FakeStream:
+            def __iter__(self):
+                return iter({"value": index} for index in (0, 1, 2, 6, 7, 8))
+
+            def shard(self, *args, **kwargs):
+                raise AssertionError(
+                    "Hugging Face streaming shard must not be treated as native"
+                )
+
+        fake_datasets.load_dataset = lambda *args, **kwargs: FakeStream()
+        with tempfile.TemporaryDirectory():
+            dataset = IterableAnyDataset(
+                Spec(
+                    source=Source.HF,
+                    path="org/audio",
+                    split="train",
+                    load_options={"streaming": True},
+                ),
+                parse_fn=lambda row: row["value"],
+            )
+            with mock.patch.dict(sys.modules, {"datasets": fake_datasets}):
+                self.assertEqual(
+                    list(dataset.iter_shard(3, 1, allow_scan_fallback=True)),
+                    [(1, 1), (4, 7)],
+                )
 
     def test_prepare_accepts_explicit_streaming_false(self):
         calls = []

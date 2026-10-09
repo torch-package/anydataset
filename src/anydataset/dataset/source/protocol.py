@@ -59,7 +59,9 @@ class ShardingSource(DatasetSource, Protocol):
     runtime multi-worker path require this native contract to avoid having
     every worker consume the complete stream. The yielded index is always the
     dense global row index. For map-style prepared data, the source must cover
-    the complete selected shard.
+    the complete selected shard. A source may return ``None`` when its
+    prepared data has no native shard implementation; callers can then choose
+    whether an explicit sequential scan fallback is acceptable.
     """
 
     def iter_shard(
@@ -68,7 +70,7 @@ class ShardingSource(DatasetSource, Protocol):
         *,
         num_shards: int,
         shard_id: int,
-    ) -> Iterable[tuple[int, Any]]:
+    ) -> Iterable[tuple[int, Any]] | None:
         raise NotImplementedError
 
 
@@ -94,6 +96,8 @@ def _native_shard(
         num_shards=num_shards,
         shard_id=shard_id,
     )
+    if rows is None:
+        return None
     return validated_shard_rows(
         rows,
         num_shards=num_shards,

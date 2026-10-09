@@ -4,7 +4,7 @@ import os
 import hashlib
 import logging
 import re
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, cast
@@ -29,11 +29,14 @@ class HuggingFaceSource:
         *,
         num_shards: int,
         shard_id: int,
-    ) -> Iterator[tuple[int, Any]]:
+    ) -> Iterator[tuple[int, Any]] | None:
         if isinstance(dataset, _StreamingHuggingFaceDataset):
-            yield from dataset.iter_shard(num_shards=num_shards, shard_id=shard_id)
-            return
-        yield from iter_map_style_shard(dataset, num_shards, shard_id)
+            # IterableDataset.shard() partitions underlying data sources, not
+            # global sample rows. It therefore cannot satisfy AnyDataset's
+            # indexed modulo-shard contract. Let the caller opt into a full
+            # sequential scan explicitly when that is acceptable.
+            return None
+        return iter_map_style_shard(dataset, num_shards, shard_id)
 
 
 class HuggingFaceDiskSource:
@@ -109,38 +112,12 @@ def _audio_decoding(rows: Any, enabled: bool) -> Any:
 
 @dataclass
 class _StreamingHuggingFaceDataset:
-    """Replayable sharding facade for one Hugging Face streaming split."""
+    """Replayable wrapper for one Hugging Face streaming split."""
 
     dataset: Any
 
     def __iter__(self) -> Iterator[Any]:
         yield from self.dataset
-
-    def iter_shard(
-        self,
-        *,
-        num_shards: int,
-        shard_id: int,
-    ) -> Iterator[tuple[int, Any]]:
-        if num_shards <= 0 or shard_id < 0 or shard_id >= num_shards:
-            raise ValueError("invalid streaming shard")
-        shard = self.dataset
-        shard_fn = getattr(shard, "shard", None)
-        if num_shards > 1:
-            if not callable(shard_fn):
-                raise RuntimeError(
-                    "Hugging Face streaming dataset does not provide native sharding."
-                )
-            # ``IterableDataset.shard`` defaults to contiguous partitioning.
-            # Use modulo ownership so the local position reconstructs the
-            # stable source-global index expected by AnyDataset's identity and
-            # cost scopes, without scanning preceding contiguous shards.
-            shard = shard_fn(num_shards, shard_id, contiguous=False)
-        for local_index, row in enumerate(cast(Iterable[Any], shard)):
-            # IterableDataset.shard uses modulo ownership by default, so this
-            # reconstructs the stable global index used by downstream identity
-            # and cost scopes without materializing the stream.
-            yield shard_id + local_index * num_shards, row
 
 
 def _normalize_data_files(value: Any) -> Any:

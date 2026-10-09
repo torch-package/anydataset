@@ -921,7 +921,6 @@ class CanonicalDatasetTest(unittest.TestCase):
 
     def test_iterable_native_shard_validates_global_indexes(self):
         cases = (
-            (None, TypeError, "return an iterable"),
             ([([1, {"value": 1}])], TypeError, "tuples"),
             ([(True, {"value": 1})], TypeError, "integers"),
             ([(3, {"value": 3})], ValueError, "expected 1, got 3"),
@@ -946,7 +945,6 @@ class CanonicalDatasetTest(unittest.TestCase):
 
     def test_map_native_shard_validates_global_indexes(self):
         cases = (
-            (None, TypeError, "return an iterable"),
             ([([1, {"value": 1}])], TypeError, "tuples"),
             ([(True, {"value": 1})], TypeError, "integers"),
             ([(3, {"value": 3})], ValueError, "expected 1, got 3"),
