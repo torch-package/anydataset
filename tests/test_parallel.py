@@ -577,6 +577,20 @@ class ParallelRuntimeTest(unittest.TestCase):
 
         self.assertEqual(len(restored), 4)
 
+    def test_cost_index_dataset_delegates_batched_reads_to_parent(self):
+        source = _BatchTrackedDataset(6)
+        wrapper = CostAwareSampleIndexDataset(
+            _DatasetFactory(6),
+            dataset=source,
+            sample_count=4,
+        )
+
+        rows = wrapper.__getitems__([1, 3])
+
+        self.assertEqual(rows, [(1, 1), (3, 3)])
+        self.assertEqual(source.batch_calls, [(1, 3)])
+        self.assertEqual(source.calls, [])
+
     def test_pickled_index_datasets_wait_for_parent_prefix_before_reading(self):
         wrappers = (MapStyleSampleIndexDataset, CostAwareSampleIndexDataset)
 

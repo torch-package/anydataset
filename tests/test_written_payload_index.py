@@ -134,10 +134,30 @@ def test_header_verification_reads_bounded_bytes(tmp_path):
     assert scanned.bytes_read > 3 * 2**20
 
 
-def test_shard_change_during_verification_cannot_publish(tmp_path):
+def test_shard_change_during_verification_retries_once(tmp_path):
+    # A network filesystem can refresh shard metadata between the two stats
+    # of one indexing pass without any logical write (production: job 82570
+    # died once in ~230k samples this way).  The index is disposable
+    # metadata, so one retry on the now-closed file settles it.
+    _, members = closed_archive(tmp_path, ["a"])
+    with mock.patch.object(
+        module, "_stat_fingerprint", side_effect=[(1,), (2,), (1,), (1,)]
+    ):
+        index = module.write_payload_index(
+            tmp_path, VIEW, SHARD, written_members=members
+        )
+    assert view_shard_index_path(tmp_path, VIEW, SHARD).exists()
+    assert index == view_shard_index_path(tmp_path, VIEW, SHARD)
+
+
+def test_shard_change_across_retries_cannot_publish(tmp_path):
+    # A shard that keeps changing — a genuinely concurrent writer — still
+    # fails after the retry.
     _, members = closed_archive(tmp_path, ["a"])
     with (
-        mock.patch.object(module, "_stat_fingerprint", side_effect=[(1,), (2,)]),
+        mock.patch.object(
+            module, "_stat_fingerprint", side_effect=[(1,), (2,), (1,), (2,)]
+        ),
         pytest.raises(ValueError, match="changed while indexing"),
     ):
         module.write_payload_index(tmp_path, VIEW, SHARD, written_members=members)

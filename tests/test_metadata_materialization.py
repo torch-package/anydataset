@@ -6,6 +6,7 @@ import pickle
 import numpy as np
 import pytest
 
+from anydataset.dataset.abc import MapStyleABC
 from anydataset.dataset.metadata import Column, Field
 from anydataset.store._metadata import MetadataCatalog, MetadataCatalogWriter
 from anydataset.store.materialize import segments as segment_module
@@ -551,3 +552,287 @@ def test_live_snapshot_bounds_metadata_and_pickle_require_refresh(tmp_path, init
     finally:
         live.close()
         writer.close()
+
+
+def test_backfill_covers_prefix_then_resume_captures_tail(tmp_path):
+    from anydataset.dataset.abc import MapStyleABC
+    from anydataset.store.materialize.segments import (
+        backfill_catalog_metadata,
+        open_segmented_dataset,
+    )
+
+    class _Source(MapStyleABC):
+        sealed = True
+
+        def __len__(self) -> int:
+            return 8
+
+        def __getitem__(self, index: int):
+            return {
+                (Role.DEFAULT, Modality.TEXT): TextItem(
+                    views={TextView.TEXT: "x" * index}
+                )
+            }
+
+        def sample_id(self, index: int) -> str:
+            return f"row-{index}"
+
+    root, fragments = tmp_path / "output", tmp_path / "fragments"
+
+    def plain_fragment(indexes):
+        records = [
+            (i, {(Role.DEFAULT, Modality.TEXT): TextItem(views={TextView.TEXT: "x" * i})})
+            for i in indexes
+        ]
+        name = "-".join(map(str, indexes))
+        DatasetFragmentWriter(
+            fragments / name,
+            dataset_id="data",
+            fragment_id=name,
+        ).write(records)
+
+    # Prefix committed by a pre-metadata producer: catalog without capture.
+    plain = SegmentPublisher(
+        root,
+        fragments,
+        dataset_id="data",
+        split=None,
+        provenance={},
+        schema=SCHEMA,
+        max_shard_samples=None,
+        max_shard_bytes=None,
+        completed=(),
+        metadata_fields=None,
+    )
+    try:
+        plain_fragment([0, 1, 2, 3, 4])
+        plain.record([0, 1, 2, 3, 4])
+        plain.publish()
+    finally:
+        plain.close()
+    catalog = segment_module.load_catalog(root, dataset_id="data", split=None, provenance={})
+    assert catalog.metadata_path is None
+    assert catalog.sample_count == 5
+
+    # Resuming the declared schema without backfill fails loudly.
+    with pytest.raises(ValueError, match="metadata capture configuration changed"):
+        SegmentPublisher(
+            root,
+            fragments,
+            dataset_id="data",
+            split=None,
+            provenance={},
+            schema=SCHEMA,
+            max_shard_samples=None,
+            max_shard_bytes=None,
+            completed=(),
+            metadata_fields=FIELDS,
+            metadata_block_samples=4,
+        )
+
+    # Backfill re-reads the committed payloads and publishes the prefix catalog.
+    captured = backfill_catalog_metadata(
+        root=root,
+        dataset=_Source(),
+        dataset_id="data",
+        split=None,
+        provenance={},
+        fields=FIELDS,
+        metadata_fn=facts,
+        block_samples=4,
+    )
+    assert captured == 5
+    assert (
+        backfill_catalog_metadata(
+            root=root,
+            dataset=_Source(),
+            dataset_id="data",
+            split=None,
+            provenance={},
+            fields=FIELDS,
+            metadata_fn=facts,
+            block_samples=4,
+        )
+        == 0
+    )
+
+    # The resumed producer extends live capture from the watermark.
+    resumed = SegmentPublisher(
+        root,
+        fragments,
+        dataset_id="data",
+        split=None,
+        provenance={},
+        schema=SCHEMA,
+        max_shard_samples=None,
+        max_shard_bytes=None,
+        completed=(),
+        metadata_fields=FIELDS,
+        metadata_block_samples=4,
+    )
+    try:
+        fragment(fragments, [5, 6, 7])
+        resumed.record([5, 6, 7])
+        resumed.publish()
+        resumed.seal()
+    finally:
+        resumed.close()
+
+    reader = open_segmented_dataset(
+        root,
+        dataset_id="data",
+        split=None,
+        provenance={},
+        schema=SCHEMA,
+    )
+    try:
+        assert len(reader) == 8
+        assert reader.metadata.read_many(range(8))[KEY].values.tolist() == list(range(8))
+    finally:
+        reader.close()
+
+
+
+
+class _BackfillSource(MapStyleABC):
+    """Module-level so worker spawn can pickle the factory by reference."""
+
+    sealed = True
+
+    def __len__(self) -> int:
+        return 8
+
+    def __getitem__(self, index: int):
+        return {
+            (Role.DEFAULT, Modality.TEXT): TextItem(
+                views={TextView.TEXT: "x" * index}
+            )
+        }
+
+    def sample_id(self, index: int) -> str:
+        return f"row-{index}"
+
+
+class _BackfillProvider:
+    """Materializer view transform: one text view in, extended text out."""
+
+    output = TextView.SPEAKERS
+
+    def __init__(self, device: str = "") -> None:
+        self.device = device
+
+    def __call__(self, views):
+        return {TextView.SPEAKERS: views[TextView.TEXT] + "!"}
+
+    def close(self) -> None:
+        return None
+
+
+def _backfill_factory():
+    return _BackfillSource()
+
+
+def _backfill_provider_factory(device: str):
+    return _BackfillProvider(device=device)
+
+
+_BACKFILL_OUT_VIEW = TextView.SPEAKERS
+
+
+def _backfill_facts(sample):
+    return {
+        KEY: len(sample[(Role.DEFAULT, Modality.TEXT)].views[_BACKFILL_OUT_VIEW])
+    }
+
+
+def test_backfill_resumes_partial_catalog_after_input_growth(tmp_path):
+    from anydataset.store.materialize.segments import (
+        backfill_catalog_metadata,
+        open_segmented_dataset,
+    )
+
+    def plain_fragment(indexes):
+        records = [
+            (i, {(Role.DEFAULT, Modality.TEXT): TextItem(views={TextView.TEXT: "x" * i})})
+            for i in indexes
+        ]
+        name = "-".join(map(str, indexes))
+        DatasetFragmentWriter(
+            fragments / name,
+            dataset_id="data",
+            fragment_id=name,
+        ).write(records)
+
+    def run_backfill():
+        return backfill_catalog_metadata(
+            root=root,
+            dataset=_BackfillSource(),
+            dataset_id="data",
+            split=None,
+            provenance={},
+            fields=FIELDS,
+            metadata_fn=facts,
+            block_samples=4,
+            publish_interval=3,
+        )
+
+    root, fragments = tmp_path / "output", tmp_path / "fragments"
+    plain = SegmentPublisher(
+        root,
+        fragments,
+        dataset_id="data",
+        split=None,
+        provenance={},
+        schema=SCHEMA,
+        max_shard_samples=None,
+        max_shard_bytes=None,
+        completed=(),
+        metadata_fields=None,
+    )
+    try:
+        plain_fragment([0, 1, 2, 3, 4])
+        plain.record([0, 1, 2, 3, 4])
+        plain.publish()
+    finally:
+        plain.close()
+
+    # First backfill covers the committed watermark and publishes snapshots
+    # every publish_interval rows.
+    assert run_backfill() == 5
+
+    # The metadata-native producer appends three rows onto the backfilled
+    # catalog: the publisher forks the published snapshot and live capture
+    # covers only the growth (a rerun of the backfill is then a no-op).
+    grown = SegmentPublisher(
+        root,
+        fragments,
+        dataset_id="data",
+        split=None,
+        provenance={},
+        schema=SCHEMA,
+        max_shard_samples=None,
+        max_shard_bytes=None,
+        completed=(),
+        metadata_fields=FIELDS,
+        metadata_block_samples=4,
+    )
+    try:
+        fragment(fragments, [5, 6, 7])
+        grown.record([5, 6, 7])
+        grown.publish()
+    finally:
+        grown.close()
+    assert run_backfill() == 0
+
+    reader = open_segmented_dataset(
+        root,
+        dataset_id="data",
+        split=None,
+        provenance={},
+        schema=SCHEMA,
+    )
+    try:
+        assert len(reader) == 8
+        assert reader.metadata.read_many(range(8))[KEY].values.tolist() == list(range(8))
+    finally:
+        reader.close()

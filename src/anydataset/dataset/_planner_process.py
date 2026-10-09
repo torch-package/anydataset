@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import queue
 import socket
 import subprocess
@@ -42,8 +43,14 @@ class Planner:
     No dataset, callback, manifest handle or process group is serialized.
     """
 
-    def __init__(self, *, timeout: float = 60.0) -> None:
-        self.timeout = timeout
+    def __init__(self, *, timeout: float | None = None) -> None:
+        # ANYDATASET_PLANNER_TIMEOUT raises the no-progress ceiling for
+        # contended nodes where the first plan legitimately runs long.
+        self.timeout = float(
+            timeout
+            if timeout is not None
+            else os.environ.get("ANYDATASET_PLANNER_TIMEOUT", "60.0")
+        )
         self.process: subprocess.Popen | None = None
         self.connection: socket.socket | None = None
         self._finalizer: weakref.finalize | None = None

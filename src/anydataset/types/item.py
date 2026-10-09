@@ -395,6 +395,11 @@ class ImageItem(_Item[ImageView, ImageMeta]):
 class TextMeta(_StrEnum):
     LANG = auto()
     SOURCE_INDEX = auto()
+    # Per-sample structured payload (e.g. hotword/term gloss entries) carried
+    # beside the text; a sequence of mappings, validated by _text_meta_mapping.
+    HOTWORDS = auto()
+    # Guaranteed no-hit term candidates for a sample (distractor sampling pool).
+    HOTWORD_POOL = auto()
 
 
 class TextView(_StrEnum):
@@ -435,6 +440,22 @@ class TextItem(_Item[TextView, TextMeta]):
         if not isinstance(value, Lang):
             raise TypeError("TextMeta.LANG must be a scalar Lang value.")
         return value
+
+    def hotwords(self) -> tuple[Mapping[str, Any], ...] | None:
+        """Return the optional per-sample hotword/term gloss entries."""
+
+        value = self.meta.get(TextMeta.HOTWORDS)
+        if value is None:
+            return None
+        return tuple(MappingProxyType(entry) for entry in value)
+
+    def hotword_pool(self) -> tuple[Mapping[str, Any], ...] | None:
+        """Return the optional guaranteed no-hit distractor candidates."""
+
+        value = self.meta.get(TextMeta.HOTWORD_POOL)
+        if value is None:
+            return None
+        return tuple(MappingProxyType(entry) for entry in value)
 
 
 @dataclass(unsafe_hash=True)
@@ -562,7 +583,26 @@ def _text_meta_mapping(name: str, value: object) -> Mapping[TextMeta, Any]:
         raise TypeError(
             "TextMeta.SOURCE_INDEX must be an integer or sequence of integers."
         )
+    hotwords = output.get(TextMeta.HOTWORDS)
+    if hotwords is not None and not _hotwords_value(hotwords):
+        raise TypeError(
+            "TextMeta.HOTWORDS must be a sequence of term-entry mappings."
+        )
+    pool = output.get(TextMeta.HOTWORD_POOL)
+    if pool is not None and not _hotwords_value(pool):
+        raise TypeError(
+            "TextMeta.HOTWORD_POOL must be a sequence of term-entry mappings."
+        )
     return output
+
+
+def _hotwords_value(value: object) -> bool:
+    if not isinstance(value, (list, tuple)):
+        return False
+    return all(
+        isinstance(entry, Mapping) and all(isinstance(key, str) for key in entry)
+        for entry in value
+    )
 
 
 def _lang_value(value: object) -> bool:

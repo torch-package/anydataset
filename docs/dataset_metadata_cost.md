@@ -44,7 +44,14 @@ with AnyDataset.from_store("output") as dataset:
 ```
 
 Capture occurs in the payload-writing traversal, including parallel parts and
-materializer fragments. Multiprocess capture requires picklable callbacks and
+materializer fragments.
+
+Resuming a materialization whose committed rows predate capture requires
+`ViewMaterializationOptions(metadata_backfill=True)`: the resume re-reads the
+committed payloads once on CPU, publishes the catalog snapshot up to the
+sample watermark, and continues with live capture from there. Without the
+option, changing the capture configuration on an existing catalog fails
+loudly; a plain catalog rebuild would re-run the provider instead. Multiprocess capture requires picklable callbacks and
 an explicit `dataset_factory`. Raw merges and packing move metadata by source
 manifest row ordinal; sparse global sample indexes are never used as column
 positions. Payloads are not decoded during metadata merge.

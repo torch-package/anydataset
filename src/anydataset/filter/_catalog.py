@@ -61,7 +61,7 @@ _CATALOG_LOCK_TIMEOUT = 0.5
 _CATALOG_LOCK_POLL = 0.2
 # Keep default reader/producer lineage work bounded.  A caller that needs
 # complete historical validation must opt in explicitly through ``allow_scan``.
-_MAX_DECISION_LINEAGE_SAMPLES = 4096
+_MAX_DECISION_LINEAGE_SAMPLES = 65536
 # Catalogs are append-only and replaced atomically. Keep a small process-local
 # parse cache so repeated readers/polls only pay a stat call while a snapshot
 # is unchanged.
@@ -940,12 +940,15 @@ def _ensure_decision_lineage(
     sample_ids: Sequence[str],
     *,
     sidecars: MutableMapping[int, list[Path]] | None = None,
+    allow_scan: bool = False,
 ) -> None:
     """Create or verify one immutable lineage sidecar without touching payloads."""
 
     expected = _lineage_payload(entry, sample_ids)
     path = _decision_lineage_path(catalog, entry, expected)
-    existing = _decision_lineage_paths(catalog, entry, sidecars=sidecars)
+    existing = _decision_lineage_paths(
+        catalog, entry, sidecars=sidecars, allow_scan=allow_scan
+    )
     conflicts = tuple(item for item in existing if item != path)
     if conflicts:
         raise ValueError("Decision lineage sidecar conflicts with its catalog entry.")
@@ -1343,7 +1346,9 @@ def _publish_decision_entry(
                 counts=entry.counts,
             ):
                 with use_permissions(permissions):
-                    _ensure_decision_lineage(catalog, existing, sample_ids)
+                    _ensure_decision_lineage(
+                        catalog, existing, sample_ids, allow_scan=allow_scan
+                    )
                 return current
             raise ValueError("Decision catalog publication conflicts with its prefix.")
         if entry.start != covered:
@@ -1362,7 +1367,9 @@ def _publish_decision_entry(
             counts=entry.counts,
         )
         with use_permissions(permissions):
-            _ensure_decision_lineage(catalog, published, sample_ids)
+            _ensure_decision_lineage(
+                catalog, published, sample_ids, allow_scan=allow_scan
+            )
         retain_filter_generation(
             _generation_path(published),
             permissions=permissions,

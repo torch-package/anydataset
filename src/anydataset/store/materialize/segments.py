@@ -8,6 +8,7 @@ catalog prefix; live consumers re-read it and append newly committed segments.
 
 from __future__ import annotations
 
+import json
 import os
 import operator
 import shutil
@@ -15,7 +16,7 @@ import time
 import warnings
 from bisect import bisect_right
 from collections import OrderedDict
-from collections.abc import Collection, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from functools import lru_cache
@@ -47,9 +48,9 @@ from ..._io.permissions import (
 )
 from ..._io.files import StatFingerprint, stat_fingerprint
 from ...dataset.abc import DatasetGrowth, MapStyleABC
-from ...dataset.metadata import Column, Field, Indexes, Key, Metadata
+from ...dataset.metadata import Column, Field, Indexes, Key, Metadata, Row
 from .._metadata import MetadataCatalog, MetadataCatalogWriter
-from .._metadata_capture import open_store, sync_tree
+from .._metadata_capture import columns, open_store, sync_tree
 from ...permissions import WritePermissions
 from ...types.item import Modality, Role, Sample, Schema, View
 from .._identity import (
@@ -1834,6 +1835,184 @@ def write_catalog(
     return path / CATALOG_FILENAME
 
 
+def backfill_catalog_metadata(
+    *,
+    root: str | Path,
+    dataset: Any,
+    dataset_id: str,
+    split: str | None,
+    provenance: Mapping[str, str],
+    fields: tuple[Field, ...],
+    metadata_fn: Callable[[Sample], Row],
+    parent: Metadata | None = None,
+    replace: bool = False,
+    block_samples: int = 8192,
+    batch_samples: int = 512,
+    read_workers: int = 8,
+    publish_interval: int = 1_000_000,
+    permissions: WritePermissions | None = None,
+) -> int:
+    """Capture catalog metadata for rows committed by a pre-metadata producer.
+
+    Live materialization capture requires the published metadata catalog to
+    cover the complete sample watermark, so a resume that declares
+    ``metadata_fields`` cannot start from a catalog whose rows were committed
+    without capture. This reads each committed row once through ``dataset``
+    on CPU, runs ``metadata_fn``, and publishes the catalog snapshot the
+    resumed publisher then extends with live capture.
+
+    The caller must hold the producer lease, and ``dataset`` must resolve the
+    same rows the catalog committed (identity is validated upstream of this
+    helper). ``parent`` carries inherited source metadata; its columns are
+    merged into every captured row exactly like live capture. Payload reads
+    run on ``read_workers`` threads (row order preserved; capture is I/O
+    bound). Partial progress is committed and published every
+    ``publish_interval`` rows, so an interrupted backfill resumes from its
+    last published snapshot instead of starting over — unless ``replace``
+    discards the existing snapshot and recaptures from zero. Returns the
+    number of rows captured this run.
+    """
+    path = Path(root).expanduser()
+    catalog = load_catalog(path, dataset_id=dataset_id, split=split, provenance=provenance)
+    if catalog is None:
+        return 0
+    if fields is None or metadata_fn is None:
+        raise ValueError("Metadata backfill requires fields and metadata_fn.")
+    existing: MetadataCatalog | None = None
+    start = 0
+    if catalog.metadata_path is not None:
+        snapshot_path = path / catalog.metadata_path
+        existing = MetadataCatalog(snapshot_path.parent, snapshot=snapshot_path.name)
+        if not replace and existing.sealed:
+            existing.close()
+            return 0
+        if not replace and len(existing) >= catalog.sample_count:
+            existing.close()
+            return 0
+        if not replace:
+            start = len(existing)
+        else:
+            existing.close()
+            existing = None
+    started = time.time()
+    writer_root = path / "metadata" / uuid4().hex
+    writer = (
+        MetadataCatalogWriter.fork(writer_root, existing)
+        if existing is not None
+        else MetadataCatalogWriter(writer_root, fields, capacity=block_samples)
+    )
+    if existing is not None:
+        existing.close()
+    written = 0
+    snapshot = ""
+    batch: list[Row] = []
+    indexes: list[int] = []
+    published = start
+
+    def publish_snapshot() -> None:
+        nonlocal snapshot
+        snapshot = str(writer.snapshot().relative_to(path))
+        write_catalog(
+            path,
+            SegmentCatalog(
+                catalog.dataset_id,
+                catalog.split,
+                dict(catalog.provenance),
+                catalog.entries,
+                catalog.sealed,
+                snapshot,
+            ),
+            permissions=permissions,
+        )
+
+    def flush() -> None:
+        nonlocal written
+        if not batch:
+            return
+        rows: list[Row] = batch
+        if parent is not None:
+            keys = [field.key for field in parent.fields]
+            read = parent.read_many(indexes, fields=keys)
+            rows = [
+                {
+                    **{
+                        key: (
+                            None
+                            if column.valid is not None and not column.valid[position]
+                            else column.values[position]
+                        )
+                        for key, column in read.items()
+                    },
+                    **row,
+                }
+                for position, row in enumerate(batch)
+            ]
+        writer.write(columns(fields, rows))
+        written += len(rows)
+        batch.clear()
+        indexes.clear()
+
+    try:
+        from concurrent.futures import ThreadPoolExecutor
+
+        workers = max(1, min(read_workers, batch_samples))
+
+        def read_batch(lo: int) -> list[Sample]:
+            hi = min(lo + batch_samples, catalog.sample_count)
+            return [dataset[index] for index in range(lo, hi)]
+
+        next_lo = start
+        bounds = range(start, catalog.sample_count, batch_samples)
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            # map preserves batch order; `workers` batches stay in flight so
+            # payload decode over NFS overlaps with capture.
+            for rows in pool.map(read_batch, bounds):
+                for position, sample in enumerate(rows):
+                    batch.append(metadata_fn(sample))
+                    indexes.append(next_lo + position)
+                next_lo += len(rows)
+                if len(batch) >= batch_samples:
+                    flush()
+                    if written - published >= publish_interval:
+                        publish_snapshot()
+                        published = written
+                        print(
+                            json.dumps(
+                                {
+                                    "event": "metadata_backfill_progress",
+                                    "captured": written,
+                                    "sample_count": catalog.sample_count,
+                                    "elapsed_seconds": round(time.time() - started, 1),
+                                },
+                                sort_keys=True,
+                            ),
+                            flush=True,
+                        )
+        flush()
+        count = writer.seal() if catalog.sealed else writer.commit()
+        if count != catalog.sample_count:
+            raise ValueError("Metadata backfill does not match the sample watermark.")
+        publish_snapshot()
+        writer.close()
+    except BaseException:
+        writer.close()
+        raise
+    sync_tree(path / "metadata")
+    print(
+        json.dumps(
+            {
+                "event": "metadata_backfill_done",
+                "captured": written,
+                "sample_count": catalog.sample_count,
+                "elapsed_seconds": round(time.time() - started, 1),
+            },
+            sort_keys=True,
+        ),
+        flush=True,
+    )
+    return written
+
+
 def _catalog_dict(catalog: SegmentCatalog) -> dict[str, Any]:
     return {
         "schema_version": CATALOG_SCHEMA_VERSION,
@@ -2111,6 +2290,7 @@ __all__ = [
     "SegmentDataset",
     "SegmentEntry",
     "SegmentPublisher",
+    "backfill_catalog_metadata",
     "open_segmented_dataset",
     "producer_lock_path",
 ]

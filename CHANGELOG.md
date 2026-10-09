@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- Add opt-in metadata backfill for segment-materialization resumes. Declaring
+  `metadata_backfill` in `ViewMaterializationOptions` lets a resume with
+  metadata capture start from a catalog whose committed rows were produced
+  without capture: the committed payloads are re-read once on CPU, the
+  prefix catalog is published up to the sample watermark, and live capture
+  continues from there. Facts are captured over the committed output rows
+  the same way live capture sees them, never over the materialization
+  input; payload reads run on worker threads; partial progress is committed
+  and published every `publish_interval` rows so an interrupted backfill
+  resumes from its last snapshot; `metadata_backfill_replace` rebinds a
+  catalog whose captured facts are stale or wrong. Without the option, the
+  changed capture configuration keeps failing loudly as before.
+
 - Keep the cost follow producer's rank lease across idle cycles. Training may
   wait for newly appended costs before the next cycle starts; only source
   sealing completes the session. Preserve timeout, cancellation and crash
