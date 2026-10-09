@@ -585,9 +585,7 @@ def _text_meta_mapping(name: str, value: object) -> Mapping[TextMeta, Any]:
         )
     hotwords = output.get(TextMeta.HOTWORDS)
     if hotwords is not None and not _hotwords_value(hotwords):
-        raise TypeError(
-            "TextMeta.HOTWORDS must be a sequence of term-entry mappings."
-        )
+        raise TypeError("TextMeta.HOTWORDS must be a sequence of term-entry mappings.")
     pool = output.get(TextMeta.HOTWORD_POOL)
     if pool is not None and not _hotwords_value(pool):
         raise TypeError(

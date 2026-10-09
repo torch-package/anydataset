@@ -1873,7 +1873,9 @@ def backfill_catalog_metadata(
     number of rows captured this run.
     """
     path = Path(root).expanduser()
-    catalog = load_catalog(path, dataset_id=dataset_id, split=split, provenance=provenance)
+    catalog = load_catalog(
+        path, dataset_id=dataset_id, split=split, provenance=provenance
+    )
     if catalog is None:
         return 0
     if fields is None or metadata_fn is None:
