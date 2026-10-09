@@ -335,7 +335,31 @@ def write_payload_index(
     Fresh uncompressed ViewWriter shards may supply their retained member list.
     This cross-checks disk headers and end padding while seeking past payloads;
     maintenance callers without those records retain the streaming scan.
+
+    Network filesystems can refresh shard metadata (mtime/ctime) between the
+    two stats that bracket one indexing pass without any logical write, so a
+    fingerprint mismatch is retried once on the now-closed file; a shard that
+    truly keeps changing — a concurrent writer — still fails on the retry.
     """
+
+    index_path = _write_payload_index_once(root, view, shard, written_members)
+    if index_path is not None:
+        return index_path
+    index_path = _write_payload_index_once(root, view, shard, written_members)
+    if index_path is None:
+        raise ValueError(
+            f"View shard changed while indexing: {view_shard_path(root, view, shard)}"
+        )
+    return index_path
+
+
+def _write_payload_index_once(
+    root: str | Path,
+    view: tuple[Role, Modality, View],
+    shard: str,
+    written_members: Sequence[tarfile.TarInfo] | None,
+) -> Path | None:
+    """Run one index pass, or return ``None`` when the shard stat changed."""
 
     path = view_shard_path(root, view, shard)
     stat = path.stat()
@@ -362,7 +386,7 @@ def write_payload_index(
                 "size": member.size,
             }
     if _stat_fingerprint(path.stat()) != fingerprint:
-        raise ValueError(f"View shard changed while indexing: {path}")
+        return None
     index_path = view_shard_index_path(root, view, shard)
     write_json(
         index_path,
